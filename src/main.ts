@@ -44,9 +44,10 @@ function HELP_CLI(): string {
 
 /** 找到正在运行的服务地址：先看服务写下的 data/server.json，再并行探测端口。 */
 async function findServer(): Promise<string | undefined> {
-  const probe = async (url: string) => {
+  // 服务首次回灌大量历史时事件循环会被占住几秒，对记录在册的地址放宽超时
+  const probe = async (url: string, timeoutMs = 1500) => {
     try {
-      const r = await fetch(`${url}/api/state`, { signal: AbortSignal.timeout(1500) });
+      const r = await fetch(`${url}/api/state`, { signal: AbortSignal.timeout(timeoutMs) });
       const j = r.ok ? await r.json() : undefined;
       return j && typeof j.router === 'string' ? url : undefined;
     } catch {
@@ -55,7 +56,7 @@ async function findServer(): Promise<string | undefined> {
   };
   try {
     const info = JSON.parse(readFileSync(serverInfoPath(config.dbPath), 'utf8'));
-    if (typeof info.url === 'string' && (await probe(info.url))) return info.url;
+    if (typeof info.url === 'string' && (await probe(info.url, 8000))) return info.url;
   } catch {
     /* 没有记录 */
   }

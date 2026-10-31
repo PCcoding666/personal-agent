@@ -79,7 +79,7 @@ npm run demo       # 端到端演示：全部 mock，不碰本机真实数据
 | 某个 harness 会话出错后空闲 20 分钟 | 产生 `session_idle` 事件 → Router 判断 → `follow_up` 任务：通知你，并订阅该会话；会话恢复并正常结束后自动关闭 |
 | 在 Claude Code 里问「我在 Codex 里是怎么处理 X 的」 | Claude Code 通过 MCP 工具 `context_search` 查统一上下文库 |
 
-执行器（按优先级）：`claude-code`（`claude -p`）→ `codex`（`codex exec --full-auto`）→ `dsh`（`dsh --profile headless`）→ `qwen`（内置）。命令不在 PATH 上时会到 App 内置位置查找（Claude Desktop、Codex Desktop、`~/.npm-global/bin`）；你没点名 harness 时取第一个可用的。
+执行器（按优先级）：`claude-code`（`claude -p`）→ `codex`（`codex exec --full-auto`）→ `dsh`（`dsh --profile headless`）→ `qwen`（内置）。命令不在 PATH 上时会到 App 内置位置查找（Claude Desktop、Codex Desktop、`~/.npm-global/bin`）；你没点名 harness 时取第一个可用的。`claude -p` 以 `--allowedTools Bash,Edit,Write,Read,Glob,Grep` 运行：任务已经过你审批，所以放行文件编辑与命令执行，危险命令仍由 claude 自身拦截；要收紧就在 `config.runners['claude-code'].args` 里改。
 
 ### 把上下文回供给各 harness（MCP）
 

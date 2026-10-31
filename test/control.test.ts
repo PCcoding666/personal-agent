@@ -56,6 +56,10 @@ test('跨 harness 召回：中英文问题都能命中，并带来源', async ()
   const c = app.control.context.recall('静音判定怎么调');
   assert.ok(c.some((h) => h.text.includes('silence_duration_ms')));
   assert.deepEqual(queryTerms('voice-bot 的延迟'), { strong: ['voice-bot'], weak: ['延迟'] });
+  // 点名 harness：记录正文不含 "codex" 也能召回 codex 会话的最近对话
+  const d = app.control.context.recall('我在 codex 里做过什么');
+  assert.ok(d.length >= 1);
+  assert.ok(d.every((h) => h.harness === 'codex'), JSON.stringify(d.map((h) => h.harness)));
   await app.close();
 });
 
@@ -257,7 +261,7 @@ test('执行器没配密钥时自动换下一个可用执行器并重新审批',
   assert.equal(second.type, 'approval_card'); // 换成 codex 后重新审批
   assert.match(second.text, /codex/);
   assert.notEqual(second.approvalId, first.approvalId);
-  // 本机可能装有真实的 dsh 等执行器，只断言 claude-code 被剔除且 codex 排第一
+  // 本机可能装了真实的 dsh 等命令，只断言 codex 排第一且 claude-code 已被移除
   assert.equal(app.control.runnerOrder()[0], 'codex');
   assert.ok(!app.control.runnerOrder().includes('claude-code'));
   await app.control.command('me', { type: 'approval', approvalId: second.approvalId!, approve: true, cmdId: 'k2' });

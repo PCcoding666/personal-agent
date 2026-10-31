@@ -1,5 +1,5 @@
 // 本地 harness 执行器：以非交互方式调用各 harness 的命令行，在指定目录完成一段任务。
-//   claude-code：claude -p <指令> --output-format json [--resume <会话>]
+//   claude-code：claude -p <指令> --output-format json --allowedTools Bash,… [--resume <会话>]
 //   codex：      codex exec --skip-git-repo-check --full-auto <指令>
 //   dsh：        dsh --profile headless <指令>（跑一个全新持久化会话，打印最终回答并退出）
 // 命令不在 PATH 上时，到各 App 内置的位置找（Claude Desktop、Codex Desktop、~/.npm-global 等）。
@@ -25,7 +25,8 @@ const HOME = homeDir();
 export const DEFAULT_RUNNERS: Record<string, RunnerConfig> = {
   'claude-code': {
     command: 'claude',
-    args: ['-p', '{prompt}', '--output-format', 'json', '--permission-mode', 'acceptEdits'],
+    // 任务已经过本人审批，放行文件编辑与命令执行（Bash）；仍受 claude 自身的危险命令拦截
+    args: ['-p', '{prompt}', '--output-format', 'json', '--permission-mode', 'acceptEdits', '--allowedTools', 'Bash,Edit,Write,Read,Glob,Grep'],
     resumeArgs: ['--resume', '{session}'],
     parse: 'claude-json',
     timeoutMs: 15 * 60_000,

@@ -30,6 +30,24 @@ export function queryTerms(q: string): { strong: string[]; weak: string[] } {
   return { strong, weak: [...new Set(weak)] };
 }
 
+/** 问题里点名的 harness（"我在 dsh 里做过什么"）：该 harness 的记录加分，命中太少时补充其最近记录。 */
+const HARNESS_ALIASES: [RegExp, string][] = [
+  [/claude[ -]?code|\bclaude\b|\bcc\b/i, 'claude-code'],
+  [/\bcodex\b/i, 'codex'],
+  [/\bdsh\b|deepseek[ -]?harness/i, 'dsh'],
+  [/\bqoder\b/i, 'qoder'],
+  [/\bcodebuddy\b/i, 'codebuddy'],
+  [/\bworkbuddy\b/i, 'workbuddy-ai'],
+  [/\bcursor\b/i, 'cursor'],
+  [/\bhermes\b/i, 'hermes'],
+  [/\bopencode\b/i, 'opencode'],
+  [/\bopenclaw\b/i, 'openclaw'],
+];
+
+export function namedHarness(q: string): string | undefined {
+  return HARNESS_ALIASES.find(([re]) => re.test(q))?.[1];
+}
+
 export interface RecallHit extends ContextRecord {
   score: number;
   title?: string;
@@ -57,12 +75,24 @@ export function recall(db: DatabaseSync, q: string, opts: { limit?: number; harn
   for (const t of strong) add(t, 3);
   for (const t of weak) add(t, 1);
   const minScore = strong.length ? 3 : Math.min(2, weak.length);
-  // 近期记录略微加分：同样相关时优先给最近的
+  const named = opts.harness ?? namedHarness(q);
+  // 近期记录略微加分：同样相关时优先给最近的；点名的 harness 再加分
   const nowMs = Date.now();
   for (const x of scores.values()) {
     const age = x.row.ts ? (nowMs - new Date(x.row.ts).getTime()) / 86_400_000 : Infinity;
     if (age < 3) x.score += 1;
     else if (age < 14) x.score += 0.5;
+    if (named && x.row.harness === named) x.score += 2;
+  }
+  // 点名了 harness 但该 harness 的命中很少：补充它最近的对话记录（问"我在 X 里做过什么"时记录正文未必含 X）
+  if (named && !opts.harness && [...scores.values()].filter((x) => x.row.harness === named && x.score >= minScore).length < 3) {
+    const rows = db
+      .prepare(
+        `SELECT r.*, s.title FROM ctx_records r LEFT JOIN ctx_sessions s ON s.harness = r.harness AND s.session_id = r.session_id
+         WHERE r.harness = ? AND r.role IN ('user','assistant') ORDER BY r.ts DESC LIMIT ?`,
+      )
+      .all(named, opts.limit ?? 8) as any[];
+    for (const row of rows) if (!scores.has(row.id)) scores.set(row.id, { row, score: minScore + 1.5 });
   }
   const top = [...scores.values()]
     .filter((x) => x.score >= minScore)
