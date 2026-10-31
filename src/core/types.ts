@@ -1,0 +1,74 @@
+// 领域模型：事件、任务、Router 决策、Worker 执行结果。
+
+export type EventKind = 'dm' | 'harness' | 'schedule' | 'system';
+
+/** 本地 harness 会话产生的事件类型。 */
+export type HarnessSignal =
+  | 'session_started' // 发现新会话
+  | 'session_idle' // 会话一段时间无新记录（可能结束或卡住）
+  | 'session_resumed' // 空闲后又有新记录
+  | 'turn_error'; // 工具调用失败、测试失败等
+
+/** 进入控制服务的统一事件。去重键 = source + externalId。 */
+export interface InboundEvent {
+  source: string; // cli / claude-code / codex / dsh / schedule / control
+  externalId: string;
+  ownerId: string;
+  kind: EventKind;
+  senderId: string;
+  text: string;
+  topicKey?: string; // 话题 ID：harness 会话为 "<harness>:<sessionId>"
+  signal?: HarnessSignal;
+  cwd?: string; // harness 会话的工作目录
+  payload?: unknown;
+  occurredAt?: string;
+}
+
+export interface StoredEvent extends InboundEvent {
+  id: number;
+  status: EventStatus;
+  taskId?: string;
+  receivedAt: string;
+}
+
+export type EventStatus = 'new' | 'filtered_out' | 'routed' | 'delivered' | 'ignored' | 'replied';
+
+export type TaskState =
+  | 'queued' // 等待 Worker 槽位
+  | 'running'
+  | 'waiting_user' // 等用户：审批 / 补充信息
+  | 'waiting_event' // 等订阅事件或定时唤醒
+  | 'done'
+  | 'failed'
+  | 'cancelled';
+
+export const ACTIVE_STATES: TaskState[] = ['queued', 'running', 'waiting_user', 'waiting_event'];
+
+export interface Task {
+  id: string;
+  ownerId: string;
+  title: string;
+  kind: string; // handoff / follow_up / generic ...
+  state: TaskState;
+  checkpoint?: unknown; // Worker 释放前保存的检查点，恢复时原样带回
+  waitingFor?: string; // approval:<id> / question / event
+  wakeAt?: string;
+  lastProgressAt: string;
+  createdAt: string;
+  updatedAt: string;
+  result?: string;
+}
+
+/** Router 对一条候选事件的判断。 */
+export type RouterDecision =
+  | { action: 'ignore'; reason?: string }
+  | { action: 'reply'; text: string }
+  | { action: 'new_task'; title: string; kind: string; subscribe?: string[]; ack?: string; args?: Record<string, unknown> }
+  | { action: 'append'; taskId: string; ack?: string };
+
+/** Worker 一次执行（从被派发到释放）的结果。 */
+export type WorkerOutcome =
+  | { status: 'done'; summary: string }
+  | { status: 'waiting_user'; reason: 'approval' | 'question'; prompt: string; checkpoint: unknown; approvalId?: string }
+  | { status: 'waiting_event'; checkpoint: unknown; wakeAt?: string; note?: string }
+  | { status: 'failed'; error: string };

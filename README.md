@@ -1,0 +1,154 @@
+# Personal Agent
+
+只服务本人、跑在本机的 Personal Agent。核心是**打通本机所有 agent harness 的会话上下文**：
+
+- 采集 Claude Code、Codex、DeepSeek Harness（dsh）、Qoder、CodeBuddy、WorkBuddy、Cursor、Hermes、opencode、OpenClaw 的会话记录，归一成统一上下文库（SQLite + 全文索引）
+- 在本地网页界面或命令行里向常驻的 **Router 会话** 提问，跨 harness 召回"我之前在哪做过 / 讨论过什么"
+- 需要动手时派 **任务 Worker**：让某个 harness 在某个目录执行一段任务、把一个 harness 的会话接续到另一个 harness、跟进出错后空闲的会话。执行前先审批
+- 通过 **MCP 只读服务** 把统一上下文回供给各 harness
+- **Watchdog** 独立检查任务进展，卡住时提醒或重新派发
+
+不接钉钉、公司邮箱、云电脑等任何公司侧系统（那部分设计见 `docs/architecture.md` 末尾的说明）。
+
+架构图与时序图：[docs/architecture.md](docs/architecture.md)
+
+## 快速开始
+
+只需要 Node.js ≥ 22.18（运行时零依赖，直接运行 TypeScript，不用构建）。
+
+```bash
+./bin/pa                 # 启动常驻服务：采集 + 网页界面 http://127.0.0.1:8787 + 命令行
+```
+
+另开一个终端：
+
+```bash
+./bin/pa status                                   # 已接入的 harness、会话数、可用执行器
+./bin/pa ask "上周我在哪个会话里调过 voice-bot 的延迟"   # 跨 harness 召回
+./bin/pa ask "让 codex 在 ~/MyProject/LCT 下把 README 的安装步骤补全"   # 派任务 → 返回审批 ID
+./bin/pa approve appr_xxxxxxxx                    # 批准后才真正执行
+```
+
+常驻服务里也可以直接输入问题；`/help` 查看命令。
+
+把 `pa` 加到 PATH（可选）：`ln -s "$PWD/bin/pa" /opt/homebrew/bin/pa`。
+
+### 模型
+
+默认 Router 用千问（DashScope OpenAI 兼容接口，`qwen-plus`）。密钥只从环境变量读取：启动时按顺序读 `./.env` 和 `../voice-bot/.env`（已存在的环境变量不覆盖），取 `DASHSCOPE_API_KEY`。
+
+- 读到密钥：Router 为千问；同时启用内置的千问小型执行器 `qwen`（没有任何 harness 命令时也能派一个真实小任务）
+- 没读到：自动退化为**离线规则版** Router（关键词匹配 + 本地召回），所有功能仍可用，只是不理解复杂表述
+
+### 开发
+
+```bash
+npm install        # 只装 typescript 用于类型检查
+npm test           # 19 个测试（控制服务、Router、Worker、各 harness 连接器）
+npm run typecheck
+npm run demo       # 端到端演示：全部 mock，不碰本机真实数据
+```
+
+## 已接入的 harness
+
+| harness | 数据位置 | 格式 | 连接器 |
+| --- | --- | --- | --- |
+| Claude Code（CLI / Claude Desktop Code 标签） | `~/.claude/projects/<slug>/<sid>.jsonl` | JSONL，增量读 | `claude-code.ts` |
+| Codex（CLI / VS Code / Desktop） | `~/.codex/thread_history_*.sqlite` + `state_*.sqlite`（标题、目录） | SQLite 只读分批 | `codex-sqlite.ts`；兜底 `codex.ts` 读 `sessions/rollout-*.jsonl[.zst]` |
+| DeepSeek Harness（dsh） | `~/.dsh/sessions/<slug>/session-<id>/session[.v4].jsonl.zstd` | zstd 事件流，整文件解压 | `dsh.ts` |
+| Qoder CLI | `~/.qoder/projects/<slug>/<sid>.jsonl` | 与 Claude Code 同构 | 复用 `claude-code.ts` |
+| CodeBuddy / WorkBuddy AI | `~/.codebuddy/projects/`、`~/.workbuddy-ai/projects/` | Responses item JSONL | `responses.ts` |
+| Cursor Agent | `~/.cursor/projects/<slug>/agent-transcripts/` | JSONL（无时间戳，取文件修改时间） | `cursor.ts` |
+| Hermes Agent | `~/.hermes/state.db` | SQLite | `sqlite-generic.ts` |
+| opencode | `~/.local/share/opencode/opencode.db` | SQLite | `sqlite-generic.ts` |
+| OpenClaw | `~/.openclaw/agents/<agent>/agent/openclaw-agent.sqlite` | SQLite（事件 JSON 或 zstd BLOB） | `sqlite-generic.ts` |
+
+所有连接器默认 `enabled: "auto"`：本机存在对应目录才接入。只读：SQLite 以 `mode=ro` 打开，JSONL 按字节偏移增量读，不修改任何 harness 的文件。
+
+入库前**脱敏**（私钥、各类 API key / token、JWT、`password=` 等），凭据类文件（`auth.json`、`.credentials.*`、`oauth_creds.json`、`*.key`、`request_dump_*` 等）与表（`secret_store_entries`、`credential`、`account` 等）一律不读。OpenClaw 系统注入的心跳不入库。
+
+首次启动会扫描历史会话（Claude Code 约 435M、Codex SQLite、OpenClaw 约 1.9G 等），SQLite 类数据源按每轮 4000 条在后台分批接入，不阻塞使用；历史回灌不产生事件。之后每 10 秒增量采集一次。
+
+## 能做什么
+
+| 你说 | 发生什么 |
+| --- | --- |
+| 「上次 voice-bot 延迟的结论是什么」 | Router 跨 harness 召回相关记录（命中的提问会连带其后的回答），回复时注明 harness、会话标题、时间 |
+| 「让 codex 在 ~/MyProject/LCT 下补全 README」 | 新建 `run` 任务 → 审批卡片 → 批准后以 `codex exec` 在该目录执行 → 回报结果 |
+| 「接续 claude 到 dsh 继续：把失败的测试修好」 | 新建 `handoff` 任务：整理 Claude Code 最近会话的上下文（最近记录 + 未解决错误）成接续说明，写入 `data/handoffs/`，审批后交给 dsh 继续 |
+| 某个 harness 会话出错后空闲 20 分钟 | 产生 `session_idle` 事件 → Router 判断 → `follow_up` 任务：通知你，并订阅该会话；会话恢复并正常结束后自动关闭 |
+| 在 Claude Code 里问「我在 Codex 里是怎么处理 X 的」 | Claude Code 通过 MCP 工具 `context_search` 查统一上下文库 |
+
+执行器（按优先级）：`claude-code`（`claude -p`）→ `codex`（`codex exec --full-auto`）→ `dsh`（`dsh --profile headless`）→ `qwen`（内置）。命令不在 PATH 上时会到 App 内置位置查找（Claude Desktop、Codex Desktop、`~/.npm-global/bin`）；你没点名 harness 时取第一个可用的。
+
+### 把上下文回供给各 harness（MCP）
+
+```bash
+claude mcp add personal-context -- node --no-warnings ~/MyProject/personal-agent/src/mcp/server.ts
+```
+
+工具：`context_search`（跨 harness 检索）、`context_recent_sessions`（最近会话）、`context_session`（某个会话的接续说明）。Codex、dsh 等支持 stdio MCP 的 harness 同样可以注册这条命令。
+
+## 配置
+
+默认值在 `src/core/config.ts`，可用 `config/config.json` 覆盖（见 `config/config.example.json`），常用项：
+
+```jsonc
+{
+  "router": { "provider": "auto", "model": "qwen-plus" },      // auto：有密钥用 dashscope，否则离线规则版
+  "worker": { "maxConcurrent": 3, "defaultHarness": "claude-code", "model": "qwen-plus" },
+  "context": {
+    "harnesses": { "openclaw": { "enabled": false } },           // 关掉某个来源
+    "watchPaths": ["/Users/chengpeng/MyProject"],               // 只把这些目录下的会话事件交给 Router；留空=全部
+    "routeSignals": ["session_idle"],                           // 哪些会话事件交给 Router：session_started / session_idle / session_resumed / turn_error
+    "idleMinutes": 20
+  },
+  "runners": { "claude-code": { "command": "/path/to/claude" } }, // 指定命令路径；false 表示禁用
+  "web": { "port": 8787 }
+}
+```
+
+数据都在 `./data/`：`pa.db`（事件、任务、审批、上下文库）、`handoffs/`（接续说明）。删掉 `data/` 即重置。
+
+## 设计假设（当前版本自行取的默认值）
+
+1. **单用户**：只有一个 owner，无多租户、无鉴权；网页界面只监听 `127.0.0.1`。
+2. **所有执行都先审批**：`run` / `handoff` 任务在调用 harness 前出审批卡片；审批与执行计划的哈希绑定（改了指令要重批），30 分钟过期。
+3. **结果不明不重跑**：每次执行先登记操作记录，进程重启后发现上次结果不明的任务会暂停并询问，不自动重复执行。
+4. **同一目录互斥**：同一工作目录同时只允许一个任务运行 harness。
+5. **会话事件只路由 `session_idle`**：新会话、出错、恢复只入库不打扰；空闲 20 分钟且仍有错误才产生跟进任务。
+6. **Router 用轻量模型（qwen-plus），Worker 内置执行器也用 qwen-plus**；强模型的真正工作由各 harness 自己的模型完成。
+7. **harness 的非交互命令行参数按各自文档的当前形式写死**（`claude -p --output-format json`、`codex exec --full-auto`、`dsh --profile headless`），可在 `config.runners` 里覆盖。
+8. **记录长度上限**：对话记录 4000 字、工具调用 / 结果 1200 字，超出截断；不存 thinking / reasoning。
+9. **Codex 优先读 SQLite**，`thread_items.item_json` 的字段按常见结构尽力提取；若 Codex 升级改了结构，可在配置里切回 `"source": "jsonl"`。
+10. 没有密钥时的离线规则版 Router 只识别固定句式（「让/用/派 X 在 … 下 …」「接续 A 到 B 继续：…」，其余当作召回提问）。
+
+## 目录结构
+
+```
+bin/pa                 启动器
+src/core/              领域模型、插件接口与注册表、配置（.env 读取）
+src/control/           控制服务：事件去重、过滤、订阅直通、任务编排（最多 3 个 Worker）、审批、操作记录、操作权租约
+src/context/           统一上下文库（SQLite + FTS5）、采集器（文件增量 / 整文件 zstd / SQLite 分批）、召回、脱敏
+src/router/            Router 会话：千问版 + 离线规则版
+src/watchdog/          Watchdog
+src/plugins/harness/   各 harness 连接器
+src/plugins/runners/   harness 执行器（claude / codex / dsh 命令行）+ 内置千问执行器
+src/plugins/workers/   内置 Worker：run / handoff / follow_up
+src/plugins/models/    dashscope / deepseek / mock
+src/plugins/channels/  控制台（macOS 同时发系统通知）
+src/web/               本地网页界面与 HTTP 接口
+src/mcp/               MCP 只读服务
+src/app.ts、src/main.ts 组装与入口
+scripts/demo.ts        端到端演示（mock）
+test/                  单元测试
+docs/                  架构图、时序图、交接说明
+```
+
+## 已知限制
+
+- 真实的 `claude -p` / `codex exec` / `dsh --profile headless` 需要各 harness 自己已登录；执行超时 15 分钟。
+- Cursor 的 transcripts 没有时间戳和真实目录，只能取文件修改时间、从路径推断目录。
+- OpenClaw 转写量大（约 1.9G），首次后台接入需要几分钟；可在配置里关闭。
+- 召回是关键词打分（中文二字词 + 英文整词），不是向量检索；问题里带上具体名词（项目名、文件名、报错片段）效果最好。
+- Claude Desktop 的会话标题（`~/Library/Application Support/Claude/claude-code-sessions/`）尚未关联进来，Claude Code 会话标题取首条用户消息或 `custom-title`。

@@ -1,0 +1,365 @@
+// 控制服务：持有状态与权限。负责事件落库去重、过滤、订阅直通、调用 Router、
+// 按槽位派发 Worker、检查点、审批、操作记录、工作目录操作权互斥、消息发送。
+import type { InboundEvent, StoredEvent, Task, WorkerOutcome } from '../core/types.ts';
+import type { PluginContext, OutboundMessage, WorkerTools, RouterContext } from '../core/plugin.ts';
+import type { AppConfig } from '../core/config.ts';
+import { Store, type Clock } from './store.ts';
+import { programFilter } from './filter.ts';
+import { ContextStore, renderBundle } from '../context/store.ts';
+
+export type IngestResult =
+  | { outcome: 'duplicate' }
+  | { outcome: 'filtered_out'; reason: string }
+  | { outcome: 'passthrough'; taskId: string }
+  | { outcome: 'routed'; decision: string; taskId?: string };
+
+/** 用户在界面上的操作（审批、回答），统一转成 control 来源的事件，同样落库去重。 */
+export type UserCommand =
+  | { type: 'approval'; approvalId: string; approve: boolean; cmdId: string }
+  | { type: 'cancel'; taskId: string; cmdId: string }
+  | { type: 'answer'; taskId: string; text: string; cmdId: string };
+
+export class ControlService {
+  private running = new Set<string>(); // 运行中的 taskId
+  private inflight = new Set<Promise<void>>();
+  private logs: string[] = [];
+
+  readonly ctx: PluginContext;
+  readonly store: Store;
+  readonly config: AppConfig;
+  readonly context: ContextStore;
+  private now: Clock;
+  private listeners = new Set<(ownerId: string, msg: OutboundMessage) => void>();
+
+  constructor(ctx: PluginContext, store: Store, config: AppConfig, now: Clock = () => new Date()) {
+    this.ctx = ctx;
+    this.store = store;
+    this.config = config;
+    this.now = now;
+    this.context = new ContextStore(store.db);
+  }
+
+  /** 订阅所有发给用户的消息（本地界面用）。 */
+  onMessage(fn: (ownerId: string, msg: OutboundMessage) => void): () => void {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+
+  routerContext(): RouterContext {
+    return {
+      search: (q, limit) => this.context.recall(q, { limit }),
+      recentSessions: (limit) => this.context.recentSessions({ limit }),
+    };
+  }
+
+  log(msg: string): void {
+    const line = `[${this.now().toISOString()}] ${msg}`;
+    this.logs.push(line);
+    if (process.env.PA_DEBUG) console.error(line);
+  }
+
+  get logLines(): readonly string[] {
+    return this.logs;
+  }
+
+  // ---------------- 事件入口 ----------------
+  async ingest(e: InboundEvent): Promise<IngestResult> {
+    const ev = this.store.insertEvent(e);
+    if (!ev) {
+      this.log(`去重：${e.source}/${e.externalId}`);
+      return { outcome: 'duplicate' };
+    }
+    return this.process(ev);
+  }
+
+  /** 重启后补处理状态为 new 的事件。 */
+  async recover(): Promise<void> {
+    for (const ev of this.store.pendingEvents()) await this.process(ev);
+    for (const t of this.store.activeTasks()) {
+      if (t.state === 'running') this.store.updateTask(t.id, { state: 'queued' });
+      if (t.state === 'queued') this.dispatch(t.id);
+    }
+  }
+
+  private async process(ev: StoredEvent): Promise<IngestResult> {
+    if (ev.ownerId !== this.config.owner.id) {
+      this.store.setEventStatus(ev.id, 'filtered_out');
+      return { outcome: 'filtered_out', reason: 'unknown_owner' };
+    }
+
+    // 订阅直通：有话题 ID 且已有任务订阅，直接投给对应 Worker，不经过 Router（也不受信号类型过滤）
+    if (ev.topicKey) {
+      const sub = this.store.findSubscriber(ev.ownerId, ev.topicKey);
+      if (sub) {
+        this.deliver(sub, ev);
+        this.log(`直通：${ev.topicKey} -> ${sub.id}`);
+        return { outcome: 'passthrough', taskId: sub.id };
+      }
+    }
+
+    const f = programFilter(ev, this.config);
+    if (!f.pass) {
+      this.store.setEventStatus(ev.id, 'filtered_out');
+      this.log(`过滤：${ev.source}/${ev.externalId}（${f.reason}）`);
+      return { outcome: 'filtered_out', reason: f.reason };
+    }
+
+    const router = this.ctx.router;
+    if (!router) throw new Error('Router 未注册');
+    let decision;
+    try {
+      decision = await router.decide(ev, this.store.activeTasks(ev.ownerId), this.routerContext());
+    } catch (err) {
+      // Router 出错时事件保持 new，重启或下次恢复时会重试；同时告知用户
+      this.log(`Router 出错：${(err as Error).message}`);
+      if (ev.kind === 'dm') await this.send(ev.ownerId, { type: 'text', text: `Router 调用失败：${(err as Error).message}` });
+      return { outcome: 'routed', decision: 'error' };
+    }
+    this.log(`Router：${ev.externalId} -> ${JSON.stringify(decision)}`);
+
+    switch (decision.action) {
+      case 'ignore':
+        this.store.setEventStatus(ev.id, 'ignored');
+        return { outcome: 'routed', decision: 'ignore' };
+      case 'reply':
+        this.store.setEventStatus(ev.id, 'replied');
+        await this.send(ev.ownerId, { type: 'text', text: decision.text });
+        return { outcome: 'routed', decision: 'reply' };
+      case 'new_task': {
+        const task = this.store.createTask(ev.ownerId, decision.title, decision.kind);
+        if (decision.args) this.store.updateTask(task.id, { checkpoint: { args: decision.args } });
+        for (const topic of decision.subscribe ?? []) this.store.subscribe(ev.ownerId, topic, task.id);
+        if (decision.ack) await this.send(ev.ownerId, { type: 'text', text: decision.ack, taskId: task.id });
+        this.deliver(task, ev);
+        return { outcome: 'routed', decision: 'new_task', taskId: task.id };
+      }
+      case 'append': {
+        const task = this.store.getTask(decision.taskId);
+        if (!task) throw new Error(`Router 指向不存在的任务 ${decision.taskId}`);
+        if (decision.ack) await this.send(ev.ownerId, { type: 'text', text: decision.ack, taskId: task.id });
+        this.deliver(task, ev);
+        return { outcome: 'routed', decision: 'append', taskId: task.id };
+      }
+    }
+  }
+
+  private deliver(task: Task, ev: StoredEvent): void {
+    this.store.enqueueForTask(task.id, ev.id);
+    this.store.setEventStatus(ev.id, 'delivered', task.id);
+    // 等用户处理的任务不被普通事件唤醒，收件箱保留到恢复时一起带入
+    if (task.state === 'waiting_user' && ev.source !== 'control') return;
+    this.dispatch(task.id);
+  }
+
+  // ---------------- 用户操作 ----------------
+  async command(ownerId: string, cmd: UserCommand): Promise<IngestResult | { outcome: 'error'; error: string }> {
+    try {
+      let taskId: string;
+      if (cmd.type === 'approval') {
+        const a = this.store.decideApproval(cmd.approvalId, cmd.approve);
+        taskId = a.task_id;
+        this.log(`审批 ${cmd.approvalId}：${a.state}`);
+      } else if (cmd.type === 'cancel') {
+        const t = this.store.getTask(cmd.taskId);
+        if (!t) throw new Error(`任务不存在：${cmd.taskId}`);
+        this.store.updateTask(t.id, { state: 'cancelled' }, true);
+        this.store.unsubscribeTask(t.id);
+        await this.send(ownerId, { type: 'text', text: `已取消任务「${t.title}」`, taskId: t.id });
+        return { outcome: 'routed', decision: 'cancel', taskId: t.id };
+      } else {
+        taskId = cmd.taskId;
+      }
+      const ev = this.store.insertEvent({
+        source: 'control',
+        externalId: cmd.cmdId,
+        ownerId,
+        kind: 'system',
+        senderId: ownerId,
+        text: cmd.type === 'answer' ? cmd.text : cmd.type,
+        payload: cmd,
+      });
+      if (!ev) return { outcome: 'duplicate' };
+      const task = this.store.getTask(taskId)!;
+      this.store.updateTask(task.id, { state: 'queued', waitingFor: undefined });
+      this.deliver(this.store.getTask(task.id)!, ev);
+      return { outcome: 'routed', decision: cmd.type, taskId };
+    } catch (err) {
+      return { outcome: 'error', error: (err as Error).message };
+    }
+  }
+
+  // ---------------- 派发与执行 ----------------
+  dispatch(taskId: string): void {
+    const task = this.store.getTask(taskId);
+    if (!task) return;
+    if (!['queued', 'waiting_event', 'running'].includes(task.state)) return;
+    const set = this.running;
+    if (set.has(task.id)) return; // 正在运行，新事件已进收件箱，结束后会再派发
+    if (set.size >= this.config.worker.maxConcurrent) {
+      if (task.state !== 'queued') this.store.updateTask(task.id, { state: 'queued' });
+      this.log(`槽位已满，排队：${task.id}`);
+      return;
+    }
+    set.add(task.id);
+    this.store.updateTask(task.id, { state: 'running' }, true);
+    const p = this.runTask(task.id)
+      .catch((err) => {
+        this.log(`Worker 异常：${task.id} ${(err as Error).stack}`);
+        this.store.updateTask(task.id, { state: 'failed', result: String(err) });
+      })
+      .finally(() => {
+        set.delete(task.id);
+        this.inflight.delete(p);
+        this.afterRun(task.ownerId, task.id);
+      });
+    this.inflight.add(p);
+  }
+
+  private afterRun(ownerId: string, taskId: string): void {
+    // 运行期间又收到事件且任务仍在等事件：再派发一次
+    const t = this.store.getTask(taskId);
+    if (t?.state === 'waiting_event') {
+      const pending = this.store.db
+        .prepare('SELECT COUNT(*) AS n FROM task_inbox WHERE task_id = ? AND consumed = 0')
+        .get(taskId) as { n: number };
+      if (pending.n > 0) this.dispatch(taskId);
+    }
+    // 释放出的槽位给排队最久的任务
+    for (const q of this.store.activeTasks(ownerId)) {
+      if (q.state === 'queued') this.dispatch(q.id);
+    }
+  }
+
+  private async runTask(taskId: string): Promise<void> {
+    const task = this.store.getTask(taskId)!;
+    const runtime = this.ctx.require(this.ctx.workers, this.config.worker.runtime, 'Worker 运行时');
+    const inbox = this.store.takeInbox(taskId);
+    const tools = this.makeTools(task);
+    this.log(`Worker 开始：${taskId}（收件 ${inbox.length} 条）`);
+    const outcome = await runtime.run(task, inbox, tools);
+    // 运行期间被用户取消：丢弃结果
+    if (this.store.getTask(taskId)?.state === 'cancelled') return;
+    await this.applyOutcome(task, outcome);
+  }
+
+  private async applyOutcome(task: Task, o: WorkerOutcome): Promise<void> {
+    this.log(`Worker 结束：${task.id} -> ${o.status}`);
+    switch (o.status) {
+      case 'done':
+        this.store.updateTask(task.id, { state: 'done', result: o.summary, checkpoint: undefined }, true);
+        this.store.unsubscribeTask(task.id);
+        await this.send(task.ownerId, { type: 'text', text: o.summary, taskId: task.id });
+        break;
+      case 'failed':
+        this.store.updateTask(task.id, { state: 'failed', result: o.error }, true);
+        await this.send(task.ownerId, { type: 'text', text: `任务「${task.title}」失败：${o.error}`, taskId: task.id });
+        break;
+      case 'waiting_event':
+        this.store.updateTask(task.id, { state: 'waiting_event', checkpoint: o.checkpoint, waitingFor: 'event', wakeAt: o.wakeAt }, true);
+        break;
+      case 'waiting_user': {
+        const waitingFor = o.reason === 'approval' ? `approval:${o.approvalId}` : o.reason;
+        this.store.updateTask(task.id, { state: 'waiting_user', checkpoint: o.checkpoint, waitingFor }, true);
+        const type = o.reason === 'approval' ? 'approval_card' : 'question';
+        await this.send(task.ownerId, { type, text: o.prompt, taskId: task.id, approvalId: o.approvalId });
+        break;
+      }
+    }
+  }
+
+  private makeTools(task: Task): WorkerTools {
+    const ttl = this.config.approvalTtlMinutes * 60_000;
+    const holder = `agent:${task.id}`;
+    return {
+      context: {
+        search: (q, opts) => this.context.search(q, opts),
+        recall: (q, opts) => this.context.recall(q, opts),
+        bundle: (h, sid, tail) => this.context.bundle(h, sid, tail),
+        render: renderBundle,
+        recentSessions: (opts) => this.context.recentSessions(opts),
+      },
+      runHarness: async (name, req) => {
+        const runner = this.ctx.runners.get(name);
+        if (!runner) return { ok: false, output: '', error: `harness 执行器「${name}」未注册或未安装` };
+        // 同一工作目录同时只允许一个执行者
+        const resource = `workspace:${req.cwd}`;
+        const token = this.store.acquireLease(resource, holder);
+        if (!token) return { ok: false, output: '', error: `工作目录正被其他任务使用：${req.cwd}` };
+        try {
+          this.log(`[${task.id}] 运行 ${name}（${req.cwd}）`);
+          return await runner.run(req);
+        } finally {
+          this.store.releaseLease(resource, token);
+        }
+      },
+      availableRunners: () => this.runnerOrder(),
+      subscribe: (topicKey) => this.store.subscribe(task.ownerId, topicKey, task.id),
+      notify: (text) => this.send(task.ownerId, { type: 'text', text, taskId: task.id }),
+      requestApproval: (summary, content) => this.store.createApproval(task.id, task.ownerId, summary, content, ttl),
+      isApproved: (id, content) => this.store.isApprovalValid(id, content),
+      actions: {
+        prepare: (kind, key, detail) => this.store.prepareAction(task.id, kind, key, detail),
+        commit: (id, result) => this.store.setActionState(id, 'committed', result),
+        markUnknown: (id) => this.store.setActionState(id, 'unknown'),
+        fail: (id, error) => this.store.setActionState(id, 'failed', error),
+      },
+      now: () => this.now(),
+      log: (msg) => {
+        this.log(`[${task.id}] ${msg}`);
+        this.store.updateTask(task.id, {}, true);
+      },
+    };
+  }
+
+  /** 执行器优先级：配置的默认 harness 优先，其余按固定顺序。 */
+  runnerOrder(): string[] {
+    const pref = [this.config.worker.defaultHarness, 'claude-code', 'codex', 'dsh', 'qwen'];
+    const names = [...this.ctx.runners.keys()];
+    return [...new Set([...pref.filter((n): n is string => !!n && names.includes(n)), ...names])];
+  }
+
+  // ---------------- 定时唤醒 ----------------
+  wakeDue(): string[] {
+    const nowIso = this.now().toISOString();
+    const woken: string[] = [];
+    for (const t of this.store.activeTasks()) {
+      if (t.state === 'waiting_event' && t.wakeAt && t.wakeAt <= nowIso) {
+        this.store.updateTask(t.id, { wakeAt: undefined });
+        this.dispatch(t.id);
+        woken.push(t.id);
+      }
+    }
+    return woken;
+  }
+
+  // ---------------- 消息发送（先落库，后发送，失败可重试） ----------------
+  async send(ownerId: string, msg: OutboundMessage): Promise<void> {
+    this.store.queueMessage(ownerId, msg);
+    for (const fn of this.listeners) {
+      try {
+        fn(ownerId, msg);
+      } catch {
+        /* 界面监听出错不影响主流程 */
+      }
+    }
+    await this.flushMessages();
+  }
+
+  async flushMessages(): Promise<void> {
+    const channel = this.ctx.require(this.ctx.channels, this.config.channel, '消息渠道');
+    for (const m of this.store.unsentMessages()) {
+      try {
+        await channel.send(m.ownerId, m.body);
+        this.store.markMessage(m.id, true);
+      } catch (err) {
+        this.store.markMessage(m.id, false);
+        this.log(`消息发送失败（第 ${m.attempts + 1} 次）：${(err as Error).message}`);
+      }
+    }
+  }
+
+  /** 等待当前所有 Worker 执行完（测试与演示用）。 */
+  async idle(): Promise<void> {
+    while (this.inflight.size > 0) await Promise.allSettled([...this.inflight]);
+  }
+}

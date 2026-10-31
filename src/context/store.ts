@@ -1,0 +1,245 @@
+// 统一上下文库：会话、记录、全文索引、采集游标。与控制服务共用一个 SQLite 文件。
+import type { DatabaseSync } from 'node:sqlite';
+import type { ContextBundle, ContextRecord, SessionInfo } from './types.ts';
+import { recall, type RecallHit } from './recall.ts';
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS ctx_sessions (
+  harness TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  cwd TEXT,
+  title TEXT,
+  started_at TEXT,
+  last_at TEXT,
+  records INTEGER NOT NULL DEFAULT 0,
+  source TEXT NOT NULL,
+  PRIMARY KEY (harness, session_id)
+);
+CREATE TABLE IF NOT EXISTS ctx_records (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  harness TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  ts TEXT,
+  role TEXT NOT NULL,
+  text TEXT NOT NULL,
+  tool_name TEXT,
+  is_error INTEGER NOT NULL DEFAULT 0,
+  meta TEXT,
+  UNIQUE (harness, session_id, seq)
+);
+CREATE INDEX IF NOT EXISTS ctx_records_ts ON ctx_records (ts);
+CREATE VIRTUAL TABLE IF NOT EXISTS ctx_fts USING fts5 (text, content = 'ctx_records', content_rowid = 'id', tokenize = 'trigram');
+CREATE TRIGGER IF NOT EXISTS ctx_records_ai AFTER INSERT ON ctx_records BEGIN
+  INSERT INTO ctx_fts (rowid, text) VALUES (new.id, new.text);
+END;
+CREATE TABLE IF NOT EXISTS ctx_batch_cursors (
+  name TEXT PRIMARY KEY,
+  cursor TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ctx_cursors (
+  path TEXT PRIMARY KEY,
+  offset INTEGER NOT NULL,
+  line INTEGER NOT NULL,
+  size INTEGER NOT NULL,
+  mtime_ms REAL NOT NULL
+);
+`;
+
+type Row = Record<string, any>;
+
+export interface SearchHit extends ContextRecord {
+  title?: string;
+}
+
+export class ContextStore {
+  private db: DatabaseSync;
+  constructor(db: DatabaseSync) {
+    this.db = db;
+    this.db.exec(SCHEMA);
+  }
+
+  /** 写入一条记录；重复（同会话同序号）返回 false。同时维护会话摘要。 */
+  add(r: ContextRecord, source: string): boolean {
+    const res = this.db
+      .prepare(
+        `INSERT OR IGNORE INTO ctx_records (harness, session_id, seq, ts, role, text, tool_name, is_error, meta)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(r.harness, r.sessionId, r.seq, r.ts ?? null, r.role, r.text, r.toolName ?? null, r.isError ? 1 : 0, r.meta ? JSON.stringify(r.meta) : null);
+    const isNew = res.changes > 0;
+    const title = r.role === 'user' || r.role === 'summary' ? r.text.slice(0, 80) : null;
+    this.db
+      .prepare(
+        `INSERT INTO ctx_sessions (harness, session_id, cwd, title, started_at, last_at, records, source)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (harness, session_id) DO UPDATE SET
+           cwd = COALESCE(ctx_sessions.cwd, excluded.cwd),
+           title = CASE WHEN ? = 'summary' THEN excluded.title ELSE COALESCE(ctx_sessions.title, excluded.title) END,
+           started_at = COALESCE(ctx_sessions.started_at, excluded.started_at),
+           last_at = CASE WHEN excluded.last_at > COALESCE(ctx_sessions.last_at, '') THEN excluded.last_at ELSE ctx_sessions.last_at END,
+           records = ctx_sessions.records + ?`,
+      )
+      .run(r.harness, r.sessionId, r.cwd ?? null, title, r.ts ?? null, r.ts ?? null, isNew ? 1 : 0, source, r.role, isNew ? 1 : 0);
+    return isNew;
+  }
+
+  /** 连接器提供的会话元信息（标题、目录、起止时间）：覆盖从记录推断出的值。 */
+  setSessionMeta(harness: string, sessionId: string, meta: { cwd?: string; title?: string; startedAt?: string; lastAt?: string }, source: string): void {
+    this.db
+      .prepare(
+        `INSERT INTO ctx_sessions (harness, session_id, cwd, title, started_at, last_at, records, source)
+         VALUES (?, ?, ?, ?, ?, ?, 0, ?)
+         ON CONFLICT (harness, session_id) DO UPDATE SET
+           cwd = COALESCE(excluded.cwd, ctx_sessions.cwd),
+           title = COALESCE(excluded.title, ctx_sessions.title),
+           started_at = COALESCE(excluded.started_at, ctx_sessions.started_at),
+           last_at = CASE WHEN COALESCE(excluded.last_at, '') > COALESCE(ctx_sessions.last_at, '') THEN excluded.last_at ELSE ctx_sessions.last_at END`,
+      )
+      .run(harness, sessionId, meta.cwd ?? null, meta.title?.slice(0, 120) ?? null, meta.startedAt ?? null, meta.lastAt ?? null, source);
+  }
+
+  batchCursor(name: string): string | undefined {
+    const r = this.db.prepare('SELECT cursor FROM ctx_batch_cursors WHERE name = ?').get(name) as Row | undefined;
+    return r?.cursor;
+  }
+
+  setBatchCursor(name: string, cursor: string): void {
+    this.db.prepare('INSERT OR REPLACE INTO ctx_batch_cursors (name, cursor) VALUES (?, ?)').run(name, cursor);
+  }
+
+  session(harness: string, sessionId: string): SessionInfo | undefined {
+    const row = this.db.prepare('SELECT * FROM ctx_sessions WHERE harness = ? AND session_id = ?').get(harness, sessionId) as Row | undefined;
+    return row ? toSession(row) : undefined;
+  }
+
+  recentSessions(opts: { harness?: string; cwd?: string; limit?: number } = {}): SessionInfo[] {
+    const where: string[] = [];
+    const args: (string | number)[] = [];
+    if (opts.harness) (where.push('harness = ?'), args.push(opts.harness));
+    if (opts.cwd) (where.push('cwd LIKE ?'), args.push(`${opts.cwd}%`));
+    const sql = `SELECT * FROM ctx_sessions ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY last_at DESC LIMIT ?`;
+    return (this.db.prepare(sql).all(...args, opts.limit ?? 20) as Row[]).map(toSession);
+  }
+
+  records(harness: string, sessionId: string, opts: { tail?: number; roles?: string[] } = {}): ContextRecord[] {
+    const roles = opts.roles?.length ? `AND role IN (${opts.roles.map(() => '?').join(',')})` : '';
+    const rows = this.db
+      .prepare(`SELECT * FROM ctx_records WHERE harness = ? AND session_id = ? ${roles} ORDER BY seq DESC LIMIT ?`)
+      .all(harness, sessionId, ...(opts.roles ?? []), opts.tail ?? 50) as Row[];
+    return rows.reverse().map(toRecord);
+  }
+
+  /** 自然语言召回（多词打分）。 */
+  recall(query: string, opts: { limit?: number; harness?: string } = {}): RecallHit[] {
+    return recall(this.db, query, opts);
+  }
+
+  stats(): { harness: string; sessions: number; records: number; lastAt: string | null }[] {
+    return this.db
+      .prepare('SELECT harness, COUNT(*) AS sessions, SUM(records) AS records, MAX(last_at) AS lastAt FROM ctx_sessions GROUP BY harness ORDER BY harness')
+      .all() as any[];
+  }
+
+  /** 全文检索。查询词 ≥ 3 个字符走 trigram 索引，更短的退化为 LIKE。 */
+  search(query: string, opts: { harness?: string; since?: string; limit?: number } = {}): SearchHit[] {
+    const terms = query.split(/\s+/).filter(Boolean);
+    if (!terms.length) return [];
+    const filters: string[] = [];
+    const args: (string | number)[] = [];
+    if (opts.harness) (filters.push('r.harness = ?'), args.push(opts.harness));
+    if (opts.since) (filters.push('r.ts >= ?'), args.push(opts.since));
+    const extra = filters.length ? `AND ${filters.join(' AND ')}` : '';
+    const limit = opts.limit ?? 10;
+    let rows: Row[];
+    if (terms.every((t) => [...t].length >= 3)) {
+      const match = terms.map((t) => `"${t.replace(/"/g, '""')}"`).join(' AND ');
+      rows = this.db
+        .prepare(
+          `SELECT r.*, s.title FROM ctx_fts f JOIN ctx_records r ON r.id = f.rowid
+           LEFT JOIN ctx_sessions s ON s.harness = r.harness AND s.session_id = r.session_id
+           WHERE ctx_fts MATCH ? ${extra} ORDER BY r.ts DESC LIMIT ?`,
+        )
+        .all(match, ...args, limit) as Row[];
+    } else {
+      const likes = terms.map(() => 'r.text LIKE ?').join(' AND ');
+      rows = this.db
+        .prepare(
+          `SELECT r.*, s.title FROM ctx_records r
+           LEFT JOIN ctx_sessions s ON s.harness = r.harness AND s.session_id = r.session_id
+           WHERE ${likes} ${extra} ORDER BY r.ts DESC LIMIT ?`,
+        )
+        .all(...terms.map((t) => `%${t}%`), ...args, limit) as Row[];
+    }
+    return rows.map((r) => ({ ...toRecord(r), title: r.title ?? undefined }));
+  }
+
+  /** 组装接续用的上下文包：会话信息、最近若干轮、错误记录。 */
+  bundle(harness: string, sessionId: string, tail = 30): ContextBundle | undefined {
+    const session = this.session(harness, sessionId);
+    if (!session) return undefined;
+    const recentTurns = this.records(harness, sessionId, { tail });
+    const errors = (
+      this.db
+        .prepare('SELECT * FROM ctx_records WHERE harness = ? AND session_id = ? AND is_error = 1 ORDER BY seq DESC LIMIT 5')
+        .all(harness, sessionId) as Row[]
+    )
+      .reverse()
+      .map(toRecord);
+    return { session, recentTurns, errors };
+  }
+
+  // ---------- 采集游标 ----------
+  cursor(path: string): { offset: number; line: number; size: number; mtimeMs: number } | undefined {
+    const r = this.db.prepare('SELECT * FROM ctx_cursors WHERE path = ?').get(path) as Row | undefined;
+    return r ? { offset: r.offset, line: r.line, size: r.size, mtimeMs: r.mtime_ms } : undefined;
+  }
+
+  setCursor(path: string, c: { offset: number; line: number; size: number; mtimeMs: number }): void {
+    this.db
+      .prepare('INSERT OR REPLACE INTO ctx_cursors (path, offset, line, size, mtime_ms) VALUES (?, ?, ?, ?, ?)')
+      .run(path, c.offset, c.line, c.size, c.mtimeMs);
+  }
+}
+
+function toSession(r: Row): SessionInfo {
+  return {
+    harness: r.harness,
+    sessionId: r.session_id,
+    cwd: r.cwd ?? undefined,
+    title: r.title ?? undefined,
+    startedAt: r.started_at ?? undefined,
+    lastAt: r.last_at ?? undefined,
+    records: r.records,
+    source: r.source,
+  };
+}
+
+function toRecord(r: Row): ContextRecord {
+  return {
+    harness: r.harness,
+    sessionId: r.session_id,
+    seq: r.seq,
+    ts: r.ts ?? undefined,
+    role: r.role,
+    text: r.text,
+    toolName: r.tool_name ?? undefined,
+    isError: !!r.is_error,
+    meta: r.meta ? JSON.parse(r.meta) : undefined,
+  };
+}
+
+/** 把上下文包渲染成可直接喂给另一个 harness 的接续说明。 */
+export function renderBundle(b: ContextBundle): string {
+  const s = b.session;
+  const lines = [
+    `# 接续上下文：${s.harness} 会话 ${s.sessionId}`,
+    `工作目录：${s.cwd ?? '未知'}｜开始：${s.startedAt ?? '?'}｜最后活动：${s.lastAt ?? '?'}`,
+    s.title ? `主题：${s.title}` : '',
+    '',
+    '## 最近记录',
+    ...b.recentTurns.map((r) => `- [${r.role}${r.toolName ? `:${r.toolName}` : ''}${r.isError ? ' ✗' : ''}] ${r.text.replace(/\s+/g, ' ').slice(0, 300)}`),
+  ];
+  if (b.errors.length) lines.push('', '## 未解决的错误', ...b.errors.map((r) => `- ${r.text.replace(/\s+/g, ' ').slice(0, 300)}`));
+  return lines.filter((l, i) => l !== '' || i > 0).join('\n');
+}

@@ -1,0 +1,22 @@
+{
+  "name": "personal-agent",
+  "version": "0.2.0",
+  "private": true,
+  "description": "本人专用 Personal Agent：打通本机所有 agent harness 的会话上下文，Router 会话 + 任务 Worker + Watchdog",
+  "type": "module",
+  "engines": { "node": ">=22.18" },
+  "bin": { "pa": "bin/pa" },
+  "scripts": {
+    "start": "node --no-warnings src/main.ts",
+    "ask": "node --no-warnings src/main.ts ask",
+    "status": "node --no-warnings src/main.ts status",
+    "mcp": "node --no-warnings src/mcp/server.ts",
+    "demo": "node --no-warnings scripts/demo.ts",
+    "test": "node --no-warnings --test test/*.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.0"
+  }
+}

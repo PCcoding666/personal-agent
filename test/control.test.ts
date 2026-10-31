@@ -1,0 +1,239 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { setup, dm, CC_SESSION, CODEX_SESSION } from './helpers.ts';
+import { parseDecision, KeywordRouter } from '../src/router/router.ts';
+import { redact } from '../src/context/redact.ts';
+import { queryTerms } from '../src/context/recall.ts';
+import { renderBundle } from '../src/context/store.ts';
+import type { WorkerRuntime } from '../src/core/plugin.ts';
+
+test('采集：Claude Code 与 Codex 会话归一入库，脱敏，历史回灌不产生事件', async () => {
+  const app = await setup();
+  const r = await app.ingestor.scan();
+  assert.equal(r.events, 0);
+  const stats = Object.fromEntries(app.control.context.stats().map((s) => [s.harness, s]));
+  assert.equal(stats['claude-code'].sessions, 1);
+  assert.equal(stats.codex.sessions, 1);
+
+  const cc = app.control.context.records('claude-code', CC_SESSION);
+  assert.deepEqual(cc.map((x) => x.role), ['user', 'assistant', 'tool_call', 'tool_result', 'user']);
+  assert.equal(cc[2].toolName, 'Bash');
+  assert.equal(cc[3].isError, true);
+  assert.match(cc[4].text, /\[密钥已脱敏\]/);
+  assert.doesNotMatch(cc[4].text, /sk-abcdef/);
+  const s = app.control.context.session('claude-code', CC_SESSION)!;
+  assert.equal(s.cwd, '/Users/me/MyProject/voice-bot');
+  assert.match(s.title!, /voice-bot/);
+
+  const cx = app.control.context.records('codex', CODEX_SESSION);
+  assert.deepEqual(cx.map((x) => x.role), ['user', 'tool_call', 'tool_result', 'assistant']);
+  assert.equal(cx[0].text, '给 LCT 的数据导出加一个 CSV 格式'); // 注入的 environment_context 被过滤
+  assert.equal(app.control.context.session('codex', CODEX_SESSION)!.cwd, '/Users/me/MyProject/LCT');
+
+  // 再扫一次：无变化不重复
+  assert.equal((await app.ingestor.scan()).records, 0);
+  await app.close();
+});
+
+test('采集：增量追加只读新行，按序号去重', async () => {
+  const app = await setup();
+  await app.ingestor.scan();
+  app.append(app.fx.ccFile, [{ type: 'assistant', sessionId: CC_SESSION, timestamp: '2026-11-01T01:00:00Z', message: { role: 'assistant', content: 'OK，已记下。' } }]);
+  const r = await app.ingestor.scan();
+  assert.equal(r.records, 1);
+  assert.equal(app.control.context.session('claude-code', CC_SESSION)!.records, 6);
+  await app.close();
+});
+
+test('跨 harness 召回：中英文问题都能命中，并带来源', async () => {
+  const app = await setup();
+  await app.ingestor.scan();
+  const a = app.control.context.recall('我之前在哪调过 jambonz 的延迟？');
+  assert.ok(a.length >= 1);
+  assert.equal(a[0].harness, 'claude-code');
+  const b = app.control.context.recall('LCT 导出 CSV');
+  assert.equal(b[0].harness, 'codex');
+  const c = app.control.context.recall('静音判定怎么调');
+  assert.ok(c.some((h) => h.text.includes('silence_duration_ms')));
+  assert.deepEqual(queryTerms('voice-bot 的延迟'), { strong: ['voice-bot'], weak: ['延迟'] });
+  await app.close();
+});
+
+test('Router（离线版）：提问 → 直接回复召回结果；派任务 → 新建 run 任务并审批', async () => {
+  const app = await setup();
+  await app.ingestor.scan();
+  await app.control.ingest(dm('上次 voice-bot 延迟的结论是什么'));
+  assert.equal(app.last()!.type, 'text');
+  assert.match(app.last()!.text, /claude-code/);
+  assert.match(app.last()!.text, /silence_duration_ms/);
+
+  await app.control.ingest(dm('让 codex 在 /tmp/demo 下把 README 的安装步骤补全'));
+  await app.control.idle();
+  const task = app.store.activeTasks('me')[0];
+  assert.equal(task.kind, 'run');
+  assert.equal(task.state, 'waiting_user');
+  const approval = app.last()!;
+  assert.equal(approval.type, 'approval_card');
+  assert.match(approval.text, /codex/);
+  assert.match(approval.text, /\/tmp\/demo/);
+  assert.equal(app.codex.calls.length, 0);
+
+  await app.control.command('me', { type: 'approval', approvalId: approval.approvalId!, approve: true, cmdId: 'c1' });
+  await app.control.idle();
+  assert.equal(app.codex.calls.length, 1);
+  assert.equal(app.codex.calls[0].cwd, '/tmp/demo');
+  assert.match(app.codex.calls[0].prompt, /README/);
+  assert.equal(app.store.getTask(task.id)!.state, 'done');
+  // 重复批准被拒绝，不重复执行
+  assert.equal((await app.control.command('me', { type: 'approval', approvalId: approval.approvalId!, approve: true, cmdId: 'c1' })).outcome, 'error');
+  assert.equal(app.codex.calls.length, 1);
+  await app.close();
+});
+
+test('拒绝审批 → 任务结束，不执行', async () => {
+  const app = await setup();
+  await app.control.ingest(dm('让 claude 跑一下测试'));
+  await app.control.idle();
+  const approval = app.last()!;
+  await app.control.command('me', { type: 'approval', approvalId: approval.approvalId!, approve: false, cmdId: 'c2' });
+  await app.control.idle();
+  assert.equal(app.claude.calls.length, 0);
+  assert.equal(app.store.getTask(app.store.db.prepare('SELECT id FROM tasks').get()!.id as string)!.state, 'done');
+  await app.close();
+});
+
+test('接续：整理 claude-code 会话的上下文并交给 codex 继续（审批后执行）', async () => {
+  const app = await setup();
+  await app.ingestor.scan();
+  await app.control.ingest(dm('接续 claude 到 codex 继续：把失败的 test_hangup 修好'));
+  await app.control.idle();
+  const approval = app.last()!;
+  assert.equal(approval.type, 'approval_card');
+  assert.match(approval.text, /codex/);
+  assert.match(approval.text, /voice-bot/);
+  await app.control.command('me', { type: 'approval', approvalId: approval.approvalId!, approve: true, cmdId: 'c3' });
+  await app.control.idle();
+  assert.equal(app.codex.calls.length, 1);
+  assert.equal(app.codex.calls[0].cwd, '/Users/me/MyProject/voice-bot');
+  assert.match(app.codex.calls[0].prompt, /test_hangup/);
+  assert.match(app.codex.calls[0].prompt, /未解决的错误/);
+  await app.close();
+});
+
+test('会话空闲且有错误 → 跟进任务；恢复并正常结束 → 自动关闭', async () => {
+  const app = await setup();
+  await app.ingestor.scan();
+  // 新会话出现（文件刚修改）
+  const file = app.fx.ccFile.replace(CC_SESSION, 'aaaaaaaa-0000-0000-0000-000000000001');
+  const sid = 'aaaaaaaa-0000-0000-0000-000000000001';
+  app.append(file, [
+    { type: 'user', sessionId: sid, cwd: '/Users/me/MyProject/x', timestamp: app.now().toISOString(), message: { role: 'user', content: '修一下 CI' } },
+    { type: 'user', sessionId: sid, timestamp: app.now().toISOString(), message: { role: 'user', content: [{ type: 'tool_result', is_error: true, content: 'npm ERR! test failed' }] } },
+  ]);
+  const r = await app.ingestor.scan();
+  assert.ok(r.events >= 1); // session_started / turn_error 事件产生，但默认只路由 session_idle
+  assert.equal(app.store.activeTasks('me').length, 0);
+
+  app.advance(21);
+  await app.ingestor.checkIdle();
+  await app.control.idle();
+  const task = app.store.activeTasks('me')[0];
+  assert.equal(task.kind, 'follow_up');
+  assert.equal(task.state, 'waiting_event');
+  assert.match(app.last()!.text, /未解决的错误/);
+
+  // 会话恢复、修好、再次空闲：订阅直通到跟进任务并关闭
+  app.append(file, [{ type: 'assistant', sessionId: sid, timestamp: app.now().toISOString(), message: { role: 'assistant', content: 'CI 已修好。' } }]);
+  await app.ingestor.scan();
+  app.advance(21);
+  await app.ingestor.checkIdle();
+  await app.control.idle();
+  assert.equal(app.store.getTask(task.id)!.state, 'done');
+  await app.close();
+});
+
+test('每次最多 3 个 Worker 并行，其余排队', async () => {
+  const release: (() => void)[] = [];
+  let running = 0;
+  let maxParallel = 0;
+  const slow: WorkerRuntime = {
+    name: 'slow',
+    async run() {
+      running++;
+      maxParallel = Math.max(maxParallel, running);
+      await new Promise<void>((r) => release.push(r));
+      running--;
+      return { status: 'done', summary: 'ok' };
+    },
+  };
+  const app = await setup({}, [{ name: 'slow', apply: (ctx) => void ctx.workers.set('builtin', slow) }]);
+  for (let i = 0; i < 5; i++) await app.control.ingest(dm(`让 claude 做任务 ${i}`));
+  assert.deepEqual(app.store.activeTasks('me').map((t) => t.state).sort(), ['queued', 'queued', 'running', 'running', 'running']);
+  while (release.length || app.store.activeTasks('me').length) {
+    release.shift()?.();
+    await new Promise((r) => setTimeout(r, 0));
+  }
+  assert.equal(maxParallel, 3);
+  await app.close();
+});
+
+test('同一工作目录同时只允许一个任务执行 harness', async () => {
+  const app = await setup();
+  const s = app.store;
+  const a = s.acquireLease('workspace:/x', 'agent:t1');
+  assert.ok(a);
+  assert.equal(s.acquireLease('workspace:/x', 'agent:t2'), null);
+  s.releaseLease('workspace:/x', a!);
+  assert.ok(s.acquireLease('workspace:/x', 'agent:t2'));
+  await app.close();
+});
+
+test('审批与内容绑定、有效期；操作记录幂等', async () => {
+  const app = await setup({ approvalTtlMinutes: 10 });
+  const s = app.store;
+  const id = s.createApproval('t1', 'me', '执行', { prompt: 'a', cwd: '/x' }, 10 * 60_000);
+  s.decideApproval(id, true);
+  assert.equal(s.isApprovalValid(id, { cwd: '/x', prompt: 'a' }), true);
+  assert.equal(s.isApprovalValid(id, { cwd: '/x', prompt: 'b' }), false);
+  app.advance(11);
+  assert.equal(s.isApprovalValid(id, { cwd: '/x', prompt: 'a' }), false);
+  const a1 = s.prepareAction('t1', 'run', 'k');
+  s.setActionState(a1.id, 'committed', 'done');
+  assert.deepEqual(s.prepareAction('t1', 'run', 'k'), { id: a1.id, state: 'committed', result: 'done' });
+  await app.close();
+});
+
+test('Watchdog：等用户过久时提醒一次', async () => {
+  const app = await setup();
+  await app.control.ingest(dm('让 claude 做点事'));
+  await app.control.idle();
+  const before = app.channel.sent.length;
+  app.advance(121);
+  assert.equal((await app.watchdog.check())[0].issue, 'user_waiting_long');
+  await app.watchdog.check();
+  assert.equal(app.channel.sent.length, before + 1);
+  await app.close();
+});
+
+test('Router 输出解析：别名归一、非法输出退化为回复', () => {
+  const d = parseDecision('{"action":"new_task","title":"x","kind":"run","args":{"harness":"Claude"}}', []);
+  assert.equal(d.action, 'new_task');
+  assert.equal((d as any).args.harness, 'claude-code');
+  assert.deepEqual(parseDecision('纯文本回答', []), { action: 'reply', text: '纯文本回答' });
+});
+
+test('脱敏与渲染', async () => {
+  assert.match(redact('token="ghp_abcdefghijklmnopqrstuvwxyz0123"'), /已脱敏/);
+  assert.match(redact('AKIAABCDEFGHIJKLMNOP'), /AWS/);
+  assert.equal(redact('普通文本 sk-short'), '普通文本 sk-short');
+  const app = await setup();
+  await app.ingestor.scan();
+  const text = renderBundle(app.control.context.bundle('claude-code', CC_SESSION)!);
+  assert.match(text, /接续上下文/);
+  assert.match(text, /未解决的错误/);
+  assert.match(text, /AssertionError/);
+  const r = new KeywordRouter();
+  const d = await r.decide(dm('你好'), [], app.control.routerContext());
+  assert.equal(d.action, 'reply');
+  await app.close();
+});

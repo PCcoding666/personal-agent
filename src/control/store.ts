@@ -1,0 +1,355 @@
+// 事件持久化与去重、任务、订阅、审批、操作记录、操作权。单机 SQLite，后续可换成 RDS/PolarDB。
+import { DatabaseSync } from 'node:sqlite';
+import { createHash, randomUUID } from 'node:crypto';
+import type { InboundEvent, StoredEvent, EventStatus, Task, TaskState } from '../core/types.ts';
+import { ACTIVE_STATES } from '../core/types.ts';
+
+export type Clock = () => Date;
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  source TEXT NOT NULL,
+  external_id TEXT NOT NULL,
+  owner_id TEXT NOT NULL,
+  topic_key TEXT,
+  body TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'new',
+  task_id TEXT,
+  received_at TEXT NOT NULL,
+  UNIQUE (source, external_id)
+);
+CREATE TABLE IF NOT EXISTS tasks (
+  id TEXT PRIMARY KEY,
+  owner_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  state TEXT NOT NULL,
+  checkpoint TEXT,
+  waiting_for TEXT,
+  wake_at TEXT,
+  result TEXT,
+  last_progress_at TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS subscriptions (
+  owner_id TEXT NOT NULL,
+  topic_key TEXT NOT NULL,
+  task_id TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (owner_id, topic_key)
+);
+CREATE TABLE IF NOT EXISTS task_inbox (
+  task_id TEXT NOT NULL,
+  event_id INTEGER NOT NULL,
+  consumed INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (task_id, event_id)
+);
+CREATE TABLE IF NOT EXISTS approvals (
+  id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL,
+  owner_id TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  content_hash TEXT NOT NULL,
+  state TEXT NOT NULL,            -- pending / approved / rejected / expired
+  expires_at TEXT NOT NULL,
+  decided_at TEXT
+);
+CREATE TABLE IF NOT EXISTS actions (
+  id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  idem_key TEXT NOT NULL,
+  detail TEXT,
+  state TEXT NOT NULL,            -- prepared / committed / unknown / failed
+  result TEXT,
+  updated_at TEXT NOT NULL,
+  UNIQUE (task_id, kind, idem_key)
+);
+CREATE TABLE IF NOT EXISTS leases (
+  resource TEXT PRIMARY KEY,      -- 例如 workspace:<工作目录>
+  holder TEXT NOT NULL,           -- agent:<taskId> / human:<userId>
+  token TEXT NOT NULL,
+  acquired_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS messages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  owner_id TEXT NOT NULL,
+  body TEXT NOT NULL,
+  sent INTEGER NOT NULL DEFAULT 0,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL
+);
+`;
+
+export function contentHash(content: unknown): string {
+  return createHash('sha256').update(stableStringify(content)).digest('hex');
+}
+
+function stableStringify(v: unknown): string {
+  if (v === null || typeof v !== 'object') return JSON.stringify(v);
+  if (Array.isArray(v)) return `[${v.map(stableStringify).join(',')}]`;
+  const o = v as Record<string, unknown>;
+  // 跳过 undefined：与 JSON 往返（检查点落库）后的对象保持同一哈希
+  return `{${Object.keys(o).filter((k) => o[k] !== undefined).sort().map((k) => `${JSON.stringify(k)}:${stableStringify(o[k])}`).join(',')}}`;
+}
+
+type Row = Record<string, any>;
+
+export class Store {
+  readonly db: DatabaseSync;
+  private now: Clock;
+  constructor(path = ':memory:', now: Clock = () => new Date()) {
+    this.now = now;
+    this.db = new DatabaseSync(path);
+    this.db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 3000;');
+    this.db.exec(SCHEMA);
+  }
+
+  private ts(): string {
+    return this.now().toISOString();
+  }
+
+  // ---------- 事件 ----------
+  /** 写入事件。重复（source + externalId 已存在）返回 null。 */
+  insertEvent(e: InboundEvent): StoredEvent | null {
+    const r = this.db
+      .prepare(
+        `INSERT OR IGNORE INTO events (source, external_id, owner_id, topic_key, body, received_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(e.source, e.externalId, e.ownerId, e.topicKey ?? null, JSON.stringify(e), this.ts());
+    if (r.changes === 0) return null;
+    return this.getEvent(Number(r.lastInsertRowid))!;
+  }
+
+  getEvent(id: number): StoredEvent | undefined {
+    const row = this.db.prepare('SELECT * FROM events WHERE id = ?').get(id) as Row | undefined;
+    return row ? this.toEvent(row) : undefined;
+  }
+
+  setEventStatus(id: number, status: EventStatus, taskId?: string): void {
+    this.db.prepare('UPDATE events SET status = ?, task_id = COALESCE(?, task_id) WHERE id = ?').run(status, taskId ?? null, id);
+  }
+
+  /** 进程重启后，找出还没处理完的事件重新处理。 */
+  pendingEvents(): StoredEvent[] {
+    return (this.db.prepare("SELECT * FROM events WHERE status = 'new' ORDER BY id").all() as Row[]).map((r) => this.toEvent(r));
+  }
+
+  private toEvent(row: Row): StoredEvent {
+    return { ...JSON.parse(row.body), id: row.id, status: row.status, taskId: row.task_id ?? undefined, receivedAt: row.received_at };
+  }
+
+  // ---------- 任务 ----------
+  createTask(ownerId: string, title: string, kind: string): Task {
+    const t = this.ts();
+    const id = `task_${randomUUID().slice(0, 8)}`;
+    this.db
+      .prepare(
+        `INSERT INTO tasks (id, owner_id, title, kind, state, last_progress_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'queued', ?, ?, ?)`,
+      )
+      .run(id, ownerId, title, kind, t, t, t);
+    return this.getTask(id)!;
+  }
+
+  getTask(id: string): Task | undefined {
+    const row = this.db.prepare('SELECT * FROM tasks WHERE id = ?').get(id) as Row | undefined;
+    return row ? this.toTask(row) : undefined;
+  }
+
+  activeTasks(ownerId?: string): Task[] {
+    const states = ACTIVE_STATES.map((s) => `'${s}'`).join(',');
+    const sql = `SELECT * FROM tasks WHERE state IN (${states})${ownerId ? ' AND owner_id = ?' : ''} ORDER BY created_at`;
+    const rows = (ownerId ? this.db.prepare(sql).all(ownerId) : this.db.prepare(sql).all()) as Row[];
+    return rows.map((r) => this.toTask(r));
+  }
+
+  updateTask(
+    id: string,
+    patch: Partial<Pick<Task, 'state' | 'checkpoint' | 'waitingFor' | 'wakeAt' | 'result'>>,
+    progress = false,
+  ): Task {
+    const cur = this.getTask(id);
+    if (!cur) throw new Error(`任务不存在：${id}`);
+    const next = { ...cur, ...patch };
+    const t = this.ts();
+    this.db
+      .prepare(
+        `UPDATE tasks SET state = ?, checkpoint = ?, waiting_for = ?, wake_at = ?, result = ?,
+         updated_at = ?, last_progress_at = ? WHERE id = ?`,
+      )
+      .run(
+        next.state,
+        next.checkpoint === undefined ? null : JSON.stringify(next.checkpoint),
+        next.waitingFor ?? null,
+        next.wakeAt ?? null,
+        next.result ?? null,
+        t,
+        progress ? t : cur.lastProgressAt,
+        id,
+      );
+    return this.getTask(id)!;
+  }
+
+  private toTask(row: Row): Task {
+    return {
+      id: row.id,
+      ownerId: row.owner_id,
+      title: row.title,
+      kind: row.kind,
+      state: row.state as TaskState,
+      checkpoint: row.checkpoint ? JSON.parse(row.checkpoint) : undefined,
+      waitingFor: row.waiting_for ?? undefined,
+      wakeAt: row.wake_at ?? undefined,
+      result: row.result ?? undefined,
+      lastProgressAt: row.last_progress_at,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  // ---------- 任务收件箱 ----------
+  enqueueForTask(taskId: string, eventId: number): void {
+    this.db.prepare('INSERT OR IGNORE INTO task_inbox (task_id, event_id) VALUES (?, ?)').run(taskId, eventId);
+  }
+
+  takeInbox(taskId: string): StoredEvent[] {
+    const rows = this.db
+      .prepare(
+        `SELECT e.* FROM task_inbox i JOIN events e ON e.id = i.event_id
+         WHERE i.task_id = ? AND i.consumed = 0 ORDER BY e.id`,
+      )
+      .all(taskId) as Row[];
+    this.db.prepare('UPDATE task_inbox SET consumed = 1 WHERE task_id = ? AND consumed = 0').run(taskId);
+    return rows.map((r) => this.toEvent(r));
+  }
+
+  // ---------- 订阅 ----------
+  subscribe(ownerId: string, topicKey: string, taskId: string): void {
+    this.db
+      .prepare('INSERT OR REPLACE INTO subscriptions (owner_id, topic_key, task_id, created_at) VALUES (?, ?, ?, ?)')
+      .run(ownerId, topicKey, taskId, this.ts());
+  }
+
+  findSubscriber(ownerId: string, topicKey: string): Task | undefined {
+    const row = this.db
+      .prepare('SELECT task_id FROM subscriptions WHERE owner_id = ? AND topic_key = ?')
+      .get(ownerId, topicKey) as Row | undefined;
+    if (!row) return undefined;
+    const task = this.getTask(row.task_id);
+    return task && ACTIVE_STATES.includes(task.state) ? task : undefined;
+  }
+
+  unsubscribeTask(taskId: string): void {
+    this.db.prepare('DELETE FROM subscriptions WHERE task_id = ?').run(taskId);
+  }
+
+  // ---------- 审批（与内容哈希绑定） ----------
+  createApproval(taskId: string, ownerId: string, summary: string, content: unknown, ttlMs: number): string {
+    const id = `appr_${randomUUID().slice(0, 8)}`;
+    const expires = new Date(this.now().getTime() + ttlMs).toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO approvals (id, task_id, owner_id, summary, content_hash, state, expires_at)
+         VALUES (?, ?, ?, ?, ?, 'pending', ?)`,
+      )
+      .run(id, taskId, ownerId, summary, contentHash(content), expires);
+    return id;
+  }
+
+  getApproval(id: string): Row | undefined {
+    return this.db.prepare('SELECT * FROM approvals WHERE id = ?').get(id) as Row | undefined;
+  }
+
+  decideApproval(id: string, approve: boolean): Row {
+    const a = this.getApproval(id);
+    if (!a) throw new Error(`审批不存在：${id}`);
+    if (a.state !== 'pending') throw new Error(`审批已处理：${a.state}`);
+    const state = this.now().toISOString() > a.expires_at ? 'expired' : approve ? 'approved' : 'rejected';
+    this.db.prepare('UPDATE approvals SET state = ?, decided_at = ? WHERE id = ?').run(state, this.ts(), id);
+    return this.getApproval(id)!;
+  }
+
+  /** 已批准、未过期、且内容未变动才算有效；内容变动需重新审批。 */
+  isApprovalValid(id: string, content: unknown): boolean {
+    const a = this.getApproval(id);
+    if (!a || a.state !== 'approved') return false;
+    if (this.now().toISOString() > a.expires_at) return false;
+    return a.content_hash === contentHash(content);
+  }
+
+  // ---------- 操作记录（有副作用的动作） ----------
+  prepareAction(taskId: string, kind: string, key: string, detail?: unknown): { id: string; state: string; result?: string } {
+    const existing = this.db
+      .prepare('SELECT * FROM actions WHERE task_id = ? AND kind = ? AND idem_key = ?')
+      .get(taskId, kind, key) as Row | undefined;
+    if (existing) return { id: existing.id, state: existing.state, result: existing.result ?? undefined };
+    const id = `act_${randomUUID().slice(0, 8)}`;
+    this.db
+      .prepare(
+        `INSERT INTO actions (id, task_id, kind, idem_key, detail, state, updated_at) VALUES (?, ?, ?, ?, ?, 'prepared', ?)`,
+      )
+      .run(id, taskId, kind, key, detail === undefined ? null : JSON.stringify(detail), this.ts());
+    return { id, state: 'prepared' };
+  }
+
+  setActionState(id: string, state: 'committed' | 'unknown' | 'failed', result?: string): void {
+    this.db.prepare('UPDATE actions SET state = ?, result = COALESCE(?, result), updated_at = ? WHERE id = ?').run(state, result ?? null, this.ts(), id);
+  }
+
+  // ---------- 操作权互斥 ----------
+  /** 获取资源操作权。人工接管（human:*）可抢占 Agent；Agent 不能抢占人。 */
+  acquireLease(resource: string, holder: string): string | null {
+    const cur = this.db.prepare('SELECT * FROM leases WHERE resource = ?').get(resource) as Row | undefined;
+    if (cur && cur.holder !== holder) {
+      const curIsHuman = String(cur.holder).startsWith('human:');
+      const newIsHuman = holder.startsWith('human:');
+      if (curIsHuman || !newIsHuman) return null;
+    }
+    const token = randomUUID();
+    this.db
+      .prepare('INSERT OR REPLACE INTO leases (resource, holder, token, acquired_at) VALUES (?, ?, ?, ?)')
+      .run(resource, holder, token, this.ts());
+    return token;
+  }
+
+  releaseLease(resource: string, token: string): boolean {
+    return this.db.prepare('DELETE FROM leases WHERE resource = ? AND token = ?').run(resource, token).changes > 0;
+  }
+
+  checkLease(resource: string, token: string): boolean {
+    const cur = this.db.prepare('SELECT token FROM leases WHERE resource = ?').get(resource) as Row | undefined;
+    return cur?.token === token;
+  }
+
+  leaseHolder(resource: string): string | undefined {
+    return (this.db.prepare('SELECT holder FROM leases WHERE resource = ?').get(resource) as Row | undefined)?.holder;
+  }
+
+  // ---------- 待发消息（落库后再发，失败可重试） ----------
+  queueMessage(ownerId: string, body: unknown): number {
+    const r = this.db.prepare('INSERT INTO messages (owner_id, body, created_at) VALUES (?, ?, ?)').run(ownerId, JSON.stringify(body), this.ts());
+    return Number(r.lastInsertRowid);
+  }
+
+  unsentMessages(): { id: number; ownerId: string; body: any; attempts: number }[] {
+    return (this.db.prepare('SELECT * FROM messages WHERE sent = 0 ORDER BY id').all() as Row[]).map((r) => ({
+      id: r.id,
+      ownerId: r.owner_id,
+      body: JSON.parse(r.body),
+      attempts: r.attempts,
+    }));
+  }
+
+  markMessage(id: number, sent: boolean): void {
+    if (sent) this.db.prepare('UPDATE messages SET sent = 1 WHERE id = ?').run(id);
+    else this.db.prepare('UPDATE messages SET attempts = attempts + 1 WHERE id = ?').run(id);
+  }
+
+  close(): void {
+    this.db.close();
+  }
+}

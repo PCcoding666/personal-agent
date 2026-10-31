@@ -1,0 +1,77 @@
+// Watchdog：主系统之外的独立定时检查。看任务有没有实质进展、是否卡住，
+// 卡住时尝试恢复（重新派发）或提醒用户。CRS 等跨天任务依赖它。
+import type { Store, Clock } from '../control/store.ts';
+import type { ControlService } from '../control/service.ts';
+import type { Task } from '../core/types.ts';
+
+export interface WatchdogFinding {
+  taskId: string;
+  issue: 'stalled_running' | 'stuck_queued' | 'user_waiting_long' | 'overdue_wake';
+  action: 'redispatched' | 'reminded' | 'reported';
+}
+
+/** 可选的模型复核：判断任务是否偏离目标。默认不启用。 */
+export interface DriftReviewer {
+  review(task: Task): Promise<{ drifting: boolean; note?: string }>;
+}
+
+export class Watchdog {
+  private reminded = new Map<string, string>(); // taskId -> 上次提醒时间
+  private control: ControlService;
+  private store: Store;
+  private opts: { stallMinutes: number; remindMinutes: number };
+  private now: Clock;
+  private reviewer?: DriftReviewer;
+
+  constructor(
+    control: ControlService,
+    store: Store,
+    opts: { stallMinutes: number; remindMinutes: number },
+    now: Clock = () => new Date(),
+    reviewer?: DriftReviewer,
+  ) {
+    this.control = control;
+    this.store = store;
+    this.opts = opts;
+    this.now = now;
+    this.reviewer = reviewer;
+  }
+
+  async check(): Promise<WatchdogFinding[]> {
+    const findings: WatchdogFinding[] = [];
+    const now = this.now().getTime();
+    const minutesSince = (iso: string) => (now - new Date(iso).getTime()) / 60_000;
+
+    for (const t of this.store.activeTasks()) {
+      const idle = minutesSince(t.lastProgressAt);
+
+      if (t.state === 'running' && idle > this.opts.stallMinutes) {
+        // 运行中但长时间无进展：多半是 Worker 进程丢失，报告用户（不自动重放有副作用的操作）
+        await this.remindOnce(t, `任务「${t.title}」已 ${Math.round(idle)} 分钟没有进展，可能卡住了，我会继续盯着。`);
+        findings.push({ taskId: t.id, issue: 'stalled_running', action: 'reported' });
+      } else if (t.state === 'queued' && idle > this.opts.stallMinutes) {
+        this.control.dispatch(t.id);
+        findings.push({ taskId: t.id, issue: 'stuck_queued', action: 'redispatched' });
+      } else if (t.state === 'waiting_user' && idle > this.opts.remindMinutes) {
+        await this.remindOnce(t, `任务「${t.title}」还在等你处理（${t.waitingFor ?? '待确认'}）。`);
+        findings.push({ taskId: t.id, issue: 'user_waiting_long', action: 'reminded' });
+      } else if (t.state === 'waiting_event' && t.wakeAt && minutesSince(t.wakeAt) > this.opts.stallMinutes) {
+        this.control.wakeDue();
+        findings.push({ taskId: t.id, issue: 'overdue_wake', action: 'redispatched' });
+      }
+
+      if (this.reviewer && t.state !== 'queued') {
+        const r = await this.reviewer.review(t);
+        if (r.drifting) await this.remindOnce(t, `任务「${t.title}」可能偏离目标：${r.note ?? ''}`);
+      }
+    }
+    return findings;
+  }
+
+  private async remindOnce(t: Task, text: string): Promise<void> {
+    const last = this.reminded.get(t.id);
+    if (last && (this.now().getTime() - new Date(last).getTime()) / 60_000 < this.opts.remindMinutes) return;
+    this.reminded.set(t.id, this.now().toISOString());
+    await this.control.send(t.ownerId, { type: 'text', text, taskId: t.id });
+  }
+}

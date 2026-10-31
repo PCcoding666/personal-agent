@@ -1,0 +1,128 @@
+// "Everything is a plugin"：harness 上下文接入、harness 执行器、通知渠道、模型、Worker 运行时都按插件注册，可替换。
+import type { InboundEvent, RouterDecision, Task, WorkerOutcome } from './types.ts';
+import type { AnyConnector } from '../context/connector.ts';
+import type { ContextBundle, SessionInfo } from '../context/types.ts';
+import type { SearchHit } from '../context/store.ts';
+import type { RecallHit } from '../context/recall.ts';
+
+export interface Plugin {
+  name: string;
+  apply(ctx: PluginContext): void | Promise<void>;
+  dispose?(): void | Promise<void>;
+}
+
+/** 面向用户的消息渠道：控制台、macOS 通知等。 */
+export interface ChannelProvider {
+  name: string;
+  send(ownerId: string, msg: OutboundMessage): Promise<void>;
+}
+
+export interface OutboundMessage {
+  type: 'text' | 'approval_card' | 'question';
+  text: string;
+  taskId?: string;
+  approvalId?: string;
+  data?: Record<string, unknown>;
+}
+
+/** 大模型提供方（DashScope / DeepSeek / Mock）。 */
+export interface ChatMessage {
+  role: 'system' | 'user' | 'assistant';
+  content: string;
+}
+export interface ModelProvider {
+  name: string;
+  chat(model: string, messages: ChatMessage[], opts?: { json?: boolean }): Promise<string>;
+}
+
+/** Router 会话：判断事件归属。可读取上下文检索结果，但不执行任务。 */
+export interface RouterProvider {
+  decide(event: InboundEvent, activeTasks: Task[], context: RouterContext): Promise<RouterDecision>;
+}
+
+export interface RouterContext {
+  search(query: string, limit?: number): RecallHit[];
+  recentSessions(limit?: number): SessionInfo[];
+}
+
+/** Worker 运行时：执行任务的 Agent。 */
+export interface WorkerRuntime {
+  name: string;
+  run(task: Task, inbox: InboundEvent[], tools: WorkerTools): Promise<WorkerOutcome>;
+}
+
+/** 本地 harness 执行器：以非交互方式让某个 harness 在指定目录执行一段任务。 */
+export interface HarnessRunner {
+  name: string; // claude-code / codex / dsh
+  run(req: HarnessRunRequest): Promise<HarnessRunResult>;
+}
+export interface HarnessRunRequest {
+  prompt: string;
+  cwd: string;
+  resumeSessionId?: string; // 在原会话上继续（harness 支持时）
+  timeoutMs?: number;
+}
+export interface HarnessRunResult {
+  ok: boolean;
+  output: string;
+  sessionId?: string;
+  error?: string;
+}
+
+/** 控制服务暴露给 Worker 的能力。Worker 不直接持有状态与凭证。 */
+export interface WorkerTools {
+  context: {
+    search(query: string, opts?: { harness?: string; limit?: number }): SearchHit[];
+    recall(query: string, opts?: { harness?: string; limit?: number }): RecallHit[];
+    bundle(harness: string, sessionId: string, tail?: number): ContextBundle | undefined;
+    render(bundle: ContextBundle): string;
+    recentSessions(opts?: { harness?: string; cwd?: string; limit?: number }): SessionInfo[];
+  };
+  /** 在某个工作目录上运行 harness；同一目录同时只允许一个执行者（操作权互斥）。 */
+  runHarness(name: string, req: HarnessRunRequest): Promise<HarnessRunResult>;
+  /** 本机可用的 harness 执行器名字（按优先级排序）。 */
+  availableRunners(): string[];
+  subscribe(topicKey: string): void;
+  notify(text: string): Promise<void>;
+  /** 申请审批：返回审批单 ID，审批与 content 的哈希绑定。 */
+  requestApproval(summary: string, content: unknown): string;
+  isApproved(approvalId: string, content: unknown): boolean;
+  /** 有副作用的操作先登记，结果不明时必须先回查。 */
+  actions: ActionLogHandle;
+  log(msg: string): void;
+  now(): Date;
+}
+
+export interface ActionLogHandle {
+  prepare(kind: string, key: string, detail?: unknown): { id: string; state: string; result?: string };
+  commit(id: string, result: string): void;
+  markUnknown(id: string): void;
+  fail(id: string, error: string): void;
+}
+
+/** 插件注册表。 */
+export class PluginContext {
+  harnesses = new Map<string, AnyConnector>();
+  runners = new Map<string, HarnessRunner>();
+  channels = new Map<string, ChannelProvider>();
+  models = new Map<string, ModelProvider>();
+  workers = new Map<string, WorkerRuntime>();
+  router?: RouterProvider;
+  private plugins: Plugin[] = [];
+
+  async use(p: Plugin): Promise<this> {
+    await p.apply(this);
+    this.plugins.push(p);
+    return this;
+  }
+
+  async dispose(): Promise<void> {
+    for (const p of this.plugins.reverse()) await p.dispose?.();
+  }
+
+  require<T>(map: Map<string, T>, name: string, kind: string): T {
+    const v = map.get(name);
+    if (!v) throw new Error(`${kind} "${name}" 未注册，已注册：${[...map.keys()].join(', ') || '无'}`);
+    return v;
+  }
+}

@@ -1,0 +1,108 @@
+// 配置：JSON 文件 + 环境变量。密钥只走环境变量，不写入配置文件。
+import { readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+import type { HarnessSignal } from './types.ts';
+import type { RunnerConfig } from '../plugins/runners/index.ts';
+
+export interface HarnessConfig {
+  enabled: boolean | 'auto'; // auto：本机存在对应数据才接入
+  root?: string; // 会话目录 / 数据库路径，留空用默认位置
+  includeSubagents?: boolean; // Claude Code：是否纳入子 agent 的会话
+  source?: 'sqlite' | 'jsonl'; // Codex：数据来源，默认优先 SQLite
+}
+
+export interface AppConfig {
+  dbPath: string;
+  owner: { id: string; name: string };
+  context: {
+    harnesses: Record<string, HarnessConfig>; // claude-code / codex / dsh ...
+    watchPaths: string[]; // 只把这些目录下的会话事件交给 Router；留空表示全部
+    routeSignals: HarnessSignal[]; // 哪些会话事件交给 Router
+    idleMinutes: number;
+    scanIntervalSec: number;
+    batchLimit: number; // SQLite 类数据源每轮最多拉取条数
+    maxRecordChars: number; // 单条对话记录入库上限
+    maxToolChars: number; // 单条工具调用 / 结果入库上限
+  };
+  router: { provider: string; model: string };
+  worker: {
+    runtime: string;
+    provider: string; // 内置千问执行器用的模型提供方；auto：有 DASHSCOPE_API_KEY 用 dashscope
+    model: string;
+    maxConcurrent: number;
+    defaultHarness?: string; // 用户没说用哪个 harness 时的默认选择；留空按 claude-code → codex → dsh → qwen 顺序取第一个可用的
+  };
+  channel: string;
+  approvalTtlMinutes: number;
+  watchdog: { intervalSec: number; stallMinutes: number; remindMinutes: number };
+  runners: Record<string, RunnerConfig | false>; // 覆盖或新增 harness 执行器；false 表示禁用
+  defaultCwd: string; // 未指定目录时 harness 在这里执行
+  web: { port: number };
+  envFiles: string[]; // 启动时按顺序读取的 .env（已存在的环境变量不覆盖）
+}
+
+const HOME = process.env.HOME ?? '.';
+
+export const DEFAULT_CONFIG: AppConfig = {
+  dbPath: './data/pa.db',
+  owner: { id: 'me', name: '我' },
+  context: {
+    harnesses: {
+      'claude-code': { enabled: 'auto' },
+      codex: { enabled: 'auto' },
+      dsh: { enabled: 'auto' },
+      qoder: { enabled: 'auto' },
+      codebuddy: { enabled: 'auto' },
+      'workbuddy-ai': { enabled: 'auto' },
+      cursor: { enabled: 'auto' },
+      hermes: { enabled: 'auto' },
+      opencode: { enabled: 'auto' },
+      openclaw: { enabled: 'auto' },
+    },
+    watchPaths: [],
+    routeSignals: ['session_idle'],
+    idleMinutes: 20,
+    scanIntervalSec: 10,
+    batchLimit: 4000,
+    maxRecordChars: 4000,
+    maxToolChars: 1200,
+  },
+  router: { provider: 'auto', model: 'qwen-plus' }, // auto：有 DASHSCOPE_API_KEY 用千问，否则用离线规则版
+  worker: { runtime: 'builtin', provider: 'auto', model: 'qwen-plus', maxConcurrent: 3 },
+  channel: 'console',
+  approvalTtlMinutes: 30,
+  watchdog: { intervalSec: 60, stallMinutes: 30, remindMinutes: 120 },
+  runners: {},
+  defaultCwd: existsSync(join(HOME, 'MyProject')) ? join(HOME, 'MyProject') : process.cwd(),
+  web: { port: 8787 },
+  envFiles: ['.env', '../voice-bot/.env'],
+};
+
+export function loadConfig(path?: string): AppConfig {
+  if (!path) return structuredClone(DEFAULT_CONFIG);
+  const raw = JSON.parse(readFileSync(path, 'utf8'));
+  return deepMerge(structuredClone(DEFAULT_CONFIG), raw) as AppConfig;
+}
+
+/** 读取 .env 文件（不覆盖已有环境变量）。返回实际读到的文件。 */
+export function loadEnvFiles(files: string[]): string[] {
+  const loaded: string[] = [];
+  for (const f of files) {
+    if (!existsSync(f)) continue;
+    for (const line of readFileSync(f, 'utf8').split('\n')) {
+      const m = line.match(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$/);
+      if (!m || m[1] in process.env) continue;
+      process.env[m[1]] = m[2].replace(/^(['"])(.*)\1$/, '$2');
+    }
+    loaded.push(f);
+  }
+  return loaded;
+}
+
+function deepMerge(a: any, b: any): any {
+  if (Array.isArray(b) || typeof b !== 'object' || b === null) return b;
+  const out = { ...a };
+  for (const k of Object.keys(b)) out[k] = k in a ? deepMerge(a[k], b[k]) : b[k];
+  return out;
+}

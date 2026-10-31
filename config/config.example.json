@@ -1,0 +1,31 @@
+{
+  "dbPath": "./data/pa.db",
+  "owner": { "id": "me", "name": "我" },
+  "router": { "provider": "auto", "model": "qwen-plus" },
+  "worker": { "runtime": "builtin", "provider": "auto", "model": "qwen-plus", "maxConcurrent": 3, "defaultHarness": "claude-code" },
+  "context": {
+    "harnesses": {
+      "claude-code": { "enabled": "auto" },
+      "codex": { "enabled": "auto" },
+      "dsh": { "enabled": "auto" },
+      "qoder": { "enabled": "auto" },
+      "codebuddy": { "enabled": "auto" },
+      "workbuddy-ai": { "enabled": "auto" },
+      "cursor": { "enabled": "auto" },
+      "hermes": { "enabled": "auto" },
+      "opencode": { "enabled": "auto" },
+      "openclaw": { "enabled": "auto" }
+    },
+    "watchPaths": [],
+    "routeSignals": ["session_idle"],
+    "idleMinutes": 20,
+    "scanIntervalSec": 10,
+    "batchLimit": 4000
+  },
+  "runners": {},
+  "channel": "console",
+  "approvalTtlMinutes": 30,
+  "watchdog": { "intervalSec": 60, "stallMinutes": 30, "remindMinutes": 120 },
+  "web": { "port": 8787 },
+  "envFiles": [".env", "../voice-bot/.env"]
+}

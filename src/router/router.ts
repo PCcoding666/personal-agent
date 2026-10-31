@@ -1,0 +1,171 @@
+// Router 会话：常驻，轻量模型，不直接执行任务。
+// 判断事件是否需要行动：直接回复（含跨 harness 召回）、归入已有任务、或新建任务派给 Worker。
+import type { InboundEvent, RouterDecision, Task } from '../core/types.ts';
+import type { ModelProvider, RouterContext, RouterProvider } from '../core/plugin.ts';
+import type { RecallHit } from '../context/recall.ts';
+import type { SessionInfo } from '../context/types.ts';
+
+export const HARNESS_ALIASES: Record<string, string> = {
+  claude: 'claude-code',
+  'claude-code': 'claude-code',
+  'claude code': 'claude-code',
+  cc: 'claude-code',
+  codex: 'codex',
+  dsh: 'dsh',
+  deepseek: 'dsh',
+  qwen: 'qwen',
+  千问: 'qwen',
+  通义: 'qwen',
+  qoder: 'qoder',
+};
+
+export const ROUTER_SYSTEM_PROMPT = `你是用户本人的 Personal Agent 的分派器（Router）。用户在本机同时使用多个 agent harness（Claude Code、Codex、DeepSeek Harness 等），你能看到从这些 harness 会话中检索出的上下文。
+你不执行任务，只决定一条新事件怎么处理。输出严格的 JSON，四选一：
+{"action":"reply","text":"..."}
+  —— 能直接回答的问题，尤其是"我之前在哪个会话里做过/讨论过什么"这类跨 harness 回忆。回答要引用来源（harness、会话标题、时间），不要编造检索结果之外的内容。
+{"action":"append","taskId":"<已有任务ID>","ack":"..."}
+  —— 属于某个进行中的任务。
+{"action":"new_task","title":"...","kind":"run|handoff|follow_up","args":{...},"subscribe":["<话题ID>"],"ack":"..."}
+  —— 需要真正执行：
+  kind=run：让某个 harness 在某个目录执行一段任务。args={"harness":"claude-code|codex|dsh|qwen（用户没指定就省略）","cwd":"<绝对路径，可省略>","prompt":"<给 harness 的完整指令>"}
+  kind=handoff：把某个 harness 会话的上下文接续到另一个 harness。args={"from":"<harness>","sessionId":"<可省略，默认最近一个>","to":"<harness，可省略表示只生成接续说明>","instruction":"<接续后要做什么>"}
+  kind=follow_up：harness 会话空闲时仍有未解决的错误或悬而未决的问题，需要跟进。subscribe 填事件的话题ID。
+{"action":"ignore","reason":"..."}
+  —— 不需要行动（例如 harness 会话正常结束）。
+规则：有副作用的执行都会先请用户审批，你只需把指令写清楚。拿不准用户要不要执行时，选 reply 并说明你可以怎么做。`;
+
+function fmtHits(hits: RecallHit[]): string {
+  if (!hits.length) return '（无匹配）';
+  return hits
+    .map((h) => `- [${h.harness}｜${h.title ?? h.sessionId}｜${h.ts ?? '?'}｜${h.role}] ${h.text.replace(/\s+/g, ' ').slice(0, 300)}`)
+    .join('\n');
+}
+
+function fmtSessions(ss: SessionInfo[]): string {
+  if (!ss.length) return '（无）';
+  return ss.map((s) => `- ${s.harness}:${s.sessionId}｜${s.title ?? ''}｜${s.cwd ?? ''}｜最后活动 ${s.lastAt ?? '?'}`).join('\n');
+}
+
+export function buildRouterUserPrompt(event: InboundEvent, tasks: Task[], hits: RecallHit[], sessions: SessionInfo[]): string {
+  const taskList = tasks.length ? tasks.map((t) => `- ${t.id}｜${t.title}｜${t.kind}｜${t.state}`).join('\n') : '（无）';
+  return `进行中的任务：\n${taskList}\n\n最近的 harness 会话：\n${fmtSessions(sessions)}\n\n与本事件相关的历史上下文：\n${fmtHits(hits)}\n\n新事件：\n来源=${event.source} 类型=${event.kind}${
+    event.signal ? ` 信号=${event.signal}` : ''
+  }${event.topicKey ? ` 话题ID=${event.topicKey}` : ''}${event.cwd ? ` 目录=${event.cwd}` : ''}${
+    event.payload ? ` 附加=${JSON.stringify(event.payload)}` : ''
+  }\n内容：${event.text}`;
+}
+
+export class LlmRouter implements RouterProvider {
+  private model: ModelProvider;
+  private modelName: string;
+  constructor(model: ModelProvider, modelName: string) {
+    this.model = model;
+    this.modelName = modelName;
+  }
+
+  async decide(event: InboundEvent, tasks: Task[], ctx: RouterContext): Promise<RouterDecision> {
+    const hits = event.kind === 'dm' ? ctx.search(event.text, 12) : [];
+    const raw = await this.model.chat(
+      this.modelName,
+      [
+        { role: 'system', content: ROUTER_SYSTEM_PROMPT },
+        { role: 'user', content: buildRouterUserPrompt(event, tasks, hits, ctx.recentSessions(8)) },
+      ],
+      { json: true },
+    );
+    return parseDecision(raw, tasks);
+  }
+}
+
+/** 解析并校验模型输出；不合法时退化为直接回复原文。 */
+export function parseDecision(raw: string, tasks: Task[]): RouterDecision {
+  try {
+    const m = raw.match(/\{[\s\S]*\}/);
+    const d = JSON.parse(m ? m[0] : raw);
+    if (d.action === 'ignore') return { action: 'ignore', reason: d.reason };
+    if (d.action === 'reply' && typeof d.text === 'string') return { action: 'reply', text: d.text };
+    if (d.action === 'append' && tasks.some((t) => t.id === d.taskId)) return { action: 'append', taskId: d.taskId, ack: d.ack };
+    if (d.action === 'new_task' && typeof d.title === 'string') {
+      const args = typeof d.args === 'object' && d.args ? d.args : {};
+      for (const k of ['harness', 'from', 'to']) if (typeof args[k] === 'string') args[k] = HARNESS_ALIASES[args[k].toLowerCase()] ?? args[k];
+      return {
+        action: 'new_task',
+        title: d.title,
+        kind: typeof d.kind === 'string' ? d.kind : 'run',
+        args,
+        subscribe: Array.isArray(d.subscribe) ? d.subscribe.filter((x: unknown) => typeof x === 'string') : [],
+        ack: d.ack,
+      };
+    }
+  } catch {
+    /* fallthrough */
+  }
+  return { action: 'reply', text: raw.trim() || '（Router 没有给出有效结果）' };
+}
+
+// ---------------- 离线规则版 ----------------
+
+function findHarness(text: string): string | undefined {
+  const m = text.toLowerCase().match(/claude[ -]?code|claude|codex|dsh|deepseek|qwen|千问|通义/);
+  return m ? HARNESS_ALIASES[m[0]] : undefined;
+}
+
+function findAllHarness(text: string): string[] {
+  return [...text.toLowerCase().matchAll(/claude[ -]?code|claude|codex|dsh|deepseek|qwen|千问|通义/g)].map((m) => HARNESS_ALIASES[m[0]]);
+}
+
+function findPath(text: string): string | undefined {
+  const m = text.match(/(~\/|\/)[^\s，。,；;'"`）)]+/);
+  if (!m) return undefined;
+  const home = process.env.HOME ?? '';
+  return m[0].startsWith('~/') ? `${home}/${m[0].slice(2)}` : m[0];
+}
+
+export function renderRecallReply(q: string, hits: RecallHit[], sessions: SessionInfo[]): string {
+  if (!hits.length) {
+    const recent = sessions.slice(0, 5).map((s) => `- ${s.harness}｜${s.title ?? s.sessionId}｜${s.lastAt?.slice(0, 16) ?? ''}`);
+    return `没有在已接入的 harness 会话里找到和「${q}」相关的内容。${recent.length ? `\n最近的会话：\n${recent.join('\n')}` : ''}`;
+  }
+  const lines = hits.slice(0, 6).map((h) => {
+    const t = h.text.replace(/\s+/g, ' ');
+    return `- **${h.harness}**｜${h.title?.slice(0, 40) ?? h.sessionId.slice(0, 8)}｜${h.ts?.slice(0, 16).replace('T', ' ') ?? ''}｜${h.role === 'user' ? '你' : '助手'}：${t.slice(0, 160)}${t.length > 160 ? '…' : ''}`;
+  });
+  return `在已接入的会话里找到 ${hits.length} 条相关记录：\n${lines.join('\n')}`;
+}
+
+/** 无模型密钥时的规则 Router：保证离线可用。 */
+export class KeywordRouter implements RouterProvider {
+  async decide(event: InboundEvent, tasks: Task[], ctx: RouterContext): Promise<RouterDecision> {
+    const text = event.text.trim();
+
+    if (event.kind === 'harness') {
+      const p = (event.payload ?? {}) as { errors?: number };
+      if (event.signal === 'session_idle' && ((p.errors ?? 0) > 0 || /[?？]\s*$/.test(text))) {
+        return { action: 'new_task', title: `跟进 ${event.source} 会话`, kind: 'follow_up', subscribe: event.topicKey ? [event.topicKey] : [], args: { ...p } };
+      }
+      return { action: 'ignore', reason: '会话正常' };
+    }
+
+    if (/^(你好|在吗|hi|hello)\b/i.test(text)) return { action: 'reply', text: '在的。可以问我在各个 harness 里做过什么，或者让我派一个 harness 去执行任务。' };
+
+    const harnesses = findAllHarness(text);
+    // 接续：把 A 的上下文接到 B
+    if (/接续|接着|继续|接力|handoff/i.test(text) && harnesses.length) {
+      const [from, to] = harnesses.length >= 2 ? harnesses : [harnesses[0], undefined];
+      const instruction = text.replace(/.*?(?:继续|接着|接续)(?:做)?[:：]?/, '').trim() || '继续之前未完成的工作';
+      return { action: 'new_task', title: `接续 ${from}${to ? ` → ${to}` : ''}`, kind: 'handoff', args: { from, to, instruction }, ack: '好的，我先整理那个会话的上下文。' };
+    }
+    // 执行：让某个 harness 在某个目录做事
+    const runVerb = /^(让|用|派|叫)\s*(claude[ -]?code|claude|codex|dsh|deepseek|qwen|千问|通义)/i.test(text) || /^(跑|执行|运行|帮我(在|到)\s*(~\/|\/))/.test(text);
+    if (runVerb) {
+      const harness = findHarness(text);
+      const prompt = text
+        .replace(/^(让|用|派|叫)\s*(claude[ -]?code|claude|codex|dsh|deepseek|qwen|千问|通义)\s*/i, '')
+        .replace(/(在|到)\s*(~\/|\/)[^\s，。,；;'"`）)]+\s*(目录|下|里)?/, '')
+        .trim();
+      return { action: 'new_task', title: prompt.slice(0, 24) || '执行任务', kind: 'run', args: { harness, cwd: findPath(text), prompt: prompt || text }, ack: `好的，准备${harness ? `让 ${harness} ` : ''}执行，执行前会请你审批。` };
+    }
+    // 默认：跨 harness 召回
+    return { action: 'reply', text: renderRecallReply(text, ctx.search(text, 8), ctx.recentSessions(5)) };
+  }
+}

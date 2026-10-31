@@ -1,0 +1,250 @@
+// 启动入口：
+//   pa                 常驻服务：采集本机各 harness 会话 → 统一上下文库；本地网页界面 + 命令行；Router / Worker / Watchdog
+//   pa ask "问题"      向运行中的服务提问（服务没开时在本进程里一次性回答）
+//   pa status          显示已接入的 harness、会话数、可用执行器
+//   pa approve <审批ID> / pa reject <审批ID>
+// 可选参数：--config <路径>（默认 config/config.json，不存在则用内置默认值）
+import { createInterface } from 'node:readline';
+import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { loadConfig, loadEnvFiles, type AppConfig } from './core/config.ts';
+import { createApp, type App } from './app.ts';
+import { startWeb } from './web/server.ts';
+import { resolveHarnesses } from './plugins/harness/index.ts';
+import type { OutboundMessage } from './core/plugin.ts';
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
+process.chdir(ROOT);
+
+const argv = process.argv.slice(2);
+const cfgIdx = argv.indexOf('--config');
+const configPath = cfgIdx >= 0 ? argv.splice(cfgIdx, 2)[1] : existsSync('config/config.json') ? 'config/config.json' : undefined;
+const config = loadConfig(configPath);
+const envLoaded = loadEnvFiles(config.envFiles);
+const [sub, ...rest] = argv;
+
+if (sub === 'ask') await askCommand(rest.join(' '));
+else if (sub === 'status') await statusCommand();
+else if (sub === 'approve' || sub === 'reject') await approveCommand(sub === 'approve', rest[0]);
+else if (sub === 'help' || sub === '-h' || sub === '--help') console.log(HELP_CLI());
+else await serve();
+
+// ---------------------------------------------------------------------------
+
+function HELP_CLI(): string {
+  return `用法：
+  pa                       启动常驻服务（网页界面 + 命令行）
+  pa ask "<问题或任务>"      提问 / 派任务（服务运行中则转发给它）
+  pa status                已接入的 harness、会话数、可用执行器
+  pa approve <审批ID>       批准执行     pa reject <审批ID>  拒绝
+  --config <路径>           指定配置文件`;
+}
+
+/** 找到正在运行的服务地址（按端口顺序探测）。 */
+async function findServer(): Promise<string | undefined> {
+  for (let p = config.web.port; p < config.web.port + 10; p++) {
+    try {
+      const r = await fetch(`http://127.0.0.1:${p}/api/state`, { signal: AbortSignal.timeout(800) });
+      if (r.ok && (await r.json()).router !== undefined) return `http://127.0.0.1:${p}`;
+    } catch {
+      /* 继续探测 */
+    }
+  }
+  return undefined;
+}
+
+function printMsg(m: OutboundMessage): void {
+  const tag = { text: '', approval_card: '【待审批】', question: '【待回复】' }[m.type];
+  const ref = [m.taskId && `任务 ${m.taskId}`, m.approvalId && `审批 ${m.approvalId}（pa approve ${m.approvalId}）`].filter(Boolean).join('，');
+  console.log(`${tag}${m.text}${ref ? `\n（${ref}）` : ''}\n`);
+}
+
+async function askCommand(text: string): Promise<void> {
+  if (!text.trim()) {
+    console.error('用法：pa ask "<问题或任务>"');
+    process.exit(2);
+  }
+  const server = await findServer();
+  if (server) {
+    const r = await fetch(`${server}/api/ask`, { method: 'POST', body: JSON.stringify({ text }) });
+    const data = (await r.json()) as { messages: OutboundMessage[] };
+    for (const m of data.messages) printMsg(m);
+    if (!data.messages.length) console.log('（没有回复：事件被过滤或 Router 判断无需行动）');
+    return;
+  }
+  // 服务没开：本进程一次性回答（用已有的上下文库，不重新采集）
+  const app = await createApp(config);
+  const got: OutboundMessage[] = [];
+  app.control.onMessage((_o, m) => void got.push(m));
+  await app.control.ingest({ source: 'cli', externalId: randomUUID(), ownerId: config.owner.id, kind: 'dm', senderId: config.owner.id, text: text.trim() });
+  await app.control.idle();
+  for (const m of got) printMsg(m);
+  if (!got.length) console.log('（没有回复）');
+  console.log('提示：服务未在运行，这次回答基于上次采集的数据。用 `pa` 启动常驻服务可以持续采集并执行任务。');
+  await app.close();
+}
+
+async function statusCommand(): Promise<void> {
+  const server = await findServer();
+  if (server) {
+    const s = (await (await fetch(`${server}/api/state`)).json()) as any;
+    console.log(`服务：${server}\nRouter：${s.router}\n可执行 harness：${s.runners.join(', ') || '无'}`);
+    printStats(s.harnesses);
+    if (s.active?.length) console.log(`活跃会话：${s.active.map((a: any) => `${a.harness}:${a.sessionId.slice(0, 8)}`).join(', ')}`);
+    return;
+  }
+  const app = await createApp(config);
+  console.log(`服务：未运行（以下为上次采集的数据）\nRouter：${app.routerName}\n可执行 harness：${app.control.runnerOrder().join(', ') || '无'}`);
+  printStats(app.control.context.stats());
+  await app.close();
+}
+
+function printStats(stats: { harness: string; sessions: number; records: number; lastAt: string | null }[]): void {
+  if (!stats.length) return void console.log('还没有采集到任何会话');
+  for (const h of stats) console.log(`  ${h.harness.padEnd(14)} ${String(h.sessions).padStart(5)} 个会话 ${String(h.records).padStart(8)} 条记录  最后活动 ${(h.lastAt ?? '').slice(0, 16).replace('T', ' ')}`);
+}
+
+async function approveCommand(approve: boolean, id?: string): Promise<void> {
+  if (!id) {
+    console.error('用法：pa approve <审批ID>');
+    process.exit(2);
+  }
+  const server = await findServer();
+  if (!server) {
+    console.error('服务未在运行，审批需要在运行中的服务里处理（先执行 pa）。');
+    process.exit(1);
+  }
+  const r = await fetch(`${server}/api/approval`, { method: 'POST', body: JSON.stringify({ approvalId: id, approve }) });
+  console.log(await r.json());
+}
+
+// ---------------------------------------------------------------------------
+
+async function serve(): Promise<void> {
+  const app = await createApp(config);
+  const { control, ingestor, watchdog, store } = app;
+  const owner = config.owner;
+
+  console.log('Personal Agent 启动中…');
+  console.log(`  配置：${configPath ?? '内置默认'}｜环境变量文件：${envLoaded.join(', ') || '无'}`);
+  console.log(`  Router：${app.routerName}${app.routerName === '离线规则版' ? '（未读到 DASHSCOPE_API_KEY；放到 .env 后重启即切换为千问）' : ''}`);
+  for (const h of resolveHarnesses(config.context.harnesses)) console.log(`  ${h.connector ? '✓' : '·'} ${h.name.padEnd(14)} ${h.reason}  ${h.root}`);
+  console.log(`  可执行 harness：${control.runnerOrder().join(', ') || '无（未找到 claude / codex / dsh 命令，也没有模型密钥启用内置执行器）'}`);
+
+  await control.recover();
+  const t0 = Date.now();
+  const first = await ingestor.scan();
+  console.log(`  首次采集：${first.records} 条记录，用时 ${((Date.now() - t0) / 1000).toFixed(1)}s${first.pending.length ? `（${first.pending.join(', ')} 数据量大，后台继续分批接入）` : ''}`);
+  printStats(control.context.stats());
+
+  let busy = false;
+  const scanTimer = setInterval(async () => {
+    if (busy) return;
+    busy = true;
+    try {
+      const r = await ingestor.scan();
+      if (r.records && process.env.PA_DEBUG) console.error(`采集 +${r.records}`);
+      await ingestor.checkIdle();
+      control.wakeDue();
+    } catch (err) {
+      console.error('采集出错：', (err as Error).message);
+    } finally {
+      busy = false;
+    }
+  }, config.context.scanIntervalSec * 1000);
+  const wdTimer = setInterval(() => void watchdog.check().catch(() => {}), config.watchdog.intervalSec * 1000);
+
+  let web: { url: string; close(): void } | undefined;
+  for (let p = config.web.port; p < config.web.port + 10 && !web; p++) {
+    try {
+      web = await startWeb(app, p);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EADDRINUSE') throw err;
+    }
+  }
+  console.log(`\n✅ 已就绪。网页界面：${web?.url ?? '（端口均被占用，未启动）'}`);
+  console.log('   命令行：直接输入问题或任务；/help 查看命令\n');
+
+  const HELP = `命令：
+  <任意文字>             向 Router 提问或派任务
+  /approve <审批ID>      批准    /reject <审批ID>  拒绝
+  /answer <任务ID> <内容> 回复任务的问题
+  /cancel <任务ID>       取消任务
+  /tasks                 进行中的任务
+  /sessions [harness]    最近的 harness 会话
+  /search <关键词>       在所有 harness 会话里检索
+  /scan                  立即采集一次
+  /quit`;
+
+  const rl = createInterface({ input: process.stdin, output: process.stdout, prompt: '> ' });
+  if (process.stdin.isTTY) rl.prompt();
+  let queue = Promise.resolve();
+  rl.on('line', (line) => {
+    queue = queue.then(() => handle(line));
+  });
+
+  async function handle(line: string): Promise<void> {
+    const [cmd, ...restArgs] = line.trim().split(/\s+/);
+    const cmdId = randomUUID();
+    try {
+      switch (cmd) {
+        case '':
+          break;
+        case '/help':
+          console.log(HELP);
+          break;
+        case '/approve':
+        case '/reject':
+          console.log(await control.command(owner.id, { type: 'approval', approvalId: restArgs[0], approve: cmd === '/approve', cmdId }));
+          break;
+        case '/answer':
+          await control.command(owner.id, { type: 'answer', taskId: restArgs[0], text: restArgs.slice(1).join(' '), cmdId });
+          break;
+        case '/cancel':
+          await control.command(owner.id, { type: 'cancel', taskId: restArgs[0], cmdId });
+          break;
+        case '/tasks':
+          for (const t of store.activeTasks(owner.id)) console.log(`${t.id}  ${t.state.padEnd(13)} ${t.title}  ${t.waitingFor ?? ''}`);
+          break;
+        case '/sessions':
+          for (const s of control.context.recentSessions({ harness: restArgs[0], limit: 15 }))
+            console.log(`${s.harness.padEnd(14)} ${(s.lastAt ?? '').slice(0, 16)}  ${(s.title ?? s.sessionId).slice(0, 50)}  ${s.cwd ?? ''}`);
+          break;
+        case '/search':
+          for (const h of control.context.recall(restArgs.join(' '), { limit: 10 })) console.log(`[${h.harness}｜${h.title?.slice(0, 30) ?? h.sessionId.slice(0, 8)}｜${h.ts?.slice(0, 16) ?? ''}｜${h.role}] ${h.text.replace(/\s+/g, ' ').slice(0, 160)}`);
+          break;
+        case '/scan':
+          console.log(await ingestor.scan());
+          break;
+        case '/quit':
+          await shutdown();
+          return;
+        default:
+          await control.ingest({ source: 'cli', externalId: cmdId, ownerId: owner.id, kind: 'dm', senderId: owner.id, text: line.trim() });
+      }
+      await control.idle();
+    } catch (err) {
+      console.error('错误：', (err as Error).message);
+    }
+    if (process.stdin.isTTY) rl.prompt();
+  }
+
+  async function shutdown(): Promise<void> {
+    clearInterval(scanTimer);
+    clearInterval(wdTimer);
+    web?.close();
+    await app.close();
+    process.exit(0);
+  }
+  rl.on('close', () => {
+    // 非交互运行（例如放在后台）时 stdin 关闭，保持服务继续运行
+    if (!process.stdin.isTTY) return;
+    queue = queue.then(shutdown);
+  });
+  process.on('SIGINT', () => void shutdown());
+  process.on('SIGTERM', () => void shutdown());
+}
+
+export type { App, AppConfig };
