@@ -48,7 +48,8 @@ test('dsh：zstd 压缩的事件流，整文件解压，标题与 cwd 来自 ses
     { type: 'assistant/message', seq: 5, time: 1761200005000, data: { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '已在 gateway.py 里把限流键改为 user_id。' }], source: { kind: 'model', provider: 'deepseek', model: 'deepseek-v4-pro' } } } },
     { type: 'session/title', seq: 6, time: 1761200006000, data: { title: '网关限流改造' } },
   ]);
-  writeFileSync(join(dir, 'session.v4.jsonl.zstd'), zstdCompressSync(Buffer.from(lines)));
+  // 真实 dsh 文件是按帧追加写的多帧 zstd：这里每行一帧
+  writeFileSync(join(dir, 'session.v4.jsonl.zstd'), Buffer.concat(lines.split('\n').filter(Boolean).map((l) => zstdCompressSync(Buffer.from(l + '\n')))));
   writeFileSync(join(dir, 'session.jsonl.zstd'), zstdCompressSync(Buffer.from(jl([{ type: 'session', data: { id: 'old' } }])))); // 旧格式应被忽略
   utimesSync(join(dir, 'session.v4.jsonl.zstd'), OLD, OLD);
 

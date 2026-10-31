@@ -21,6 +21,7 @@ export type UserCommand =
 
 export class ControlService {
   private running = new Set<string>(); // 运行中的 taskId
+  readonly unavailableRunners = new Map<string, string>(); // 运行时发现不可用的执行器 → 原因
   private inflight = new Set<Promise<void>>();
   private logs: string[] = [];
 
@@ -49,6 +50,7 @@ export class ControlService {
     return {
       search: (q, limit) => this.context.recall(q, { limit }),
       recentSessions: (limit) => this.context.recentSessions({ limit }),
+      runners: () => this.runnerOrder(),
     };
   }
 
@@ -126,6 +128,12 @@ export class ControlService {
         await this.send(ev.ownerId, { type: 'text', text: decision.text });
         return { outcome: 'routed', decision: 'reply' };
       case 'new_task': {
+        // 用户或模型点名的 harness 本机没有时，提前说明会改用哪个，避免回复与审批卡不一致
+        const wanted = (decision.args as any)?.harness as string | undefined;
+        const order = this.runnerOrder();
+        if (decision.kind === 'run' && wanted && !order.includes(wanted)) {
+          decision.ack = `${decision.ack ?? ''}${order[0] ? `（本机没有 ${wanted} 的命令，将改用 ${order[0]} 执行）` : `（本机没有 ${wanted} 的命令，也没有其他可用执行器）`}`;
+        }
         const task = this.store.createTask(ev.ownerId, decision.title, decision.kind);
         if (decision.args) this.store.updateTask(task.id, { checkpoint: { args: decision.args } });
         for (const topic of decision.subscribe ?? []) this.store.subscribe(ev.ownerId, topic, task.id);
@@ -293,6 +301,10 @@ export class ControlService {
         }
       },
       availableRunners: () => this.runnerOrder(),
+      markRunnerUnavailable: (name, reason) => {
+        this.unavailableRunners.set(name, reason);
+        this.log(`[${task.id}] 执行器 ${name} 不可用：${reason}`);
+      },
       subscribe: (topicKey) => this.store.subscribe(task.ownerId, topicKey, task.id),
       notify: (text) => this.send(task.ownerId, { type: 'text', text, taskId: task.id }),
       requestApproval: (summary, content) => this.store.createApproval(task.id, task.ownerId, summary, content, ttl),
@@ -314,7 +326,7 @@ export class ControlService {
   /** 执行器优先级：配置的默认 harness 优先，其余按固定顺序。 */
   runnerOrder(): string[] {
     const pref = [this.config.worker.defaultHarness, 'claude-code', 'codex', 'dsh', 'qwen'];
-    const names = [...this.ctx.runners.keys()];
+    const names = [...this.ctx.runners.keys()].filter((n) => !this.unavailableRunners.has(n));
     return [...new Set([...pref.filter((n): n is string => !!n && names.includes(n)), ...names])];
   }
 

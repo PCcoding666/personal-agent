@@ -91,6 +91,17 @@ export class BuiltinWorker implements WorkerRuntime {
     const r = await tools.runHarness(plan.harness, { prompt: plan.prompt, cwd: plan.cwd!, resumeSessionId: plan.resumeSessionId });
     if (!r.ok) {
       tools.actions.fail(act.id, r.error ?? 'failed');
+      // 执行器本身不可用（没配密钥、未登录）：换下一个可用的执行器，重新请求审批（执行计划变了）
+      if (CREDENTIAL_ERROR.test(`${r.error ?? ''}\n${r.output}`)) {
+        tools.markRunnerUnavailable(plan.harness, (r.error ?? '').slice(0, 200));
+        const next = tools.availableRunners()[0];
+        if (next && next !== plan.harness) {
+          await tools.notify(`${plan.harness} 在本机不可用（${(r.error ?? '').replace(/\s+/g, ' ').slice(0, 160)}），改用 ${next} 执行，请重新审批。`);
+          cp.plan = { ...plan, harness: next };
+          cp.approvalId = undefined;
+          return this.approveAndRun(task, cp, tools);
+        }
+      }
       return { status: 'failed', error: `${plan.harness} 执行失败：${r.error ?? ''}\n${tail(r.output)}` };
     }
     const summary = `**${plan.harness}** 已完成「${task.title}」${r.sessionId ? `（会话 ${r.sessionId}）` : ''}：\n\n${tail(r.output, 1800)}`;
@@ -155,6 +166,8 @@ export class BuiltinWorker implements WorkerRuntime {
     return { status: 'waiting_event', checkpoint: cp };
   }
 }
+
+const CREDENTIAL_ERROR = /MISSING_CREDENTIAL|no API key|API key|api_key|not logged in|please login|请先登录|unauthorized|401|invalid_api_key|authentication/i;
 
 /** 用户点名的 harness 可用就用它；否则取第一个可用的。 */
 export function pickHarness(wanted: string | undefined, available: string[]): string | undefined {

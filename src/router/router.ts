@@ -46,9 +46,9 @@ function fmtSessions(ss: SessionInfo[]): string {
   return ss.map((s) => `- ${s.harness}:${s.sessionId}｜${s.title ?? ''}｜${s.cwd ?? ''}｜最后活动 ${s.lastAt ?? '?'}`).join('\n');
 }
 
-export function buildRouterUserPrompt(event: InboundEvent, tasks: Task[], hits: RecallHit[], sessions: SessionInfo[]): string {
+export function buildRouterUserPrompt(event: InboundEvent, tasks: Task[], hits: RecallHit[], sessions: SessionInfo[], runners: string[] = []): string {
   const taskList = tasks.length ? tasks.map((t) => `- ${t.id}｜${t.title}｜${t.kind}｜${t.state}`).join('\n') : '（无）';
-  return `进行中的任务：\n${taskList}\n\n最近的 harness 会话：\n${fmtSessions(sessions)}\n\n与本事件相关的历史上下文：\n${fmtHits(hits)}\n\n新事件：\n来源=${event.source} 类型=${event.kind}${
+  return `本机可用的执行器（按优先级，用户没点名时会用第一个；回复里不要声称用其他的）：${runners.join(', ') || '无'}\n\n进行中的任务：\n${taskList}\n\n最近的 harness 会话：\n${fmtSessions(sessions)}\n\n与本事件相关的历史上下文：\n${fmtHits(hits)}\n\n新事件：\n来源=${event.source} 类型=${event.kind}${
     event.signal ? ` 信号=${event.signal}` : ''
   }${event.topicKey ? ` 话题ID=${event.topicKey}` : ''}${event.cwd ? ` 目录=${event.cwd}` : ''}${
     event.payload ? ` 附加=${JSON.stringify(event.payload)}` : ''
@@ -69,7 +69,7 @@ export class LlmRouter implements RouterProvider {
       this.modelName,
       [
         { role: 'system', content: ROUTER_SYSTEM_PROMPT },
-        { role: 'user', content: buildRouterUserPrompt(event, tasks, hits, ctx.recentSessions(8)) },
+        { role: 'user', content: buildRouterUserPrompt(event, tasks, hits, ctx.recentSessions(8), ctx.runners()) },
       ],
       { json: true },
     );

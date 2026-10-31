@@ -123,16 +123,18 @@ export class Ingestor {
     const r = c.poll(this.store.batchCursor(c.name), this.opts.batchLimit ?? 4000);
     const touched = new Map<string, Touched>();
     let added = 0;
-    for (const s of r.sessions ?? []) this.store.setSessionMeta(c.name, s.sessionId, s, c.source());
-    for (const rec of r.records) {
-      if (!rec.text) continue;
-      if (!this.store.add(this.normalize(c.name, rec.sessionId, rec.seq, rec), c.source())) continue;
-      added++;
-      const t = touched.get(rec.sessionId) ?? { errors: 0, cwd: rec.cwd };
-      if (rec.isError) t.errors++;
-      touched.set(rec.sessionId, t);
-    }
-    this.store.setBatchCursor(c.name, r.cursor);
+    this.store.transaction(() => {
+      for (const s of r.sessions ?? []) this.store.setSessionMeta(c.name, s.sessionId, s, c.source());
+      for (const rec of r.records) {
+        if (!rec.text) continue;
+        if (!this.store.add(this.normalize(c.name, rec.sessionId, rec.seq, rec), c.source())) continue;
+        added++;
+        const t = touched.get(rec.sessionId) ?? { errors: 0, cwd: rec.cwd };
+        if (rec.isError) t.errors++;
+        touched.set(rec.sessionId, t);
+      }
+      this.store.setBatchCursor(c.name, r.cursor);
+    });
     if (!r.more) this.batchBackfilling.delete(c.name);
     let events = 0;
     if (!backfilling) for (const [sid, t] of touched) events += await this.onActivity(c.name, sid, t.cwd, t.errors, !this.live.has(`${c.name}:${sid}`));
@@ -192,6 +194,7 @@ export class Ingestor {
     const touched = new Map<string, Touched>();
     let added = 0;
     const lines = chunk.split('\n');
+    this.store.transaction(() => {
     for (let i = 0; i < lines.length; i++) {
       const raw = lines[i];
       if (!raw.trim()) {
@@ -217,8 +220,9 @@ export class Ingestor {
       }
       line++;
     }
-    if (file.title && file.sessionId) this.store.setSessionMeta(c.name, file.sessionId, { title: file.title, cwd: file.cwd }, path);
+    if (file!.title && file!.sessionId) this.store.setSessionMeta(c.name, file!.sessionId, { title: file!.title, cwd: file!.cwd }, path);
     this.store.setCursor(path, { offset: consumed, line, size: st.size, mtimeMs: st.mtimeMs });
+    });
 
     let events = 0;
     if (!backfill) for (const [sid, t] of touched) events += await this.onActivity(c.name, sid, t.cwd, t.errors, firstSeen);

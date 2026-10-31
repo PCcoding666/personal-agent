@@ -134,14 +134,66 @@ export function isZstd(path: string): boolean {
 }
 
 export function decodeMaybeZstd(buf: Buffer, path: string): string {
-  if (isZstd(path) || (buf.length >= 4 && buf.readUInt32LE(0) === 0xfd2fb528)) {
-    try {
-      return zstdDecompressSync(buf).toString('utf8');
-    } catch {
-      return '';
-    }
-  }
+  if (isZstd(path) || (buf.length >= 4 && buf.readUInt32LE(0) === ZSTD_MAGIC)) return zstdDecompressAll(buf).toString('utf8');
   return buf.toString('utf8');
+}
+
+const ZSTD_MAGIC = 0xfd2fb528;
+
+/**
+ * 解压"多帧"zstd 数据。dsh 等按帧追加写会话文件（一个文件几百个帧），
+ * 而 Node 的 zstdDecompressSync 只解第一帧，所以这里按 zstd 帧格式切分后逐帧解压再拼接。
+ * 遇到无法解析的尾部（例如正在写入的半帧）就停在那里，返回已解出的部分。
+ */
+export function zstdDecompressAll(buf: Buffer): Buffer {
+  const out: Buffer[] = [];
+  let pos = 0;
+  while (pos + 4 <= buf.length) {
+    const magic = buf.readUInt32LE(pos);
+    if ((magic & 0xfffffff0) === 0x184d2a50) {
+      // 可跳过帧：magic(4) + size(4) + data
+      if (pos + 8 > buf.length) break;
+      pos += 8 + buf.readUInt32LE(pos + 4);
+      continue;
+    }
+    if (magic !== ZSTD_MAGIC) break;
+    const end = zstdFrameEnd(buf, pos);
+    if (end === undefined || end > buf.length) break;
+    try {
+      out.push(zstdDecompressSync(buf.subarray(pos, end)));
+    } catch {
+      break;
+    }
+    pos = end;
+  }
+  return Buffer.concat(out);
+}
+
+/** 计算从 start 开始的一个 zstd 帧的结束位置（不含），数据不完整时返回 undefined。 */
+function zstdFrameEnd(buf: Buffer, start: number): number | undefined {
+  let p = start + 4;
+  if (p >= buf.length) return undefined;
+  const fhd = buf[p++];
+  const singleSegment = (fhd >> 5) & 1;
+  const checksum = (fhd >> 2) & 1;
+  const dictFlag = fhd & 3;
+  const fcsFlag = fhd >> 6;
+  if (!singleSegment) p += 1; // Window_Descriptor
+  p += [0, 1, 2, 4][dictFlag];
+  p += fcsFlag === 0 ? singleSegment : [0, 2, 4, 8][fcsFlag];
+  for (;;) {
+    if (p + 3 > buf.length) return undefined;
+    const h = buf[p] | (buf[p + 1] << 8) | (buf[p + 2] << 16);
+    p += 3;
+    const last = h & 1;
+    const type = (h >> 1) & 3;
+    const size = h >> 3;
+    if (type === 3) return undefined; // 保留类型
+    p += type === 1 ? 1 : size; // RLE 块只有 1 字节
+    if (last) break;
+  }
+  if (checksum) p += 4;
+  return p;
 }
 
 /** 把 Claude Code 风格的工作目录编码还原成路径（不可逆，只做尽力推断）。 */

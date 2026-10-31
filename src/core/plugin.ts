@@ -43,6 +43,8 @@ export interface RouterProvider {
 export interface RouterContext {
   search(query: string, limit?: number): RecallHit[];
   recentSessions(limit?: number): SessionInfo[];
+  /** 本机可用的执行器（按优先级） */
+  runners(): string[];
 }
 
 /** Worker 运行时：执行任务的 Agent。 */
@@ -82,6 +84,8 @@ export interface WorkerTools {
   runHarness(name: string, req: HarnessRunRequest): Promise<HarnessRunResult>;
   /** 本机可用的 harness 执行器名字（按优先级排序）。 */
   availableRunners(): string[];
+  /** 某个执行器在本机不可用（例如没配密钥）：本进程内从可用列表剔除。 */
+  markRunnerUnavailable(name: string, reason: string): void;
   subscribe(topicKey: string): void;
   notify(text: string): Promise<void>;
   /** 申请审批：返回审批单 ID，审批与 content 的哈希绑定。 */

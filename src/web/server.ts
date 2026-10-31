@@ -1,11 +1,16 @@
 // 本地网页界面：聊天（向 Router 提问）、待审批事项、任务、已接入的 harness 会话。只监听 127.0.0.1。
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { App } from '../app.ts';
 import type { OutboundMessage } from '../core/plugin.ts';
 
 const HTML = readFileSync(new URL('./index.html', import.meta.url), 'utf8');
+
+export function serverInfoPath(dbPath: string): string {
+  return resolve(dirname(resolve(dbPath)), 'server.json');
+}
 
 export function startWeb(app: App, port: number): Promise<{ url: string; close(): void }> {
   const { control, store } = app;
@@ -115,8 +120,20 @@ export function startWeb(app: App, port: number): Promise<{ url: string; close()
     }
   });
 
-  return new Promise((resolve, reject) => {
+  return new Promise((done, reject) => {
     server.once('error', reject);
-    server.listen(port, '127.0.0.1', () => resolve({ url: `http://127.0.0.1:${port}`, close: () => server.close() }));
+    server.listen(port, '127.0.0.1', () => {
+      const url = `http://127.0.0.1:${port}`;
+      // 把实际地址写下来，pa ask / pa status 据此找到运行中的服务
+      try {
+        if (app.config.dbPath !== ':memory:') {
+          mkdirSync(dirname(resolve(app.config.dbPath)), { recursive: true });
+          writeFileSync(serverInfoPath(app.config.dbPath), JSON.stringify({ url, pid: process.pid, startedAt: new Date().toISOString() }));
+        }
+      } catch {
+        /* 写不了也不影响服务 */
+      }
+      done({ url, close: () => server.close() });
+    });
   });
 }

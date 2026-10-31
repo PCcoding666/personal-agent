@@ -6,12 +6,12 @@
 // 可选参数：--config <路径>（默认 config/config.json，不存在则用内置默认值）
 import { createInterface } from 'node:readline';
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadConfig, loadEnvFiles, type AppConfig } from './core/config.ts';
 import { createApp, type App } from './app.ts';
-import { startWeb } from './web/server.ts';
+import { startWeb, serverInfoPath } from './web/server.ts';
 import { resolveHarnesses } from './plugins/harness/index.ts';
 import type { OutboundMessage } from './core/plugin.ts';
 
@@ -42,17 +42,26 @@ function HELP_CLI(): string {
   --config <路径>           指定配置文件`;
 }
 
-/** 找到正在运行的服务地址（按端口顺序探测）。 */
+/** 找到正在运行的服务地址：先看服务写下的 data/server.json，再并行探测端口。 */
 async function findServer(): Promise<string | undefined> {
-  for (let p = config.web.port; p < config.web.port + 10; p++) {
+  const probe = async (url: string) => {
     try {
-      const r = await fetch(`http://127.0.0.1:${p}/api/state`, { signal: AbortSignal.timeout(800) });
-      if (r.ok && (await r.json()).router !== undefined) return `http://127.0.0.1:${p}`;
+      const r = await fetch(`${url}/api/state`, { signal: AbortSignal.timeout(1500) });
+      const j = r.ok ? await r.json() : undefined;
+      return j && typeof j.router === 'string' ? url : undefined;
     } catch {
-      /* 继续探测 */
+      return undefined;
     }
+  };
+  try {
+    const info = JSON.parse(readFileSync(serverInfoPath(config.dbPath), 'utf8'));
+    if (typeof info.url === 'string' && (await probe(info.url))) return info.url;
+  } catch {
+    /* 没有记录 */
   }
-  return undefined;
+  const urls = Array.from({ length: 10 }, (_, i) => `http://127.0.0.1:${config.web.port + i}`);
+  const found = await Promise.all(urls.map(probe));
+  return found.find(Boolean);
 }
 
 function printMsg(m: OutboundMessage): void {
@@ -157,14 +166,16 @@ async function serve(): Promise<void> {
   const wdTimer = setInterval(() => void watchdog.check().catch(() => {}), config.watchdog.intervalSec * 1000);
 
   let web: { url: string; close(): void } | undefined;
+  const occupied: number[] = [];
   for (let p = config.web.port; p < config.web.port + 10 && !web; p++) {
     try {
       web = await startWeb(app, p);
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'EADDRINUSE') throw err;
+      occupied.push(p);
     }
   }
-  console.log(`\n✅ 已就绪。网页界面：${web?.url ?? '（端口均被占用，未启动）'}`);
+  console.log(`\n✅ 已就绪。网页界面：${web?.url ?? '（端口均被占用，未启动）'}${occupied.length ? `（端口 ${occupied.join(', ')} 被其他程序占用，已顺延）` : ''}`);
   console.log('   命令行：直接输入问题或任务；/help 查看命令\n');
 
   const HELP = `命令：

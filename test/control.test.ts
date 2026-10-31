@@ -237,3 +237,43 @@ test('脱敏与渲染', async () => {
   assert.equal(d.action, 'reply');
   await app.close();
 });
+
+test('执行器没配密钥时自动换下一个可用执行器并重新审批', async () => {
+  const broken: import('../src/core/plugin.ts').HarnessRunner = {
+    name: 'claude-code',
+    async run() {
+      return { ok: false, output: '', error: 'dsh: MISSING_CREDENTIAL: no API key for provider route' };
+    },
+  };
+  const app = await setup({}, [{ name: 'broken', apply: (ctx) => void ctx.runners.set('claude-code', broken) }]);
+  await app.control.ingest(dm('让 claude 跑一下测试'));
+  await app.control.idle();
+  const first = app.last()!;
+  assert.equal(first.type, 'approval_card');
+  assert.match(first.text, /claude-code/);
+  await app.control.command('me', { type: 'approval', approvalId: first.approvalId!, approve: true, cmdId: 'k1' });
+  await app.control.idle();
+  const second = app.last()!;
+  assert.equal(second.type, 'approval_card'); // 换成 codex 后重新审批
+  assert.match(second.text, /codex/);
+  assert.notEqual(second.approvalId, first.approvalId);
+  // 本机可能装有真实的 dsh 等执行器，只断言 claude-code 被剔除且 codex 排第一
+  assert.equal(app.control.runnerOrder()[0], 'codex');
+  assert.ok(!app.control.runnerOrder().includes('claude-code'));
+  await app.control.command('me', { type: 'approval', approvalId: second.approvalId!, approve: true, cmdId: 'k2' });
+  await app.control.idle();
+  assert.equal(app.codex.calls.length, 1);
+  await app.close();
+});
+
+test('执行器路径通配可跨多层目录', async () => {
+  const { expandGlob } = await import('../src/plugins/runners/index.ts');
+  const { mkdtempSync, mkdirSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const root = mkdtempSync(join(tmpdir(), 'pa-glob-'));
+  mkdirSync(join(root, '2.1.309', 'abc', 'claude.app', 'Contents', 'MacOS'), { recursive: true });
+  writeFileSync(join(root, '2.1.309', 'abc', 'claude.app', 'Contents', 'MacOS', 'claude'), '');
+  assert.deepEqual(expandGlob(join(root, '*', '*', 'claude.app', 'Contents', 'MacOS', 'claude')), [join(root, '2.1.309', 'abc', 'claude.app', 'Contents', 'MacOS', 'claude')]);
+  assert.deepEqual(expandGlob(join(root, '*', 'claude')), []);
+});

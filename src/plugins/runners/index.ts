@@ -34,6 +34,8 @@ export const DEFAULT_RUNNERS: Record<string, RunnerConfig> = {
       join(HOME, '.npm-global', 'bin', 'claude'),
       '/opt/homebrew/bin/claude',
       '/usr/local/bin/claude',
+      // Claude Desktop 内置：claude-code/<版本>/<hash>/claude.app/Contents/MacOS/claude
+      join(HOME, 'Library', 'Application Support', 'Claude', 'claude-code', '*', '*', 'claude.app', 'Contents', 'MacOS', 'claude'),
       join(HOME, 'Library', 'Application Support', 'Claude', 'claude-code', '*', 'claude'),
       join(HOME, 'Library', 'Application Support', 'Claude', 'claude-code', 'claude'),
     ],
@@ -68,25 +70,44 @@ export function which(cmd: string): string | undefined {
   return r.status === 0 ? r.stdout.trim().split('\n')[0] : undefined;
 }
 
-/** 在 PATH 与候选位置里找可执行文件。候选位置支持一层 * 通配，取最新修改的那个。 */
+/** 在 PATH 与候选位置里找可执行文件。候选位置的路径段支持 * 通配（可多层），多个命中取最新修改的那个。 */
 export function locate(cfg: RunnerConfig): string | undefined {
   const onPath = which(cfg.command);
   if (onPath) return onPath;
   for (const p of cfg.searchPaths ?? []) {
-    if (!p.includes('*')) {
-      if (existsSync(p)) return p;
-      continue;
-    }
-    const [before, after] = p.split('*');
-    const dir = before.replace(/\/$/, '');
-    if (!existsSync(dir)) continue;
-    const hits = readdirSync(dir)
-      .map((n) => join(dir, n) + after)
-      .filter((f) => existsSync(f))
-      .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs);
+    const hits = expandGlob(p).sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs);
     if (hits.length) return hits[0];
   }
   return undefined;
+}
+
+export function expandGlob(pattern: string): string[] {
+  const segs = pattern.split('/');
+  let paths = [segs[0] === '' ? '/' : segs[0]];
+  for (const seg of segs.slice(1)) {
+    const next: string[] = [];
+    for (const base of paths) {
+      if (seg === '*') {
+        try {
+          for (const n of readdirSync(base)) next.push(join(base, n));
+        } catch {
+          /* 不是目录 */
+        }
+      } else {
+        const p = join(base, seg);
+        if (existsSync(p)) next.push(p);
+      }
+    }
+    paths = next;
+    if (!paths.length) break;
+  }
+  return paths.filter((p) => {
+    try {
+      return statSync(p).isFile();
+    } catch {
+      return false;
+    }
+  });
 }
 
 export class CliRunner implements HarnessRunner {

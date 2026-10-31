@@ -30,7 +30,7 @@ CREATE TABLE IF NOT EXISTS ctx_records (
 );
 CREATE INDEX IF NOT EXISTS ctx_records_ts ON ctx_records (ts);
 CREATE VIRTUAL TABLE IF NOT EXISTS ctx_fts USING fts5 (text, content = 'ctx_records', content_rowid = 'id', tokenize = 'trigram');
-CREATE TRIGGER IF NOT EXISTS ctx_records_ai AFTER INSERT ON ctx_records BEGIN
+CREATE TRIGGER IF NOT EXISTS ctx_records_ai AFTER INSERT ON ctx_records WHEN new.role IN ('user','assistant','summary') BEGIN
   INSERT INTO ctx_fts (rowid, text) VALUES (new.id, new.text);
 END;
 CREATE TABLE IF NOT EXISTS ctx_batch_cursors (
@@ -57,6 +57,23 @@ export class ContextStore {
   constructor(db: DatabaseSync) {
     this.db = db;
     this.db.exec(SCHEMA);
+  }
+
+  /** 批量写入时包在一个事务里（首次采集几十万条记录时快一个量级）。 */
+  transaction<T>(fn: () => T): T {
+    this.db.exec('BEGIN');
+    try {
+      const r = fn();
+      this.db.exec('COMMIT');
+      return r;
+    } catch (e) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        /* 已回滚 */
+      }
+      throw e;
+    }
   }
 
   /** 写入一条记录；重复（同会话同序号）返回 false。同时维护会话摘要。 */
@@ -141,7 +158,7 @@ export class ContextStore {
       .all() as any[];
   }
 
-  /** 全文检索。查询词 ≥ 3 个字符走 trigram 索引，更短的退化为 LIKE。 */
+  /** 全文检索（只覆盖对话记录，不含工具调用/结果）。查询词 ≥ 3 个字符走 trigram 索引，更短的退化为 LIKE。 */
   search(query: string, opts: { harness?: string; since?: string; limit?: number } = {}): SearchHit[] {
     const terms = query.split(/\s+/).filter(Boolean);
     if (!terms.length) return [];

@@ -57,6 +57,13 @@ export function recall(db: DatabaseSync, q: string, opts: { limit?: number; harn
   for (const t of strong) add(t, 3);
   for (const t of weak) add(t, 1);
   const minScore = strong.length ? 3 : Math.min(2, weak.length);
+  // 近期记录略微加分：同样相关时优先给最近的
+  const nowMs = Date.now();
+  for (const x of scores.values()) {
+    const age = x.row.ts ? (nowMs - new Date(x.row.ts).getTime()) / 86_400_000 : Infinity;
+    if (age < 3) x.score += 1;
+    else if (age < 14) x.score += 0.5;
+  }
   const top = [...scores.values()]
     .filter((x) => x.score >= minScore)
     .sort((a, b) => b.score - a.score || String(b.row.ts ?? '').localeCompare(String(a.row.ts ?? '')))
