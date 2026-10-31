@@ -1,16 +1,29 @@
 #!/bin/sh
 # Personal Agent 启动器：一条命令启动常驻服务；也可 `pa ask "..."`、`pa status`。
-# 运行时零依赖，只需要 Node.js ≥ 22.18（直接运行 TypeScript）。
+# 运行时零依赖，只需要 Node.js ≥ 22.18 且带 SQLite FTS5（官方安装包与 Homebrew 的 node 都带；个别第三方构建不带）。
+# 会按顺序找可用的 node：$PA_NODE → PATH 上的 node → /opt/homebrew/bin/node → /usr/local/bin/node → ~/.nvm 下最新版本。
 set -e
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
-if ! command -v node >/dev/null 2>&1; then
-  echo "需要 Node.js ≥ 22.18（未找到 node 命令）" >&2
+
+usable() {
+  # 版本 ≥ 22.18，且 node:sqlite 支持 FTS5
+  [ -x "$1" ] || return 1
+  "$1" --no-warnings -e '
+    const [a, b] = process.versions.node.split(".").map(Number);
+    if (a < 22 || (a === 22 && b < 18)) process.exit(1);
+    const { DatabaseSync } = require("node:sqlite");
+    new DatabaseSync(":memory:").exec("CREATE VIRTUAL TABLE t USING fts5(x)");
+  ' >/dev/null 2>&1
+}
+
+NODE=""
+for c in "${PA_NODE:-}" "$(command -v node 2>/dev/null || true)" /opt/homebrew/bin/node /usr/local/bin/node $(ls -d "$HOME"/.nvm/versions/node/*/bin/node 2>/dev/null | sort -V -r); do
+  [ -n "$c" ] || continue
+  if usable "$c"; then NODE="$c"; break; fi
+done
+if [ -z "$NODE" ]; then
+  echo "没有找到可用的 Node.js：需要 ≥ 22.18 且带 SQLite FTS5。可用 PA_NODE=/path/to/node 指定。" >&2
+  command -v node >/dev/null 2>&1 && echo "（PATH 上的 node 是 $(node --version)，位于 $(command -v node)）" >&2
   exit 1
 fi
-MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
-MINOR="$(node -p 'process.versions.node.split(".")[1]')"
-if [ "$MAJOR" -lt 22 ] || { [ "$MAJOR" -eq 22 ] && [ "$MINOR" -lt 18 ]; }; then
-  echo "Node.js 版本过低（$(node --version)），需要 ≥ 22.18" >&2
-  exit 1
-fi
-exec node --no-warnings "$DIR/src/main.ts" "$@"
+exec "$NODE" --no-warnings "$DIR/src/main.ts" "$@"

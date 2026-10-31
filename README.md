@@ -147,6 +147,7 @@ docs/                  架构图、时序图、交接说明
 
 ## 已知限制
 
+- 启动器 `bin/pa` 会自动挑一个 ≥ 22.18 且带 SQLite FTS5 的 node（顺序：PATH → /opt/homebrew/bin → /usr/local/bin → nvm）。个别第三方构建的 node 不带 FTS5，直接用 PATH 上 node 的命令（如 `npm test`）会报错，此时把 Homebrew 的 node 放到 PATH 前面，或用 `PA_NODE=/opt/homebrew/bin/node ./bin/pa`。
 - 真实的 `claude -p` / `codex exec` / `dsh --profile headless` 需要各 harness 自己已登录；执行超时 15 分钟。
 - Cursor 的 transcripts 没有时间戳和真实目录，只能取文件修改时间、从路径推断目录。
 - OpenClaw 转写量大（约 1.9G），首次后台接入需要几分钟；可在配置里关闭。
