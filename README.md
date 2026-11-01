@@ -81,6 +81,8 @@ npm run demo       # 端到端演示：全部 mock，不碰本机真实数据
 
 执行器（按优先级）：`claude-code`（`claude -p`）→ `codex`（`codex exec --full-auto`）→ `dsh`（`dsh --profile headless`）→ `qwen`（内置）。命令不在 PATH 上时会到 App 内置位置查找（Claude Desktop、Codex Desktop、`~/.npm-global/bin`）；你没点名 harness 时取第一个可用的。`claude -p` 以 `--allowedTools Bash,Edit,Write,Read,Glob,Grep` 运行：任务已经过你审批，所以放行文件编辑与命令执行，危险命令仍由 claude 自身拦截；要收紧就在 `config.runners['claude-code'].args` 里改。
 
+`dsh` 执行器的模型：有 `DEEPSEEK_API_KEY` 时用 dsh 自己的 DeepSeek 配置；没有但有 `DASHSCOPE_API_KEY` 时，自动加 `--patch config/dsh-dashscope.cordis.yml` 让这一次调用改用 DashScope 的千问（默认 `qwen-plus`，可在 `config.runners.dsh.model` 里改，设 `"dashscope": false` 可禁用）。这个叠加只作用于本次 `dsh` 进程，不改 `~/.dsh` 下的任何文件；dsh 会话仍照常落在 `~/.dsh/sessions`，随后被采集进上下文库。
+
 ### 把上下文回供给各 harness（MCP）
 
 ```bash
@@ -148,7 +150,7 @@ docs/                  架构图、时序图、交接说明
 ## 已知限制
 
 - 启动器 `bin/pa` 会自动挑一个 ≥ 22.18 且带 SQLite FTS5 的 node（顺序：PATH → /opt/homebrew/bin → /usr/local/bin → nvm）。个别第三方构建的 node 不带 FTS5，直接用 PATH 上 node 的命令（如 `npm test`）会报错，此时把 Homebrew 的 node 放到 PATH 前面，或用 `PA_NODE=/opt/homebrew/bin/node ./bin/pa`。
-- 真实的 `claude -p` / `codex exec` / `dsh --profile headless` 需要各 harness 自己已登录；执行超时 15 分钟。
+- 真实的 `claude -p` / `codex exec` 需要各 harness 自己已登录；`dsh` 需要 DEEPSEEK_API_KEY 或 DASHSCOPE_API_KEY；执行超时 15 分钟。
 - Cursor 的 transcripts 没有时间戳和真实目录，只能取文件修改时间、从路径推断目录。
 - OpenClaw 转写量大（约 1.9G），首次后台接入需要几分钟；可在配置里关闭。
 - 召回是关键词打分（中文二字词 + 英文整词），不是向量检索；问题里带上具体名词（项目名、文件名、报错片段）效果最好。

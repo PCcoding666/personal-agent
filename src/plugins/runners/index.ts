@@ -2,11 +2,14 @@
 //   claude-code：claude -p <指令> --output-format json --allowedTools Bash,… [--resume <会话>]
 //   codex：      codex exec --skip-git-repo-check --full-auto <指令>
 //   dsh：        dsh --profile headless <指令>（跑一个全新持久化会话，打印最终回答并退出）
+//                没有 DEEPSEEK_API_KEY 但有 DASHSCOPE_API_KEY 时，加 --patch config/dsh-dashscope.cordis.yml
+//                让 dsh 改用 DashScope 的千问模型（不改 ~/.dsh 任何文件）
 // 命令不在 PATH 上时，到各 App 内置的位置找（Claude Desktop、Codex Desktop、~/.npm-global 等）。
 // 都找不到时，由 qwen.ts 的内置小型执行器兜底（需要 DASHSCOPE_API_KEY）。
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { HarnessRunner, HarnessRunRequest, HarnessRunResult, Plugin } from '../../core/plugin.ts';
 import { homeDir } from '../../context/connector.ts';
 
@@ -18,9 +21,28 @@ export interface RunnerConfig {
   timeoutMs?: number;
   /** 命令不在 PATH 上时额外查找的位置（支持 * 通配一层目录） */
   searchPaths?: string[];
+  /** 额外环境变量 */
+  env?: Record<string, string>;
+  /** dsh 专用：走 DashScope 时用的千问模型（默认 qwen-plus）；设为 false 禁用 DashScope 兜底 */
+  model?: string;
+  dashscope?: boolean;
 }
 
 const HOME = homeDir();
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
+export const DSH_DASHSCOPE_PATCH = join(ROOT, 'config', 'dsh-dashscope.cordis.yml');
+
+/** dsh 是否应改用 DashScope 千问：没有 DeepSeek 密钥、有 DashScope 密钥、且未禁用。 */
+export function dshUsesDashscope(cfg: RunnerConfig, env: NodeJS.ProcessEnv = process.env): boolean {
+  return cfg.dashscope !== false && !env.DEEPSEEK_API_KEY && !!env.DASHSCOPE_API_KEY;
+}
+
+/** 按当前环境得到 dsh 执行器的最终配置（DashScope 模式下加 --patch 与模型环境变量）。 */
+export function resolveDsh(cfg: RunnerConfig, env: NodeJS.ProcessEnv = process.env): RunnerConfig {
+  if (!dshUsesDashscope(cfg, env)) return cfg;
+  const model = cfg.model ?? 'qwen-plus';
+  return { ...cfg, args: ['--profile', 'headless', '--patch', DSH_DASHSCOPE_PATCH, '{prompt}'], env: { ...cfg.env, PA_DSH_MODEL: model } };
+}
 
 export const DEFAULT_RUNNERS: Record<string, RunnerConfig> = {
   'claude-code': {
@@ -121,13 +143,19 @@ export class CliRunner implements HarnessRunner {
     this.bin = bin;
   }
 
+  /** 给状态行看的说明，例如 dsh 用了哪家模型。 */
+  get note(): string | undefined {
+    if (this.name === 'dsh' && this.cfg.args.includes('--patch')) return `DashScope ${this.cfg.env?.PA_DSH_MODEL ?? 'qwen-plus'}`;
+    return undefined;
+  }
+
   run(req: HarnessRunRequest): Promise<HarnessRunResult> {
     const fill = (a: string) => a.replace('{prompt}', req.prompt).replace('{cwd}', req.cwd).replace('{session}', req.resumeSessionId ?? '');
     const args = [...this.cfg.args.map(fill), ...(req.resumeSessionId && this.cfg.resumeArgs ? this.cfg.resumeArgs.map(fill) : [])];
     return new Promise((resolve) => {
       let child;
       try {
-        child = spawn(this.bin, args, { cwd: req.cwd, env: { ...process.env, PATH: `${process.env.PATH ?? ''}:/opt/homebrew/bin:/usr/local/bin:${join(HOME, '.npm-global', 'bin')}` }, stdio: ['ignore', 'pipe', 'pipe'] });
+        child = spawn(this.bin, args, { cwd: req.cwd, env: { ...process.env, ...this.cfg.env, PATH: `${process.env.PATH ?? ''}:/opt/homebrew/bin:/usr/local/bin:${join(HOME, '.npm-global', 'bin')}` }, stdio: ['ignore', 'pipe', 'pipe'] });
       } catch (e) {
         return resolve({ ok: false, output: '', error: (e as Error).message });
       }
@@ -166,7 +194,8 @@ export function runnersPlugin(config: Record<string, RunnerConfig | false> = {})
       const all: Record<string, RunnerConfig | false> = { ...DEFAULT_RUNNERS, ...config };
       for (const [name, cfg] of Object.entries(all)) {
         if (!cfg) continue;
-        const merged = { ...(DEFAULT_RUNNERS[name] ?? {}), ...cfg } as RunnerConfig;
+        let merged = { ...(DEFAULT_RUNNERS[name] ?? {}), ...cfg } as RunnerConfig;
+        if (name === 'dsh') merged = resolveDsh(merged);
         const bin = locate(merged);
         if (bin) ctx.runners.set(name, new CliRunner(name, merged, bin));
       }

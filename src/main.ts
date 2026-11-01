@@ -100,13 +100,13 @@ async function statusCommand(): Promise<void> {
   const server = await findServer();
   if (server) {
     const s = (await (await fetch(`${server}/api/state`)).json()) as any;
-    console.log(`服务：${server}\nRouter：${s.router}\n可执行 harness：${s.runners.join(', ') || '无'}`);
+    console.log(`服务：${server}\nRouter：${s.router}\n可执行 harness：${(s.runnerLabels ?? s.runners).join(', ') || '无'}`);
     printStats(s.harnesses);
     if (s.active?.length) console.log(`活跃会话：${s.active.map((a: any) => `${a.harness}:${a.sessionId.slice(0, 8)}`).join(', ')}`);
     return;
   }
   const app = await createApp(config);
-  console.log(`服务：未运行（以下为上次采集的数据）\nRouter：${app.routerName}\n可执行 harness：${app.control.runnerOrder().join(', ') || '无'}`);
+  console.log(`服务：未运行（以下为上次采集的数据）\nRouter：${app.routerName}\n可执行 harness：${app.control.runnerLabels().join(', ') || '无'}`);
   printStats(app.control.context.stats());
   await app.close();
 }
@@ -141,7 +141,7 @@ async function serve(): Promise<void> {
   console.log(`  配置：${configPath ?? '内置默认'}｜环境变量文件：${envLoaded.join(', ') || '无'}`);
   console.log(`  Router：${app.routerName}${app.routerName === '离线规则版' ? '（未读到 DASHSCOPE_API_KEY；放到 .env 后重启即切换为千问）' : ''}`);
   for (const h of resolveHarnesses(config.context.harnesses)) console.log(`  ${h.connector ? '✓' : '·'} ${h.name.padEnd(14)} ${h.reason}  ${h.root}`);
-  console.log(`  可执行 harness：${control.runnerOrder().join(', ') || '无（未找到 claude / codex / dsh 命令，也没有模型密钥启用内置执行器）'}`);
+  console.log(`  可执行 harness：${control.runnerLabels().join(', ') || '无（未找到 claude / codex / dsh 命令，也没有模型密钥启用内置执行器）'}`);
 
   await control.recover();
   const t0 = Date.now();

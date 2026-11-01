@@ -22,7 +22,7 @@
     "scanIntervalSec": 10,
     "batchLimit": 4000
   },
-  "runners": {},
+  "runners": { "dsh": { "model": "qwen-plus" } },
   "channel": "console",
   "approvalTtlMinutes": 30,
   "watchdog": { "intervalSec": 60, "stallMinutes": 30, "remindMinutes": 120 },

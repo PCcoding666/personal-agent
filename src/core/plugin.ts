@@ -57,6 +57,8 @@ export interface WorkerRuntime {
 export interface HarnessRunner {
   name: string; // claude-code / codex / dsh
   run(req: HarnessRunRequest): Promise<HarnessRunResult>;
+  /** 可选说明（例如用了哪家模型），显示在状态行里 */
+  readonly note?: string;
 }
 export interface HarnessRunRequest {
   prompt: string;

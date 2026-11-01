@@ -324,6 +324,14 @@ export class ControlService {
   }
 
   /** 执行器优先级：配置的默认 harness 优先，其余按固定顺序。 */
+  /** 带说明的执行器列表，例如 "dsh（DashScope qwen-plus）"。 */
+  runnerLabels(): string[] {
+    return this.runnerOrder().map((n) => {
+      const note = this.ctx.runners.get(n)?.note;
+      return note ? `${n}（${note}）` : n;
+    });
+  }
+
   runnerOrder(): string[] {
     const pref = [this.config.worker.defaultHarness, 'claude-code', 'codex', 'dsh', 'qwen'];
     const names = [...this.ctx.runners.keys()].filter((n) => !this.unavailableRunners.has(n));

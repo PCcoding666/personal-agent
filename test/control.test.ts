@@ -281,3 +281,14 @@ test('执行器路径通配可跨多层目录', async () => {
   assert.deepEqual(expandGlob(join(root, '*', '*', 'claude.app', 'Contents', 'MacOS', 'claude')), [join(root, '2.1.309', 'abc', 'claude.app', 'Contents', 'MacOS', 'claude')]);
   assert.deepEqual(expandGlob(join(root, '*', 'claude')), []);
 });
+
+test('dsh 执行器：没有 DeepSeek 密钥但有 DashScope 密钥时改用千问（--patch），有 DeepSeek 密钥时保持原样', async () => {
+  const { resolveDsh, DSH_DASHSCOPE_PATCH } = await import('../src/plugins/runners/index.ts');
+  const base = { command: 'dsh', args: ['--profile', 'headless', '{prompt}'] };
+  const a = resolveDsh(base, { DASHSCOPE_API_KEY: 'x' });
+  assert.deepEqual(a.args, ['--profile', 'headless', '--patch', DSH_DASHSCOPE_PATCH, '{prompt}']);
+  assert.equal(a.env?.PA_DSH_MODEL, 'qwen-plus');
+  assert.equal(resolveDsh({ ...base, model: 'qwen3-coder-plus' }, { DASHSCOPE_API_KEY: 'x' }).env?.PA_DSH_MODEL, 'qwen3-coder-plus');
+  assert.deepEqual(resolveDsh(base, { DASHSCOPE_API_KEY: 'x', DEEPSEEK_API_KEY: 'y' }), base);
+  assert.deepEqual(resolveDsh({ ...base, dashscope: false }, { DASHSCOPE_API_KEY: 'x' }).args, base.args);
+});

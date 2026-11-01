@@ -99,7 +99,7 @@ export function startWeb(app: App, port: number): Promise<{ url: string; close()
         return json(res, 200, {
           router: app.routerName,
           harnesses: control.context.stats(),
-          runners: control.runnerOrder(),
+          runners: control.runnerOrder(), runnerLabels: control.runnerLabels(),
           active: app.ingestor.activeSessions(),
           sessions: control.context.recentSessions({ limit: 25 }),
           tasks,

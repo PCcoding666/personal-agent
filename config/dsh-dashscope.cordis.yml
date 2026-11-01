@@ -1,0 +1,23 @@
+# 让 dsh（DeepSeek Harness）改用 DashScope 上的千问模型。
+# 由 Personal Agent 的 dsh 执行器通过 `dsh --profile headless --patch <本文件>` 叠加，
+# 只影响这一次调用，不改 ~/.dsh 下的任何文件。密钥从环境变量 DASHSCOPE_API_KEY 读取。
+# 模型由环境变量 PA_DSH_MODEL 指定（Personal Agent 从 config.runners.dsh.model 传入，默认 qwen-plus）。
+- id: llm-pi-ai
+  config:
+    providers:
+      dashscope:
+        displayName: DashScope（千问）
+        apiKeyEnv: DASHSCOPE_API_KEY
+        api: openai-completions
+        baseURL: https://dashscope.aliyuncs.com/compatible-mode/v1
+        defaultContextWindow: 131072
+        defaultMaxTokens: 8192
+        models:
+          - id: !!js process.env.PA_DSH_MODEL ?? 'qwen-plus'
+            contextWindow: 131072
+            maxTokens: 8192
+
+- id: agent-default-model
+  config:
+    provider: dashscope
+    model: !!js process.env.PA_DSH_MODEL ?? 'qwen-plus'
