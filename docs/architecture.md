@@ -21,6 +21,7 @@ flowchart LR
         DISP[任务编排<br/>最多 3 个 Worker]
         ST[(任务 / 检查点 / 审批<br/>操作记录 / 操作权)]
         MSG[消息发送]
+        WX[微信渠道<br/>iLink 机器人接口长轮询]
     end
 
     R[Router 会话<br/>轻量模型 qwen-plus<br/>或离线规则版]
@@ -55,6 +56,9 @@ flowchart LR
     WD -. 检查进展 .-> ST
     WD -. 提醒 / 重新派发 .-> DISP
     MSG --> UI
+    MSG --> WX
+    WX -- 本人私聊 · 审批回复 --> IN
+    WX <--> WC[微信 ClawBot<br/>腾讯 iLink 机器人接口]
     CTX --> MCP --> CC & CX & DS
 ```
 

@@ -23,7 +23,8 @@
     "batchLimit": 4000
   },
   "runners": { "dsh": { "model": "qwen-plus" } },
-  "channel": "console",
+  "channel": "auto",
+  "weixin": { "enabled": "auto", "tokenSource": "own" },
   "approvalTtlMinutes": 30,
   "watchdog": { "intervalSec": 60, "stallMinutes": 30, "remindMinutes": 120 },
   "web": { "port": 8787 },

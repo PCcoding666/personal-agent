@@ -3,17 +3,20 @@
 //   pa ask "问题"      向运行中的服务提问（服务没开时在本进程里一次性回答）
 //   pa status          显示已接入的 harness、会话数、可用执行器
 //   pa approve <审批ID> / pa reject <审批ID>
+//   pa weixin login    扫码把「微信 ClawBot」绑定到本服务（凭证存 data/weixin/）；weixin status / logout
 // 可选参数：--config <路径>（默认 config/config.json，不存在则用内置默认值）
 import { createInterface } from 'node:readline';
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { spawn } from 'node:child_process';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadConfig, loadEnvFiles, type AppConfig } from './core/config.ts';
 import { createApp, type App } from './app.ts';
 import { startWeb, serverInfoPath } from './web/server.ts';
 import { resolveHarnesses } from './plugins/harness/index.ts';
 import type { OutboundMessage } from './core/plugin.ts';
+import { WeixinState, loginWithQr } from './plugins/channels/weixin.ts';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 process.chdir(ROOT);
@@ -28,6 +31,7 @@ const [sub, ...rest] = argv;
 if (sub === 'ask') await askCommand(rest.join(' '));
 else if (sub === 'status') await statusCommand();
 else if (sub === 'approve' || sub === 'reject') await approveCommand(sub === 'approve', rest[0]);
+else if (sub === 'weixin') await weixinCommand(rest[0]);
 else if (sub === 'help' || sub === '-h' || sub === '--help') console.log(HELP_CLI());
 else await serve();
 
@@ -39,6 +43,8 @@ function HELP_CLI(): string {
   pa ask "<问题或任务>"      提问 / 派任务（服务运行中则转发给它）
   pa status                已接入的 harness、会话数、可用执行器
   pa approve <审批ID>       批准执行     pa reject <审批ID>  拒绝
+  pa weixin login          扫码绑定微信 ClawBot（之后微信里发给它的消息直达本服务）
+  pa weixin status|logout  查看 / 解除微信绑定
   --config <路径>           指定配置文件`;
 }
 
@@ -130,6 +136,46 @@ async function approveCommand(approve: boolean, id?: string): Promise<void> {
   console.log(await r.json());
 }
 
+function weixinStateDir(): string {
+  return join(dirname(resolve(config.dbPath)), 'weixin');
+}
+
+async function weixinCommand(action?: string): Promise<void> {
+  const state = new WeixinState(weixinStateDir());
+  if (action === 'status') {
+    const a = state.account();
+    if (!a) return void console.log('微信：未绑定。运行 pa weixin login 扫码绑定。');
+    console.log(`微信：已绑定（${a.savedAt.slice(0, 16).replace('T', ' ')}）\n  机器人 ${a.botId ?? '?'}\n  微信用户 ${a.userId ?? '?'}\n  凭证文件 ${join(weixinStateDir(), 'account.json')}`);
+    const server = await findServer();
+    if (server) {
+      const s = (await (await fetch(`${server}/api/state`)).json()) as any;
+      if (s.weixin) console.log(`  服务状态 ${s.weixin.status}${s.weixin.lastPollAt ? `，最近轮询 ${s.weixin.lastPollAt.slice(11, 19)}` : ''}${s.weixin.lastError ? `，错误：${s.weixin.lastError}` : ''}`);
+    } else console.log('  服务未运行：启动 pa 后才会收微信消息');
+    return;
+  }
+  if (action === 'logout') {
+    state.clearAccount();
+    console.log('已删除本地微信凭证（微信侧的绑定要在微信里解除）。');
+    return;
+  }
+  if (action !== 'login') {
+    console.error('用法：pa weixin login | status | logout');
+    process.exit(2);
+  }
+  if (state.account()) console.log('已有绑定，重新扫码会覆盖旧凭证。');
+  console.log('正在获取二维码…');
+  const account = await loginWithQr({
+    onQr: (url) => {
+      console.log(`\n请用微信扫描这个链接打开后显示的二维码（已尝试用浏览器打开）：\n${url}\n`);
+      if (process.platform === 'darwin') spawn('open', [url], { stdio: 'ignore' }).on('error', () => {});
+    },
+    onScanned: () => console.log('已扫码，请在手机上确认…'),
+  });
+  state.saveAccount(account);
+  console.log(`✅ 绑定成功：微信用户 ${account.userId ?? '?'}，机器人 ${account.botId ?? '?'}。凭证已存到 ${join(weixinStateDir(), 'account.json')}`);
+  console.log((await findServer()) ? '服务正在运行，会在 30 秒内自动开始收微信消息。' : '启动 pa 后即开始收微信消息。先在微信里给 ClawBot 发一句话，之后通知和审批卡才能发到微信。');
+}
+
 // ---------------------------------------------------------------------------
 
 async function serve(): Promise<void> {
@@ -142,6 +188,8 @@ async function serve(): Promise<void> {
   console.log(`  Router：${app.routerName}${app.routerName === '离线规则版' ? '（未读到 DASHSCOPE_API_KEY；放到 .env 后重启即切换为千问）' : ''}`);
   for (const h of resolveHarnesses(config.context.harnesses)) console.log(`  ${h.connector ? '✓' : '·'} ${h.name.padEnd(14)} ${h.reason}  ${h.root}`);
   console.log(`  可执行 harness：${control.runnerLabels().join(', ') || '无（未找到 claude / codex / dsh 命令，也没有模型密钥启用内置执行器）'}`);
+  console.log(`  消息渠道：${app.config.channel}${app.ctx.sources.has('weixin') ? '（微信 ClawBot 已绑定）' : '（微信未绑定：pa weixin login 可绑定）'}`);
+  for (const src of app.ctx.sources.values()) await src.start(control);
 
   await control.recover();
   const t0 = Date.now();

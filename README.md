@@ -91,6 +91,24 @@ claude mcp add personal-context -- node --no-warnings ~/MyProject/personal-agent
 
 工具：`context_search`（跨 harness 检索）、`context_recent_sessions`（最近会话）、`context_session`（某个会话的接续说明）。Codex、dsh 等支持 stdio MCP 的 harness 同样可以注册这条命令。
 
+### 从微信操作（微信 ClawBot）
+
+微信里的「微信 ClawBot」是腾讯官方的机器人通道（与 OpenClaw 微信插件 `@tencent-weixin/openclaw-weixin` 同一套接口，不是逆向协议）。绑定后，微信里发给 ClawBot 的消息直达本服务，回复、审批卡、任务结果发回微信：
+
+```bash
+pa weixin login     # 终端给出一个链接（macOS 自动用浏览器打开），用微信扫码并在手机上确认
+pa weixin status    # 绑定情况与收消息状态
+pa weixin logout    # 删除本地凭证
+```
+
+- 凭证只存在 `data/weixin/account.json`（0600），不读写 OpenClaw 的文件。一个微信号同时只能绑一个机器人：这里扫码后，OpenClaw 那边的微信渠道会失效。
+- 只接受绑定时扫码的那个微信号发来的私聊；其他人发来的一律丢弃。不能进群，不能代你给别人发消息。
+- 审批仍须明确回复：「同意 appr_xxx」/「拒绝 appr_xxx」；任务提问回「回答 task_xxx 内容」；「任务」看进行中的任务；「帮助」看命令。
+- 微信只有在你给机器人发过消息后才允许机器人主动发消息（需要回传会话令牌）；在那之前产生的通知先暂存，收到你的第一条消息后补发。
+- 凭证会过期（接口返回会话超时 -14），届时服务会在控制台提示重新 `pa weixin login`；运行中的服务每 30 秒检查一次新凭证，扫码后不用重启。
+- 图片、文件、视频暂不处理（语音若带转写文字则按文字处理）。
+- 消息内容经腾讯 iLink 服务器传输，跟 ClawBot 本身一样；除此之外不发往任何新的第三方服务。
+
 ## 配置
 
 默认值在 `src/core/config.ts`，可用 `config/config.json` 覆盖（见 `config/config.example.json`），常用项：
@@ -106,11 +124,13 @@ claude mcp add personal-context -- node --no-warnings ~/MyProject/personal-agent
     "idleMinutes": 20
   },
   "runners": { "claude-code": { "command": "/path/to/claude" } }, // 指定命令路径；false 表示禁用
+  "channel": "auto",                                            // auto：绑定了微信就 console+weixin，否则 console
+  "weixin": { "enabled": "auto", "tokenSource": "own" },        // tokenSource=openclaw：只读 OpenClaw 微信插件的凭证（需先停掉 OpenClaw 的微信渠道）
   "web": { "port": 8787 }
 }
 ```
 
-数据都在 `./data/`：`pa.db`（事件、任务、审批、上下文库）、`handoffs/`（接续说明）。删掉 `data/` 即重置。
+数据都在 `./data/`：`pa.db`（事件、任务、审批、上下文库）、`handoffs/`（接续说明）、`weixin/`（微信凭证、同步游标、会话令牌）。删掉 `data/` 即重置。
 
 ## 设计假设（当前版本自行取的默认值）
 
@@ -138,7 +158,7 @@ src/plugins/harness/   各 harness 连接器
 src/plugins/runners/   harness 执行器（claude / codex / dsh 命令行）+ 内置千问执行器
 src/plugins/workers/   内置 Worker：run / handoff / follow_up
 src/plugins/models/    dashscope / deepseek / mock
-src/plugins/channels/  控制台（macOS 同时发系统通知）
+src/plugins/channels/  控制台（macOS 同时发系统通知）、组合渠道、微信 ClawBot（weixin.ts：iLink 机器人接口收发 + 扫码登录）
 src/web/               本地网页界面与 HTTP 接口
 src/mcp/               MCP 只读服务
 src/app.ts、src/main.ts 组装与入口

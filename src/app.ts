@@ -9,7 +9,8 @@ import { KeywordRouter, LlmRouter } from './router/router.ts';
 import { Watchdog } from './watchdog/watchdog.ts';
 import { Ingestor } from './context/ingest.ts';
 import { dashscopePlugin, deepseekPlugin, mockModelPlugin } from './plugins/models/index.ts';
-import { consoleChannelPlugin } from './plugins/channels/index.ts';
+import { consoleChannelPlugin, CompositeChannel } from './plugins/channels/index.ts';
+import { WeixinChannel, weixinChannelPlugin } from './plugins/channels/weixin.ts';
 import { harnessPlugin } from './plugins/harness/index.ts';
 import { runnersPlugin } from './plugins/runners/index.ts';
 import { builtinWorkerPlugin } from './plugins/workers/builtin.ts';
@@ -45,13 +46,37 @@ export async function createApp(config: AppConfig, opts: { plugins?: Plugin[]; n
         if (p && p !== 'mock') await qwenRunnerPlugin({ provider: p, model: config.worker.model }).apply(ctx);
       },
     },
+    {
+      name: 'channel-weixin-auto',
+      async apply(ctx) {
+        if (config.weixin.enabled === false) return;
+        const channel = new WeixinChannel({
+          stateDir: config.dbPath === ':memory:' ? join(process.cwd(), 'data', 'weixin') : join(dirname(resolve(config.dbPath)), 'weixin'),
+          tokenSource: config.weixin.tokenSource,
+          openclawDir: config.weixin.openclawDir,
+          openclawAccount: config.weixin.openclawAccount,
+          log: (m) => logSink(m),
+        });
+        if (config.weixin.enabled === true || channel.bound) await weixinChannelPlugin(channel).apply(ctx);
+      },
+    },
     builtinWorkerPlugin({
       defaultCwd: config.defaultCwd,
       handoffDir: config.dbPath === ':memory:' ? join(process.cwd(), 'data', 'handoffs') : join(dirname(resolve(config.dbPath)), 'handoffs'),
     }),
   ];
   // 后注册的同名插件覆盖先注册的，测试可以传入自己的 mock
+  let logSink: (m: string) => void = () => {};
   for (const p of [...defaults, ...(opts.plugins ?? [])]) await ctx.use(p);
+
+  // 渠道：auto = 控制台 + 已绑定的微信；也可写成 "console+weixin" 这样的组合
+  let channelName = config.channel;
+  if (channelName === 'auto') channelName = ctx.channels.has('weixin') ? 'console+weixin' : 'console';
+  if (channelName.includes('+')) {
+    const members = channelName.split('+').map((n) => ctx.require(ctx.channels, n.trim(), '消息渠道'));
+    ctx.channels.set(channelName, new CompositeChannel(members));
+  }
+  config = { ...config, channel: channelName };
 
   let routerName = 'custom';
   if (!ctx.router) {
@@ -67,6 +92,7 @@ export async function createApp(config: AppConfig, opts: { plugins?: Plugin[]; n
 
   const store = new Store(config.dbPath, now);
   const control = new ControlService(ctx, store, config, now);
+  logSink = (m) => control.log(m);
   const ingestor = new Ingestor([...ctx.harnesses.values()], control.context, (e) => control.ingest(e), {
     ownerId: config.owner.id,
     idleMinutes: config.context.idleMinutes,

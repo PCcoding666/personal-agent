@@ -11,10 +11,17 @@ export interface Plugin {
   dispose?(): void | Promise<void>;
 }
 
-/** 面向用户的消息渠道：控制台、macOS 通知等。 */
+/** 面向用户的消息渠道：控制台、macOS 通知、微信等。 */
 export interface ChannelProvider {
   name: string;
   send(ownerId: string, msg: OutboundMessage): Promise<void>;
+}
+
+/** 会主动产生事件的来源（例如微信长轮询）：常驻服务启动后调用 start，退出时 stop。 */
+export interface InboundSource {
+  name: string;
+  start(control: import('../control/service.ts').ControlService): Promise<void>;
+  stop(): Promise<void>;
 }
 
 export interface OutboundMessage {
@@ -111,6 +118,7 @@ export class PluginContext {
   harnesses = new Map<string, AnyConnector>();
   runners = new Map<string, HarnessRunner>();
   channels = new Map<string, ChannelProvider>();
+  sources = new Map<string, InboundSource>();
   models = new Map<string, ModelProvider>();
   workers = new Map<string, WorkerRuntime>();
   router?: RouterProvider;

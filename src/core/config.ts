@@ -33,7 +33,13 @@ export interface AppConfig {
     maxConcurrent: number;
     defaultHarness?: string; // 用户没说用哪个 harness 时的默认选择；留空按 claude-code → codex → dsh → qwen 顺序取第一个可用的
   };
-  channel: string;
+  channel: string; // console / weixin / console+weixin；auto：有微信凭证时 console+weixin，否则 console
+  weixin: {
+    enabled: boolean | 'auto'; // auto：有凭证才启动收消息循环
+    tokenSource: 'own' | 'openclaw'; // own：pa weixin login 扫码得到的凭证；openclaw：只读 OpenClaw 微信插件的凭证（需先停掉 OpenClaw 的微信渠道）
+    openclawDir?: string;
+    openclawAccount?: string;
+  };
   approvalTtlMinutes: number;
   watchdog: { intervalSec: number; stallMinutes: number; remindMinutes: number };
   runners: Record<string, RunnerConfig | false>; // 覆盖或新增 harness 执行器；false 表示禁用
@@ -70,7 +76,8 @@ export const DEFAULT_CONFIG: AppConfig = {
   },
   router: { provider: 'auto', model: 'qwen-plus' }, // auto：有 DASHSCOPE_API_KEY 用千问，否则用离线规则版
   worker: { runtime: 'builtin', provider: 'auto', model: 'qwen-plus', maxConcurrent: 3 },
-  channel: 'console',
+  channel: 'auto',
+  weixin: { enabled: 'auto', tokenSource: 'own' },
   approvalTtlMinutes: 30,
   watchdog: { intervalSec: 60, stallMinutes: 30, remindMinutes: 120 },
   runners: {},

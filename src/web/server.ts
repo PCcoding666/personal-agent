@@ -12,6 +12,11 @@ export function serverInfoPath(dbPath: string): string {
   return resolve(dirname(resolve(dbPath)), 'server.json');
 }
 
+function weixinStatus(app: App): { bound: boolean; status?: string; lastPollAt?: string; lastError?: string } {
+  const w = app.ctx.sources.get('weixin') as any;
+  return w ? { bound: !!w.bound, status: w.status, lastPollAt: w.lastPollAt, lastError: w.lastError } : { bound: false };
+}
+
 export function startWeb(app: App, port: number): Promise<{ url: string; close(): void }> {
   const { control, store } = app;
   const clients = new Set<ServerResponse>();
@@ -104,6 +109,7 @@ export function startWeb(app: App, port: number): Promise<{ url: string; close()
           sessions: control.context.recentSessions({ limit: 25 }),
           tasks,
           approvals,
+          weixin: weixinStatus(app),
         });
       }
       if (url.pathname === '/api/session') {

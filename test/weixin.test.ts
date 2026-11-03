@@ -1,0 +1,145 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setup } from './helpers.ts';
+import { WeixinApi, WeixinChannel, WeixinState, weixinChannelPlugin, loginWithQr, parseCommand, formatOutbound, splitText, inboundText, type WeixinMessage } from '../src/plugins/channels/weixin.ts';
+import { CompositeChannel } from '../src/plugins/channels/index.ts';
+
+/** 模拟微信 iLink 机器人接口：记录发出的消息，按脚本返回扫码状态。 */
+function fakeApi(opts: { statuses?: object[] } = {}) {
+  const sent: { to: string; text: string; context_token?: string; headers: Record<string, string> }[] = [];
+  const inbox: WeixinMessage[] = [];
+  const statuses = [...(opts.statuses ?? [])];
+  let polls = 0;
+  const fetchFn: typeof fetch = async (url, init) => {
+    const u = String(url);
+    const headers = (init?.headers ?? {}) as Record<string, string>;
+    const body = init?.body ? JSON.parse(String(init.body)) : {};
+    const reply = (o: object, status = 200) => new Response(JSON.stringify(o), { status });
+    if (u.includes('/getupdates')) {
+      polls++;
+      assert.equal(headers.Authorization, 'Bearer tok-1');
+      assert.equal(headers.AuthorizationType, 'ilink_bot_token');
+      assert.equal(body.base_info.channel_version, '2.1.8');
+      const msgs = inbox.splice(0);
+      return reply({ ret: 0, msgs, get_updates_buf: `buf-${polls}`, longpolling_timeout_ms: 1 });
+    }
+    if (u.includes('/sendmessage')) {
+      sent.push({ to: body.msg.to_user_id, text: body.msg.item_list[0].text_item.text, context_token: body.msg.context_token, headers });
+      return reply({});
+    }
+    if (u.includes('/get_bot_qrcode')) return reply({ qrcode: 'qr-1', qrcode_img_content: 'https://example.test/qr/1' });
+    if (u.includes('/get_qrcode_status')) return reply(statuses.shift() ?? { status: 'wait' });
+    return reply({ error: u }, 404);
+  };
+  return { fetch: fetchFn, sent, inbox, polls: () => polls };
+}
+
+const OWNER_WX = 'wx-user-1@im.wechat';
+let seq = 100;
+function wxMsg(text: string, from = OWNER_WX): WeixinMessage {
+  seq++;
+  return { seq, message_id: seq, from_user_id: from, message_type: 1, create_time_ms: 1762160000000 + seq, item_list: [{ type: 1, text_item: { text } }], context_token: `ctx-${seq}` };
+}
+
+test('微信：扫码登录拿到凭证并落盘（0600）', async () => {
+  const fake = fakeApi({ statuses: [{ status: 'wait' }, { status: 'scaned' }, { status: 'confirmed', bot_token: 'tok-1', ilink_bot_id: 'bot-1', ilink_user_id: OWNER_WX, baseurl: 'https://ilinkai.weixin.qq.com' }] });
+  const urls: string[] = [];
+  let scanned = 0;
+  const account = await loginWithQr({ api: new WeixinApi({ fetch: fake.fetch }), onQr: (u) => void urls.push(u), onScanned: () => void scanned++, sleep: async () => {} });
+  assert.deepEqual(urls, ['https://example.test/qr/1']);
+  assert.equal(scanned, 1);
+  assert.equal(account.token, 'tok-1');
+  assert.equal(account.userId, OWNER_WX);
+  const dir = mkdtempSync(join(tmpdir(), 'pa-wx-'));
+  const state = new WeixinState(dir);
+  state.saveAccount(account);
+  assert.equal(JSON.parse(readFileSync(join(dir, 'account.json'), 'utf8')).botId, 'bot-1');
+  if (process.platform !== 'win32') assert.equal(statSync(join(dir, 'account.json')).mode & 0o777, 0o600);
+});
+
+test('微信：只收本人消息；提问得到回复；审批卡发到微信，回「同意」才执行；无会话令牌时暂存', async () => {
+  const fake = fakeApi();
+  const dir = mkdtempSync(join(tmpdir(), 'pa-wx-'));
+  new WeixinState(dir).saveAccount({ token: 'tok-1', baseUrl: 'https://ilinkai.weixin.qq.com', userId: OWNER_WX, botId: 'bot-1', savedAt: 'now' });
+  const logs: string[] = [];
+  const channel = new WeixinChannel({ stateDir: dir, fetch: fake.fetch, log: (m) => void logs.push(m), sleep: (ms) => new Promise((r) => setTimeout(r, Math.min(ms, 5))) });
+  assert.equal(channel.bound, true);
+  const app = await setup({ channel: 'console+weixin' }, [weixinChannelPlugin(channel)]);
+  assert.equal(app.config.channel, 'console+weixin');
+  assert.ok(app.ctx.channels.get('console+weixin') instanceof CompositeChannel);
+  await app.ingestor.scan();
+
+  // 还没收到过微信消息：通知暂存，不报错
+  await app.control.send('me', { type: 'text', text: '提前的通知' });
+  assert.equal(fake.sent.length, 0);
+  assert.equal(app.channel.sent.length, 1); // 控制台渠道照常收到
+
+  // 非本人消息直接丢弃
+  await channel.handle(app.control, wxMsg('你好', 'someone-else@im.wechat'));
+  await app.control.idle();
+  assert.equal(fake.sent.length, 0);
+  assert.ok(logs.some((l) => l.includes('丢弃非本人消息')));
+
+  // 本人提问：进控制服务 → Router 回复 → 发回微信（带该条消息的 context_token），暂存的通知随后补发
+  await channel.handle(app.control, wxMsg('我之前在哪调过 jambonz 的延迟？'));
+  await app.control.idle();
+  const answer = fake.sent.find((s) => s.text.includes('silence_duration_ms'));
+  assert.ok(answer, '应把 Router 的回答发到微信');
+  assert.equal(answer!.to, OWNER_WX);
+  assert.match(answer!.context_token!, /^ctx-/);
+  assert.ok(fake.sent.some((s) => s.text === '提前的通知'));
+  assert.doesNotMatch(answer!.text, /\*\*/); // Markdown 标记已去掉
+  assert.equal(JSON.parse(readFileSync(join(dir, 'context.json'), 'utf8'))[OWNER_WX], answer!.context_token);
+
+  // 派任务：审批卡发到微信，未批准前不执行
+  await channel.handle(app.control, wxMsg('让 codex 在 /tmp/demo 下把 README 的安装步骤补全'));
+  await app.control.idle();
+  const card = fake.sent.at(-1)!;
+  assert.match(card.text, /【待审批】/);
+  assert.match(card.text, /同意 appr_\w+/);
+  assert.equal(app.codex.calls.length, 0);
+  const apprId = card.text.match(/同意 (appr_\w+)/)![1];
+
+  // 重复的消息 ID 被去重
+  const dup = wxMsg(`同意 ${apprId}`);
+  await channel.handle(app.control, dup);
+  await app.control.idle();
+  assert.equal(app.codex.calls.length, 1);
+  assert.ok(fake.sent.some((s) => s.text === `已批准 ${apprId}`));
+  assert.ok(fake.sent.some((s) => s.text.includes('已完成')), '任务结果应发回微信');
+  await channel.handle(app.control, dup);
+  await app.control.idle();
+  assert.equal(app.codex.calls.length, 1);
+  assert.match(fake.sent.at(-1)!.text, /已处理/);
+
+  // 查看任务 / 帮助
+  await channel.handle(app.control, wxMsg('任务'));
+  assert.equal(fake.sent.at(-1)!.text, '没有进行中的任务');
+  await channel.handle(app.control, wxMsg('帮助'));
+  assert.match(fake.sent.at(-1)!.text, /同意 appr_xxx/);
+
+  // 长轮询循环：收件箱里的消息被处理，游标落盘
+  fake.inbox.push(wxMsg('LCT 导出 CSV 是怎么做的'));
+  await channel.start(app.control);
+  for (let i = 0; i < 50 && !fake.sent.some((s) => s.text.includes('DictWriter')); i++) await new Promise((r) => setTimeout(r, 5));
+  await channel.stop();
+  assert.ok(fake.sent.some((s) => s.text.includes('DictWriter')));
+  assert.match(JSON.parse(readFileSync(join(dir, 'sync.json'), 'utf8')).get_updates_buf, /^buf-/);
+  await app.close();
+});
+
+test('微信：命令解析、出站格式、分段、入站文本', () => {
+  assert.deepEqual(parseCommand('同意 appr_12ab'), { type: 'approval', approvalId: 'appr_12ab', approve: true });
+  assert.deepEqual(parseCommand('/reject appr_12ab'), { type: 'approval', approvalId: 'appr_12ab', approve: false });
+  assert.deepEqual(parseCommand('回答 task_1 用 pytest 跑\n第二行'), { type: 'answer', taskId: 'task_1', text: '用 pytest 跑\n第二行' });
+  assert.deepEqual(parseCommand('取消 task_1'), { type: 'cancel', taskId: 'task_1' });
+  assert.equal(parseCommand('同意这个方案吧'), undefined);
+  assert.equal(parseCommand('帮我同意一下'), undefined);
+  assert.match(formatOutbound({ type: 'question', text: '**要用哪个目录**？', taskId: 'task_9' }), /【待回复】要用哪个目录？[\s\S]*回答 task_9/);
+  assert.deepEqual(splitText('a'.repeat(10) + '\n' + 'b'.repeat(10), 12), ['a'.repeat(10), 'b'.repeat(10)]);
+  assert.equal(inboundText({ item_list: [{ type: 3, voice_item: { text: '语音转的字' } }] }), '语音转的字');
+  assert.match(inboundText({ item_list: [{ type: 2 }] }), /图片/);
+});

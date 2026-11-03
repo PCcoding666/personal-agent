@@ -1,4 +1,5 @@
-// 消息渠道插件：控制台（同时在 macOS 上发系统通知）。本地网页界面通过 ControlService.onMessage 订阅。
+// 消息渠道插件：控制台（同时在 macOS 上发系统通知）、组合渠道（同一条消息发往多个渠道）。微信渠道见 weixin.ts。
+// 本地网页界面通过 ControlService.onMessage 订阅。
 import { spawn } from 'node:child_process';
 import type { ChannelProvider, OutboundMessage, Plugin } from '../../core/plugin.ts';
 
@@ -33,4 +34,25 @@ function macNotify(title: string, text: string): void {
 
 export function consoleChannelPlugin(channel = new ConsoleChannel()): Plugin {
   return { name: 'channel-console', apply: (ctx) => void ctx.channels.set('console', channel) };
+}
+
+/** 组合渠道：一条消息发往多个渠道；全部尝试后若有失败再抛出，控制服务会重试。 */
+export class CompositeChannel implements ChannelProvider {
+  name: string;
+  readonly members: ChannelProvider[];
+  constructor(members: ChannelProvider[]) {
+    this.members = members;
+    this.name = members.map((m) => m.name).join('+');
+  }
+  async send(ownerId: string, msg: OutboundMessage): Promise<void> {
+    const errors: string[] = [];
+    for (const m of this.members) {
+      try {
+        await m.send(ownerId, msg);
+      } catch (err) {
+        errors.push(`${m.name}：${(err as Error).message}`);
+      }
+    }
+    if (errors.length) throw new Error(errors.join('；'));
+  }
 }
