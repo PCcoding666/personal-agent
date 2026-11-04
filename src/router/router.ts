@@ -19,7 +19,8 @@ export const HARNESS_ALIASES: Record<string, string> = {
   qoder: 'qoder',
 };
 
-export const ROUTER_SYSTEM_PROMPT = `你是用户本人的 Personal Agent 的分派器（Router）。用户在本机同时使用多个 agent harness（Claude Code、Codex、DeepSeek Harness 等），你能看到从这些 harness 会话中检索出的上下文。
+export const ROUTER_SYSTEM_PROMPT = `你是用户本人的 Personal Agent（本机的 personal-agent 服务）的分派器（Router）。用户在本机同时使用多个 agent harness（Claude Code、Codex、DeepSeek Harness、Hermes、OpenClaw 等），你能看到从这些 harness 会话中检索出的上下文。
+注意：检索出的上下文是其他 harness 里的对话记录，不是你自己的对话。被问到"你是谁/你是哪个 agent/你用什么模型"时，如实回答你是 Personal Agent 的 Router，不要把其他 harness 的自我介绍当成自己的。
 你不执行任务，只决定一条新事件怎么处理。输出严格的 JSON，四选一：
 {"action":"reply","text":"..."}
   —— 能直接回答的问题，尤其是"我之前在哪个会话里做过/讨论过什么"这类跨 harness 回忆。回答要引用来源（harness、会话标题、时间），不要编造检索结果之外的内容。
@@ -73,18 +74,22 @@ export class LlmRouter implements RouterProvider {
       ],
       { json: true },
     );
-    return parseDecision(raw, tasks);
+    return parseDecision(raw, tasks, event.kind);
   }
 }
 
-/** 解析并校验模型输出；不合法时退化为直接回复原文。 */
-export function parseDecision(raw: string, tasks: Task[]): RouterDecision {
+const TASK_KINDS = ['run', 'handoff', 'follow_up'];
+
+/** 解析并校验模型输出；不合法时：用户消息退化为直接回复原文，harness 事件则忽略（不把模型的原始输出发给用户）。 */
+export function parseDecision(raw: string, tasks: Task[], eventKind: InboundEvent['kind'] = 'dm'): RouterDecision {
   try {
     const m = raw.match(/\{[\s\S]*\}/);
-    const d = JSON.parse(m ? m[0] : raw);
+    let d = JSON.parse(m ? m[0] : raw);
     if (d.action === 'ignore') return { action: 'ignore', reason: d.reason };
     if (d.action === 'reply' && typeof d.text === 'string') return { action: 'reply', text: d.text };
     if (d.action === 'append' && tasks.some((t) => t.id === d.taskId)) return { action: 'append', taskId: d.taskId, ack: d.ack };
+    // 模型常把任务类型直接写在 action 里（{"action":"follow_up",...}），等价于 new_task + kind
+    if (TASK_KINDS.includes(d.action) && typeof d.title === 'string') d = { ...d, kind: d.action, action: 'new_task' };
     if (d.action === 'new_task' && typeof d.title === 'string') {
       const args = typeof d.args === 'object' && d.args ? d.args : {};
       for (const k of ['harness', 'from', 'to']) if (typeof args[k] === 'string') args[k] = HARNESS_ALIASES[args[k].toLowerCase()] ?? args[k];
@@ -100,7 +105,9 @@ export function parseDecision(raw: string, tasks: Task[]): RouterDecision {
   } catch {
     /* fallthrough */
   }
-  return { action: 'reply', text: raw.trim() || '（Router 没有给出有效结果）' };
+  if (eventKind !== 'dm') return { action: 'ignore', reason: 'router_output_invalid' };
+  const text = raw.trim();
+  return { action: 'reply', text: !text || /^\s*\{[\s\S]*\}\s*$/.test(text) ? '（Router 没有给出有效结果，请换个说法再试）' : text };
 }
 
 // ---------------- 离线规则版 ----------------

@@ -358,8 +358,8 @@ export class WeixinChannel implements ChannelProvider, InboundSource {
   private api?: WeixinApi;
   private account?: WeixinAccount;
   private contextTokens: Record<string, string>;
-  /** 还没拿到会话令牌（用户从未给机器人发过消息）时暂存，收到第一条消息后补发。 */
-  private pending: string[] = [];
+  /** 还没拿到会话令牌（用户从未给机器人发过消息）时暂存，收到第一条消息后补发：审批卡和问题全留，普通通知只留最近 3 条。 */
+  private pending: { text: string; keep: boolean }[] = [];
   private stopped = false;
   private loop?: Promise<void>;
   status: 'idle' | 'unbound' | 'running' | 'expired' | 'stopped' = 'idle';
@@ -393,11 +393,14 @@ export class WeixinChannel implements ChannelProvider, InboundSource {
 
   // ---------- 出站 ----------
   async send(_ownerId: string, msg: OutboundMessage): Promise<void> {
+    if ((msg.data as { quiet?: boolean } | undefined)?.quiet) return; // 内部回执不发微信
     const text = formatOutbound(msg);
     const to = this.account?.userId;
     const token = to ? this.contextTokens[to] : undefined;
     if (!this.api || !to || !token) {
-      if (this.pending.length < 50) this.pending.push(text);
+      this.pending.push({ text, keep: msg.type !== 'text' });
+      const plain = this.pending.filter((p) => !p.keep);
+      if (plain.length > 3) this.pending = this.pending.filter((p) => p.keep || plain.indexOf(p) >= plain.length - 3);
       this.log(`微信：还没有会话令牌（请先在微信里给 ClawBot 发一条消息），消息暂存 ${this.pending.length} 条`);
       return;
     }
@@ -406,7 +409,7 @@ export class WeixinChannel implements ChannelProvider, InboundSource {
 
   private async flushPending(): Promise<void> {
     const items = this.pending.splice(0);
-    for (const text of items) await this.send('', { type: 'text', text });
+    for (const p of items) await this.send('', { type: 'text', text: p.text });
   }
 
   // ---------- 入站 ----------

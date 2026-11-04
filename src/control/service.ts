@@ -137,14 +137,15 @@ export class ControlService {
         const task = this.store.createTask(ev.ownerId, decision.title, decision.kind);
         if (decision.args) this.store.updateTask(task.id, { checkpoint: { args: decision.args } });
         for (const topic of decision.subscribe ?? []) this.store.subscribe(ev.ownerId, topic, task.id);
-        if (decision.ack) await this.send(ev.ownerId, { type: 'text', text: decision.ack, taskId: task.id });
+        // harness 事件触发的登记回执只进控制台/网页，不打扰外部渠道（微信）
+        if (decision.ack) await this.send(ev.ownerId, { type: 'text', text: decision.ack, taskId: task.id, data: ev.kind === 'dm' ? undefined : { quiet: true } });
         this.deliver(task, ev);
         return { outcome: 'routed', decision: 'new_task', taskId: task.id };
       }
       case 'append': {
         const task = this.store.getTask(decision.taskId);
         if (!task) throw new Error(`Router 指向不存在的任务 ${decision.taskId}`);
-        if (decision.ack) await this.send(ev.ownerId, { type: 'text', text: decision.ack, taskId: task.id });
+        if (decision.ack) await this.send(ev.ownerId, { type: 'text', text: decision.ack, taskId: task.id, data: ev.kind === 'dm' ? undefined : { quiet: true } });
         this.deliver(task, ev);
         return { outcome: 'routed', decision: 'append', taskId: task.id };
       }

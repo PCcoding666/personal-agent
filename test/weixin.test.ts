@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { setup } from './helpers.ts';
 import { WeixinApi, WeixinChannel, WeixinState, weixinChannelPlugin, loginWithQr, parseCommand, formatOutbound, splitText, inboundText, type WeixinMessage } from '../src/plugins/channels/weixin.ts';
 import { CompositeChannel } from '../src/plugins/channels/index.ts';
+import { parseDecision } from '../src/router/router.ts';
 
 /** 模拟微信 iLink 机器人接口：记录发出的消息，按脚本返回扫码状态。 */
 function fakeApi(opts: { statuses?: object[] } = {}) {
@@ -72,10 +73,11 @@ test('微信：只收本人消息；提问得到回复；审批卡发到微信�
   assert.ok(app.ctx.channels.get('console+weixin') instanceof CompositeChannel);
   await app.ingestor.scan();
 
-  // 还没收到过微信消息：通知暂存，不报错
-  await app.control.send('me', { type: 'text', text: '提前的通知' });
+  // 还没收到过微信消息：通知暂存，不报错；普通通知只留最近 3 条，内部回执（quiet）不进微信
+  for (const t of ['旧通知 1', '旧通知 2', '旧通知 3', '提前的通知']) await app.control.send('me', { type: 'text', text: t });
+  await app.control.send('me', { type: 'text', text: '登记回执', data: { quiet: true } });
   assert.equal(fake.sent.length, 0);
-  assert.equal(app.channel.sent.length, 1); // 控制台渠道照常收到
+  assert.equal(app.channel.sent.length, 5); // 控制台渠道照常收到
 
   // 非本人消息直接丢弃
   await channel.handle(app.control, wxMsg('你好', 'someone-else@im.wechat'));
@@ -91,6 +93,8 @@ test('微信：只收本人消息；提问得到回复；审批卡发到微信�
   assert.equal(answer!.to, OWNER_WX);
   assert.match(answer!.context_token!, /^ctx-/);
   assert.ok(fake.sent.some((s) => s.text === '提前的通知'));
+  assert.ok(!fake.sent.some((s) => s.text === '旧通知 1'));
+  assert.ok(!fake.sent.some((s) => s.text === '登记回执'));
   assert.doesNotMatch(answer!.text, /\*\*/); // Markdown 标记已去掉
   assert.equal(JSON.parse(readFileSync(join(dir, 'context.json'), 'utf8'))[OWNER_WX], answer!.context_token);
 
@@ -142,4 +146,14 @@ test('微信：命令解析、出站格式、分段、入站文本', () => {
   assert.deepEqual(splitText('a'.repeat(10) + '\n' + 'b'.repeat(10), 12), ['a'.repeat(10), 'b'.repeat(10)]);
   assert.equal(inboundText({ item_list: [{ type: 3, voice_item: { text: '语音转的字' } }] }), '语音转的字');
   assert.match(inboundText({ item_list: [{ type: 2 }] }), /图片/);
+});
+
+test('Router 解析：action 写成任务类型视为 new_task；harness 事件的无效输出不回给用户', () => {
+  const d = parseDecision('{"action":"follow_up","title":"跟进 codex 会话","subscribe":["codex:1"],"ack":"已登记"}', [], 'harness');
+  assert.equal(d.action, 'new_task');
+  assert.equal((d as any).kind, 'follow_up');
+  assert.deepEqual((d as any).subscribe, ['codex:1']);
+  assert.deepEqual(parseDecision('{"action":"whatever"}', [], 'harness'), { action: 'ignore', reason: 'router_output_invalid' });
+  assert.match((parseDecision('{"action":"whatever"}', [], 'dm') as any).text, /没有给出有效结果/);
+  assert.equal((parseDecision('纯文本回答', [], 'dm') as any).text, '纯文本回答');
 });

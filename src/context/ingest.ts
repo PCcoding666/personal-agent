@@ -257,7 +257,9 @@ export class Ingestor {
     for (const s of this.live.values()) {
       if (!s.idle && nowMs - s.lastActivity >= this.opts.idleMinutes * 60_000) {
         s.idle = true;
-        n += await this.signal(s, 'session_idle', `idle:${new Date(s.lastActivity).toISOString()}`, { errors: s.errorsSinceActive });
+        // 去重键用会话里最后一条记录的时间，而不是本进程看到它的时间：服务重启后同一次空闲不再重复产生事件
+        const lastAt = this.store.session(s.harness, s.sessionId)?.lastAt ?? new Date(s.lastActivity).toISOString();
+        n += await this.signal(s, 'session_idle', `idle:${lastAt}`, { errors: s.errorsSinceActive });
       }
     }
     return n;
