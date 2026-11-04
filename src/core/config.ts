@@ -40,6 +40,7 @@ export interface AppConfig {
     openclawDir?: string;
     openclawAccount?: string;
   };
+  phone: { baseUrl: string; dialer?: string; pollSec: number; maxMinutes: number }; // voice-bot 电话工具接口
   approvalTtlMinutes: number;
   watchdog: { intervalSec: number; stallMinutes: number; remindMinutes: number };
   runners: Record<string, RunnerConfig | false>; // 覆盖或新增 harness 执行器；false 表示禁用
@@ -78,6 +79,7 @@ export const DEFAULT_CONFIG: AppConfig = {
   worker: { runtime: 'builtin', provider: 'auto', model: 'qwen-plus', maxConcurrent: 3 },
   channel: 'auto',
   weixin: { enabled: 'auto', tokenSource: 'own' },
+  phone: { baseUrl: 'http://127.0.0.1:8765', pollSec: 15, maxMinutes: 12 },
   approvalTtlMinutes: 30,
   watchdog: { intervalSec: 60, stallMinutes: 30, remindMinutes: 120 },
   runners: {},

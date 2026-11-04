@@ -31,6 +31,7 @@ export const ROUTER_SYSTEM_PROMPT = `你是用户本人的 Personal Agent（本�
   kind=run：让某个 harness 在某个目录执行一段任务。args={"harness":"claude-code|codex|dsh|qwen（用户没指定就省略）","cwd":"<绝对路径，可省略>","prompt":"<给 harness 的完整指令>"}
   kind=handoff：把某个 harness 会话的上下文接续到另一个 harness。args={"from":"<harness>","sessionId":"<可省略，默认最近一个>","to":"<harness，可省略表示只生成接续说明>","instruction":"<接续后要做什么>"}
   kind=follow_up：harness 会话空闲时仍有未解决的错误或悬而未决的问题，需要跟进。subscribe 填事件的话题ID。
+  kind=phone_call：替用户打电话问事情（订位/问位、咨询）。args={"phone":"<对方电话，必须由用户提供，不要编>","restaurant":"<餐厅名，订位时>","date":"今天","time":"18:00","party_size":2,"extra":"<其他要求>","goal":"<非订位的咨询目的>","callee":"<对方名称>","context":"<已知信息>"}。用户没给电话号码时仍可新建任务，Worker 会向用户要号码。只问不订。
 {"action":"ignore","reason":"..."}
   —— 不需要行动（例如 harness 会话正常结束）。
 规则：有副作用的执行都会先请用户审批，你只需把指令写清楚。拿不准用户要不要执行时，选 reply 并说明你可以怎么做。`;
@@ -161,6 +162,30 @@ export class KeywordRouter implements RouterProvider {
       const [from, to] = harnesses.length >= 2 ? harnesses : [harnesses[0], undefined];
       const instruction = text.replace(/.*?(?:继续|接着|接续)(?:做)?[:：]?/, '').trim() || '继续之前未完成的工作';
       return { action: 'new_task', title: `接续 ${from}${to ? ` → ${to}` : ''}`, kind: 'handoff', args: { from, to, instruction }, ack: '好的，我先整理那个会话的上下文。' };
+    }
+    // 打电话：订位 / 问位 / 咨询
+    if (/打电话|打个电话|订(个|一个)?(位|座|桌|餐)|问问?(有没有|还有)位/.test(text)) {
+      const phone = text.match(/(?:\+?\d[\d\s-]{6,}\d)/)?.[0].replace(/[\s-]/g, '');
+      const restaurant = text.match(/(?:给|帮我(?:给|打)?|打电话给|联系)\s*([^\s，,。打电话问订]{2,20}?)(?:打电话|问|订|，|,|$)/)?.[1];
+      const cn: Record<string, number> = { 一: 1, 两: 2, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10, 十一: 11, 十二: 12 };
+      const tm = text.match(/(\d{1,2}|十[一二]|[一两二三四五六七八九十])\s*[点:：](\d{2}|半)?/);
+      let hour = tm ? (cn[tm[1]] ?? Number(tm[1])) : undefined;
+      if (hour !== undefined && hour < 12 && /晚|下午|傍晚/.test(text)) hour += 12;
+      const party = text.match(/(\d+|两|二|三|四|五|六|七|八|九|十)\s*(?:位|个人|人)/)?.[1];
+      return {
+        action: 'new_task',
+        title: `打电话：${restaurant ?? phone ?? '订位'}`,
+        kind: 'phone_call',
+        args: {
+          phone,
+          restaurant,
+          goal: restaurant ? undefined : text,
+          date: /明天/.test(text) ? '明天' : /后天/.test(text) ? '后天' : '今天',
+          time: hour !== undefined ? `${String(hour).padStart(2, '0')}:${tm![2] === '半' ? '30' : (tm![2] ?? '00')}` : undefined,
+          party_size: party ? (cn[party] ?? Number(party)) : undefined,
+        },
+        ack: '好的，打之前会先请你审批。',
+      };
     }
     // 执行：让某个 harness 在某个目录做事
     const runVerb = /^(让|用|派|叫)\s*(claude[ -]?code|claude|codex|dsh|deepseek|qwen|千问|通义)/i.test(text) || /^(跑|执行|运行|帮我(在|到)\s*(~\/|\/))/.test(text);

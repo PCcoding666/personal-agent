@@ -2,11 +2,13 @@
 //   run       —— 审批后让某个本地 harness 在指定目录执行一段任务
 //   handoff   —— 把某个 harness 会话的上下文整理成接续说明，可选交给另一个 harness 继续
 //   follow_up —— 跟进空闲但仍有错误的会话，会话恢复并正常结束后关闭
+//   phone_call —— 审批后调用 voice-bot 的电话工具打电话（见 phone.ts）
 import { createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Plugin, WorkerRuntime, WorkerTools } from '../../core/plugin.ts';
 import type { InboundEvent, Task, WorkerOutcome } from '../../core/types.ts';
+import { phoneCall, type PhoneOptions } from './phone.ts';
 
 interface RunArgs {
   harness: string;
@@ -28,6 +30,7 @@ export interface BuiltinWorkerOptions {
   defaultCwd: string;
   handoffDir: string; // 接续说明的落盘目录
   followUpHours?: number;
+  phone?: PhoneOptions;
 }
 
 export class BuiltinWorker implements WorkerRuntime {
@@ -49,6 +52,9 @@ export class BuiltinWorker implements WorkerRuntime {
         return this.handoff(task, cp, tools);
       case 'follow_up':
         return this.followUp(task, cp, inbox, tools);
+      case 'phone_call':
+        if (!this.opts.phone) return { status: 'failed', error: '没有配置电话工具（config.phone）' };
+        return phoneCall(task, cp as any, tools, this.opts.phone);
       default:
         return { status: 'done', summary: `「${task.title}」已记录。` };
     }

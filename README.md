@@ -76,6 +76,7 @@ npm run demo       # 端到端演示：全部 mock，不碰本机真实数据
 | 「上次 voice-bot 延迟的结论是什么」 | Router 跨 harness 召回相关记录（命中的提问会连带其后的回答），回复时注明 harness、会话标题、时间 |
 | 「让 codex 在 ~/MyProject/LCT 下补全 README」 | 新建 `run` 任务 → 审批卡片 → 批准后以 `codex exec` 在该目录执行 → 回报结果 |
 | 「接续 claude 到 dsh 继续：把失败的测试修好」 | 新建 `handoff` 任务：整理 Claude Code 最近会话的上下文（最近记录 + 未解决错误）成接续说明，写入 `data/handoffs/`，审批后交给 dsh 继续 |
+| 「帮我给 XX 酒家打电话问今晚六点两位有没有位，电话 020xxxxxxxx」 | 新建 `phone_call` 任务 → 审批卡（只问不订）→ 调 voice-bot 的电话工具（`POST /calls`）→ 每 15 秒查进度 → 把通话结论发回来。缺号码会先问你。线路（mock / redmi / sip）由 voice-bot 服务端决定 |
 | 某个 harness 会话出错后空闲 20 分钟 | 产生 `session_idle` 事件 → Router 判断 → `follow_up` 任务：通知你，并订阅该会话；会话恢复并正常结束后自动关闭 |
 | 在 Claude Code 里问「我在 Codex 里是怎么处理 X 的」 | Claude Code 通过 MCP 工具 `context_search` 查统一上下文库 |
 
@@ -124,6 +125,7 @@ pa weixin logout    # 删除本地凭证
     "idleMinutes": 20
   },
   "runners": { "claude-code": { "command": "/path/to/claude" } }, // 指定命令路径；false 表示禁用
+  "phone": { "baseUrl": "http://127.0.0.1:8765", "pollSec": 15, "maxMinutes": 12 }, // voice-bot 电话工具（bridge.py）
   "channel": "auto",                                            // auto：绑定了微信就 console+weixin，否则 console
   "weixin": { "enabled": "auto", "tokenSource": "own" },        // tokenSource=openclaw：只读 OpenClaw 微信插件的凭证（需先停掉 OpenClaw 的微信渠道）
   "web": { "port": 8787 }
