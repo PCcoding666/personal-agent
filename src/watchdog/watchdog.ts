@@ -1,7 +1,7 @@
 // Watchdog：主系统之外的独立定时检查。看任务有没有实质进展、是否卡住，
 // 卡住时尝试恢复（重新派发）或提醒用户。CRS 等跨天任务依赖它。
 import type { Store, Clock } from '../control/store.ts';
-import type { ControlService } from '../control/service.ts';
+import { quietFor, type ControlService } from '../control/service.ts';
 import type { Task } from '../core/types.ts';
 
 export interface WatchdogFinding {
@@ -72,6 +72,6 @@ export class Watchdog {
     const last = this.reminded.get(t.id);
     if (last && (this.now().getTime() - new Date(last).getTime()) / 60_000 < this.opts.remindMinutes) return;
     this.reminded.set(t.id, this.now().toISOString());
-    await this.control.send(t.ownerId, { type: 'text', text, taskId: t.id });
+    await this.control.send(t.ownerId, { type: 'text', text, taskId: t.id, data: quietFor(t) });
   }
 }

@@ -67,6 +67,8 @@ npm run demo       # 端到端演示：全部 mock，不碰本机真实数据
 
 入库前**脱敏**（私钥、各类 API key / token、JWT、`password=` 等），凭据类文件（`auth.json`、`.credentials.*`、`oauth_creds.json`、`*.key`、`request_dump_*` 等）与表（`secret_store_entries`、`credential`、`account` 等）一律不读。OpenClaw 系统注入的心跳不入库。
 
+微信只收你自己发起的事：你在微信/控制台说的任务，其审批卡、提问、结果、提醒会发到微信；本机 harness 会话空闲等自动跟进（以及历史遗留任务）的进展只在控制台和网页里看。
+
 后台常驻：`nohup ./bin/pa >> data/pa.log 2>&1 &`（输出不是终端时自动进入后台模式，不读命令行；用微信或网页 http://127.0.0.1:8787 交互）。
 
 首次启动会扫描历史会话（Claude Code 约 435M、Codex SQLite、OpenClaw 约 1.9G 等），SQLite 类数据源按每轮 4000 条在后台分批接入，不阻塞使用；历史回灌不产生事件。之后每 10 秒增量采集一次。

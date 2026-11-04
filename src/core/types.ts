@@ -49,6 +49,7 @@ export interface Task {
   ownerId: string;
   title: string;
   kind: string; // handoff / follow_up / generic ...
+  origin?: string; // 任务由什么触发：dm（用户直接说的）/ harness（本机会话事件）；只有 dm 来源的进展才发到外部渠道
   state: TaskState;
   checkpoint?: unknown; // Worker 释放前保存的检查点，恢复时原样带回
   waitingFor?: string; // approval:<id> / question / event

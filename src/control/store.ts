@@ -31,7 +31,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   result TEXT,
   last_progress_at TEXT NOT NULL,
   created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
+  updated_at TEXT NOT NULL,
+  origin TEXT
 );
 CREATE TABLE IF NOT EXISTS subscriptions (
   owner_id TEXT NOT NULL,
@@ -105,6 +106,11 @@ export class Store {
     this.db = new DatabaseSync(path);
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 3000;');
     this.db.exec(SCHEMA);
+    try {
+      this.db.exec('ALTER TABLE tasks ADD COLUMN origin TEXT');
+    } catch {
+      /* 列已存在 */
+    }
   }
 
   private ts(): string {
@@ -143,15 +149,15 @@ export class Store {
   }
 
   // ---------- 任务 ----------
-  createTask(ownerId: string, title: string, kind: string): Task {
+  createTask(ownerId: string, title: string, kind: string, origin?: string): Task {
     const t = this.ts();
     const id = `task_${randomUUID().slice(0, 8)}`;
     this.db
       .prepare(
-        `INSERT INTO tasks (id, owner_id, title, kind, state, last_progress_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, 'queued', ?, ?, ?)`,
+        `INSERT INTO tasks (id, owner_id, title, kind, state, last_progress_at, created_at, updated_at, origin)
+         VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?)`,
       )
-      .run(id, ownerId, title, kind, t, t, t);
+      .run(id, ownerId, title, kind, t, t, t, origin ?? null);
     return this.getTask(id)!;
   }
 
@@ -200,6 +206,7 @@ export class Store {
       ownerId: row.owner_id,
       title: row.title,
       kind: row.kind,
+      origin: (row.origin as string | null) ?? undefined,
       state: row.state as TaskState,
       checkpoint: row.checkpoint ? JSON.parse(row.checkpoint) : undefined,
       waitingFor: row.waiting_for ?? undefined,

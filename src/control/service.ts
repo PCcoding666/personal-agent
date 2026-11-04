@@ -19,6 +19,11 @@ export type UserCommand =
   | { type: 'cancel'; taskId: string; cmdId: string }
   | { type: 'answer'; taskId: string; text: string; cmdId: string };
 
+/** 不是用户直接发起的任务（本机会话事件触发、或历史遗留无来源），其进展只进控制台/网页，不打扰微信。 */
+export function quietFor(task: Task): { quiet: true } | undefined {
+  return task.origin === 'dm' ? undefined : { quiet: true };
+}
+
 export class ControlService {
   private running = new Set<string>(); // 运行中的 taskId
   readonly unavailableRunners = new Map<string, string>(); // 运行时发现不可用的执行器 → 原因
@@ -134,7 +139,7 @@ export class ControlService {
         if (decision.kind === 'run' && wanted && !order.includes(wanted)) {
           decision.ack = `${decision.ack ?? ''}${order[0] ? `（本机没有 ${wanted} 的命令，将改用 ${order[0]} 执行）` : `（本机没有 ${wanted} 的命令，也没有其他可用执行器）`}`;
         }
-        const task = this.store.createTask(ev.ownerId, decision.title, decision.kind);
+        const task = this.store.createTask(ev.ownerId, decision.title, decision.kind, ev.kind);
         if (decision.args) this.store.updateTask(task.id, { checkpoint: { args: decision.args } });
         for (const topic of decision.subscribe ?? []) this.store.subscribe(ev.ownerId, topic, task.id);
         // harness 事件触发的登记回执只进控制台/网页，不打扰外部渠道（微信）
@@ -257,11 +262,11 @@ export class ControlService {
       case 'done':
         this.store.updateTask(task.id, { state: 'done', result: o.summary, checkpoint: undefined }, true);
         this.store.unsubscribeTask(task.id);
-        await this.send(task.ownerId, { type: 'text', text: o.summary, taskId: task.id });
+        await this.send(task.ownerId, { type: 'text', text: o.summary, taskId: task.id, data: quietFor(task) });
         break;
       case 'failed':
         this.store.updateTask(task.id, { state: 'failed', result: o.error }, true);
-        await this.send(task.ownerId, { type: 'text', text: `任务「${task.title}」失败：${o.error}`, taskId: task.id });
+        await this.send(task.ownerId, { type: 'text', text: `任务「${task.title}」失败：${o.error}`, taskId: task.id, data: quietFor(task) });
         break;
       case 'waiting_event':
         this.store.updateTask(task.id, { state: 'waiting_event', checkpoint: o.checkpoint, waitingFor: 'event', wakeAt: o.wakeAt }, true);
@@ -307,7 +312,7 @@ export class ControlService {
         this.log(`[${task.id}] 执行器 ${name} 不可用：${reason}`);
       },
       subscribe: (topicKey) => this.store.subscribe(task.ownerId, topicKey, task.id),
-      notify: (text) => this.send(task.ownerId, { type: 'text', text, taskId: task.id }),
+      notify: (text) => this.send(task.ownerId, { type: 'text', text, taskId: task.id, data: quietFor(task) }),
       requestApproval: (summary, content) => this.store.createApproval(task.id, task.ownerId, summary, content, ttl),
       isApproved: (id, content) => this.store.isApprovalValid(id, content),
       actions: {
