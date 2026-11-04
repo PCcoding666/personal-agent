@@ -54,7 +54,7 @@ export class BuiltinWorker implements WorkerRuntime {
         return this.followUp(task, cp, inbox, tools);
       case 'phone_call':
         if (!this.opts.phone) return { status: 'failed', error: '没有配置电话工具（config.phone）' };
-        return phoneCall(task, cp as any, tools, this.opts.phone);
+        return phoneCall(task, cp as any, cmds.filter((c) => c?.type === 'answer' && c.text).map((c) => String(c.text)), tools, this.opts.phone);
       default:
         return { status: 'done', summary: `「${task.title}」已记录。` };
     }

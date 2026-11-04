@@ -34,6 +34,25 @@ export interface PhoneCheckpoint {
 }
 
 const PHONE_RE = /^\+?\d{3,15}$/;
+const PHONE_IN_TEXT = /\+?\d[\d\s-]{6,}\d/;
+
+/** 把用户对"还缺什么"的回答并入参数：号码 → phone；其余文字 → goal（还没有目的时）或 extra。参数变了就重建计划。 */
+export function applyAnswers(cp: PhoneCheckpoint, answers: string[]): void {
+  for (const a of answers) {
+    const args = (cp.args ??= {});
+    let rest = a.trim();
+    const m = rest.match(PHONE_IN_TEXT);
+    if (m) {
+      args.phone = m[0].replace(/[\s-]/g, '');
+      rest = rest.replace(m[0], '').replace(/(电话|号码|手机|是|：|:|，|,|。)/g, '').trim();
+    }
+    if (rest.length >= 2) {
+      if (!args.restaurant && !args.goal) args.goal = rest;
+      else args.extra = args.extra ? `${args.extra}；${rest}` : rest;
+    }
+    cp.plan = undefined; // 计划随参数重建，审批与新计划重新绑定
+  }
+}
 
 export function buildPlan(args: Record<string, any>): { plan?: PhonePlan; missing?: string } {
   const phone = String(args.phone ?? '').replace(/[\s-]/g, '');
@@ -70,14 +89,15 @@ const FAIL_HINT: Record<string, string> = {
   line_error: '线路脚本异常。',
 };
 
-export async function phoneCall(task: Task, cp: PhoneCheckpoint, tools: WorkerTools, opts: PhoneOptions): Promise<WorkerOutcome> {
+export async function phoneCall(task: Task, cp: PhoneCheckpoint, answers: string[], tools: WorkerTools, opts: PhoneOptions): Promise<WorkerOutcome> {
   const f = opts.fetch ?? fetch;
   const base = opts.baseUrl.replace(/\/+$/, '');
+  if (answers.length && !cp.callId) applyAnswers(cp, answers);
 
   // 1. 计划
   if (!cp.plan) {
     const { plan, missing } = buildPlan(cp.args ?? {});
-    if (!plan) return { status: 'waiting_user', reason: 'question', prompt: `要打这通电话还缺：${missing}。请补充后我再发起审批。`, checkpoint: cp };
+    if (!plan) return { status: 'waiting_user', reason: 'question', prompt: `要打这通电话还缺：${missing}。请直接回复补充，我再发起审批。`, checkpoint: cp };
     cp.plan = plan;
   }
   const plan = cp.plan;

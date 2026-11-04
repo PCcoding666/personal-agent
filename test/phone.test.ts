@@ -82,6 +82,15 @@ test('打电话：缺号码先问用户；计划校验', async () => {
   assert.equal(q.type, 'question');
   assert.match(q.text, /电话号码/);
   assert.equal(api.calls.length, 0);
+  // 用户回答号码 → 计划补全 → 审批卡
+  const task = app.store.activeTasks('me')[0];
+  await app.control.command('me', { type: 'answer', taskId: task.id, text: '电话是 020-8888-8888', cmdId: 'a1' });
+  await app.control.idle();
+  const card = app.last()!;
+  assert.equal(card.type, 'approval_card');
+  assert.match(card.text, /广州酒家/);
+  assert.match(card.text, /02088888888/);
+  assert.equal(api.calls.length, 0);
   assert.deepEqual(buildPlan({ phone: '12' }).missing, '对方的电话号码');
   assert.deepEqual(buildPlan({ phone: '13800138000' }).missing, '要问什么（餐厅名，或这通电话的目的）');
   assert.equal(buildPlan({ phone: '+86 138 0013 8000', goal: '查套餐' }).plan!.phone, '+8613800138000');
