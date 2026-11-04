@@ -50,6 +50,7 @@ export async function createApp(config: AppConfig, opts: { plugins?: Plugin[]; n
       name: 'channel-weixin-auto',
       async apply(ctx) {
         if (config.weixin.enabled === false) return;
+        if (config.dbPath === ':memory:' && config.weixin.enabled !== true) return; // 内存库（测试/演示）不自动绑定真实微信
         const channel = new WeixinChannel({
           stateDir: config.dbPath === ':memory:' ? join(process.cwd(), 'data', 'weixin') : join(dirname(resolve(config.dbPath)), 'weixin'),
           tokenSource: config.weixin.tokenSource,

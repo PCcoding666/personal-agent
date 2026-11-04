@@ -82,6 +82,8 @@ export async function setup(patch: Partial<AppConfig> = {}, plugins: Plugin[] = 
     dbPath: ':memory:',
     defaultCwd: fx.root,
     router: { provider: 'keyword', model: 'x' },
+    channel: 'console', // 测试只走内存里的 ConsoleChannel，绝不碰真实微信
+    weixin: { enabled: false, tokenSource: 'own' },
     ...patch,
   };
   config.context.harnesses = { 'claude-code': { enabled: true, root: fx.claudeRoot }, codex: { enabled: true, root: join(fx.root, '.codex') } };
