@@ -238,10 +238,13 @@ async function serve(): Promise<void> {
   /scan                  立即采集一次
   /quit`;
 
-  const rl = createInterface({ input: process.stdin, output: process.stdout, prompt: '> ' });
-  if (process.stdin.isTTY) rl.prompt();
+  // 只有前台终端才读命令行；后台运行（nohup、输出重定向）时不碰 stdin，否则会被 SIGTTIN 挂起、整个服务停摆
+  const interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY);
+  const rl = interactive ? createInterface({ input: process.stdin, output: process.stdout, prompt: '> ' }) : null;
+  if (!interactive) console.log('  后台模式：不读取终端输入（微信 / 网页照常可用）');
+  rl?.prompt();
   let queue = Promise.resolve();
-  rl.on('line', (line) => {
+  rl?.on('line', (line) => {
     queue = queue.then(() => handle(line));
   });
 
@@ -288,7 +291,7 @@ async function serve(): Promise<void> {
     } catch (err) {
       console.error('错误：', (err as Error).message);
     }
-    if (process.stdin.isTTY) rl.prompt();
+    rl?.prompt();
   }
 
   async function shutdown(): Promise<void> {
@@ -298,9 +301,7 @@ async function serve(): Promise<void> {
     await app.close();
     process.exit(0);
   }
-  rl.on('close', () => {
-    // 非交互运行（例如放在后台）时 stdin 关闭，保持服务继续运行
-    if (!process.stdin.isTTY) return;
+  rl?.on('close', () => {
     queue = queue.then(shutdown);
   });
   process.on('SIGINT', () => void shutdown());
