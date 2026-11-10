@@ -1,5 +1,5 @@
 // 组装：按配置注册插件，构建控制服务、Router、采集器、Watchdog。
-import { mkdirSync } from 'node:fs';
+import { appendFileSync, mkdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { PluginContext, type Plugin } from './core/plugin.ts';
 import type { AppConfig } from './core/config.ts';
@@ -87,7 +87,18 @@ export async function createApp(config: AppConfig, opts: { plugins?: Plugin[]; n
       ctx.router = new KeywordRouter();
       routerName = '离线规则版';
     } else {
-      ctx.router = new LlmRouter(ctx.require(ctx.models, p, '模型提供方（检查 API key 环境变量）'), config.router.model);
+      // Router 的原始输出按行追加到 data/router.log（JSONL），排查分派问题时看它
+      const traceFile = config.dbPath === ':memory:' ? undefined : join(dirname(resolve(config.dbPath)), 'router.log');
+      const trace = traceFile
+        ? (t: unknown) => {
+            try {
+              appendFileSync(traceFile, `${JSON.stringify(t)}\n`);
+            } catch {
+              /* 日志写不进去不影响分派 */
+            }
+          }
+        : undefined;
+      ctx.router = new LlmRouter(ctx.require(ctx.models, p, '模型提供方（检查 API key 环境变量）'), config.router.model, trace);
       routerName = `${p}/${config.router.model}`;
     }
   }

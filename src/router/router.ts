@@ -25,7 +25,7 @@ export const ROUTER_SYSTEM_PROMPT = `你是用户本人的 Personal Agent（本�
 {"action":"reply","text":"..."}
   —— 能直接回答的问题，尤其是"我之前在哪个会话里做过/讨论过什么"这类跨 harness 回忆。回答要引用来源（harness、会话标题、时间），不要编造检索结果之外的内容。
 {"action":"append","taskId":"<已有任务ID>","ack":"..."}
-  —— 属于某个进行中的任务。
+  —— 仅当用户明确指着某个进行中的任务说话（"继续/接着/刚才那个任务/task_xxx"，或在回答该任务提出的问题）。标题相似不算；用户发来一条新指令（"让 xx 在 xx 做 xx"）一律 new_task，哪怕有个旧任务看起来差不多。
 {"action":"new_task","title":"...","kind":"run|handoff|follow_up","args":{...},"subscribe":["<话题ID>"],"ack":"..."}
   —— 需要真正执行：
   kind=run：让某个 harness 在某个目录执行一段任务。args={"harness":"claude-code|codex|dsh|qwen（用户没指定就省略）","cwd":"<绝对路径，可省略>","prompt":"<给 harness 的完整指令>"}
@@ -57,25 +57,63 @@ export function buildRouterUserPrompt(event: InboundEvent, tasks: Task[], hits: 
   }\n内容：${event.text}`;
 }
 
+/** Router 每次调用的原始记录：排查"为什么这样分派"时看这个。 */
+export interface RouterTrace {
+  at: string;
+  model: string;
+  event: { source: string; kind: string; externalId: string; text: string };
+  attempt: number;
+  raw: string;
+  decision: RouterDecision;
+}
+
+/** 用户消息里明确指向已有任务的说法；没有这些就不允许 append。 */
+const CONTINUATION_CUE = /继续|接着|接下来|刚才|刚刚|上一个|上个任务|那个任务|这个任务|之前(那|的)|前面(那|的)|task_\w+|appr_\w+/i;
+
+export function hasContinuationCue(text: string): boolean {
+  return CONTINUATION_CUE.test(text);
+}
+
 export class LlmRouter implements RouterProvider {
   private model: ModelProvider;
   private modelName: string;
-  constructor(model: ModelProvider, modelName: string) {
+  private trace?: (t: RouterTrace) => void;
+  constructor(model: ModelProvider, modelName: string, trace?: (t: RouterTrace) => void) {
     this.model = model;
     this.modelName = modelName;
+    this.trace = trace;
   }
 
   async decide(event: InboundEvent, tasks: Task[], ctx: RouterContext): Promise<RouterDecision> {
     const hits = event.kind === 'dm' ? ctx.search(event.text, 12) : [];
-    const raw = await this.model.chat(
-      this.modelName,
-      [
-        { role: 'system', content: ROUTER_SYSTEM_PROMPT },
-        { role: 'user', content: buildRouterUserPrompt(event, tasks, hits, ctx.recentSessions(8), ctx.runners()) },
-      ],
-      { json: true },
-    );
-    return parseDecision(raw, tasks, event.kind);
+    const sessions = ctx.recentSessions(8);
+    const runners = ctx.runners();
+    const ask = async (taskList: Task[], note: string, attempt: number): Promise<RouterDecision> => {
+      const raw = await this.model.chat(
+        this.modelName,
+        [
+          { role: 'system', content: ROUTER_SYSTEM_PROMPT },
+          { role: 'user', content: buildRouterUserPrompt(event, taskList, hits, sessions, runners) + note },
+        ],
+        { json: true },
+      );
+      const decision = parseDecision(raw, taskList, event.kind);
+      this.trace?.({
+        at: new Date().toISOString(),
+        model: this.modelName,
+        event: { source: event.source, kind: event.kind, externalId: event.externalId, text: event.text },
+        attempt,
+        raw,
+        decision,
+      });
+      return decision;
+    };
+    const first = await ask(tasks, '', 1);
+    // 用户没有明确说"继续某个任务"，模型却选了追加：多半是被相似标题带偏。去掉任务列表再问一次，只能在回复/新建里选。
+    if (first.action === 'append' && event.kind === 'dm' && !hasContinuationCue(event.text)) {
+      return ask([], '\n\n注意：用户这条消息没有提到要继续任何已有任务，不要选 append；是新指令就 new_task，是问题就 reply。', 2);
+    }
+    return first;
   }
 }
 

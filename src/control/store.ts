@@ -280,6 +280,14 @@ export class Store {
     return this.getApproval(id)!;
   }
 
+  /** 把到期仍未处理的审批标为 expired，返回这些审批（供控制服务关闭对应任务）。 */
+  expirePendingApprovals(): Row[] {
+    const nowIso = this.now().toISOString();
+    const rows = this.db.prepare("SELECT * FROM approvals WHERE state = 'pending' AND expires_at < ?").all(nowIso) as Row[];
+    for (const a of rows) this.db.prepare("UPDATE approvals SET state = 'expired', decided_at = ? WHERE id = ?").run(this.ts(), a.id);
+    return rows;
+  }
+
   /** 已批准、未过期、且内容未变动才算有效；内容变动需重新审批。 */
   isApprovalValid(id: string, content: unknown): boolean {
     const a = this.getApproval(id);

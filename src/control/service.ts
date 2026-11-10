@@ -79,8 +79,32 @@ export class ControlService {
     return this.process(ev);
   }
 
+  /**
+   * 审批到期仍没人处理：把等它的任务直接标为失败并告知用户，不再无限提醒，
+   * 也不让 Router 把新指令误追加进这种"死任务"。返回关闭的任务 ID。
+   */
+  async closeExpiredApprovals(): Promise<string[]> {
+    const closed: string[] = [];
+    for (const a of this.store.expirePendingApprovals()) {
+      const task = this.store.getTask(String(a.task_id));
+      if (!task || task.state !== 'waiting_user' || task.waitingFor !== `approval:${a.id}`) continue;
+      this.store.updateTask(task.id, { state: 'failed', waitingFor: undefined, result: `审批 ${a.id} 已过期，任务关闭` }, true);
+      this.store.unsubscribeTask(task.id);
+      this.log(`审批过期：${a.id}，关闭任务 ${task.id}`);
+      await this.send(task.ownerId, {
+        type: 'text',
+        text: `任务「${task.title}」的审批（${a.id}）已过期，我已关闭这个任务。还需要的话重新发一遍指令即可。`,
+        taskId: task.id,
+        data: quietFor(task),
+      });
+      closed.push(task.id);
+    }
+    return closed;
+  }
+
   /** 重启后补处理状态为 new 的事件。 */
   async recover(): Promise<void> {
+    await this.closeExpiredApprovals();
     for (const ev of this.store.pendingEvents()) await this.process(ev);
     for (const t of this.store.activeTasks()) {
       if (t.state === 'running') this.store.updateTask(t.id, { state: 'queued' });
@@ -113,6 +137,7 @@ export class ControlService {
 
     const router = this.ctx.router;
     if (!router) throw new Error('Router 未注册');
+    await this.closeExpiredApprovals(); // 先清掉等过期审批的死任务，Router 看到的都是还能推进的任务
     let decision;
     try {
       decision = await router.decide(ev, this.store.activeTasks(ev.ownerId), this.routerContext());

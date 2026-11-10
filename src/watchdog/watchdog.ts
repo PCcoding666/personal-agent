@@ -39,6 +39,7 @@ export class Watchdog {
 
   async check(): Promise<WatchdogFinding[]> {
     const findings: WatchdogFinding[] = [];
+    await this.control.closeExpiredApprovals();
     const now = this.now().getTime();
     const minutesSince = (iso: string) => (now - new Date(iso).getTime()) / 60_000;
 

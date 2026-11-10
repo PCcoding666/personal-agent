@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { setup, dm, CC_SESSION, CODEX_SESSION } from './helpers.ts';
-import { parseDecision, KeywordRouter } from '../src/router/router.ts';
+import { parseDecision, KeywordRouter, LlmRouter, hasContinuationCue } from '../src/router/router.ts';
 import { redact } from '../src/context/redact.ts';
 import { queryTerms } from '../src/context/recall.ts';
 import { renderBundle } from '../src/context/store.ts';
@@ -208,7 +208,7 @@ test('审批与内容绑定、有效期；操作记录幂等', async () => {
 });
 
 test('Watchdog：等用户过久时提醒一次', async () => {
-  const app = await setup();
+  const app = await setup({ approvalTtlMinutes: 1000 });
   await app.control.ingest(dm('让 claude 做点事'));
   await app.control.idle();
   const before = app.channel.sent.length;
@@ -291,4 +291,58 @@ test('dsh 执行器：没有 DeepSeek 密钥但有 DashScope 密钥时改用千�
   assert.equal(resolveDsh({ ...base, model: 'qwen3-coder-plus' }, { DASHSCOPE_API_KEY: 'x' }).env?.PA_DSH_MODEL, 'qwen3-coder-plus');
   assert.deepEqual(resolveDsh(base, { DASHSCOPE_API_KEY: 'x', DEEPSEEK_API_KEY: 'y' }), base);
   assert.deepEqual(resolveDsh({ ...base, dashscope: false }, { DASHSCOPE_API_KEY: 'x' }).args, base.args);
+});
+
+test('审批过期：任务直接关闭并通知，不再提醒，Router 也看不到它', async () => {
+  const app = await setup({ approvalTtlMinutes: 30 });
+  await app.control.ingest(dm('让 claude 在 /tmp/demo 写个 hello.py'));
+  await app.control.idle();
+  const approval = app.last()!;
+  assert.equal(approval.type, 'approval_card');
+  app.advance(31);
+  const closed = await app.control.closeExpiredApprovals();
+  assert.equal(closed.length, 1);
+  const t = app.store.getTask(closed[0])!;
+  assert.equal(t.state, 'failed');
+  assert.match(app.last()!.text, /已过期/);
+  assert.equal(app.store.getApproval(approval.approvalId!)!.state, 'expired');
+  assert.equal(app.store.activeTasks('me').length, 0);
+  // 之后 watchdog 不再为它发提醒
+  const n = app.channel.sent.length;
+  app.advance(200);
+  await app.watchdog.check();
+  assert.equal(app.channel.sent.length, n);
+  // 同样的指令再发一次，是一条全新的任务 + 新审批卡
+  await app.control.ingest(dm('让 claude 在 /tmp/demo 写个 hello.py'));
+  await app.control.idle();
+  assert.equal(app.last()!.type, 'approval_card');
+  assert.notEqual(app.last()!.approvalId, approval.approvalId);
+  await app.close();
+});
+
+test('LlmRouter：用户没说"继续"却被判成追加时，去掉任务列表重问一次；原始输出可追踪', async () => {
+  const outputs = [
+    '{"action":"append","taskId":"task_old","ack":"收到：将让 dsh 创建 hello.py"}',
+    '{"action":"new_task","title":"写 hello.py","kind":"run","args":{"harness":"dsh","prompt":"写 hello.py"}}',
+  ];
+  const prompts: string[] = [];
+  const model = { chat: async (_m: string, msgs: { content: string }[]) => (prompts.push(msgs[1].content), outputs.shift()!) } as any;
+  const traces: any[] = [];
+  const router = new LlmRouter(model, 'test-model', (t) => traces.push(t));
+  const ctx = { search: () => [], recentSessions: () => [], runners: () => ['dsh'] };
+  const tasks = [{ id: 'task_old', title: '创建并运行 hello.py', kind: 'run', state: 'waiting_user' }] as any;
+  const d = await router.decide(dm('让 dsh 在 ~/x 写一个 hello.py'), tasks, ctx);
+  assert.equal(d.action, 'new_task');
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[1], /不要选 append/);
+  assert.equal(traces.length, 2);
+  assert.equal(traces[0].decision.action, 'append');
+  assert.match(traces[0].raw, /task_old/);
+  // 用户明确说"继续"：允许追加，不重问
+  outputs.push('{"action":"append","taskId":"task_old","ack":"好"}');
+  const d2 = await router.decide(dm('继续刚才那个任务，顺便打印目录'), tasks, ctx);
+  assert.equal(d2.action, 'append');
+  assert.equal(prompts.length, 3);
+  assert.equal(hasContinuationCue('让 dsh 写 hello.py'), false);
+  assert.equal(hasContinuationCue('回答 task_abc 可以'), true);
 });
