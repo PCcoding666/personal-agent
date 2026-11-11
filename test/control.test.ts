@@ -360,3 +360,17 @@ test('执行器：工作目录不存在时先创建再运行，而不是报 spaw
   assert.ok(existsSync(cwd));
   rmSync(join(tmpdir(), cwd.split('/').slice(-2)[0]), { recursive: true, force: true });
 });
+
+test('测试模式 approval.auto：run 任务不发审批卡直接执行并回报', async () => {
+  const app = await setup({ approval: { auto: true } } as any);
+  await app.control.ingest(dm('让 codex 在 /tmp/demo 跑一下测试'));
+  await app.control.idle();
+  const types = app.channel.sent.map((m) => m.msg.type);
+  assert.ok(!types.includes('approval_card'), `不应出现审批卡：${types.join(',')}`);
+  assert.ok(app.channel.sent.some((m) => /跳过审批/.test(m.msg.text)));
+  const t = app.store.activeTasks('me');
+  assert.equal(t.length, 0); // 已执行完
+  const done = app.store.db.prepare("select state from tasks order by created_at desc limit 1").get() as any;
+  assert.equal(done.state, 'done');
+  await app.close();
+});

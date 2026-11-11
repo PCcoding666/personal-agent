@@ -1,5 +1,6 @@
 // 打电话任务（phone_call）：调用 voice-bot 的电话工具接口（~/MyProject/voice-bot/TOOL_API.md）。
 // 流程：整理拨打计划 → 审批（与计划绑定）→ 登记操作（重启后不重拨）→ POST /calls → 定时查 GET /calls/{id} → 回报结论。
+import { createHash } from 'node:crypto';
 import type { WorkerTools } from '../../core/plugin.ts';
 import type { Task, WorkerOutcome } from '../../core/types.ts';
 
@@ -103,9 +104,14 @@ export async function phoneCall(task: Task, cp: PhoneCheckpoint, answers: string
   const plan = cp.plan;
 
   // 2. 审批（与计划绑定，计划变了要重新审批）
-  if (!cp.approvalId || !tools.isApproved(cp.approvalId, plan)) {
+  const auto = tools.autoApprove('phone_call', { ...plan, dialer: opts.dialer });
+  if (!auto && (!cp.approvalId || !tools.isApproved(cp.approvalId, plan))) {
     cp.approvalId = tools.requestApproval(`打电话：${plan.restaurant ?? plan.callee ?? plan.phone}`, plan);
     return { status: 'waiting_user', reason: 'approval', prompt: `请审批：${describePlan(plan)}`, checkpoint: cp, approvalId: cp.approvalId };
+  }
+  if (auto && !cp.approvalId) {
+    cp.approvalId = `auto_${createHash('sha1').update(JSON.stringify(plan)).digest('hex').slice(0, 12)}`;
+    await tools.notify(`测试模式，跳过审批（mock 线路）：${describePlan(plan)}`);
   }
 
   // 3. 发起（登记操作，重启后不重拨）

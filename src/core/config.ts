@@ -42,6 +42,8 @@ export interface AppConfig {
   };
   phone: { baseUrl: string; dialer?: string; pollSec: number; maxMinutes: number }; // voice-bot 电话工具接口
   approvalTtlMinutes: number;
+  /** 测试阶段：auto=true 时任务不再发审批卡直接执行（真拨电话除外，仍要审批） */
+  approval: { auto: boolean };
   watchdog: { intervalSec: number; stallMinutes: number; remindMinutes: number };
   runners: Record<string, RunnerConfig | false>; // 覆盖或新增 harness 执行器；false 表示禁用
   defaultCwd: string; // 未指定目录时 harness 在这里执行
@@ -81,6 +83,7 @@ export const DEFAULT_CONFIG: AppConfig = {
   weixin: { enabled: 'auto', tokenSource: 'own' },
   phone: { baseUrl: 'http://127.0.0.1:8765', pollSec: 15, maxMinutes: 12 },
   approvalTtlMinutes: 30,
+  approval: { auto: false },
   watchdog: { intervalSec: 60, stallMinutes: 30, remindMinutes: 120 },
   runners: {},
   defaultCwd: existsSync(join(HOME, 'MyProject')) ? join(HOME, 'MyProject') : process.cwd(),

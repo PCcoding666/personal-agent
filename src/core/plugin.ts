@@ -100,6 +100,8 @@ export interface WorkerTools {
   /** 申请审批：返回审批单 ID，审批与 content 的哈希绑定。 */
   requestApproval(summary: string, content: unknown): string;
   isApproved(approvalId: string, content: unknown): boolean;
+  /** 测试模式开关：这类操作是否可以跳过审批直接执行（config.approval.auto；真拨电话永远 false）。 */
+  autoApprove(kind: 'run_harness' | 'phone_call', content?: unknown): boolean;
   /** 有副作用的操作先登记，结果不明时必须先回查。 */
   actions: ActionLogHandle;
   log(msg: string): void;

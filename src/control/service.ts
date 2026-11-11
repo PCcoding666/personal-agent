@@ -340,6 +340,14 @@ export class ControlService {
       notify: (text) => this.send(task.ownerId, { type: 'text', text, taskId: task.id, data: quietFor(task) }),
       requestApproval: (summary, content) => this.store.createApproval(task.id, task.ownerId, summary, content, ttl),
       isApproved: (id, content) => this.store.isApprovalValid(id, content),
+      autoApprove: (kind, content) => {
+        if (!this.config.approval?.auto) return false;
+        if (kind === 'phone_call') {
+          const dialer = (content as { dialer?: string } | undefined)?.dialer ?? this.config.phone.dialer ?? 'mock';
+          if (dialer !== 'mock') return false; // 真拨电话有外部副作用，测试模式也要人点头
+        }
+        return true;
+      },
       actions: {
         prepare: (kind, key, detail) => this.store.prepareAction(task.id, kind, key, detail),
         commit: (id, result) => this.store.setActionState(id, 'committed', result),

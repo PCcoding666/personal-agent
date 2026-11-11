@@ -75,7 +75,12 @@ export class BuiltinWorker implements WorkerRuntime {
   /** 审批（与执行计划绑定）→ 登记操作 → 执行 → 记录结果。 */
   private async approveAndRun(task: Task, cp: Checkpoint, tools: WorkerTools): Promise<WorkerOutcome> {
     const plan = cp.plan!;
-    if (!cp.approvalId || !tools.isApproved(cp.approvalId, plan)) {
+    const auto = tools.autoApprove('run_harness', plan);
+    if (auto && cp.stage !== 'auto_approved') {
+      cp.stage = 'auto_approved';
+      await tools.notify(`测试模式，跳过审批：让 ${plan.harness} 在 ${plan.cwd} 执行。`);
+    }
+    if (!auto && (!cp.approvalId || !tools.isApproved(cp.approvalId, plan))) {
       cp.approvalId = tools.requestApproval(`让 ${plan.harness} 在 ${plan.cwd} 执行`, plan);
       cp.stage = 'awaiting_approval';
       return {
