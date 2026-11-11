@@ -2,6 +2,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { setup, dm, CC_SESSION, CODEX_SESSION } from './helpers.ts';
 import { parseDecision, KeywordRouter, LlmRouter, hasContinuationCue } from '../src/router/router.ts';
+import { CliRunner } from '../src/plugins/runners/index.ts';
+import { existsSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { redact } from '../src/context/redact.ts';
 import { queryTerms } from '../src/context/recall.ts';
 import { renderBundle } from '../src/context/store.ts';
@@ -345,4 +349,14 @@ test('LlmRouter：用户没说"继续"却被判成追加时，去掉任务列表
   assert.equal(prompts.length, 3);
   assert.equal(hasContinuationCue('让 dsh 写 hello.py'), false);
   assert.equal(hasContinuationCue('回答 task_abc 可以'), true);
+});
+
+test('执行器：工作目录不存在时先创建再运行，而不是报 spawn ENOENT', async () => {
+  const cwd = join(tmpdir(), `pa-runner-${Date.now()}`, 'deep');
+  const runner = new CliRunner('echo', { command: 'echo', args: ['{prompt}'] } as any, '/bin/echo');
+  const r = await runner.run({ prompt: 'hi', cwd });
+  assert.equal(r.ok, true);
+  assert.equal(r.output, 'hi');
+  assert.ok(existsSync(cwd));
+  rmSync(join(tmpdir(), cwd.split('/').slice(-2)[0]), { recursive: true, force: true });
 });

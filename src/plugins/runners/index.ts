@@ -7,7 +7,7 @@
 // 命令不在 PATH 上时，到各 App 内置的位置找（Claude Desktop、Codex Desktop、~/.npm-global 等）。
 // 都找不到时，由 qwen.ts 的内置小型执行器兜底（需要 DASHSCOPE_API_KEY）。
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { HarnessRunner, HarnessRunRequest, HarnessRunResult, Plugin } from '../../core/plugin.ts';
@@ -155,6 +155,8 @@ export class CliRunner implements HarnessRunner {
     return new Promise((resolve) => {
       let child;
       try {
+        // 工作目录不存在时 spawn 会报一条误导性的 "spawn <bin> ENOENT"；任务的目录由审批卡写明，这里直接建好
+        mkdirSync(req.cwd, { recursive: true });
         child = spawn(this.bin, args, { cwd: req.cwd, env: { ...process.env, ...this.cfg.env, PATH: `${process.env.PATH ?? ''}:/opt/homebrew/bin:/usr/local/bin:${join(HOME, '.npm-global', 'bin')}` }, stdio: ['ignore', 'pipe', 'pipe'] });
       } catch (e) {
         return resolve({ ok: false, output: '', error: (e as Error).message });
@@ -167,7 +169,8 @@ export class CliRunner implements HarnessRunner {
       const timer = setTimeout(() => child.kill('SIGTERM'), req.timeoutMs ?? this.cfg.timeoutMs ?? 15 * 60_000);
       child.on('error', (e) => {
         clearTimeout(timer);
-        resolve({ ok: false, output: out, error: e.message });
+        const hint = (e as NodeJS.ErrnoException).code === 'ENOENT' ? (existsSync(this.bin) ? `（命令 ${this.bin} 存在，请检查工作目录 ${req.cwd}）` : `（命令 ${this.bin} 不存在）`) : '';
+        resolve({ ok: false, output: out, error: e.message + hint });
       });
       child.on('close', (code, signal) => {
         clearTimeout(timer);
