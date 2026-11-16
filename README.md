@@ -12,6 +12,8 @@
 
 架构图与时序图：[docs/architecture.md](docs/architecture.md)
 
+手机界面操作与 Redmi 美团订位预览：[docs/mobile.md](docs/mobile.md)。支持本地 USB 和可达私网中的 Portal 无线连接；预览模式不会提交预订。
+
 ## 快速开始
 
 只需要 Node.js ≥ 22.18（运行时零依赖，直接运行 TypeScript，不用构建）。

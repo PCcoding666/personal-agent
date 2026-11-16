@@ -116,7 +116,7 @@ export async function phoneCall(task: Task, cp: PhoneCheckpoint, answers: string
 
   // 3. 发起（登记操作，重启后不重拨）
   if (!cp.callId) {
-    const act = tools.actions.prepare('phone_call', cp.approvalId, plan);
+    const act = tools.actions.prepare('phone_call', cp.approvalId!, plan);
     cp.actionId = act.id;
     if (act.state === 'committed' && act.result) cp.callId = act.result;
     else if (act.state === 'unknown') return { status: 'waiting_user', reason: 'question', prompt: `上次发起「${task.title}」的结果不明，为避免重复拨打我先暂停。可以取消该任务后重新发起。`, checkpoint: cp };

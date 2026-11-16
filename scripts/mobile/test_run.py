@@ -1,0 +1,137 @@
+import unittest
+from types import SimpleNamespace
+import run
+
+
+class RuntimeSafetyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_uncertain_action_latches_and_never_replays(self):
+        Guard=getattr(run,'SafetyLatch',None)
+        self.assertIsNotNone(Guard)
+        guard=Guard(); gestures=[]
+        async def action():
+            gestures.append('tap')
+            return SimpleNamespace(success=False,summary='transport timeout')
+        with self.assertRaises(RuntimeError): await guard.action(action)
+        with self.assertRaises(RuntimeError): await guard.action(action)
+        self.assertEqual(gestures,['tap'])
+        with self.assertRaises(RuntimeError): guard.ensure()
+
+    async def test_driver_exception_latches(self):
+        Guard=getattr(run,'SafetyLatch',None)
+        self.assertIsNotNone(Guard)
+        guard=Guard()
+        async def action(): raise TimeoutError('unknown outcome')
+        with self.assertRaises(RuntimeError): await guard.action(action)
+        with self.assertRaises(RuntimeError): guard.ensure()
+
+    async def test_foreign_app_never_reaches_formatter_or_model(self):
+        Provider=getattr(run,'RestrictedProvider',None)
+        self.assertIsNotNone(Provider)
+        class Driver:
+            async def get_ui_tree(self):
+                return {'a11y_tree': {}, 'phone_state':{'packageName':'com.private.app'}, 'device_context':{'screen_bounds':{'width':100,'height':200}}}
+        class Formatter:
+            def _state_from_data(self, data): raise AssertionError('foreign content leaked')
+        provider=Provider(Driver(), Formatter(), run.SafetyLatch(), 'com.sankuai.meituan')
+        with self.assertRaises(RuntimeError): await provider.get_state()
+        with self.assertRaises(RuntimeError): await provider.get_final_state()
+
+    def test_doctor_rejects_invalid_tree(self):
+        check=getattr(run,'validate_tree',None)
+        self.assertIsNotNone(check)
+        for bad in [{}, {'a11y_tree':{}, 'phone_state':{}, 'device_context':{}}]:
+            with self.assertRaises(ValueError): check(bad)
+        check({'a11y_tree':{}, 'phone_state':{'packageName':'test'},'device_context':{'screen_bounds':{'width':100,'height':200}}})
+
+    def test_actual_portal_tree_is_a_root_object(self):
+        run.validate_tree({'a11y_tree':{'className':'FrameLayout','children':[]},'phone_state':{'packageName':'test'},'device_context':{'screen_bounds':{'width':100,'height':200}}})
+
+    def test_formatter_preserves_safety_metadata_discarded_by_upstream(self):
+        make=getattr(run,'make_formatter',None)
+        self.assertIsNotNone(make)
+        node=make()._format_node({'text':'搜索','className':'android.widget.EditText','isFocused':True,'isEditable':True,'isClickable':True,'isVisibleToUser':True,'hint':'搜索餐厅','children':[{'text':'提交'}]},0)
+        self.assertTrue(node['focused'])
+        self.assertTrue(node['editable'])
+        self.assertTrue(node['clickable'])
+        self.assertEqual(node['hint'],'搜索餐厅')
+        self.assertIn('提交',node['guardLabel'])
+
+    async def test_policy_exception_prevents_followup_tools(self):
+        guard=run.SafetyLatch()
+        wrap=getattr(guard,'wrap',None)
+        self.assertIsNotNone(wrap)
+        async def bad(): raise ValueError('invalid focus')
+        with self.assertRaises(RuntimeError): await wrap(bad)()
+        with self.assertRaises(RuntimeError): guard.ensure()
+
+    def test_kimi_request_omits_unsupported_temperature(self):
+        factory=getattr(run,'make_llm',None)
+        self.assertIsNotNone(factory)
+        llm=factory({'model':'kimi-k3.1-pro','apiBase':'https://dashscope.aliyuncs.com/compatible-mode/v1'},'test-key')
+        body=llm._get_model_kwargs()
+        self.assertNotIn('temperature',body)
+        self.assertEqual(body['extra_body'],{'enable_thinking':False})
+        self.assertEqual(body['model'],'kimi-k3.1-pro')
+
+    def test_diagnostic_events_keep_tool_status_without_screen_content(self):
+        collect=getattr(run,'event_metadata',None)
+        self.assertIsNotNone(collect)
+        Event=type('FastAgentResponseEvent',(),{})
+        ev=Event(); ev.code='<function_calls>secret</function_calls>'; ev.thought='private thought'; ev.tool_call_status='valid'; ev.usage=None
+        row=collect(ev)
+        self.assertEqual(row['tool_call_status'],'valid')
+        self.assertTrue(row['has_tools'])
+        self.assertNotIn('secret',str(row)); self.assertNotIn('private thought',str(row))
+        self.assertIsNone(collect(type('RecordUIStateEvent',(),{})()))
+
+    def test_provider_error_is_reported_without_trusting_business_success(self):
+        classify=getattr(run,'diagnostic_error',None)
+        self.assertIsNotNone(classify)
+        self.assertIn('限流',classify('Error code: 429 Throttling.ResourceExhausted'))
+        self.assertEqual(classify('订位成功已付款'), '')
+
+    def test_configured_llm_sends_chat_completion_tool_schema(self):
+        from mobilerun.agent.fast_agent.native_tools import native_tool_kwargs
+        llm=run.make_llm({'model':'kimi-k3.1-pro','apiBase':'https://dashscope.aliyuncs.com/compatible-mode/v1'},'test-key')
+        self.assertTrue(getattr(llm,'supports_native_tool_calls',False))
+        kwargs=native_tool_kwargs(llm,[{'name':'click','description':'visible index','parameters':{'type':'object','properties':{'index':{'type':'number'}}}}],False)
+        self.assertEqual(kwargs['tools'][0]['function']['name'],'click')
+        self.assertFalse(kwargs['parallel_tool_calls'])
+
+    async def test_keyboard_restores_after_success_and_failure(self):
+        cls=getattr(run,'KeyboardRestore',None)
+        self.assertIsNotNone(cls)
+        class Device:
+            current='com.original/.IME'
+            async def shell(self,cmd):
+                if cmd=='settings get secure default_input_method': return self.current
+                if cmd.startswith('ime set '): self.current=cmd[8:]; return 'selected'
+                raise AssertionError(cmd)
+        for failed in [False,True]:
+            device=Device(); session=cls(device,'com.portal/.IME');await session.capture()
+            try:
+                device.current='com.portal/.IME'
+                if failed: raise RuntimeError('connection failed after keyboard setup')
+            except RuntimeError: pass
+            finally: await session.restore()
+            self.assertEqual(device.current,'com.original/.IME')
+
+    async def test_keyboard_does_not_override_user_selection(self):
+        cls=getattr(run,'KeyboardRestore',None)
+        self.assertIsNotNone(cls)
+        class Device:
+            current='com.original/.IME'
+            async def shell(self,cmd):
+                if cmd=='settings get secure default_input_method': return self.current
+                raise AssertionError('Must not set keyboard after user changes it')
+        device=Device(); session=cls(device,'com.portal/.IME');await session.capture()
+        device.current='com.userchoice/.IME'
+        await session.restore()
+        self.assertEqual(device.current,'com.userchoice/.IME')
+
+    def test_formatter_does_not_invent_meaningful_label_from_classname(self):
+        formatter=run.make_formatter()
+        node=formatter._format_node({'className':'android.widget.TextView','text':'','isVisibleToUser':True},0)
+        self.assertFalse(node.get('labelKnown',True))
+        icon=formatter._format_node({'className':'android.widget.TextView','text':'큚','isVisibleToUser':True},1)
+        self.assertFalse(icon.get('labelKnown',True))

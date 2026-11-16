@@ -65,6 +65,7 @@ export async function createApp(config: AppConfig, opts: { plugins?: Plugin[]; n
       defaultCwd: config.defaultCwd,
       handoffDir: config.dbPath === ':memory:' ? join(process.cwd(), 'data', 'handoffs') : join(dirname(resolve(config.dbPath)), 'handoffs'),
       phone: config.phone,
+      mobile: { ...config.mobile, model: config.mobile.model || config.worker.model },
     }),
   ];
   // 后注册的同名插件覆盖先注册的，测试可以传入自己的 mock

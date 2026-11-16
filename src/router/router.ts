@@ -26,11 +26,12 @@ export const ROUTER_SYSTEM_PROMPT = `你是用户本人的 Personal Agent（本�
   —— 能直接回答的问题，尤其是"我之前在哪个会话里做过/讨论过什么"这类跨 harness 回忆。回答要引用来源（harness、会话标题、时间），不要编造检索结果之外的内容。
 {"action":"append","taskId":"<已有任务ID>","ack":"..."}
   —— 仅当用户明确指着某个进行中的任务说话（"继续/接着/刚才那个任务/task_xxx"，或在回答该任务提出的问题）。标题相似不算；用户发来一条新指令（"让 xx 在 xx 做 xx"）一律 new_task，哪怕有个旧任务看起来差不多。
-{"action":"new_task","title":"...","kind":"run|handoff|follow_up","args":{...},"subscribe":["<话题ID>"],"ack":"..."}
+{"action":"new_task","title":"...","kind":"run|handoff|follow_up|phone_call|mobile_task","args":{...},"subscribe":["<话题ID>"],"ack":"..."}
   —— 需要真正执行：
   kind=run：让某个 harness 在某个目录执行一段任务。args={"harness":"claude-code|codex|dsh|qwen（用户没指定就省略）","cwd":"<绝对路径，可省略>","prompt":"<给 harness 的完整指令>"}
   kind=handoff：把某个 harness 会话的上下文接续到另一个 harness。args={"from":"<harness>","sessionId":"<可省略，默认最近一个>","to":"<harness，可省略表示只生成接续说明>","instruction":"<接续后要做什么>"}
   kind=follow_up：harness 会话空闲时仍有未解决的错误或悬而未决的问题，需要跟进。subscribe 填事件的话题ID。
+  kind=mobile_task：手机界面预览测试。args={"goal":"<用户完整要求>","scenario":"meituan_booking|taobao_water"}。meituan_booking 在美团找餐厅或验证订位表单；taobao_water 仅在淘宝验证整箱矿泉水的规格和配送页面。均不提交订单或预订、不付款、不拨号、不发送消息。其他购物类别不支持。美团订位用这个；明确要求打电话才选 phone_call。
   kind=phone_call：替用户打电话问事情（订位/问位、咨询）。args={"phone":"<对方电话，必须由用户提供，不要编>","restaurant":"<餐厅名，订位时>","date":"今天","time":"18:00","party_size":2,"extra":"<其他要求>","goal":"<非订位的咨询目的>","callee":"<对方名称>","context":"<已知信息>"}。订位/问位一律填 restaurant+date+time+party_size（不要写进 goal）；restaurant/callee 必须照用户原话完整抄写（含"测试"之类前缀，不删不改）；用户没说的字段不填（不要编 context）。用户没给电话号码时仍可新建任务，Worker 会向用户要号码。只问不订。
 {"action":"ignore","reason":"..."}
   —— 不需要行动（例如 harness 会话正常结束）。
@@ -117,7 +118,7 @@ export class LlmRouter implements RouterProvider {
   }
 }
 
-const TASK_KINDS = ['run', 'handoff', 'follow_up'];
+const TASK_KINDS = ['run', 'handoff', 'follow_up', 'phone_call', 'mobile_task'];
 
 /** 解析并校验模型输出；不合法时：用户消息退化为直接回复原文，harness 事件则忽略（不把模型的原始输出发给用户）。 */
 export function parseDecision(raw: string, tasks: Task[], eventKind: InboundEvent['kind'] = 'dm'): RouterDecision {
@@ -200,6 +201,12 @@ export class KeywordRouter implements RouterProvider {
       const [from, to] = harnesses.length >= 2 ? harnesses : [harnesses[0], undefined];
       const instruction = text.replace(/.*?(?:继续|接着|接续)(?:做)?[:：]?/, '').trim() || '继续之前未完成的工作';
       return { action: 'new_task', title: `接续 ${from}${to ? ` → ${to}` : ''}`, kind: 'handoff', args: { from, to, instruction }, ack: '好的，我先整理那个会话的上下文。' };
+    }
+    if (/淘宝/.test(text) && /矿泉水/.test(text)) {
+      return { action: 'new_task', title: `手机：${text.slice(0, 24)}`, kind: 'mobile_task', args: { goal: text, scenario: 'taobao_water' }, ack: '准备验证淘宝矿泉水规格和配送页面，不提交订单。' };
+    }
+    if (/(美团|mobilerun)/i.test(text) && /(订位|订座|餐厅|找店|测试|预览)/.test(text) && !/打电话|打个电话|拨打/.test(text)) {
+      return { action: 'new_task', title: `手机：${text.slice(0, 24)}`, kind: 'mobile_task', args: { goal: text, scenario: 'meituan_booking' }, ack: '准备在手机上验证美团界面，不提交预订。' };
     }
     // 打电话：订位 / 问位 / 咨询
     if (/打电话|打个电话|订(个|一个)?(位|座|桌|餐)|问问?(有没有|还有)位/.test(text)) {

@@ -5,3 +5,4 @@ data/
 .env
 config/config.json
 .DS_Store
+__pycache__/
