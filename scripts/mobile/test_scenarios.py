@@ -44,3 +44,262 @@ class WaterScenarioTests(unittest.TestCase):
 
 
 if __name__=='__main__': unittest.main()
+
+
+class QueueScenarioTests(unittest.TestCase):
+    target = {'restaurant':'海底捞(后海店)', 'partySize':4}
+
+    def evidence(self, page, target=None):
+        import scenarios
+        fn = getattr(scenarios, 'queue_evidence', None)
+        self.assertIsNotNone(fn, 'read-only queue evidence parser missing')
+        return fn(page, target or self.target)
+
+    def page(self, row='小桌 2-4人 前面5桌 预计等待20-30分钟'):
+        return ui('海底捞(后海店)', '排队取号', row, '中桌 5-6人 前面12桌 预计等待60分钟', '取号')
+
+    def test_queue_associates_matching_table_range_ahead_and_eta(self):
+        evidence = self.evidence(self.page())
+        self.assertTrue(evidence['ready'])
+        self.assertEqual(evidence['tableType'], '小桌')
+        self.assertEqual(evidence['peopleRange'], [2,4])
+        self.assertEqual(evidence['ahead'], 5)
+        self.assertEqual(evidence['eta'], '20-30分钟')
+        self.assertFalse(evidence['submitted'])
+
+    def test_absent_eta_is_unknown_and_zero_is_valid(self):
+        evidence = self.evidence(self.page('小桌 2-4人 前面0桌'))
+        self.assertTrue(evidence['ready'])
+        self.assertEqual(evidence['ahead'], 0)
+        self.assertIsNone(evidence['eta'])
+
+    def test_closed_and_unavailable_never_count_as_zero(self):
+        for state in ['暂未开放', '今日取号已结束', '暂停取号', '暂无排队信息', '距离门店太远']:
+            with self.subTest(state=state):
+                result=self.evidence(self.page('小桌 2-4人 '+state))
+                self.assertFalse(result['ready'])
+                self.assertIsNone(result['ahead'])
+
+    def test_wrong_shop_search_editable_hidden_and_ambiguous_evidence_rejected(self):
+        pages=[ui('其他店','排队取号','小桌 2-4人 前面5桌'),
+               ui('海底捞(后海店)','搜索历史','排队取号','小桌 2-4人 前面5桌'),
+               ui('海底捞(后海店)','排队取号','中桌 5-6人 前面5桌'),
+               ui('海底捞(后海店)','排队取号','小桌 2-4人 前面5桌','中桌 4-6人 前面8桌')]
+        hidden=self.page(); hidden.elements[0]['visible']=False; pages.append(hidden)
+        typed=self.page(); typed.elements[0]['editable']=True; pages.append(typed)
+        unrelated=self.page('小桌 2-4人'); pages.append(unrelated)
+        for page in pages:
+            with self.subTest(page=page.formatted_text): self.assertFalse(self.evidence(page)['ready'])
+        self.assertFalse(self.evidence(self.page(), {'restaurant':'','partySize':4})['ready'])
+
+    def test_verification_phone_and_fee_override_even_complete_snapshot(self):
+        for barrier in ['安全验证','请输入手机号','取号需支付1元']:
+            page=self.page(); page.elements.extend(ui(barrier).elements)
+            result=self.evidence(page)
+            self.assertFalse(result['ready']); self.assertEqual(result['status'],'blocked')
+
+    def test_queue_navigation_blocks_all_queue_writes_and_hidden_submit_children(self):
+        import scenarios
+        check=getattr(scenarios, 'check_queue_target', None)
+        self.assertIsNotNone(check)
+        for text in ['取号','立即排号','取消排队','确认取号','排队取号','提交','电话','支付']:
+            with self.subTest(text=text), self.assertRaises(ValueError): check({'text':text}, self.page())
+        with self.assertRaises(ValueError): check({'text':'排队详情','guardLabel':'排队详情 取号'}, self.page())
+        check({'text':'排队详情'}, self.page())
+
+    def test_hidden_queue_row_and_invalid_bounds_cannot_create_proof(self):
+        for metadata in [{'visibleToUser':False},{'isVisibleToUser':False},{'offscreen':True},{'bounds':'0,0,0,0'},{'bounds':'bad'}]:
+            page=self.page(); page.elements[2].update(metadata)
+            self.assertFalse(self.evidence(page)['ready'])
+
+    def test_parent_row_may_associate_visible_child_cells_but_not_hidden_cells(self):
+        page=ui('海底捞(后海店)','排队取号')
+        row={'bounds':'0,100,600,200','children':[
+            {'text':'小桌','bounds':'0,100,100,150'},
+            {'text':'2-4人','bounds':'100,100,200,150'},
+            {'text':'前面5桌','bounds':'200,100,300,150'},
+            {'text':'预计等待20分钟','bounds':'300,100,500,150'}]}
+        page.elements.append(row)
+        self.assertEqual(self.evidence(page)['ahead'],5)
+        row['children'][2]['visible']=False
+        self.assertFalse(self.evidence(page)['ready'])
+
+    def test_unknown_queue_controls_and_cancellation_are_not_readonly_navigation(self):
+        from scenarios import check_queue_target
+        for label in ['立即排队','排队','取消','去排队','加入等位','取消号码','重新排队','排队办理','下次再说']:
+            with self.subTest(label=label), self.assertRaises(ValueError):
+                check_queue_target({'text':label,'bounds':'0,0,200,100'},self.page())
+        for label in ['排队详情','查看排队','等位详情','返回']:
+            check_queue_target({'text':label,'bounds':'0,0,200,100'},self.page())
+
+    def test_safe_search_navigation_requires_identified_search_context(self):
+        from scenarios import check_queue_target
+        search={'text':'搜索餐厅','editable':True,'bounds':'0,100,400,200'}
+        button={'text':'搜索','bounds':'400,100,600,200'}
+        page=SimpleNamespace(elements=[search,button],formatted_text='搜索餐厅 搜索')
+        check_queue_target(search,page)
+        check_queue_target(button,page)
+        with self.assertRaises(ValueError): check_queue_target({'text':'搜索'},self.page())
+        with self.assertRaises(ValueError): check_queue_target({'text':'商家广告'},page)
+
+    def test_shop_card_title_never_borrows_other_shops_queue_row(self):
+        target={'restaurant':'测试甲店','partySize':4}
+        pages=[ui('测试甲店','测试乙店','排队详情','小桌 2-4人 前面8桌'),
+               ui('测试甲店','排队详情','推荐门店 测试乙店','小桌 2-4人 前面8桌'),
+               ui('测试甲店','商家推荐','排队详情','小桌 2-4人 前面8桌'),
+               ui('测试甲店','等位攻略','小桌 2-4人 前面8桌')]
+        card={'bounds':'0,100,600,300','children':[
+            {'text':'测试乙店','bounds':'0,100,600,150'},
+            {'text':'小桌 2-4人 前面8桌','bounds':'0,200,600,250'}]}
+        nested=ui('测试甲店','排队详情'); nested.elements.append(card); pages.append(nested)
+        for page in pages:
+            with self.subTest(text=page.formatted_text):
+                result=self.evidence(page,target)
+                self.assertFalse(result['ready']); self.assertIsNone(result['ahead'])
+
+    def test_local_conflicting_ranges_counts_and_eta_fail_closed(self):
+        for row in ['小桌 2-4人 前面8桌 前面3桌',
+                    '小桌 2-4人 3-6人 前面8桌',
+                    '小桌 2-4人 前面8桌 预计等待20分钟 预计等待40分钟']:
+            with self.subTest(row=row):
+                evidence=self.evidence(self.page(row))
+                self.assertFalse(evidence['ready'])
+                self.assertIsNone(evidence['ahead'])
+        # Invalid parent evidence cannot be bypassed by parsing its valid-looking child.
+        page=self.page('小桌 2-4人 前面8桌 前面3桌')
+        page.elements[2]['children']=[{'text':'小桌 2-4人 前面8桌','bounds':'0,100,600,140'}]
+        self.assertFalse(self.evidence(page)['ready'])
+
+    def test_observed_puzzle_slider_requires_human_and_is_never_clicked(self):
+        from scenarios import check_queue_target, queue_barrier
+        for field,value in [('text','请拖动下方滑块完成拼图'),('resourceId','puzzleSliderContainer'),('resourceId','com.meituan:id/puzzleSliderContainer')]:
+            page=self.page()
+            page.elements.append({field:value,'bounds':'0,500,600,700'})
+            result=self.evidence(page)
+            self.assertFalse(result['ready']); self.assertEqual(result['status'],'blocked')
+            self.assertEqual(result['reasonCode'],'human_verification')
+            with self.assertRaises(ValueError): check_queue_target({'text':'查看排队'},page)
+        self.assertTrue(queue_barrier('请拖动下方滑块完成拼图'))
+        self.assertTrue(queue_barrier('puzzleSliderContainer'))
+
+    def test_shop_navigation_requires_explicit_target_and_no_hidden_write_children(self):
+        from scenarios import check_queue_target
+        shop={'text':'海底捞(后海店)','bounds':'0,100,600,200'}
+        with self.assertRaises(ValueError): check_queue_target(shop,self.page())
+        check_queue_target(shop,self.page(),self.target)
+        for node in [{'text':'测试乙店','bounds':'0,100,600,200'},
+                     dict(shop,guardLabel='海底捞(后海店) 立即排队'),
+                     dict(shop,offscreen=True),dict(shop,isVisibleToUser=False)]:
+            with self.assertRaises(ValueError): check_queue_target(node,self.page(),self.target)
+
+    def test_observed_restaurant_results_search_header_is_readonly_not_a_shop_action(self):
+        from scenarios import check_queue_target
+        target={'restaurant':'海底捞火锅(海岸城店)','partySize':4}
+        header={'text':'海底捞火锅 海岸城店','className':'android.widget.TextView','bounds':'213,166,1016,226'}
+        page=ui('地图','全部美食','智能排序'); page.elements.append(header)
+        check_queue_target(header,page,target)
+        check_queue_target(dict(header,text='android.view.ViewGroup',className='ViewGroup',clickable=True,guardLabel=header['text'],bounds='120,148,1052,244'),page,target)
+        for bounds in ['213,500,1016,600','0,0,1220,2712']:
+            with self.assertRaises(ValueError): check_queue_target(dict(header,bounds=bounds),page,target)
+        with self.assertRaises(ValueError): check_queue_target(header,ui('提交订单'),target)
+
+    def test_queue_rows_must_be_local_and_inside_screen(self):
+        page=self.page(); page.screen_height=2400;page.screen_width=1080
+        for n in page.elements:n['bounds']='0,3000,600,3100'
+        self.assertFalse(self.evidence(page)['ready'])
+        page=ui('海底捞(后海店)','排队详情')
+        page.elements.append({'bounds':'0,200,600,2200','children':[
+            {'text':'小桌 2-4人','bounds':'0,300,600,400'},
+            {'text':'前面8桌','bounds':'0,1500,600,1600'},
+            {'text':'预计等待20分钟','bounds':'0,2000,600,2100'}]})
+        self.assertFalse(self.evidence(page)['ready'])
+
+    def test_observed_shop_header_queue_entry_is_navigation_only(self):
+        from scenarios import check_queue_target
+        target={'restaurant':'海底捞火锅(南山茂业店)','partySize':4}
+        page=ui('海底捞火锅（南山茂业店）0','营业中','订座','无需排队')
+        entry={'text':'头部动态按钮区域','guardLabel':'头部动态按钮区域 排队 无需排队','bounds':'623,1615,1184,1705','clickable':True}
+        page.elements.append(entry)
+        check_queue_target(entry,page,target)
+        check_queue_target({'text':'排队','guardLabel':'排队','bounds':'826,1632,910,1688'},page,target)
+        with self.assertRaises(ValueError):check_queue_target(entry,page,{'restaurant':'其他店','partySize':4})
+        with self.assertRaises(ValueError):check_queue_target(dict(entry,guardLabel='头部动态按钮区域 排队 立即取号'),page,target)
+
+    def test_observed_queue_cards_keep_distance_limit_separate_from_zero_wait(self):
+        page=ui('海底捞(后海店)','你离餐厅太远啦，到餐厅附近可取号','近期排队趋势')
+        page.elements[0]['bounds']='100,160,900,230';page.elements[1]['bounds']='60,290,900,360';page.elements[2]['bounds']='60,1030,400,1100'
+        page.screen_width=1220;page.screen_height=2712
+        page.elements += [
+            {'text':'android.view.ViewGroup','className':'ViewGroup','bounds':'60,388,1160,568'},
+            {'text':'1-4','bounds':'120,424,187,490'}, {'text':'人','bounds':'187,424,235,490'},
+            {'text':'小桌','bounds':'147,490,207,532'}, {'text':'暂未排队，无需等待','bounds':'303,454,627,502'},
+            {'text':'android.view.ViewGroup','className':'ViewGroup','bounds':'60,571,1160,751'},
+            {'text':'5-6','bounds':'117,607,190,673'}, {'text':'人','bounds':'190,607,238,673'},
+            {'text':'中桌','bounds':'147,673,207,715'}, {'text':'暂未排队，无需等待','bounds':'303,637,627,685'}]
+        q=self.evidence(page);self.assertFalse(q['ready']);self.assertIsNone(q['ahead'])
+        self.assertEqual(q['status'],'unavailable');self.assertEqual(q['ticketAvailability'],'distance_limited')
+        self.assertEqual(q['displayMessage'],'暂未排队，无需等待')
+        page.elements[1]['text']='当前等位'
+        self.assertTrue(self.evidence(page)['ready'])
+        self.assertEqual(self.evidence(page)['ahead'],0)
+        page.elements[7]['visible']=False
+        self.assertFalse(self.evidence(page)['ready'])
+
+class BookingIdentityTests(unittest.TestCase):
+    def test_confirmation_sheet_reads_its_header_not_background_options_or_private_phone(self):
+        from scenarios import booking_evidence,booking_summary
+        page=ui('其他店','预订信息确认','陶陶居(万象城店)','11月17日 今天 17:00','5人','信息填写','请填写用餐人称呼','13800000000','确认订座')
+        page.elements[4]['bounds']='610,150,700,190'
+        page.elements[6]['editable']=True;page.elements[7]['editable']=True
+        f=booking_evidence(page,{'restaurantQuery':'陶陶居 万象城','partySize':5,'time':'17:00'})
+        self.assertEqual(f['stage'],'confirmation');self.assertFalse(f['ready']);self.assertTrue(f['nameMissing'])
+        self.assertEqual(f['selectedPartySize'],5);self.assertIn('尚未填写',booking_summary(f,{}));self.assertNotIn('13800000000',str(f))
+        page.elements[2]['text']='别家餐厅';self.assertIsNone(booking_evidence(page,{'restaurantQuery':'陶陶居 万象城'})['restaurant'])
+
+    def test_other_form_choices_cannot_complete_target_form(self):
+        from scenarios import booking_evidence
+        page=ui('陶陶居(万象城店)','订位','用餐日期','用餐时间','就餐人数','17:00','5人','另一家餐厅','用餐日期','用餐时间','就餐人数','19:00','4人')
+        for n in page.elements[2:]:n['clickable']=True
+        target={'restaurantQuery':'陶陶居 万象城','partySize':4,'time':'19:00'}
+        self.assertFalse(booking_evidence(page,target)['ready'])
+        # Even if the second section omits its date heading, don't borrow rows.
+        page.elements[8]['text']='其他选项'
+        self.assertFalse(booking_evidence(page,target)['ready'])
+
+    def test_recommendation_cannot_bind_other_shop_form_to_target(self):
+        from scenarios import booking_evidence
+        page=ui('其他餐厅(万象城店)','订位','用餐日期','用餐时间','就餐人数','19:00','4人','推荐陶陶居(万象城店)')
+        for n in page.elements[2:7]:n['clickable']=True
+        target={'restaurantQuery':'陶陶居 万象城','time':'19:00','partySize':4}
+        self.assertFalse(booking_evidence(page,target)['ready'])
+        page.elements[-1]['text']='陶陶居(万象城店)'
+        self.assertIsNone(booking_evidence(page,target)['restaurant'])
+
+    def test_matching_form_reports_observed_party_limit_without_claiming_four_people_available(self):
+        from scenarios import booking_evidence, booking_summary
+        page=ui('陶陶居·臻品（深圳湾万象城店）','订位','用餐日期','用餐时间','就餐人数','包间','5-30人可订','17:00','5人')
+        for n in page.elements[2:5]:n['clickable']=True
+        page.elements[-1].update(clickable=True,bounds='0,230,200,270')
+        target={'restaurantQuery':'陶陶居 万象城','partySize':4,'time':'19:00'}
+        fields=booking_evidence(page,target)
+        self.assertFalse(fields['ready']);self.assertEqual(fields['partyRange'],[5,30])
+        self.assertIn('5–30人',booking_summary(fields,target))
+        self.assertIn('4人',booking_summary(fields,target))
+        self.assertIn('未核实',booking_summary(fields,target))
+        page.elements[6]['visible']=False
+        self.assertIsNone(booking_evidence(page,target)['partyRange'])
+
+    def test_existing_other_shop_form_cannot_complete_specific_restaurant_task(self):
+        from scenarios import booking_evidence
+        page=ui('别家餐厅','订位','用餐日期','19:00','4人')
+        self.assertFalse(booking_evidence(page,{'restaurantQuery':'陶陶居 万象城','partySize':4,'time':'19:00'})['ready'])
+        self.assertFalse(booking_evidence(page,None)['ready'])
+
+    def test_requested_booking_requires_matching_shop_and_enabled_options(self):
+        from scenarios import booking_evidence
+        page=ui('陶陶居(万象城店)','订位','用餐日期','用餐时间','就餐人数','19:00','4人')
+        for n in page.elements[2:]:n['clickable']=True
+        target={'restaurantQuery':'陶陶居 万象城','time':'19:00','partySize':4}
+        self.assertTrue(booking_evidence(page,target)['ready'])
+        page.elements[-1]['enabled']=False
+        self.assertFalse(booking_evidence(page,target)['ready'])

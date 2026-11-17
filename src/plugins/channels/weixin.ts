@@ -106,7 +106,7 @@ export class WeixinApi {
   }
 
   async sendText(to: string, text: string, contextToken?: string): Promise<void> {
-    await this.post('sendmessage', {
+    const receipt=await this.post<{ret?:number;errcode?:number}>('sendmessage', {
       msg: {
         from_user_id: '',
         to_user_id: to,
@@ -117,6 +117,7 @@ export class WeixinApi {
         context_token: contextToken,
       },
     });
+    if ((receipt.ret !== undefined && receipt.ret !== 0) || (receipt.errcode !== undefined && receipt.errcode !== 0)) throw new Error(`微信发送被拒绝：${receipt.errcode ?? receipt.ret}`);
   }
 
   // ---------- 扫码登录 ----------
@@ -293,7 +294,7 @@ export function formatOutbound(msg: OutboundMessage): string {
     case 'approval_card':
       return `【待审批】${body}\n\n回复「同意 ${msg.approvalId}」批准，「拒绝 ${msg.approvalId}」拒绝`;
     case 'question':
-      return `【待回复】${body}\n\n回复「回答 ${msg.taskId} 你的内容」`;
+      return msg.data?.naturalReply ? body : `【待回复】${body}\n\n回复「回答 ${msg.taskId} 你的内容」`;
     default:
       return body;
   }
@@ -392,19 +393,22 @@ export class WeixinChannel implements ChannelProvider, InboundSource {
   }
 
   // ---------- 出站 ----------
-  async send(_ownerId: string, msg: OutboundMessage): Promise<void> {
-    if ((msg.data as { quiet?: boolean } | undefined)?.quiet) return; // 内部回执不发微信
+  async send(_ownerId: string, msg: OutboundMessage): Promise<{status:'accepted'|'deferred'|'skipped'}> {
+    if ((msg.data as { quiet?: boolean } | undefined)?.quiet) return {status:'skipped'}; // 内部回执不发微信
     const text = formatOutbound(msg);
     const to = this.account?.userId;
     const token = to ? this.contextTokens[to] : undefined;
     if (!this.api || !to || !token) {
+      // Correlated task replies remain in the durable outbox until API acceptance.
+      if((msg.data as any)?.durableDelivery) return {status:'deferred'};
       this.pending.push({ text, keep: msg.type !== 'text' });
       const plain = this.pending.filter((p) => !p.keep);
       if (plain.length > 3) this.pending = this.pending.filter((p) => p.keep || plain.indexOf(p) >= plain.length - 3);
       this.log(`微信：还没有会话令牌（请先在微信里给 ClawBot 发一条消息），消息暂存 ${this.pending.length} 条`);
-      return;
+      return {status:'deferred'};
     }
     for (const part of splitText(text)) await this.api.sendText(to, part, token);
+    return {status:'accepted'};
   }
 
   private async flushPending(): Promise<void> {

@@ -4,6 +4,22 @@ import { setup, dm } from './helpers.ts';
 import { builtinWorkerPlugin } from '../src/plugins/workers/builtin.ts';
 import { KeywordRouter, parseDecision } from '../src/router/router.ts';
 
+test('验证码保存为等待人工，明确完成后继续同一只读任务并单独记录等待',async()=>{
+ let calls=0;
+ const app=await setup({approval:{auto:true}},[builtinWorkerPlugin({defaultCwd:'/tmp',handoffDir:'/tmp',mobile:{enabled:true,device:'test',run:async()=>({status:++calls===1?'waiting_user':'preview_ready',summary:calls===1?'请手动完成手机上的滑块验证':'已核对门店',artifactDir:'/tmp/evidence',steps:1,device:'test',model:'fixture',submitted:false})}} as any)]);
+ try {
+  const first:any=await app.control.ingest(dm('在美团测试订位'));await app.control.idle();
+  let task=app.store.getTask(first.taskId)!;
+  assert.equal(task.state,'waiting_user');assert.equal(calls,1);
+  assert.equal((task.checkpoint as any).humanVerification,true);
+  await app.control.ingest(dm('验证码还没弄好'));await app.control.idle();assert.equal(calls,1);
+  await app.control.ingest(dm('ok了'));await app.control.idle();
+  task=app.store.getTask(first.taskId)!;assert.equal(task.state,'done');assert.equal(calls,2);
+  const wait:any=app.store.db.prepare("SELECT * FROM execution_trace WHERE name='answer_wait'").get();
+  assert.equal(wait.category,'user_wait');assert.equal(wait.status,'success');assert.ok(wait.ended_at);
+ }finally{await app.close();}
+});
+
 test('美团订位走手机任务，明确打电话仍走电话任务', async () => {
   const router = new KeywordRouter();
   const ctx = { search: () => [], recentSessions: () => [], runners: () => [] };
@@ -38,7 +54,7 @@ test('手机任务接入控制服务，预览成功只报告表单验证并附�
     assert.equal(calls[0].mode, 'preview');
     assert.equal(calls[0].device, 'redmi-test');
     assert.match(app.last()!.text, /未提交/);
-    assert.match(app.last()!.text, /run-1/);
+    assert.doesNotMatch(app.last()!.text, /run-1|fixture-model|模型轮次|证据：/);
     assert.doesNotMatch(app.last()!.text, /订位成功|预订成功/);
   } finally { await app.close(); }
 });
@@ -54,4 +70,77 @@ test('手机连接失败不能报告任务成功', async () => {
     assert.match(app.last()!.text, /device offline/);
     assert.doesNotMatch(app.last()!.text, /预览验证完成/);
   } finally { await app.close(); }
+});
+
+test('queue queries route separately from bookings and carry explicit shop and default party', async () => {
+  const router=new KeywordRouter();
+  const decision=await router.decide(dm('美团查等位，门店：海底捞(后海店)'),[],{search:()=>[],recentSessions:()=>[],runners:()=>[]});
+  assert.equal((decision as any).args.scenario,'meituan_queue');
+  assert.deepEqual((decision as any).args.queueTarget,{restaurant:'海底捞(后海店)',partySize:4});
+});
+
+test('queue worker preserves target and never reports a number obtained', async () => {
+  const calls:any[]=[];
+  const app=await setup({approval:{auto:true}},[builtinWorkerPlugin({defaultCwd:'/tmp',handoffDir:'/tmp/pa-handoffs',mobile:{enabled:true,device:'fixture',run:async(req:any)=>{
+    calls.push(req);
+    return {status:'preview_ready',summary:'只读查询',artifactDir:'/fixture',steps:1,device:'fixture',model:'fixture',submitted:false,scenario:'meituan_queue',queue:{ready:true,status:'available',restaurant:'海底捞(后海店)',partySize:4,tableType:'小桌',peopleRange:[2,4],ahead:5,eta:null,submitted:false}};
+  }}} as any)]);
+  try {
+    await app.control.ingest(dm('美团查等位，门店：海底捞(后海店)'));
+    await app.control.idle();
+    assert.equal(calls.length,1);
+    assert.deepEqual(calls[0].queueTarget,{restaurant:'海底捞(后海店)',partySize:4});
+    assert.match(app.last()!.text,/前面5桌/);
+    assert.match(app.last()!.text,/未知/);
+    assert.match(app.last()!.text,/未取号/);
+  } finally {await app.close();}
+});
+
+test('queue worker rejects a fabricated success with no matched shop snapshot', async () => {
+  const app=await setup({approval:{auto:true}},[builtinWorkerPlugin({defaultCwd:'/tmp',handoffDir:'/tmp/pa-handoffs',mobile:{enabled:true,device:'fixture',run:async()=>({status:'preview_ready',summary:'已排队',artifactDir:'/fixture',steps:1,submitted:false})}} as any)]);
+  try {
+    await app.control.ingest(dm('美团查等位，门店：海底捞(后海店)')); await app.control.idle();
+    assert.match(app.last()!.text,/缺少.*证据/);
+    assert.doesNotMatch(app.last()!.text,/已排队/);
+  } finally {await app.close();}
+});
+
+test('手机任务轨迹关联接收、路由、审批等待、执行及回传，等待单独计时', async () => {
+  const calls: any[]=[];
+  const app=await setup({approval:{auto:false}}, [builtinWorkerPlugin({defaultCwd:'/tmp',handoffDir:'/tmp',mobile:{enabled:true,device:'test',run:async (r:any)=>{calls.push(r);return {status:'preview_ready',summary:'fixture',artifactDir:'/tmp/fixture',steps:1,device:'test',model:'fixture',submitted:false};}}} as any)]);
+  try {
+    const routed:any=await app.control.ingest(dm('在美团测试订位'));
+    await app.control.idle();
+    const task=app.store.getTask(routed.taskId)!;
+    await app.control.command(task.ownerId,{type:'approval',approvalId:task.waitingFor!.split(':')[1],approve:true,cmdId:'approve-trace'});
+    await app.control.idle();
+    const rows:any[]=app.store.db.prepare('SELECT * FROM execution_trace ORDER BY rowid').all();
+    assert.equal(calls.length,1);
+    assert.match(calls[0].traceId,/^[a-f0-9-]{36}$/);
+    assert.equal(new Set(rows.map(r=>r.trace_id)).size,1);
+    for(const name of ['receive','route','approval_policy','approval_wait','worker','result_send']) assert.ok(rows.some(r=>r.name===name),name);
+    assert.equal(rows.find(r=>r.name==='approval_wait').category,'user_wait');
+    assert.ok(rows.every(r=>r.attempt>=1 && r.ended_at && r.duration_ms>=0));
+    assert.ok(!JSON.stringify(rows).includes('fixture'));
+  } finally {await app.close();}
+});
+
+test('今晚想吃具体门店的自然查询无需美团关键词，个人也解析人数', async()=>{
+ const r=await new KeywordRouter().decide(dm('今晚想吃海底捞火锅(海岸城店)，5个人，帮我看看要排多久'),[],{search:()=>[],recentSessions:()=>[],runners:()=>[]});
+ assert.equal((r as any).args?.scenario,'meituan_queue');
+ assert.equal((r as any).args?.queueTarget?.partySize,5);
+});
+
+test('规则拒绝在任务轨迹保持 blocked，不变成设备故障',async()=>{
+ const app=await setup({approval:{auto:true}},[builtinWorkerPlugin({defaultCwd:'/tmp',handoffDir:'/tmp',mobile:{enabled:true,device:'test',run:async()=>({status:'blocked',summary:'只读限制',artifactDir:'/tmp/evidence',steps:1,device:'test',model:'fixture',submitted:false})}} as any)]);
+ try{await app.control.ingest(dm('在美团测试订位'));await app.control.idle();const row:any=app.store.db.prepare("SELECT * FROM execution_trace WHERE name='worker'").get();assert.equal(row.status,'blocked');}finally{await app.close();}
+});
+
+test('真实页面信息不完整时回传缺口，保留 incomplete 且不冒充订位成功',async()=>{
+ const app=await setup({approval:{auto:true}},[builtinWorkerPlugin({defaultCwd:'/tmp',handoffDir:'/tmp',mobile:{enabled:true,device:'test',run:async()=>({status:'incomplete',summary:'已找到目标店，页面显示5–30人可订，未核实4人选项。',artifactDir:'/tmp/evidence',steps:1,device:'test',model:'fixture',submitted:false})}} as any)]);
+ try {
+  await app.control.ingest(dm('在美团测试订位'));await app.control.idle();
+  assert.match(app.last()!.text,/尚未完成[\s\S]*5–30人/);assert.doesNotMatch(app.last()!.text,/任务.*失败|订位成功/);
+  assert.equal((app.store.db.prepare("SELECT status FROM execution_trace WHERE name='worker'").get() as any).status,'incomplete');
+ }finally{await app.close();}
 });

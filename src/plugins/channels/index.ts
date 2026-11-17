@@ -44,15 +44,18 @@ export class CompositeChannel implements ChannelProvider {
     this.members = members;
     this.name = members.map((m) => m.name).join('+');
   }
-  async send(ownerId: string, msg: OutboundMessage): Promise<void> {
+  async send(ownerId: string, msg: OutboundMessage): Promise<{status:'accepted'|'deferred'}> {
     const errors: string[] = [];
+    let deferred=false;
     for (const m of this.members) {
       try {
-        await m.send(ownerId, msg);
+        const receipt=await m.send(ownerId, msg);
+        if(receipt?.status==='deferred') deferred=true;
       } catch (err) {
         errors.push(`${m.name}：${(err as Error).message}`);
       }
     }
     if (errors.length) throw new Error(errors.join('；'));
+    return {status:deferred?'deferred':'accepted'};
   }
 }

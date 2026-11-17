@@ -5,6 +5,7 @@ import { dirname, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { App } from '../app.ts';
 import type { OutboundMessage } from '../core/plugin.ts';
+import { LocalLab } from './lab.ts';
 
 const HTML = readFileSync(new URL('./index.html', import.meta.url), 'utf8');
 
@@ -17,8 +18,9 @@ function weixinStatus(app: App): { bound: boolean; status?: string; lastPollAt?:
   return w ? { bound: !!w.bound, status: w.status, lastPollAt: w.lastPollAt, lastError: w.lastError } : { bound: false };
 }
 
-export function startWeb(app: App, port: number): Promise<{ url: string; close(): void }> {
+export function startWeb(app: App, port: number, opts: {captureScreen?:()=>Promise<Buffer>;deviceBusy?:()=>boolean} = {}): Promise<{ url: string; close(): void }> {
   const { control, store } = app;
+  const lab=new LocalLab(app,opts.captureScreen,opts.deviceBusy);
   const clients = new Set<ServerResponse>();
   const history: { at: string; from: 'me' | 'agent'; msg: OutboundMessage | { type: 'text'; text: string } }[] = [];
   const push = (from: 'me' | 'agent', msg: any) => {
@@ -49,7 +51,11 @@ export function startWeb(app: App, port: number): Promise<{ url: string; close()
   const server = createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://localhost');
     try {
+      if(await lab.handle(req,res,url))return;
       if (req.method === 'GET' && url.pathname === '/') {
+        res.writeHead(302,{location:'/lab'});res.end();return;
+      }
+      if (req.method === 'GET' && url.pathname === '/console') {
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
         return res.end(HTML);
       }
@@ -129,7 +135,7 @@ export function startWeb(app: App, port: number): Promise<{ url: string; close()
   return new Promise((done, reject) => {
     server.once('error', reject);
     server.listen(port, '127.0.0.1', () => {
-      const url = `http://127.0.0.1:${port}`;
+      const url = `http://127.0.0.1:${(server.address() as {port:number}).port}`;
       // 把实际地址写下来，pa ask / pa status 据此找到运行中的服务
       try {
         if (app.config.dbPath !== ':memory:') {
@@ -139,7 +145,7 @@ export function startWeb(app: App, port: number): Promise<{ url: string; close()
       } catch {
         /* 写不了也不影响服务 */
       }
-      done({ url, close: () => server.close() });
+      done({ url, close: () => {server.closeAllConnections();server.close();} });
     });
   });
 }

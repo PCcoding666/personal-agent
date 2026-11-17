@@ -1,0 +1,107 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdirSync, writeFileSync, symlinkSync} from 'node:fs';
+import {join} from 'node:path';
+import {setup} from './helpers.ts';
+import {startWeb} from '../src/web/server.ts';
+import {ExecutionTrace} from '../src/control/trace.ts';
+
+const RUN_A='2026-11-17T07-41-08-876Z-4b46859a';
+const RUN_B='2026-11-17T07-42-08-876Z-4b46859b';
+const PNG=Buffer.from('89504e470d0a1a0a00000000','hex');
+async function fixture() {
+  const app=await setup();
+  app.config.mobile.artifactsDir=join(app.fx.root,'runs');
+  mkdirSync(app.config.mobile.artifactsDir);
+  const trace=new ExecutionTrace(app.store.db,app.now);
+  const add=(title:string,source:string,state:'done'|'failed'|'waiting_user'='done')=>{
+    const t=app.store.createTask('me',title,'mobile_task','dm');
+    const e=app.store.insertEvent({source,externalId:t.id,ownerId:'me',senderId:'me',kind:'dm',text:title})!;
+    app.store.setEventStatus(e.id,'delivered',t.id);app.store.enqueueForTask(t.id,e.id);
+    app.store.updateTask(t.id,{state,result:state==='done'?'完成':'未完成'});
+    return t;
+  };
+  const a=add('任务 A','lab:shared'), b=add('任务 B','lab:shared','failed');
+  const ta=trace.id(`task:${a.id}`),tb=trace.id(`task:${b.id}`);
+  trace.end(trace.start(ta,'worker'),'blocked','manual_takeover');
+  app.advance(1);trace.end(trace.start(ta,'worker'),'success');
+  trace.end(trace.start(tb,'route'),'error','router_error');
+  const run=(name:string,id:string)=>{
+    const p=join(app.config.mobile.artifactsDir,name);mkdirSync(p);
+    writeFileSync(join(p,'request.json'),JSON.stringify({traceId:id,runId:id,apiKey:'request-secret-never-expose'}));
+    writeFileSync(join(p,'trajectory.jsonl'),JSON.stringify({runId:id,stepId:'1',event:'end',phase:'action',name:'click',attempt:2,startedAt:'2026-11-01T01:00:00Z',endedAt:'2026-11-01T01:00:01Z',durationMs:1000,status:'blocked',reasonCode:'policy_rejected',ruleCode:'manual_takeover',artifacts:['final.png','request.json','../other.png']})+'\n{partial');
+    writeFileSync(join(p,'result.json'),JSON.stringify({status:'blocked',summary:'需要手动接管',elapsedSec:1,apiKey:'result-secret-never-expose'}));
+    writeFileSync(join(p,'final.png'),PNG);
+  };
+  run(RUN_A,ta);run(RUN_B,tb);
+  const server=await startWeb(app,0,{captureScreen:async()=>{throw new Error('must not capture');},deviceBusy:()=>false});
+  const get=async(path:string,options:RequestInit={})=>{const r=await fetch(server.url+path,options);return {status:r.status,body:await r.json() as any};};
+  return {app,server,get,a,b,ta,tb,trace,add,close:async()=>{server.close();await app.close();}};
+}
+
+test('task list pages all sources, filters state, and excludes other owners',async()=>{
+  const f=await fixture();try {
+    f.add('微信任务','weixin');f.add('本机会话','codex');f.app.store.createTask('other','其他人的任务','generic');
+    const first=await f.get('/api/tasks?limit=2');assert.equal(first.status,200);assert.equal(first.body.total,4);assert.equal(first.body.tasks.length,2);
+    const second=(await f.get('/api/tasks?limit=2&offset=2')).body;
+    assert.equal(new Set([...first.body.tasks,...second.tasks].map((t:any)=>t.id)).size,4);
+    assert.deepEqual(new Set([...first.body.tasks,...second.tasks].flatMap((t:any)=>t.sources)),new Set(['lab:shared','weixin','codex']));
+    const failed=(await f.get('/api/tasks?state=failed')).body;assert.deepEqual(failed.tasks.map((t:any)=>t.id),[f.b.id]);
+    for(const q of ['limit=0','limit=99999','offset=-1','state=oops'])assert.equal((await f.get('/api/tasks?'+q)).status,400);
+  }finally{await f.close();}
+});
+
+test('same-session tasks have isolated spans, messages and mobile runs without DB writes',async()=>{
+  const f=await fixture();try {
+    f.app.store.queueMessage('me',{taskId:f.a.id,type:'text',text:'A 的结果'});
+    f.app.store.queueMessage('me',{taskId:f.b.id,type:'text',text:'B 的私有结果'});
+    const before=f.app.store.db.prepare('SELECT total_changes() n').get()!.n;
+    const view=(await f.get(`/api/tasks/${f.a.id}`)).body;
+    assert.equal(view.task.id,f.a.id);assert.deepEqual(view.trace.map((s:any)=>s.name),['worker','worker']);assert.equal(view.trace[1].attempt,2);
+    assert.deepEqual(view.runs.map((r:any)=>r.id),[RUN_A]);assert.equal(view.runs[0].steps[0].reason,'manual_takeover');
+    assert.equal(view.runs[0].steps[0].artifacts.length,1);assert.doesNotMatch(JSON.stringify(view),/B 的私有结果|request-secret|result-secret/);
+    assert.equal(f.app.store.db.prepare('SELECT total_changes() n').get()!.n,before);
+    const foreign=f.app.store.createTask('other','foreign','generic');assert.equal((await f.get(`/api/tasks/${foreign.id}`)).status,404);
+  }finally{await f.close();}
+});
+
+test('legacy tasks explicitly lack detailed spans; ambiguous shared traces fail closed',async()=>{
+  const f=await fixture();try {
+    const old=f.add('旧任务','cli');const legacy=(await f.get(`/api/tasks/${old.id}`)).body;
+    assert.equal(legacy.traceCoverage,'missing');assert.equal(legacy.trace.length,0);assert.ok(legacy.notices.length);assert.ok(legacy.records.some((r:any)=>r.name==='event_received'));
+    f.app.store.db.prepare('UPDATE execution_trace_links SET trace_id=? WHERE key=?').run(f.ta,`task:${f.b.id}`);
+    const ambiguous=(await f.get(`/api/tasks/${f.a.id}`)).body;assert.equal(ambiguous.traceCoverage,'ambiguous');assert.deepEqual(ambiguous.trace,[]);assert.deepEqual(ambiguous.runs,[]);
+  }finally{await f.close();}
+});
+
+test('evidence belongs to exact task; rejects request/log paths, symlinks and traversal',async()=>{
+  const f=await fixture();try {
+    const base=`/api/tasks/${f.a.id}/evidence/`;
+    const image=await fetch(f.server.url+base+RUN_A+'/final.png');assert.equal(image.status,200);assert.equal(image.headers.get('content-type'),'image/png');assert.deepEqual(Buffer.from(await image.arrayBuffer()),PNG);
+    for(const path of [RUN_B+'/final.png',RUN_A+'/request.json',RUN_A+'/%2e%2e%2frequest.json'])assert.equal((await fetch(f.server.url+base+path)).status,404);
+    symlinkSync(join(f.app.config.mobile.artifactsDir,RUN_B,'final.png'),join(f.app.config.mobile.artifactsDir,RUN_A,'002-other.png'));
+    assert.equal((await fetch(f.server.url+base+RUN_A+'/002-other.png')).status,404);
+    symlinkSync(join(f.app.config.mobile.artifactsDir,RUN_A),join(f.app.config.mobile.artifactsDir,'2026-11-17T07-43-08-876Z-4b46859c'));
+    assert.equal((await fetch(f.server.url+base+'2026-11-17T07-43-08-876Z-4b46859c/final.png')).status,404);
+  }finally{await f.close();}
+});
+
+test('read endpoints reject nonlocal Host, cross-origin and mutations before serving content',async()=>{
+  const f=await fixture();try {
+    for(const path of ['/tasks','/api/tasks',`/api/tasks/${f.a.id}`]) {
+      for(const headers of [{host:'evil.invalid'},{origin:'https://evil.invalid'},{origin:'null'},{'sec-fetch-site':'cross-site'},{origin:'http://localhost:9999'}])assert.equal((await fetch(f.server.url+path,{headers})).status,403);
+      assert.equal((await fetch(f.server.url+path,{method:'POST'})).status,405);
+    }
+    assert.equal((await fetch(f.server.url+'/tasks',{headers:{origin:f.server.url}})).status,200);
+  }finally{await f.close();}
+});
+
+test('public task text redacts credentials and never exports checkpoint or raw event payload',async()=>{
+  const f=await fixture();process.env.PA_TRACE_TEST_SECRET='opaque-fixture-credential';try {
+    f.app.store.db.prepare('UPDATE tasks SET title=?,result=?,checkpoint=? WHERE id=?').run('key sk-abcdefghijklmnopqrstuvwxyz123456','opaque-fixture-credential password=some-password-value',JSON.stringify({token:'checkpoint-private'}),f.a.id);
+    const listResponse=await f.get('/api/tasks'),detailResponse=await f.get(`/api/tasks/${f.a.id}`);
+    assert.equal(listResponse.status,200);assert.equal(detailResponse.status,200);
+    const listed=JSON.stringify(listResponse.body),detail=JSON.stringify(detailResponse.body);
+    for(const data of [listed,detail])assert.doesNotMatch(data,/sk-abcdefghijklmnopqrstuvwxyz|opaque-fixture-credential|some-password-value|checkpoint-private|apiKey|senderId/);
+  }finally{delete process.env.PA_TRACE_TEST_SECRET;await f.close();}
+});

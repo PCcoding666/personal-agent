@@ -65,11 +65,11 @@ export type RouterDecision =
   | { action: 'ignore'; reason?: string }
   | { action: 'reply'; text: string }
   | { action: 'new_task'; title: string; kind: string; subscribe?: string[]; ack?: string; args?: Record<string, unknown> }
-  | { action: 'append'; taskId: string; ack?: string };
+  | { action: 'append'; taskId: string; ack?: string; args?: Record<string, unknown> };
 
 /** Worker 一次执行（从被派发到释放）的结果。 */
 export type WorkerOutcome =
   | { status: 'done'; summary: string }
   | { status: 'waiting_user'; reason: 'approval' | 'question'; prompt: string; checkpoint: unknown; approvalId?: string }
   | { status: 'waiting_event'; checkpoint: unknown; wakeAt?: string; note?: string }
-  | { status: 'failed'; error: string };
+  | { status: 'failed'; error: string; traceStatus?: 'blocked' | 'incomplete' | 'error' };

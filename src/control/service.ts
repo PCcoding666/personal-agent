@@ -5,6 +5,7 @@ import type { PluginContext, OutboundMessage, WorkerTools, RouterContext } from 
 import type { AppConfig } from '../core/config.ts';
 import { Store, type Clock } from './store.ts';
 import { programFilter } from './filter.ts';
+import { ExecutionTrace } from './trace.ts';
 import { ContextStore, renderBundle } from '../context/store.ts';
 
 export type IngestResult =
@@ -25,9 +26,11 @@ export function quietFor(task: Task): { quiet: true } | undefined {
 }
 
 export class ControlService {
+  readonly trace: ExecutionTrace;
   private running = new Set<string>(); // 运行中的 taskId
   readonly unavailableRunners = new Map<string, string>(); // 运行时发现不可用的执行器 → 原因
   private inflight = new Set<Promise<void>>();
+  private localRouting = new Map<string,Promise<IngestResult>>();
   private logs: string[] = [];
 
   readonly ctx: PluginContext;
@@ -43,6 +46,7 @@ export class ControlService {
     this.config = config;
     this.now = now;
     this.context = new ContextStore(store.db);
+    this.trace = new ExecutionTrace(store.db, now);
   }
 
   /** 订阅所有发给用户的消息（本地界面用）。 */
@@ -51,8 +55,22 @@ export class ControlService {
     return () => this.listeners.delete(fn);
   }
 
-  routerContext(): RouterContext {
+  routerContext(event?: StoredEvent): RouterContext {
     return {
+      recentDialogue: () => {
+        if(!event || event.kind!=='dm') return [];
+        const cutoff=new Date(this.now().getTime()-2*60*60_000).toISOString();
+        const previous=this.store.db.prepare("SELECT id,body,received_at FROM events WHERE owner_id=? AND source=? AND id<? AND received_at>=? AND json_extract(body,'$.kind')='dm' ORDER BY id DESC LIMIT 8").all(event.ownerId,event.source,event.id,cutoff) as any[];
+        const seed=event.source.startsWith('lab:') ? (event.payload as any)?.conversationContext : undefined;
+        const dialogue: {role:'user'|'assistant';content:string}[]=Array.isArray(seed) ? seed.slice(-20).filter(m=>['user','assistant'].includes(m?.role) && typeof m?.content==='string').map(m=>({role:m.role,content:m.content.slice(0,1500)})) : [];
+        for(const row of previous.reverse()) {
+          dialogue.push({role:'user',content:String(JSON.parse(row.body).text).slice(0,1500)});
+          const next=this.store.db.prepare("SELECT received_at FROM events WHERE owner_id=? AND source=? AND id>? AND id<=? ORDER BY id LIMIT 1").get(event.ownerId,event.source,row.id,event.id) as any;
+          const replies=this.store.db.prepare("SELECT m.body FROM messages m LEFT JOIN execution_trace_messages em ON em.message_id=m.id JOIN execution_trace_links l ON l.key='message:'||m.id WHERE m.created_at<=? AND (em.event_id=? OR (em.event_id IS NULL AND l.trace_id=(SELECT trace_id FROM execution_trace_links WHERE key=?) AND m.created_at>=? AND m.created_at<?)) ORDER BY m.id DESC LIMIT 2").all(event.receivedAt,row.id,`event:${row.id}`,row.received_at,next?.received_at ?? event.receivedAt) as any[];
+          for(const reply of replies.reverse()) dialogue.push({role:'assistant',content:String(JSON.parse(reply.body).text).slice(0,1200)});
+        }
+        return dialogue;
+      },
       search: (q, limit) => this.context.recall(q, { limit }),
       recentSessions: (limit) => this.context.recentSessions({ limit }),
       runners: () => this.runnerOrder(),
@@ -69,6 +87,8 @@ export class ControlService {
     return this.logs;
   }
 
+  activeWorkerTaskIds(): string[] {return [...this.running];}
+
   // ---------------- 事件入口 ----------------
   async ingest(e: InboundEvent): Promise<IngestResult> {
     const ev = this.store.insertEvent(e);
@@ -76,7 +96,24 @@ export class ControlService {
       this.log(`去重：${e.source}/${e.externalId}`);
       return { outcome: 'duplicate' };
     }
+    if (ev.kind === 'dm') {
+      const id=this.trace.id(`event:${ev.id}`);
+      this.trace.end(this.trace.start(id,'receive'));
+    }
+    if(e.source.startsWith('lab:')) {
+      const previous=this.localRouting.get(e.source) ?? Promise.resolve({outcome:'duplicate'} as IngestResult);
+      const next=previous.catch(()=>({outcome:'duplicate'} as IngestResult)).then(()=>this.process(ev));
+      this.localRouting.set(e.source,next);
+      try {return await next;} finally {if(this.localRouting.get(e.source)===next)this.localRouting.delete(e.source);}
+    }
     return this.process(ev);
+  }
+
+  private tasksForEvent(ev: StoredEvent): Task[] {
+    return this.store.activeTasks(ev.ownerId).filter(task=>{
+      const local=this.store.db.prepare("SELECT e.source FROM task_inbox i JOIN events e ON e.id=i.event_id WHERE i.task_id=? AND e.source LIKE 'lab:%' LIMIT 1").get(task.id) as any;
+      return ev.source.startsWith('lab:') ? local?.source===ev.source : !local;
+    });
   }
 
   /**
@@ -88,6 +125,8 @@ export class ControlService {
     for (const a of this.store.expirePendingApprovals()) {
       const task = this.store.getTask(String(a.task_id));
       if (!task || task.state !== 'waiting_user' || task.waitingFor !== `approval:${a.id}`) continue;
+      const traceId=this.trace.lookup(`task:${task.id}`);
+      if(traceId) this.trace.finishWait(traceId,'cancelled','approval_expired');
       this.store.updateTask(task.id, { state: 'failed', waitingFor: undefined, result: `审批 ${a.id} 已过期，任务关闭` }, true);
       this.store.unsubscribeTask(task.id);
       this.log(`审批过期：${a.id}，关闭任务 ${task.id}`);
@@ -135,16 +174,34 @@ export class ControlService {
       return { outcome: 'filtered_out', reason: f.reason };
     }
 
+    // A short completion answer can resume one matching human-verification wait.
+    // It never approves a booking/ticket, nor wakes an unrelated waiting task.
+    if(ev.kind==='dm' && /^(?:好了|已完成|完成了|验证好了|验证码好了|已验证|ok了)[。！!\s]*$/i.test(ev.text.trim())) {
+      const waiting=this.tasksForEvent(ev).filter(t=>t.kind==='mobile_task' && t.state==='waiting_user' && t.waitingFor==='question' && (t.checkpoint as any)?.humanVerification);
+      if(waiting.length===1) {
+        const task=waiting[0],cp=task.checkpoint as any;
+        const id=this.trace.lookup(`task:${task.id}`),incoming=this.trace.id(`event:${ev.id}`);
+        if(id) {this.trace.merge(incoming,id);this.trace.end(this.trace.start(id,'route'),'success','human_verification_completed');this.trace.finishWait(id,'success','user_answered');}
+        this.store.updateTask(task.id,{state:'queued',waitingFor:undefined,checkpoint:{...cp,humanVerification:false,humanResumeAttempt:(cp.humanResumeAttempt ?? 0)+1}});
+        this.deliver(this.store.getTask(task.id)!,ev);
+        return {outcome:'routed',decision:'append',taskId:task.id};
+      }
+    }
+
     const router = this.ctx.router;
     if (!router) throw new Error('Router 未注册');
     await this.closeExpiredApprovals(); // 先清掉等过期审批的死任务，Router 看到的都是还能推进的任务
+    const traceId=ev.kind === 'dm' ? this.trace.id(`event:${ev.id}`) : undefined;
+    const routeSpan=traceId ? this.trace.start(traceId,'route') : undefined;
     let decision;
     try {
-      decision = await router.decide(ev, this.store.activeTasks(ev.ownerId), this.routerContext());
+      decision = await router.decide(ev, this.tasksForEvent(ev), this.routerContext(ev));
+      if(routeSpan) this.trace.end(routeSpan);
     } catch (err) {
+      if(routeSpan) this.trace.end(routeSpan,'error','router_error');
       // Router 出错时事件保持 new，重启或下次恢复时会重试；同时告知用户
       this.log(`Router 出错：${(err as Error).message}`);
-      if (ev.kind === 'dm') await this.send(ev.ownerId, { type: 'text', text: `Router 调用失败：${(err as Error).message}` });
+      if (ev.kind === 'dm') await this.send(ev.ownerId, { type: 'text', text: `Router 调用失败：${(err as Error).message}` },traceId,ev.id);
       return { outcome: 'routed', decision: 'error' };
     }
     this.log(`Router：${ev.externalId} -> ${JSON.stringify(decision)}`);
@@ -155,7 +212,7 @@ export class ControlService {
         return { outcome: 'routed', decision: 'ignore' };
       case 'reply':
         this.store.setEventStatus(ev.id, 'replied');
-        await this.send(ev.ownerId, { type: 'text', text: decision.text });
+        await this.send(ev.ownerId, { type: 'text', text: decision.text },traceId,ev.id);
         return { outcome: 'routed', decision: 'reply' };
       case 'new_task': {
         // 用户或模型点名的 harness 本机没有时，提前说明会改用哪个，避免回复与审批卡不一致
@@ -164,19 +221,35 @@ export class ControlService {
         if (decision.kind === 'run' && wanted && !order.includes(wanted)) {
           decision.ack = `${decision.ack ?? ''}${order[0] ? `（本机没有 ${wanted} 的命令，将改用 ${order[0]} 执行）` : `（本机没有 ${wanted} 的命令，也没有其他可用执行器）`}`;
         }
-        const task = this.store.createTask(ev.ownerId, decision.title, decision.kind, ev.kind);
-        if (decision.args) this.store.updateTask(task.id, { checkpoint: { args: decision.args } });
+        // Persist task ownership before any awaited acknowledgement. Recovery must
+        // never turn an orphaned local task into an external-channel task.
+        let task:Task;
+        this.store.db.exec('BEGIN');
+        try {
+          task=this.store.createTask(ev.ownerId,decision.title,decision.kind,ev.kind);
+          if(traceId)this.trace.link(`task:${task.id}`,traceId);
+          this.store.updateTask(task.id,{checkpoint:{args:decision.args,traceId}});
+          this.store.enqueueForTask(task.id,ev.id);
+          this.store.setEventStatus(ev.id,'delivered',task.id);
+          this.store.db.exec('COMMIT');
+        }catch(e){this.store.db.exec('ROLLBACK');throw e;}
         for (const topic of decision.subscribe ?? []) this.store.subscribe(ev.ownerId, topic, task.id);
         // harness 事件触发的登记回执只进控制台/网页，不打扰外部渠道（微信）
-        if (decision.ack) await this.send(ev.ownerId, { type: 'text', text: decision.ack, taskId: task.id, data: ev.kind === 'dm' ? undefined : { quiet: true } });
+        if (decision.ack) await this.send(ev.ownerId, { type: 'text', text: decision.ack, taskId: task.id, data: ev.kind === 'dm' ? undefined : { quiet: true } },traceId,ev.id);
         this.deliver(task, ev);
         return { outcome: 'routed', decision: 'new_task', taskId: task.id };
       }
       case 'append': {
         const task = this.store.getTask(decision.taskId);
         if (!task) throw new Error(`Router 指向不存在的任务 ${decision.taskId}`);
-        if (decision.ack) await this.send(ev.ownerId, { type: 'text', text: decision.ack, taskId: task.id, data: ev.kind === 'dm' ? undefined : { quiet: true } });
-        this.deliver(task, ev);
+        const taskTrace=this.trace.lookup(`task:${task.id}`);
+        if(traceId && taskTrace) this.trace.merge(traceId,taskTrace);
+        if(task.kind==='mobile_task' && decision.args) {
+          const cp=(task.checkpoint ?? {}) as any;
+          this.store.updateTask(task.id,{checkpoint:{...cp,args:{...cp.args,...decision.args}}});
+        }
+        if (decision.ack) await this.send(ev.ownerId, { type: 'text', text: decision.ack, taskId: task.id, data: ev.kind === 'dm' ? undefined : { quiet: true } },traceId,ev.id);
+        this.deliver(this.store.getTask(task.id)!, ev);
         return { outcome: 'routed', decision: 'append', taskId: task.id };
       }
     }
@@ -198,15 +271,25 @@ export class ControlService {
         const a = this.store.decideApproval(cmd.approvalId, cmd.approve);
         taskId = a.task_id;
         this.log(`审批 ${cmd.approvalId}：${a.state}`);
+        const traceId=this.trace.lookup(`task:${taskId}`);
+        if(traceId) this.trace.finishWait(traceId,cmd.approve?'success':'cancelled',cmd.approve?'approved':'rejected');
       } else if (cmd.type === 'cancel') {
         const t = this.store.getTask(cmd.taskId);
         if (!t) throw new Error(`任务不存在：${cmd.taskId}`);
+        const traceId=this.trace.lookup(`task:${t.id}`);
+        if(traceId) this.trace.finishWait(traceId,'cancelled','user_cancelled');
         this.store.updateTask(t.id, { state: 'cancelled' }, true);
         this.store.unsubscribeTask(t.id);
         await this.send(ownerId, { type: 'text', text: `已取消任务「${t.title}」`, taskId: t.id });
         return { outcome: 'routed', decision: 'cancel', taskId: t.id };
       } else {
         taskId = cmd.taskId;
+        const task=this.store.getTask(taskId),cp=task?.checkpoint as any;
+        if(cp?.humanVerification && /^(?:好了|已完成|完成了|验证好了|验证码好了|已验证|ok了)[。！!\s]*$/i.test(cmd.text.trim())) {
+          this.store.updateTask(taskId,{checkpoint:{...cp,humanVerification:false,humanResumeAttempt:(cp.humanResumeAttempt ?? 0)+1}});
+        }
+        const traceId=this.trace.lookup(`task:${taskId}`);
+        if(traceId) this.trace.finishWait(traceId,'success','user_answered');
       }
       const ev = this.store.insertEvent({
         source: 'control',
@@ -275,7 +358,20 @@ export class ControlService {
     const inbox = this.store.takeInbox(taskId);
     const tools = this.makeTools(task);
     this.log(`Worker 开始：${taskId}（收件 ${inbox.length} 条）`);
-    const outcome = await runtime.run(task, inbox, tools);
+    const traceId=this.trace.lookup(`task:${task.id}`);
+    const span=traceId ? this.trace.start(traceId,'worker') : undefined;
+    let outcome: WorkerOutcome;
+    try {
+      outcome = await runtime.run(task, inbox, tools);
+      if(span) this.trace.end(span,outcome.status==='failed'?(outcome.traceStatus ?? 'error'):outcome.status==='waiting_user'?'waiting_user':'success',outcome.status);
+    } catch(e) {if(span) this.trace.end(span,'error','worker_exception'); throw e;}
+    // A read-only mobile search may receive time/headcount while it is running.
+    // Finish the current read safely, then consume the updated request once.
+    const current=this.store.getTask(taskId);
+    if(task.kind==='mobile_task' && outcome.status==='done' && current?.state!=='cancelled' && JSON.stringify((current?.checkpoint as any)?.args)!==JSON.stringify((task.checkpoint as any)?.args)) {
+      this.store.updateTask(task.id,{state:'queued'});
+      return;
+    }
     // 运行期间被用户取消：丢弃结果
     if (this.store.getTask(taskId)?.state === 'cancelled') return;
     await this.applyOutcome(task, outcome);
@@ -291,16 +387,21 @@ export class ControlService {
         break;
       case 'failed':
         this.store.updateTask(task.id, { state: 'failed', result: o.error }, true);
-        await this.send(task.ownerId, { type: 'text', text: `任务「${task.title}」失败：${o.error}`, taskId: task.id, data: quietFor(task) });
+        await this.send(task.ownerId, { type: 'text', text: o.traceStatus==='incomplete' ? o.error : `任务「${task.title}」失败：${o.error}`, taskId: task.id, data: quietFor(task) });
         break;
       case 'waiting_event':
         this.store.updateTask(task.id, { state: 'waiting_event', checkpoint: o.checkpoint, waitingFor: 'event', wakeAt: o.wakeAt }, true);
         break;
       case 'waiting_user': {
         const waitingFor = o.reason === 'approval' ? `approval:${o.approvalId}` : o.reason;
-        this.store.updateTask(task.id, { state: 'waiting_user', checkpoint: o.checkpoint, waitingFor }, true);
+        const current=this.store.getTask(task.id)?.checkpoint as any;
+        const checkpoint=task.kind==='mobile_task' && (o.checkpoint as any)?.humanVerification
+          ? {...(o.checkpoint as any),args:current?.args ?? (o.checkpoint as any).args} : o.checkpoint;
+        this.store.updateTask(task.id, { state: 'waiting_user', checkpoint, waitingFor }, true);
+        const traceId=this.trace.lookup(`task:${task.id}`);
+        if(traceId) this.trace.start(traceId,o.reason==='approval'?'approval_wait':'answer_wait','user_wait');
         const type = o.reason === 'approval' ? 'approval_card' : 'question';
-        await this.send(task.ownerId, { type, text: o.prompt, taskId: task.id, approvalId: o.approvalId });
+        await this.send(task.ownerId, { type, text: o.prompt, taskId: task.id, approvalId: o.approvalId, data: task.kind==='mobile_task' && o.reason==='question' && (o.checkpoint as any)?.humanVerification ? {naturalReply:true} : undefined });
         break;
       }
     }
@@ -341,7 +442,12 @@ export class ControlService {
       requestApproval: (summary, content) => this.store.createApproval(task.id, task.ownerId, summary, content, ttl),
       isApproved: (id, content) => this.store.isApprovalValid(id, content),
       autoApprove: (kind, content) => {
-        if (!this.config.approval?.auto) return false;
+        const traceId=this.trace.lookup(`task:${task.id}`);
+        const span=traceId ? this.trace.start(traceId,'approval_policy') : undefined;
+        const writeQueue=kind==='mobile_task' && (content as any)?.scenario==='meituan_queue' && (content as any)?.mode!=='preview';
+        const allowed=!!this.config.approval?.auto && !writeQueue && !(kind==='phone_call' && ((content as any)?.dialer ?? this.config.phone.dialer ?? 'mock')!=='mock');
+        if(span) this.trace.end(span,allowed?'success':'waiting_user',allowed?'read_or_configured_auto':'explicit_approval_required');
+        if (!allowed) return false;
         if (kind === 'phone_call') {
           const dialer = (content as { dialer?: string } | undefined)?.dialer ?? this.config.phone.dialer ?? 'mock';
           if (dialer !== 'mock') return false; // 真拨电话有外部副作用，测试模式也要人点头
@@ -392,8 +498,16 @@ export class ControlService {
   }
 
   // ---------------- 消息发送（先落库，后发送，失败可重试） ----------------
-  async send(ownerId: string, msg: OutboundMessage): Promise<void> {
-    this.store.queueMessage(ownerId, msg);
+  async send(ownerId: string, msg: OutboundMessage, requestTraceId?: string, requestEventId?: number): Promise<void> {
+    const source=requestEventId ? (this.store.db.prepare('SELECT source FROM events WHERE id=?').get(requestEventId) as any)?.source : undefined;
+    const taskSource=msg.taskId ? (this.store.db.prepare("SELECT e.source FROM task_inbox i JOIN events e ON e.id=i.event_id WHERE i.task_id=? AND e.source LIKE 'lab:%' LIMIT 1").get(msg.taskId) as any)?.source : undefined;
+    const local=source?.startsWith('lab:') ? source : taskSource;
+    if(local) msg={...msg,data:{...msg.data,localOnly:true,localSession:local.slice(4)}};
+    const messageId=this.store.queueMessage(ownerId, msg);
+    const traceId=requestTraceId ?? (msg.taskId ? this.trace.lookup(`task:${msg.taskId}`) : undefined);
+    if(traceId) this.trace.link(`message:${messageId}`,traceId);
+    const replyEvent=requestEventId ?? (msg.taskId ? (this.store.db.prepare('SELECT MAX(event_id) AS id FROM task_inbox WHERE task_id=?').get(msg.taskId) as any)?.id : undefined);
+    if(replyEvent) this.store.db.prepare('INSERT INTO execution_trace_messages(message_id,event_id) VALUES (?,?)').run(messageId,replyEvent);
     for (const fn of this.listeners) {
       try {
         fn(ownerId, msg);
@@ -407,10 +521,15 @@ export class ControlService {
   async flushMessages(): Promise<void> {
     const channel = this.ctx.require(this.ctx.channels, this.config.channel, '消息渠道');
     for (const m of this.store.unsentMessages()) {
+      const traceId=this.trace.lookup(`message:${m.id}`);
+      const span=traceId ? this.trace.start(traceId,'result_send',m.attempts>0?'retry':'execution') : undefined;
       try {
-        await channel.send(m.ownerId, m.body);
-        this.store.markMessage(m.id, true);
+        const outbound=traceId ? {...m.body,data:{...(m.body.data as any),durableDelivery:true}} : m.body;
+        const receipt=outbound.data?.localOnly ? {status:'accepted' as const} : await channel.send(m.ownerId, outbound);
+        if(span) this.trace.end(span,receipt?.status==='deferred'?'waiting_user':'success',receipt?.status==='deferred'?'channel_buffered':'channel_accepted');
+        this.store.markMessage(m.id, !traceId || receipt?.status!=='deferred');
       } catch (err) {
+        if(span) this.trace.end(span,'error','channel_send_failed');
         this.store.markMessage(m.id, false);
         this.log(`消息发送失败（第 ${m.attempts + 1} 次）：${(err as Error).message}`);
       }
@@ -419,6 +538,6 @@ export class ControlService {
 
   /** 等待当前所有 Worker 执行完（测试与演示用）。 */
   async idle(): Promise<void> {
-    while (this.inflight.size > 0) await Promise.allSettled([...this.inflight]);
+    while (this.inflight.size > 0 || this.localRouting.size>0) await Promise.allSettled([...this.inflight,...this.localRouting.values()]);
   }
 }

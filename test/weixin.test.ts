@@ -143,6 +143,7 @@ test('微信：命令解析、出站格式、分段、入站文本', () => {
   assert.equal(parseCommand('同意这个方案吧'), undefined);
   assert.equal(parseCommand('帮我同意一下'), undefined);
   assert.match(formatOutbound({ type: 'question', text: '**要用哪个目录**？', taskId: 'task_9' }), /【待回复】要用哪个目录？[\s\S]*回答 task_9/);
+  assert.equal(formatOutbound({type:'question',text:'完成验证码后回复“好了”。',taskId:'task_9',data:{naturalReply:true}}),'完成验证码后回复“好了”。');
   assert.deepEqual(splitText('a'.repeat(10) + '\n' + 'b'.repeat(10), 12), ['a'.repeat(10), 'b'.repeat(10)]);
   assert.equal(inboundText({ item_list: [{ type: 3, voice_item: { text: '语音转的字' } }] }), '语音转的字');
   assert.match(inboundText({ item_list: [{ type: 2 }] }), /图片/);
@@ -156,4 +157,37 @@ test('Router 解析：action 写成任务类型视为 new_task；harness 事件�
   assert.deepEqual(parseDecision('{"action":"whatever"}', [], 'harness'), { action: 'ignore', reason: 'router_output_invalid' });
   assert.match((parseDecision('{"action":"whatever"}', [], 'dm') as any).text, /没有给出有效结果/);
   assert.equal((parseDecision('纯文本回答', [], 'dm') as any).text, '纯文本回答');
+});
+
+test('微信暂存与接口接收回执可区分，组合渠道保留暂存状态', async () => {
+  const fake=fakeApi(); const dir=mkdtempSync(join(tmpdir(),'pa-wx-receipt-'));
+  new WeixinState(dir).saveAccount({token:'tok-1',baseUrl:'https://ilinkai.weixin.qq.com',userId:OWNER_WX,botId:'bot-1',savedAt:'now'});
+  const channel=new WeixinChannel({stateDir:dir,fetch:fake.fetch});
+  const composite=new CompositeChannel([channel]);
+  assert.equal((await composite.send('me',{type:'text',text:'fixture'}) as any)?.status,'deferred');
+});
+
+test('微信 HTTP 200 业务拒绝不能记作发送成功', async () => {
+  const api=new WeixinApi({fetch:async()=>new Response(JSON.stringify({ret:1,errcode:40014,errmsg:'fixture rejection'}),{status:200})});
+  await assert.rejects(api.sendText('fixture','fixture','synthetic-token'),/40014|拒绝/);
+});
+
+test('有轨迹的微信回复无令牌时保留持久发件箱，收到本人消息后重试回执仍关联',async()=>{
+ const fake=fakeApi();const dir=mkdtempSync(join(tmpdir(),'pa-wx-durable-'));
+ new WeixinState(dir).saveAccount({token:'tok-1',baseUrl:'https://ilinkai.weixin.qq.com',userId:OWNER_WX,botId:'bot-1',savedAt:'now'});
+ const channel=new WeixinChannel({stateDir:dir,fetch:fake.fetch});
+ const app=await setup({channel:'console+weixin'},[weixinChannelPlugin(channel)]);
+ try {
+   const id=app.control.trace.id('fixture-message');
+   await app.control.send('me',{type:'text',text:'tracked fixture'},id);
+   assert.equal(app.store.unsentMessages().length,1);
+   await channel.handle(app.control,wxMsg('你好'));
+   await app.control.flushMessages();
+   assert.equal(app.store.unsentMessages().length,0);
+   assert.equal(fake.sent.filter(r=>r.text==='tracked fixture').length,1);
+   const rows:any[]=app.store.db.prepare("SELECT * FROM execution_trace WHERE trace_id=? AND name='result_send'").all(id);
+   assert.equal(rows[0].status,'waiting_user');
+   assert.equal(rows.at(-1).reason_code,'channel_accepted');
+   assert.equal(rows.at(-1).category,'retry');
+ }finally{await app.close();}
 });

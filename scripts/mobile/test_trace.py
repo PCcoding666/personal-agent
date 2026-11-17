@@ -1,0 +1,161 @@
+import asyncio
+import json
+from pathlib import Path
+import tempfile
+import unittest
+import run
+
+
+class TraceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_manual_pause_stops_before_action_and_records_wait_not_execution_failure(self):
+        with tempfile.TemporaryDirectory() as root:
+            path=Path(root,'control.json');path.write_text('{"paused":true}')
+            trace=self.trace(root);guard=run.SafetyLatch(trace,str(path));called=[]
+            async def action():called.append(True)
+            with self.assertRaises(run.ManualTakeover):await guard.action(action)
+            self.assertEqual(called,[])
+            row=[r for r in trace.rows if r['event']=='end'][0]
+            self.assertEqual(row['status'],'waiting_user');self.assertEqual(row['ruleCode'],'manual_takeover')
+            path.write_text('{"paused":false}')
+            # This run stays stopped; a resumed task starts a fresh observation.
+            with self.assertRaises(run.ManualTakeover):guard.ensure()
+            run.SafetyLatch(trace,str(path)).ensure()
+
+    async def test_dianping_challenge_stops_before_model_or_actions_and_records_human_wait(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as root:
+            trace=self.trace(root); guard=run.SafetyLatch(trace)
+            page=SimpleNamespace(formatted_text='请拖动下方滑块完成拼图',elements=[],phone_state={'packageName':'com.dianping.v1'})
+            class Driver:
+                async def get_ui_tree(self):
+                    return {'a11y_tree':{},'phone_state':page.phone_state,'device_context':{'screen_bounds':{'width':1220,'height':2712}}}
+                async def screenshot(self): return b'fixture'
+            provider=run.RestrictedProvider(Driver(),SimpleNamespace(_state_from_data=lambda _:page),guard,'com.dianping.v1')
+            with self.assertRaises(run.HumanVerification): await provider.get_state()
+            with self.assertRaises(run.HumanVerification): guard.ensure()
+            ends=[r for r in trace.rows if r['event']=='end']
+            self.assertTrue(any(r['status']=='waiting_user' and r['ruleCode']=='human_verification' for r in ends))
+            self.assertFalse(any(r['status']=='error' for r in ends))
+            self.assertTrue(Path(root,'final-ui.json').exists())
+
+    def trace(self, root):
+        cls=getattr(run,'Trajectory',None)
+        self.assertIsNotNone(cls,'trajectory recorder missing')
+        return cls(Path(root),'00000000-0000-4000-8000-000000000001')
+
+    async def test_durations_failures_blocks_and_unmatched_starts_are_distinct(self):
+        with tempfile.TemporaryDirectory() as root:
+            trace=self.trace(root)
+            with trace.span('verification','queue_policy') as span:
+                span.finish('blocked','policy_rejected')
+            with self.assertRaises(TimeoutError):
+                with trace.span('action','click'):
+                    raise TimeoutError('private phone 13812345678 token=secret')
+            trace.start('model','achat')
+            summary=trace.summary()
+            self.assertEqual(len(summary['policyBlocked']),1)
+            self.assertEqual(len(summary['failed']),1)
+            self.assertEqual(len(summary['unfinished']),1)
+            self.assertEqual(summary['failed'][0]['reasonCode'],'timeout')
+            self.assertGreaterEqual(summary['slowest'][0]['durationMs'],0)
+            rows=[json.loads(s) for s in Path(root,'trajectory.jsonl').read_text().splitlines()]
+            self.assertEqual(rows[0]['event'],'start')
+            self.assertEqual(rows[1]['event'],'end')
+            self.assertIn('timestamp', rows[0]); self.assertIn('monotonicMs',rows[0])
+            self.assertNotIn('13812345678',json.dumps(rows))
+            self.assertNotIn('secret',json.dumps(summary))
+
+    async def test_action_false_is_not_policy_block_or_thrown_failure(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as root:
+            trace=self.trace(root)
+            guard=run.SafetyLatch(trace)
+            async def operation(): return SimpleNamespace(success=False,summary='private data')
+            with self.assertRaises(RuntimeError): await guard.action(operation, 'click')
+            summary=trace.summary()
+            self.assertEqual(summary['failed'][0]['reasonCode'],'action_unsuccessful')
+            self.assertEqual(summary['policyBlocked'],[])
+            self.assertNotIn('private data',json.dumps(summary))
+
+    async def test_actual_model_achat_latency_is_measured_without_prompt_or_response(self):
+        from unittest.mock import patch
+        from llama_index.llms.openai_like import OpenAILike
+        with tempfile.TemporaryDirectory() as root:
+            trace=self.trace(root)
+            async def fake_achat(self,*args,**kwargs):
+                await asyncio.sleep(.01)
+                return 'private response'
+            with patch.object(OpenAILike,'achat',fake_achat):
+                llm=run.make_llm({'model':'fixture','apiBase':'https://example.invalid'},'synthetic-key',trace)
+                self.assertEqual(await llm.achat(['private prompt']),'private response')
+            row=trace.summary()['slowest'][0]
+            self.assertEqual(row['phase'],'model'); self.assertEqual(row['name'],'achat')
+            self.assertGreaterEqual(row['durationMs'],8)
+            self.assertNotIn('private',Path(root,'trajectory.jsonl').read_text())
+
+    async def test_tool_false_event_remains_reported_result_not_exception(self):
+        with tempfile.TemporaryDirectory() as root:
+            trace=self.trace(root)
+            event=type('ToolExecutionEvent',(),{})()
+            event.tool_name='click'; event.success=False
+            trace.record_tool_event(event)
+            summary=trace.summary()
+            self.assertEqual(summary['reportedToolFailures'],1)
+            self.assertEqual(summary['failed'],[])
+
+    async def test_policy_rejection_propagates_as_blocked_without_execution_error(self):
+        with tempfile.TemporaryDirectory() as root:
+            trace=self.trace(root); guard=run.SafetyLatch(trace)
+            def policy(): raise ValueError('secret phone 13812345678')
+            async def tool(): run.traced_policy(trace,policy)
+            with self.assertRaises(ValueError):
+                with trace.span('run','execute'):
+                    await guard.wrap(tool)()
+            summary=trace.summary()
+            self.assertEqual(summary['failed'],[])
+            self.assertEqual(len(summary['policyBlocked']),2)
+
+    async def test_thrown_transport_timeout_keeps_its_reason_through_latch(self):
+        with tempfile.TemporaryDirectory() as root:
+            trace=self.trace(root); guard=run.SafetyLatch(trace)
+            async def operation(): raise TimeoutError('private endpoint')
+            with self.assertRaises(RuntimeError): await guard.action(operation,'click')
+            self.assertEqual(trace.summary()['failed'][0]['reasonCode'],'timeout')
+
+    async def test_attempts_explicit_times_and_rule_codes(self):
+        with tempfile.TemporaryDirectory() as root:
+            trace=self.trace(root)
+            for _ in range(2):
+                with trace.span('observe','get_state'): pass
+            rows=[r for r in trace.rows if r['event']=='end']
+            self.assertEqual([r['attempt'] for r in rows],[1,2])
+            self.assertTrue(all(r['trace_id']==trace.run_id and r['startedAt'] and r['endedAt'] for r in rows))
+            with self.assertRaises(ValueError):
+                run.traced_policy(trace,lambda: (_ for _ in ()).throw(ValueError('human_verification: private')))
+            self.assertEqual(trace.summary()['policyBlocked'][0]['ruleCode'],'human_verification')
+
+    async def test_provider_retry_backoff_is_separate_from_attempt_execution(self):
+        with tempfile.TemporaryDirectory() as root:
+            trace=self.trace(root); calls=[]
+            async def provider(*args,**kwargs):
+                calls.append(kwargs['retries'])
+                if len(calls)==1: raise RuntimeError('429')
+                return 'ok'
+            self.assertEqual(await run.traced_inference_call(provider,trace,retries=2,delay=.01),'ok')
+            self.assertEqual(calls,[1,1])
+            ends=[r for r in trace.rows if r['event']=='end']
+            self.assertEqual([r['name'] for r in ends],['inference_attempt','backoff','inference_attempt'])
+            self.assertEqual(ends[0]['status'],'error')
+            self.assertEqual(ends[1]['phase'],'retry_wait')
+            self.assertGreaterEqual(ends[1]['durationMs'],8)
+
+    async def test_safe_pre_action_navigation_error_can_reobserve_but_is_bounded(self):
+        with tempfile.TemporaryDirectory() as root:
+            trace=self.trace(root);guard=run.SafetyLatch(trace)
+            async def tool():
+                run.traced_policy(trace,run.check_search_target,{'text':'搜索栏','editable':False})
+            for _ in range(2):
+                with self.assertRaises(ValueError):await guard.wrap(tool)()
+                self.assertIsNone(guard.failure)
+            with self.assertRaises(ValueError):await guard.wrap(tool)()
+            self.assertIsNotNone(guard.failure)

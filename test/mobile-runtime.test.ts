@@ -33,3 +33,53 @@ test('water preview result never claims a restaurant reservation or purchase', (
   assert.match(text, /未提交订单/);
   assert.doesNotMatch(text, /美团|购买成功/);
 });
+
+test('queue cannot start without an explicit valid shop target', async () => {
+  await assert.rejects(runMobile({enabled:true,device:'fixture',python:'/unused',model:'fixture',apiBase:'https://example.invalid',apiKeyEnv:'NO_KEY',maxSteps:3,timeoutSec:10,artifactsDir:'/unused',goal:'查等位',mode:'preview',scenario:'meituan_queue'} as any),/门店/);
+});
+
+test('queue CLI accepts free goal plus explicit shop and party flags', async () => {
+  const runtime=await import('../src/mobile/runtime.ts');
+  const parse=(runtime as any).parseQueueArgs;
+  assert.equal(typeof parse,'function');
+  assert.deepEqual(parse(['查后海附近的等位','--restaurant','海底捞(后海店)']),{goal:'查后海附近的等位',queueTarget:{restaurant:'海底捞(后海店)',partySize:4}});
+  assert.throws(()=>parse(['--restaurant','海底捞','--party-size','0']),/人数/);
+});
+
+test('killed runner preserves unfinished spans and writes safe timing summary', async () => {
+  const root=mkdtempSync(join(tmpdir(),'pa-mobile-trace-'));
+  const exe=join(root,'fake-runner');
+  writeFileSync(exe,`#!${process.execPath}
+import {writeFileSync} from 'node:fs';
+let input='';for await (const c of process.stdin) input+=c;
+const r=JSON.parse(input);
+writeFileSync(r.artifactDir+'/trajectory.jsonl',JSON.stringify({runId:r.runId,stepId:'1',event:'start',phase:'model',name:'achat',timestamp:new Date().toISOString(),monotonicMs:10})+'\\n');
+process.kill(process.pid,'SIGKILL');
+`,{mode:0o700});
+  try {
+    await assert.rejects(runMobile({enabled:true,device:'fixture',python:exe,model:'fixture',apiBase:'https://example.invalid',apiKeyEnv:'NO_KEY',maxSteps:3,timeoutSec:10,artifactsDir:root,goal:'fixture',mode:'preview'}),/没有结构化结果/);
+    const {readdirSync}=await import('node:fs');
+    const dir=readdirSync(root,{withFileTypes:true}).find(d=>d.isDirectory())!.name;
+    const summary=JSON.parse(readFileSync(join(root,dir,'trajectory-summary.json'),'utf8'));
+    assert.equal(summary.unfinished.length,1);
+    assert.equal(summary.unfinished[0].phase,'model');
+    assert.equal(summary.processOutcome,'exited_without_result');
+    assert.equal(summary.failed.length,0);
+  } finally {rmSync(root,{recursive:true,force:true});}
+});
+
+test('trace summary excludes unexpected payload text and separates blocked/error/reported-false', async()=>{
+  const runtime=await import('../src/mobile/runtime.ts');
+  const summarize=(runtime as any).summarizeMobileTrace;
+  assert.equal(typeof summarize,'function');
+  const root=mkdtempSync(join(tmpdir(),'pa-trace-summary-'));
+  try {
+    const base={runId:'00000000-0000-4000-8000-000000000001',phase:'verification',name:'tool_policy',timestamp:'2026-11-17T00:00:00.000Z',monotonicMs:3};
+    const rows=[{...base,stepId:'1',event:'start'}, {...base,stepId:'1',event:'end',durationMs:2,status:'blocked',reasonCode:'policy_rejected',private:'secret 13812345678'}, {...base,stepId:'2',event:'end',durationMs:20,status:'error',reasonCode:'timeout'}, {...base,event:'tool_report',reportedSuccess:false}];
+    writeFileSync(join(root,'trajectory.jsonl'),rows.map(r=>JSON.stringify(r)).join('\n')+'\n');
+    const summary=summarize(root,'completed');
+    assert.equal(summary.policyBlocked.length,1); assert.equal(summary.failed.length,1);
+    assert.equal(summary.slowest[0].durationMs,20); assert.equal(summary.reportedToolFailures,1);
+    assert.doesNotMatch(readFileSync(join(root,'trajectory-summary.json'),'utf8'),/secret|13812345678/);
+  } finally {rmSync(root,{recursive:true,force:true});}
+});

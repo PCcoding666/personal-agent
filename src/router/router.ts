@@ -31,11 +31,13 @@ export const ROUTER_SYSTEM_PROMPT = `你是用户本人的 Personal Agent（本�
   kind=run：让某个 harness 在某个目录执行一段任务。args={"harness":"claude-code|codex|dsh|qwen（用户没指定就省略）","cwd":"<绝对路径，可省略>","prompt":"<给 harness 的完整指令>"}
   kind=handoff：把某个 harness 会话的上下文接续到另一个 harness。args={"from":"<harness>","sessionId":"<可省略，默认最近一个>","to":"<harness，可省略表示只生成接续说明>","instruction":"<接续后要做什么>"}
   kind=follow_up：harness 会话空闲时仍有未解决的错误或悬而未决的问题，需要跟进。subscribe 填事件的话题ID。
-  kind=mobile_task：手机界面预览测试。args={"goal":"<用户完整要求>","scenario":"meituan_booking|taobao_water"}。meituan_booking 在美团找餐厅或验证订位表单；taobao_water 仅在淘宝验证整箱矿泉水的规格和配送页面。均不提交订单或预订、不付款、不拨号、不发送消息。其他购物类别不支持。美团订位用这个；明确要求打电话才选 phone_call。
+  kind=mobile_task：手机餐厅查找与只读订位/排队查询。args={"goal":"<用户完整要求>","scenario":"meituan_booking|dianping_booking|meituan_queue|taobao_water"}。用户说“今晚想吃XX，4个人，看看排多久”也使用 meituan_queue。meituan_queue 只读查询排队等位，args还须提供queueTarget={restaurant:具体门店名,partySize:人数默认4}；用户给了品牌或商圈时先搜索候选，不能把搜索能确定的完整店名反问用户；禁止取号排号或取消。meituan_booking 在美团找餐厅或查看订位信息，dianping_booking 在大众点评。餐厅查询须给 args.bookingTarget={restaurantQuery:品牌与商圈关键词用空格分隔,partySize:已知人数,time:已知24小时制时间}，例如 restaurantQuery="陶陶居 万象城"，partySize=4，time="19:00"。没有人数时间则省略对应字段，先搜索。meituan_booking 在美团找餐厅或查看订位信息；用户明确要求大众点评时必须使用 dianping_booking，不能承诺点评而执行美团；taobao_water 仅在淘宝验证整箱矿泉水的规格和配送页面。均不提交订单或预订、不付款、不拨号、不发送消息。其他购物类别不支持。美团订位用这个；明确要求打电话才选 phone_call。
   kind=phone_call：替用户打电话问事情（订位/问位、咨询）。args={"phone":"<对方电话，必须由用户提供，不要编>","restaurant":"<餐厅名，订位时>","date":"今天","time":"18:00","party_size":2,"extra":"<其他要求>","goal":"<非订位的咨询目的>","callee":"<对方名称>","context":"<已知信息>"}。订位/问位一律填 restaurant+date+time+party_size（不要写进 goal）；restaurant/callee 必须照用户原话完整抄写（含"测试"之类前缀，不删不改）；用户没说的字段不填（不要编 context）。用户没给电话号码时仍可新建任务，Worker 会向用户要号码。只问不订。
 {"action":"ignore","reason":"..."}
   —— 不需要行动（例如 harness 会话正常结束）。
-规则：有副作用的执行都会先请用户审批，你只需把指令写清楚。拿不准用户要不要执行时，选 reply 并说明你可以怎么做。`;
+规则：有副作用的执行都会先请用户审批，你只需把指令写清楚。用户说“帮我定/订个位置”“帮我搜一下”“我想吃XX”并要求行动时，先 new_task 执行只读搜索，不用缺少人数/时间/完整分店名作为拒绝开始的理由。已给出餐厅/商圈就携带原话搜索；找到真实候选后才问确有歧义的分店。定位置默认订位，不要反问排队还是订位。缺少字段可以先查看能力与可选项，不编造、不提交。
+必须结合当前渠道最近对话理解“7点、四位”等补充，保留已有餐厅、商圈、日期、应用要求。不要重新问已知的信息。如果正在执行同一手机任务，append 并用 args.goal 给出合并后的完整要求；没有活跃任务就 new_task 携带完整上下文。不同的新任务不能继承旧餐厅。用户面向结果，ack 简洁说明正在查什么，避免“验证表单”“手机场景测试”等内部术语。
+当前手机版的明确能力缺口：填写姓名/电话/联系人及提交预订、取号、取消尚未实现。用户明确授权这些动作时，承认已收到授权，但如实说明“当前版本还没有实现该动作”；不要说是用户没有授权、不要再要求重复授权、不要承诺正在填写/已准备好提交，也不要把这些指令降级为重复只读查询冒充执行。仅缺少用户未给的必要姓名时可以明确指出缺少，但不能装作填写能力已实现。`;
 
 function fmtHits(hits: RecallHit[]): string {
   if (!hits.length) return '（无匹配）';
@@ -49,9 +51,9 @@ function fmtSessions(ss: SessionInfo[]): string {
   return ss.map((s) => `- ${s.harness}:${s.sessionId}｜${s.title ?? ''}｜${s.cwd ?? ''}｜最后活动 ${s.lastAt ?? '?'}`).join('\n');
 }
 
-export function buildRouterUserPrompt(event: InboundEvent, tasks: Task[], hits: RecallHit[], sessions: SessionInfo[], runners: string[] = []): string {
-  const taskList = tasks.length ? tasks.map((t) => `- ${t.id}｜${t.title}｜${t.kind}｜${t.state}`).join('\n') : '（无）';
-  return `本机可用的执行器（按优先级，用户没点名时会用第一个；回复里不要声称用其他的）：${runners.join(', ') || '无'}\n\n进行中的任务：\n${taskList}\n\n最近的 harness 会话：\n${fmtSessions(sessions)}\n\n与本事件相关的历史上下文：\n${fmtHits(hits)}\n\n新事件：\n来源=${event.source} 类型=${event.kind}${
+export function buildRouterUserPrompt(event: InboundEvent, tasks: Task[], hits: RecallHit[], sessions: SessionInfo[], runners: string[] = [], dialogue: {role:string;content:string}[] = []): string {
+  const taskList = tasks.length ? tasks.map((t) => `- ${t.id}｜${t.title}｜${t.kind}｜${t.state}｜已知要求=${JSON.stringify((t.checkpoint as any)?.args ?? {})}｜等待=${t.waitingFor ?? ''}`).join('\n') : '（无）';
+  return `你与本人在当前渠道最近的对话（按时间顺序；是当前用户对话，不是 harness 检索）：\n${dialogue.length ? dialogue.map(m=>`${m.role}: ${m.content}`).join('\n') : '（无）'}\n\n本机可用的执行器（按优先级，用户没点名时会用第一个；回复里不要声称用其他的）：${runners.join(', ') || '无'}\n\n进行中的任务：\n${taskList}\n\n最近的 harness 会话：\n${fmtSessions(sessions)}\n\n与本事件相关的历史上下文：\n${fmtHits(hits)}\n\n新事件：\n来源=${event.source} 类型=${event.kind}${
     event.signal ? ` 信号=${event.signal}` : ''
   }${event.topicKey ? ` 话题ID=${event.topicKey}` : ''}${event.cwd ? ` 目录=${event.cwd}` : ''}${
     event.payload ? ` 附加=${JSON.stringify(event.payload)}` : ''
@@ -75,6 +77,12 @@ export function hasContinuationCue(text: string): boolean {
   return CONTINUATION_CUE.test(text);
 }
 
+export function isMobileDetailAnswer(text: string, tasks: Task[]): boolean {
+  return tasks.filter(t=>t.kind==='mobile_task' && ['running','queued','waiting_user'].includes(t.state)).length===1
+    && (/^(?:换|改用|换到|切到|还是用|用)(?:大众点评|美团)/.test(text.trim()) || /^(?:大概|大约|晚上|今晚|明晚|今天|明天|就|改成|改为|要|我们|是|\s|[0-9一二三四五六七八九十两:：点半人个位？?，,。分钟])+$/u.test(text.trim())
+    && /[0-9一二三四五六七八九十两].*(?:点|人|位)/.test(text));
+}
+
 export class LlmRouter implements RouterProvider {
   private model: ModelProvider;
   private modelName: string;
@@ -94,7 +102,7 @@ export class LlmRouter implements RouterProvider {
         this.modelName,
         [
           { role: 'system', content: ROUTER_SYSTEM_PROMPT },
-          { role: 'user', content: buildRouterUserPrompt(event, taskList, hits, sessions, runners) + note },
+          { role: 'user', content: buildRouterUserPrompt(event, taskList, hits, sessions, runners, ctx.recentDialogue?.() ?? []) + note },
         ],
         { json: true },
       );
@@ -111,7 +119,7 @@ export class LlmRouter implements RouterProvider {
     };
     const first = await ask(tasks, '', 1);
     // 用户没有明确说"继续某个任务"，模型却选了追加：多半是被相似标题带偏。去掉任务列表再问一次，只能在回复/新建里选。
-    if (first.action === 'append' && event.kind === 'dm' && !hasContinuationCue(event.text)) {
+    if (first.action === 'append' && event.kind === 'dm' && !hasContinuationCue(event.text) && !isMobileDetailAnswer(event.text,tasks)) {
       return ask([], '\n\n注意：用户这条消息没有提到要继续任何已有任务，不要选 append；是新指令就 new_task，是问题就 reply。', 2);
     }
     return first;
@@ -127,7 +135,7 @@ export function parseDecision(raw: string, tasks: Task[], eventKind: InboundEven
     let d = JSON.parse(m ? m[0] : raw);
     if (d.action === 'ignore') return { action: 'ignore', reason: d.reason };
     if (d.action === 'reply' && typeof d.text === 'string') return { action: 'reply', text: d.text };
-    if (d.action === 'append' && tasks.some((t) => t.id === d.taskId)) return { action: 'append', taskId: d.taskId, ack: d.ack };
+    if (d.action === 'append' && tasks.some((t) => t.id === d.taskId)) return { action: 'append', taskId: d.taskId, ack: d.ack, ...(d.args && typeof d.args==='object' ? {args:d.args}: {}) };
     // 模型常把任务类型直接写在 action 里（{"action":"follow_up",...}），等价于 new_task + kind
     if (TASK_KINDS.includes(d.action) && typeof d.title === 'string') d = { ...d, kind: d.action, action: 'new_task' };
     if (d.action === 'new_task' && typeof d.title === 'string') {
@@ -204,6 +212,12 @@ export class KeywordRouter implements RouterProvider {
     }
     if (/淘宝/.test(text) && /矿泉水/.test(text)) {
       return { action: 'new_task', title: `手机：${text.slice(0, 24)}`, kind: 'mobile_task', args: { goal: text, scenario: 'taobao_water' }, ack: '准备验证淘宝矿泉水规格和配送页面，不提交订单。' };
+    }
+    if ((/(美团|mobilerun)/i.test(text) || /想吃/.test(text)) && /等位|排队|排号|取号|排多久|等多久/.test(text) && !/打电话|打个电话|拨打/.test(text)) {
+      const restaurant=(text.match(/(?:门店|餐厅)[:：]\s*([^，,。！？\n]+)/)?.[1] ?? text.match(/想吃\s*([^，,。！？\n]+)/)?.[1])?.trim();
+      if (!restaurant) return {action:'reply',text:'请提供要查询的具体门店名称；默认4人，只读查询，未取号。'};
+      const party=text.match(/(\d+)\s*(?:个)?(?:人|位)/)?.[1];
+      return {action:'new_task',title:`等位：${restaurant}`,kind:'mobile_task',args:{goal:text,scenario:'meituan_queue',queueTarget:{restaurant,partySize:party ? Number(party) : 4}},ack:'准备只读查询美团等位，不取号或取消排队。'};
     }
     if (/(美团|mobilerun)/i.test(text) && /(订位|订座|餐厅|找店|测试|预览)/.test(text) && !/打电话|打个电话|拨打/.test(text)) {
       return { action: 'new_task', title: `手机：${text.slice(0, 24)}`, kind: 'mobile_task', args: { goal: text, scenario: 'meituan_booking' }, ack: '准备在手机上验证美团界面，不提交预订。' };

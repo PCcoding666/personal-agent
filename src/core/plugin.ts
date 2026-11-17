@@ -14,7 +14,7 @@ export interface Plugin {
 /** 面向用户的消息渠道：控制台、macOS 通知、微信等。 */
 export interface ChannelProvider {
   name: string;
-  send(ownerId: string, msg: OutboundMessage): Promise<void>;
+  send(ownerId: string, msg: OutboundMessage): Promise<void | { status: 'accepted' | 'deferred' | 'skipped' }>;
 }
 
 /** 会主动产生事件的来源（例如微信长轮询）：常驻服务启动后调用 start，退出时 stop。 */
@@ -48,6 +48,7 @@ export interface RouterProvider {
 }
 
 export interface RouterContext {
+  recentDialogue?(): {role: 'user' | 'assistant'; content: string}[];
   search(query: string, limit?: number): RecallHit[];
   recentSessions(limit?: number): SessionInfo[];
   /** 本机可用的执行器（按优先级） */

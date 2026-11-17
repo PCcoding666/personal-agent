@@ -63,3 +63,9 @@ class PreviewPolicyTests(unittest.TestCase):
         self.assertFalse(policy.preview_form(text,fields[:-2]))
         fields[-1]['bounds']='294,891,528,1035'
         self.assertFalse(policy.preview_form(text,fields))
+
+class ReadOnlyTransactionTests(unittest.TestCase):
+    def test_every_booking_app_blocks_queue_writes_and_cancellations(self):
+        from policy import check_target
+        for label in ['取号','排队取号','立即排号','取消排队','取消预订','取消订单']:
+            with self.subTest(label=label),self.assertRaises(ValueError):check_target({'text':label,'visible':True},'大众点评')

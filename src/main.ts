@@ -17,7 +17,7 @@ import { startWeb, serverInfoPath } from './web/server.ts';
 import { resolveHarnesses } from './plugins/harness/index.ts';
 import type { OutboundMessage } from './core/plugin.ts';
 import { WeixinState, loginWithQr } from './plugins/channels/weixin.ts';
-import { runMobile, formatMobileResult, MEITUAN_PREVIEW_GOAL, TAOBAO_WATER_GOAL } from './mobile/runtime.ts';
+import { runMobile, formatMobileResult, parseQueueArgs, MEITUAN_PREVIEW_GOAL, TAOBAO_WATER_GOAL } from './mobile/runtime.ts';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 process.chdir(ROOT);
@@ -48,6 +48,7 @@ function HELP_CLI(): string {
   pa weixin login          扫码绑定微信 ClawBot（之后微信里发给它的消息直达本服务）
   pa weixin status|logout  查看 / 解除微信绑定
   pa mobile doctor        检查已配置的手机连接
+  pa mobile queue "<目标>" --restaurant "<门店>" [--party-size 4]  只读查等位
   pa mobile meituan       美团订位流程测试（不提交预订）
   pa mobile taobao-water  淘宝整箱矿泉水流程测试（不提交订单）
   pa mobile run "<目标>"   自定义美团界面测试；可加 --device <序列号或Portal地址>
@@ -59,11 +60,12 @@ async function mobileCommand(args: string[]): Promise<void> {
   const di = parts.indexOf('--device');
   const device = di >= 0 ? parts.splice(di, 2)[1] : config.mobile.device;
   const [action, ...words] = parts;
-  if (!['doctor', 'run', 'meituan', 'taobao-water'].includes(action)) { console.error('用法：pa mobile doctor|meituan|taobao-water|run "<目标>" [--device <设备>]'); process.exitCode = 2; return; }
+  if (!['doctor', 'run', 'meituan', 'taobao-water', 'queue'].includes(action)) { console.error('用法：pa mobile doctor|meituan|taobao-water|queue|run "<目标>" [--device <设备>]'); process.exitCode = 2; return; }
   const goal = action === 'meituan' ? MEITUAN_PREVIEW_GOAL : action === 'taobao-water' ? TAOBAO_WATER_GOAL : words.join(' ');
   if (action === 'run' && !goal.trim()) { console.error('请提供手机任务目标'); process.exitCode = 2; return; }
   try {
-    const result = await runMobile({ ...config.mobile, device, model: config.mobile.model || config.worker.model, goal, scenario: action === 'taobao-water' ? 'taobao_water' : 'meituan_booking', mode: action === 'doctor' ? 'doctor' : 'preview' }, (s) => console.log(s));
+    const queue = action === 'queue' ? parseQueueArgs(words) : undefined;
+    const result = await runMobile({ ...config.mobile, ...(queue ?? {}), device, model: config.mobile.model || config.worker.model, goal: queue?.goal ?? goal, scenario: action === 'queue' ? 'meituan_queue' : action === 'taobao-water' ? 'taobao_water' : 'meituan_booking', mode: action === 'doctor' ? 'doctor' : 'preview' }, (s) => console.log(s));
     console.log(formatMobileResult(result));
     if (!['ready', 'preview_ready'].includes(result.status)) process.exitCode = 1;
   } catch (e) { console.error((e as Error).message); process.exitCode = 1; }

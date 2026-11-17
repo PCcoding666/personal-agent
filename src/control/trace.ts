@@ -1,0 +1,45 @@
+// Metadata only: no message text, model output, credentials or UI labels.
+import type { DatabaseSync } from 'node:sqlite';
+import { randomUUID } from 'node:crypto';
+import type { Clock } from './store.ts';
+export type TraceStatus = 'success' | 'error' | 'blocked' | 'incomplete' | 'waiting_user' | 'cancelled';
+export class ExecutionTrace {
+  private db: DatabaseSync;
+  private now: Clock;
+  constructor(db: DatabaseSync, now: Clock) {
+    this.db=db; this.now=now;
+    db.exec(`CREATE TABLE IF NOT EXISTS execution_trace_messages (message_id INTEGER PRIMARY KEY, event_id INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS execution_trace_links (key TEXT PRIMARY KEY, trace_id TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS execution_trace (step_id TEXT PRIMARY KEY, trace_id TEXT NOT NULL, name TEXT NOT NULL,
+      category TEXT NOT NULL, attempt INTEGER NOT NULL, started_at TEXT NOT NULL, ended_at TEXT,
+      duration_ms REAL, status TEXT NOT NULL, reason_code TEXT);
+      CREATE INDEX IF NOT EXISTS execution_trace_id ON execution_trace(trace_id);`);
+  }
+  id(key: string): string {
+    this.db.prepare('INSERT OR IGNORE INTO execution_trace_links VALUES (?,?)').run(key,randomUUID());
+    return this.lookup(key)!;
+  }
+  lookup(key: string): string | undefined { return (this.db.prepare('SELECT trace_id FROM execution_trace_links WHERE key=?').get(key) as any)?.trace_id; }
+  link(key: string, id: string): void {this.db.prepare('INSERT OR IGNORE INTO execution_trace_links VALUES (?,?)').run(key,id);}
+  merge(source: string, target: string): void {
+    if(source===target) return;
+    this.db.prepare('UPDATE execution_trace SET trace_id=? WHERE trace_id=?').run(target,source);
+    this.db.prepare('UPDATE execution_trace_links SET trace_id=? WHERE trace_id=?').run(target,source);
+  }
+  start(id: string, name: string, category='execution'): string {
+    const step=randomUUID();
+    const attempt=(this.db.prepare('SELECT COUNT(*) AS n FROM execution_trace WHERE trace_id=? AND name=?').get(id,name) as any).n+1;
+    this.db.prepare('INSERT INTO execution_trace(step_id,trace_id,name,category,attempt,started_at,status) VALUES (?,?,?,?,?,?,?)').run(step,id,name,category,attempt,this.now().toISOString(),category==='user_wait'?'waiting_user':'running');
+    return step;
+  }
+  end(step: string, status: TraceStatus='success', reason='ok'): void {
+    const row=this.db.prepare('SELECT started_at FROM execution_trace WHERE step_id=? AND ended_at IS NULL').get(step) as any;
+    if(!row) return;
+    const end=this.now();
+    this.db.prepare('UPDATE execution_trace SET ended_at=?,duration_ms=?,status=?,reason_code=? WHERE step_id=?').run(end.toISOString(),Math.max(0,end.getTime()-Date.parse(row.started_at)),status,reason,step);
+  }
+  finishWait(id: string, status: TraceStatus, reason: string): void {
+    const rows=this.db.prepare("SELECT step_id FROM execution_trace WHERE trace_id=? AND category='user_wait' AND ended_at IS NULL").all(id) as any[];
+    for(const r of rows) this.end(r.step_id,status,reason);
+  }
+}

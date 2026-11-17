@@ -1,0 +1,1 @@
+{ "permissions": { "allow": ["Bash(git am:*)", "Bash(git commit:*)"] } }
