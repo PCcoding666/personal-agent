@@ -14,19 +14,22 @@ export interface MobileOptions {
   timeoutSec: number;
   artifactsDir: string;
   tokenFile?: string;
+  /** USB only: run the app on a hidden display so the main screen stays free. */
+  virtualDisplay?: boolean;
   controlFile?: string;
   run?: (request: MobileRequest) => Promise<MobileResult>;
 }
 export interface MobileRequest extends Omit<MobileOptions, 'run'> {
   traceId?: string;
   goal: string;
-  mode: 'preview' | 'doctor';
+  mode: 'preview' | 'doctor' | 'take_ticket';
   scenario?: 'meituan_booking' | 'dianping_booking' | 'taobao_water' | 'meituan_queue';
   queueTarget?: QueueTarget;
   bookingTarget?: {restaurantQuery:string;partySize?:number;time?:string;date?:string};
   verifyRestaurant?: boolean;
 }
 export interface QueueTarget { restaurant: string; partySize: number }
+export interface TicketSnapshot { taken: boolean; number: string | null; ahead: number | null; restaurant: string; partySize: number }
 export function normalizeBookingTarget(target:MobileRequest['bookingTarget'],goal:string,createdAt:string):MobileRequest['bookingTarget'] {
   if(!target)return target;
   const value={...target};
@@ -46,7 +49,7 @@ export interface QueueSnapshot extends QueueTarget {
   ahead: number | null;
   eta: string | null;
   submitted: false;
-  ticketAvailability?: 'distance_limited' | 'unknown';
+  ticketAvailability?: 'distance_limited' | 'not_queueing' | 'unknown';
 }
 export function normalizeQueueTarget(target: any): QueueTarget {
   if (typeof target?.restaurant !== 'string' || !target.restaurant.trim() || target.restaurant.length > 100 || /[\r\n]/.test(target.restaurant)) throw new Error('请提供要查询的具体门店名称');
@@ -63,13 +66,15 @@ export function parseQueueArgs(words: string[]): {goal: string; queueTarget: Que
   return {goal:parts.join(' ').trim() || '只读查询当前等位信息',queueTarget:normalizeQueueTarget({restaurant,partySize:party === undefined ? 4 : Number(party)})};
 }
 export interface MobileResult {
-  status: 'preview_ready' | 'incomplete' | 'blocked' | 'error' | 'ready' | 'waiting_user';
+  status: 'preview_ready' | 'incomplete' | 'blocked' | 'error' | 'ready' | 'waiting_user' | 'ticket_taken';
   summary: string;
   artifactDir: string;
   steps: number;
   device: string;
   model: string;
-  submitted: false;
+  /** true only for an approved take_ticket run that pressed the ticket button. */
+  submitted: boolean;
+  ticket?: TicketSnapshot;
   scenario?: MobileRequest['scenario'];
   queue?: QueueSnapshot;
   trajectorySummary?: string;
@@ -82,6 +87,7 @@ export async function runMobile(request: MobileRequest, progress?: (text: string
   if (!Number.isFinite(request.timeoutSec) || request.timeoutSec < 10 || request.timeoutSec > 1800) throw new Error('mobile.timeoutSec 必须为 10–1800');
   if (request.scenario && !['meituan_booking', 'dianping_booking', 'taobao_water', 'meituan_queue'].includes(request.scenario)) throw new Error('不支持的手机测试场景');
   if (request.scenario === 'meituan_queue') request = {...request,queueTarget:normalizeQueueTarget(request.queueTarget)};
+  if (request.mode === 'take_ticket' && request.scenario !== 'meituan_queue') throw new Error('只有美团排队场景可以取号');
   const secrets = Object.entries(process.env).filter(([key,value]) => /KEY|TOKEN|SECRET|PASSWORD/i.test(key) && value && value.length >= 8).map(([,value])=>value!);
   if (request.tokenFile) secrets.push(readFileSync(resolve(request.tokenFile), 'utf8').trim());
   const redact = (s: string) => secrets.filter(Boolean).reduce((v, secret) => v.split(secret).join('[REDACTED]'), s);
@@ -119,10 +125,13 @@ export async function runMobile(request: MobileRequest, progress?: (text: string
         const line = out.split('\n').findLast((s) => s.startsWith('PA_RESULT '));
         if (!line) throw new Error(`执行端退出 ${code}，没有结构化结果`);
         const raw = JSON.parse(line.slice(10));
-        if (!['preview_ready', 'incomplete', 'blocked', 'error', 'ready', 'waiting_user'].includes(raw.status) || raw.submitted !== false || typeof raw.summary !== 'string' || !Number.isInteger(raw.steps) || raw.steps < 0) throw new Error('执行端结果格式无效');
-        const result: MobileResult = {status:raw.status, summary:redact(raw.summary), steps:raw.steps, submitted:false, artifactDir, device:request.device, model:request.model, scenario:request.scenario ?? 'meituan_booking',trajectorySummary:join(artifactDir,'trajectory-summary.json')};
+        const ticketRun=request.mode==='take_ticket';
+        if (!['preview_ready', 'incomplete', 'blocked', 'error', 'ready', 'waiting_user', ...(ticketRun?['ticket_taken']:[])].includes(raw.status) || typeof raw.submitted !== 'boolean' || (raw.submitted && !ticketRun) || typeof raw.summary !== 'string' || !Number.isInteger(raw.steps) || raw.steps < 0) throw new Error('执行端结果格式无效');
+        if (raw.status==='ticket_taken' && !(raw.submitted && raw.ticket?.taken===true && typeof raw.ticket.number==='string' && raw.ticket.restaurant===request.queueTarget!.restaurant && raw.ticket.partySize===request.queueTarget!.partySize)) throw new Error('取号结果缺少号码或门店证据，结果不明，请查看美团短信或App');
+        const result: MobileResult = {status:raw.status, summary:redact(raw.summary), steps:raw.steps, submitted:raw.submitted, artifactDir, device:request.device, model:request.model, scenario:request.scenario ?? 'meituan_booking',trajectorySummary:join(artifactDir,'trajectory-summary.json')};
         if(['human_verification','manual_takeover'].includes(raw.waitReason))result.waitReason=raw.waitReason;
-        if (request.scenario === 'meituan_queue') {
+        if (ticketRun) result.ticket = raw.ticket;
+        else if (request.scenario === 'meituan_queue') {
           result.queue = raw.queue;
           if (result.status === 'preview_ready' && !validQueueSnapshot(raw.queue, request.queueTarget!)) throw new Error('等位结果缺少对应门店及桌型证据');
         }
@@ -136,6 +145,10 @@ export async function runMobile(request: MobileRequest, progress?: (text: string
 
 export function formatMobileResult(result: MobileResult, detailed = true): string {
   const diagnostics=detailed ? `\n模型轮次：${result.steps}｜模型：${result.model}\n证据：${result.artifactDir}` : '';
+  if (result.scenario === 'meituan_queue' && (result.ticket || result.submitted || result.status==='ticket_taken')) {
+    const head=result.status==='ticket_taken' ? '美团已取号' : result.submitted ? '美团取号结果不明（已点击取号，不会重试或取消）' : '美团未取号';
+    return `${head}：\n${result.summary}${diagnostics}`;
+  }
   if (result.scenario === 'meituan_queue') {
     const q=result.queue;
     const details=q?.ready ? `${q.restaurant}｜${q.partySize}人｜${q.tableType}（${q.peopleRange?.join('-')}人）｜前面${q.ahead}桌｜预计等待${q.eta ?? '未知'}${q.ticketAvailability==='distance_limited'?'；美团提示距离门店太远，须到店附近才能取号':''}` : result.summary;
@@ -158,8 +171,8 @@ export function validQueueSnapshot(q: any, target: QueueTarget): q is QueueSnaps
 /** Reconstruct starts after process death; this never invents end times. */
 export function summarizeMobileTrace(artifactDir: string, processOutcome: 'completed' | 'timeout_killed' | 'exited_without_result' | 'spawn_error') {
   const phases=new Set(['run','model','retry','retry_wait','device_connect','observe','action','verification','orchestration','cleanup']);
-  const names=new Set(['wait','inference_attempt','backoff','execute','achat','chat','connect','check_lock','launch_app','get_state','screenshot','click','type','system_button','swipe','complete','queue_policy','tool_policy','completion_gate','evidence','agent_run','restore_keyboard','tool_report']);
-  const reasons=new Set(['ok','policy_rejected','timeout','cancelled','execution_error','action_unsuccessful','evidence_incomplete','verification_blocked','tool_reported_false','provider_rate_limit','provider_bad_request','device_offline','portal_unavailable','screen_locked']);
+  const names=new Set(['wait','inference_attempt','backoff','execute','achat','chat','connect','virtual_display','check_lock','launch_app','get_state','screenshot','click','type','system_button','swipe','complete','take_ticket','queue_policy','tool_policy','completion_gate','evidence','agent_run','restore_keyboard','tool_report']);
+  const reasons=new Set(['ok','policy_rejected','timeout','cancelled','execution_error','action_unsuccessful','evidence_incomplete','verification_blocked','tool_reported_false','provider_rate_limit','provider_bad_request','device_offline','portal_unavailable','screen_locked','virtual_display_unavailable']);
   const rows:any[]=[];
   let source='';
   try { source=readFileSync(join(artifactDir,'trajectory.jsonl'),'utf8'); } catch {}

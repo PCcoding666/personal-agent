@@ -129,6 +129,19 @@ class RuntimeSafetyTests(unittest.IsolatedAsyncioTestCase):
         await session.restore()
         self.assertEqual(device.current,'com.userchoice/.IME')
 
+    async def test_keyboard_left_selected_by_an_earlier_run_restores_users_recent_one(self):
+        class Device:
+            current='com.portal/.IME'
+            async def shell(self,cmd):
+                if cmd=='settings get secure default_input_method': return self.current
+                if cmd=='settings get secure input_methods_subtype_history': return 'com.portal/.IME;-1:com.sogou/.IME;1:com.old/.IME;-1'
+                if cmd=='ime list -s': return 'com.sogou/.IME\ncom.portal/.IME'
+                if cmd.startswith('ime set '): self.current=cmd[8:]; return 'selected'
+                raise AssertionError(cmd)
+        device=Device(); session=run.KeyboardRestore(device,'com.portal/.IME'); await session.capture()
+        await session.restore()
+        self.assertEqual(device.current,'com.sogou/.IME')
+
     def test_formatter_does_not_invent_meaningful_label_from_classname(self):
         formatter=run.make_formatter()
         node=formatter._format_node({'className':'android.widget.TextView','text':'','isVisibleToUser':True},0)

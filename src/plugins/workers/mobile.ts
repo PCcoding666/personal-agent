@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { WorkerTools } from '../../core/plugin.ts';
 import type { Task, WorkerOutcome } from '../../core/types.ts';
-import { runMobile, formatMobileResult, normalizeQueueTarget, normalizeBookingTarget, validQueueSnapshot, type MobileOptions, type MobileRequest } from '../../mobile/runtime.ts';
+import { runMobile, formatMobileResult, normalizeQueueTarget, normalizeBookingTarget, validQueueSnapshot, type MobileOptions, type MobileRequest, type QueueSnapshot, type QueueTarget } from '../../mobile/runtime.ts';
 
 export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: MobileOptions): Promise<WorkerOutcome> {
   if (!opts.enabled) return { status: 'failed', error: '手机工具未启用，请先配置 mobile.enabled 和 mobile.device' };
@@ -15,6 +15,9 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
   }
   let bookingTarget;
   try{bookingTarget=normalizeBookingTarget(cp.args?.bookingTarget,goal,task.createdAt);}catch(e){return {status:'failed',error:(e as Error).message};}
+  const takeTicket = scenario === 'meituan_queue' && cp.args?.takeTicket === true;
+  // Phase 2 of a ticket request: the read-only check already passed.
+  if (takeTicket && cp.queuePreview) return ticketPhase(cp, tools, opts, goal, queueTarget!);
   const plan = { goal, device: opts.device, mode: 'preview' as const, scenario: scenario as MobileRequest['scenario'], ...(queueTarget ? {queueTarget} : {}), ...(['meituan_booking','dianping_booking'].includes(scenario) ? {bookingTarget,verifyRestaurant:true}: {}) };
   if (!tools.autoApprove('mobile_task', plan) && (!cp.approvalId || !tools.isApproved(cp.approvalId, plan))) {
     cp.approvalId = tools.requestApproval('手机界面测试（不提交订单或预订）', plan);
@@ -45,6 +48,12 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
       return { status: 'failed', error: summary, traceStatus:result.status==='blocked'?'blocked':result.status==='incomplete'?'incomplete':'error' };
     }
     tools.actions.commit(action.id, summary);
+    if (takeTicket) {
+      const q=result.queue!;
+      if (q.ticketAvailability==='distance_limited') return {status:'done',summary:summary+'\n美团提示距离太远，现在不能取号，未取号。'};
+      cp.queuePreview=q;
+      return ticketPhase(cp, tools, opts, goal, queueTarget!);
+    }
     return { status: 'done', summary };
   } catch (e) {
     const diagnostic = (e as Error).message;
@@ -52,5 +61,32 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
     const error=diagnostic.split(/。?证据[:：]/)[0].replace('当前已离开目标应用，停止操作','未能读取目标应用页面，尚未查到门店信息').slice(0,300);
     // Preserve unknown: process failures can happen after a phone action.
     return { status: 'failed', error };
+  }
+}
+
+/** Taking a ticket always needs the user's explicit yes for this shop, party size and table, even with approval.auto. */
+async function ticketPhase(cp: any, tools: WorkerTools, opts: MobileOptions, goal: string, queueTarget: QueueTarget): Promise<WorkerOutcome> {
+  const q=cp.queuePreview as QueueSnapshot;
+  const plan = { goal, device: opts.device, mode: 'take_ticket' as const, scenario: 'meituan_queue' as const, queueTarget, tableType: q.tableType, peopleRange: q.peopleRange };
+  const describe=`${q.restaurant}｜${q.partySize}人｜${q.tableType}（${q.peopleRange?.join('-')}人）｜刚才查到前面${q.ahead}桌，预计等待${q.eta ?? '未知'}`;
+  if (!tools.autoApprove('mobile_task', plan) && (!cp.ticketApprovalId || !tools.isApproved(cp.ticketApprovalId, plan))) {
+    cp.ticketApprovalId = tools.requestApproval('美团取号（真实排队，会占用排位）', plan);
+    return { status: 'waiting_user', reason: 'approval', approvalId: cp.ticketApprovalId, prompt: `确认在美团取号吗？\n${describe}\n同意后只点一次取号；不会自动重试，也不会替你取消。`, checkpoint: cp };
+  }
+  const action = tools.actions.prepare('mobile_queue_ticket', createHash('sha256').update(JSON.stringify(plan)).digest('hex'), plan);
+  if (action.state === 'committed') return { status: 'done', summary: action.result ?? '已取号，请查看先前记录' };
+  if (action.state === 'unknown' || action.state === 'failed') return { status: 'waiting_user', reason: 'question', prompt: '上次取号结果不明或失败。请先在美团或短信里核对是否已有排队号；不会自动再取。', checkpoint: cp };
+  tools.actions.markUnknown(action.id);
+  try {
+    const result = await (opts.run ?? ((r) => runMobile(r, tools.log)))({ ...opts, ...plan, traceId: cp.traceId });
+    result.scenario='meituan_queue';
+    const summary = formatMobileResult(result, false);
+    if (result.status === 'ticket_taken') { tools.actions.commit(action.id, summary); return { status: 'done', summary }; }
+    // Pressed without a readable number: stays unknown so nothing ever retries it.
+    if (!result.submitted) tools.actions.fail(action.id, summary);
+    return { status: 'failed', error: summary, traceStatus: result.status==='blocked'?'blocked':'incomplete' };
+  } catch (e) {
+    tools.log((e as Error).message);
+    return { status: 'failed', error: ('取号过程出错，结果不明，请查看美团短信或App里的排队记录；不会自动重试或取消。' + (e as Error).message).slice(0,300) };
   }
 }

@@ -89,6 +89,11 @@ def check_search_target(node, require_focus=False, elements=()):
         raise ValueError('搜索框没有明确焦点，停止输入')
 
 
+ROTATING_HINT_IDS={'com.sankuai.meituan:id/search_layout_area'}
+
+
 def assert_same_target(before, after):
+    # Meituan's home search bar rotates its placeholder; identity is its id and position.
+    if before and after and before.get('resourceId') in ROTATING_HINT_IDS and before.get('resourceId')==after.get('resourceId') and before.get('bounds')==after.get('bounds'): return
     if not before or not after or labels(before)!=labels(after) or before.get('bounds')!=after.get('bounds'):
         raise ValueError('页面已变化，旧目标失效；请重新观察')

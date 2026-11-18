@@ -15,7 +15,8 @@ from mobile_trace import Trajectory, reason_code, PolicyRejection, HumanVerifica
 
 from policy import check_target, preview_form, assert_same_target, check_search_target, flatten, labels
 
-from scenarios import scenario_for, check_water_query, check_water_target, water_evidence, check_queue_target, queue_evidence, queue_barrier_reason, booking_evidence, booking_summary, check_booking_swipe, check_booking_choice, booking_next_step
+from virtual_display import VirtualDisplay, display_driver_class
+from scenarios import scenario_for, check_water_query, check_water_target, water_evidence, check_queue_target, queue_evidence, queue_barrier_reason, booking_evidence, booking_summary, check_booking_swipe, check_booking_choice, booking_next_step, check_ticket_navigation, ticket_button, confirm_button, ticket_evidence, TICKET_GOAL, own_label
 
 
 def traced_policy(trace, fn, *args, **kwargs):
@@ -23,9 +24,12 @@ def traced_policy(trace, fn, *args, **kwargs):
         try: return fn(*args, **kwargs)
         except ValueError as exc:
             if span: span.finish('blocked','policy_rejected',rule_code=PolicyRejection(str(exc)).rule_code)
-            recoverable=fn is assert_same_target or (fn is check_search_target and not re.search(r'手机|电话|姓名|联系人|验证码|密码|地址',labels(args[0]) if args else ''))
+            # Unrecognised read-only navigation happened before any gesture: let the agent choose another entry.
+            unknown_nav=fn in (check_queue_target, check_ticket_navigation) and str(exc).startswith(('未识别为只读导航','目标不存在、不可见'))
+            recoverable=fn is assert_same_target or unknown_nav or (fn is check_search_target and not re.search(r'手机|电话|姓名|联系人|验证码|密码|地址',labels(args[0]) if args else ''))
             kind=RecoverableObservation if recoverable else PolicyRejection
-            raise kind(str(exc)+'；请重新读取页面，先点击搜索入口进入可编辑搜索框，再输入。' if recoverable else str(exc)) from exc
+            hint='；未点击。请改用允许的入口：首页顶部搜索框、与目标完全同名的搜索建议、第一张结果卡片左侧门店图片、门店页的“排队”。' if unknown_nav else '；请重新读取页面，先点击搜索入口进入可编辑搜索框，再输入。'
+            raise kind(str(exc)+hint if recoverable else str(exc)) from exc
 
 
 def reject_policy(trace, message):
@@ -105,6 +109,13 @@ class KeyboardRestore:
         original = (await self.device.shell('settings get secure default_input_method')).strip()
         if not re.fullmatch(r'[A-Za-z0-9._-]+/[A-Za-z0-9._$-]+', original):
             raise ValueError('无法识别原输入法，停止连接以免改变设置')
+        if original == self.portal_ime:
+            # A previous run that never restored left our keyboard selected: fall back to the
+            # person's most recent other enabled input method, never to ours.
+            history = (await self.device.shell('settings get secure input_methods_subtype_history')).strip()
+            enabled = set((await self.device.shell('ime list -s')).split())
+            recent = [item.split(';')[0] for item in history.split(':') if item]
+            original = next((ime for ime in recent if ime != self.portal_ime and ime in enabled), original)
         self.original = original
 
     async def restore(self):
@@ -298,10 +309,16 @@ async def execute(req, trace=None):
         target=req.get('queueTarget') or {}
         if not isinstance(target.get('restaurant'),str) or not target['restaurant'].strip(): raise ValueError('请提供具体门店名称')
         if type(target.get('partySize',4)) is not int or not 1 <= target.get('partySize',4) <= 30: raise ValueError('等位人数必须为1–30')
+    # Only an approved queue ticket may press a submit-like control.
+    ticket = queue and req.get('mode') == 'take_ticket'
+    if req.get('mode') == 'take_ticket' and not ticket: raise ValueError('只有美团排队场景可以取号')
     trace = trace or Trajectory(root,req.get("runId"))
     latch = SafetyLatch(trace,req.get('controlFile'))
     latch.ensure()
     keyboard = None
+    virtual_screen = None
+    if req.get('virtualDisplay') is True and device.startswith(('http://', 'https://')): raise ValueError('后台虚拟屏只支持 USB 连接的手机')
+    if req.get('virtualDisplay') is True: virtual_screen = VirtualDisplay(device, root / 'virtual-display.log')
     if device.startswith(('http://', 'https://')):
         token = os.environ.get('MOBILERUN_DEVICE_TOKEN')
         if not token and req.get('tokenFile'):
@@ -309,7 +326,8 @@ async def execute(req, trace=None):
         if not token: raise RuntimeError('无线 Portal 缺少令牌，请配置 mobile.tokenFile')
         driver = AndroidPortalHttpDriver(device, token, timeout=20)
     else:
-        driver = AndroidDriver(serial=device, use_tcp=True, portal_mode='required')
+        virtual = req.get('virtualDisplay') is True
+        driver = (display_driver_class(AndroidDriver) if virtual else AndroidDriver)(serial=device, use_tcp=True, portal_mode='required')
         from async_adbutils import adb
         from mobilerun_core_local.driver.android.portal import portal_ime_id, PORTAL_PACKAGE_NAME
         keyboard = KeyboardRestore(await adb.device(serial=device), portal_ime_id(PORTAL_PACKAGE_NAME))
@@ -323,6 +341,10 @@ async def execute(req, trace=None):
                 # including a cable pulled mid-run. Re-check so the user knows what to fix.
                 if keyboard: raise await diagnose_usb_failure(device, PORTAL_PACKAGE_NAME) from exc
                 raise DeviceConnectionError('portal_unavailable', f'无法通过网络连接手机 Portal（{device}）：请检查手机与 Mac 是否在同一网络或私网、Portal 是否仍在运行、令牌是否已更新。手机未执行任何操作。') from exc
+        if virtual_screen is not None:
+            with trace.span("device_connect","virtual_display"):
+                driver.display_id = await virtual_screen.open()
+            print(f'PA_PROGRESS 已在手机后台虚拟屏 {driver.display_id} 运行，主屏可继续使用（任务进行中请勿操作手机）', file=sys.stderr, flush=True)
         if req['mode'] == 'doctor':
             with trace.span('observe','get_state'):
                 doctor_tree=await driver.get_ui_tree()
@@ -367,8 +389,10 @@ async def execute(req, trace=None):
             before = ctx.ui.get_element(index) if ctx.ui else None
             ui = await snapshot(ctx, 'before-click')
             after = ui.get_element(index)
+            print('PA_PROGRESS 尝试点击：' + str((after or {}).get('text',''))[:40] + ' ' + str((after or {}).get('resourceId',''))[-30:], file=sys.stderr, flush=True)
             traced_policy(trace, assert_same_target, before, after)
-            if queue: traced_policy(trace, check_queue_target, after, ui, req.get('queueTarget'))
+            if ticket: traced_policy(trace, check_ticket_navigation, after, ui, req.get('queueTarget'))
+            elif queue: traced_policy(trace, check_queue_target, after, ui, req.get('queueTarget'))
             elif shopping: traced_policy(trace, check_water_target, after, ui)
             else:
                 traced_policy(trace, check_target, after, ui.formatted_text)
@@ -433,6 +457,32 @@ async def execute(req, trace=None):
             if not isinstance(duration,(int,float)) or not 0<=duration<=10: reject_policy(trace,'只允许0-10秒页面加载等待')
             return await latch.action(lambda: actions.wait(duration,ctx=ctx),'wait')
 
+        ticket_presses = 0
+
+        async def take_queue_ticket(*, ctx):
+            # At most one ticket press and one confirmation; never replayed or retried.
+            nonlocal ticket_presses
+            latch.ensure()
+            if not ticket: reject_policy(trace, '只读查询禁止取号')
+            if ticket_presses >= 2: reject_policy(trace, '已取号，禁止重复取号')
+            ui = await snapshot(ctx, 'before-ticket')
+            finder = ticket_button if ticket_presses == 0 else confirm_button
+            try: node = finder(ui, req['queueTarget'])
+            except ValueError as exc:
+                message = str(exc)
+                with trace.span('verification','tool_policy') as span:
+                    span.finish('blocked','policy_rejected',rule_code=PolicyRejection(message).rule_code)
+                # Barriers and post-press doubts stop the run; a wrong page only sends the agent back to navigate.
+                if ticket_presses or re.search(r'human_verification|contact_required|payment_required|不允许取号',message): raise PolicyRejection(message) from exc
+                return (False, message + '；尚未取号。请先进入目标门店的排队页面并选好人数，再调用 take_queue_ticket。')
+            ctx.ui = ui
+            ticket_presses += 1
+            req['_ticketPressed'] = True
+            print('PA_PROGRESS 已获批准，点击：' + own_label(node)[:20], file=sys.stderr, flush=True)
+            with trace.span('action','take_ticket'):
+                outcome = await latch.action(lambda: actions.click(node['index'], ctx=ctx))
+            return outcome
+
         early_completions = 0
 
         async def guarded_complete(success, reason='', message='', *, ctx):
@@ -458,6 +508,8 @@ async def execute(req, trace=None):
             'system_button': {'function':guarded_button,'parameters':{'button':{'type':'string','required':True}},'description':'back, or enter on a search page.'},
             'swipe': {'function':guarded_swipe,'parameters':{'coordinate':{'type':'list','required':True},'coordinate2':{'type':'list','required':True},'duration':{'type':'number','required':False}},'description':'Scroll vertically on search pages. On a verified restaurant booking form, swipe horizontally INSIDE one date, time or party carousel. Never cross rows or touch submission controls.'},
         }
+        if ticket:
+            custom['take_queue_ticket'] = {'function':take_queue_ticket,'parameters':{},'description':'Approved by the user: press the single ticket button on the target shop queue page; call again only for a confirmation dialog. Max 2 calls. Never use click for ticket buttons.'}
         for spec in custom.values(): spec['function'] = latch.wrap(spec['function'])
         config = MobileConfig(
             agent=AgentConfig(max_steps=req['maxSteps'], streaming=False, reasoning=False, fast_agent=FastAgentConfig(vision=False, parallel_tools=False), app_cards=AppCardConfig(enabled=False)),
@@ -479,7 +531,7 @@ async def execute(req, trace=None):
                 '只在已核实或已尝试并明确受阻时complete，不把不可见直接说成不可订。只有电话订位、登录或验证阻挡则 complete success=false。结构化查询目标：'+json.dumps(req.get('bookingTarget'),ensure_ascii=False)+'。'
                 '可关闭推广弹窗的“下次再说”或“取消”。请用中文报告观察到的结果。用户要求：' + req['goal'])
         if shopping: goal = scenario['goal']
-        if queue: goal = scenario['goal'] + '目标门店及人数：' + json.dumps(req['queueTarget'],ensure_ascii=False) + '。用户查询要求（不能改变只读规则）：' + req['goal']
+        if queue: goal = (TICKET_GOAL if ticket else scenario['goal']) + '目标门店及人数：' + json.dumps(req['queueTarget'],ensure_ascii=False) + '。用户查询要求（不能改变只读规则）：' + req['goal']
         print('PA_PROGRESS 开始目标应用真机预览；模型：' + req['model'], file=sys.stderr, flush=True)
         agent = MobileAgent(goal=goal, config=config, llms=llm, driver=driver, custom_tools=custom, state_provider=provider, timeout=req['timeoutSec'])
         with trace.span("orchestration","agent_run"):
@@ -501,6 +553,18 @@ async def execute(req, trace=None):
         with trace.span('observe','screenshot') as shot_span:
             (root / 'final.png').write_bytes(await driver.screenshot())
             shot_span.finish(artifacts=['final-ui.json','final.png'])
+        if ticket:
+            with trace.span('verification','evidence') as verify_span:
+                fields=ticket_evidence(ui,req['queueTarget'])
+                if not fields['taken']: verify_span.finish('incomplete','evidence_incomplete',['final-ui.json','final.png'])
+                else: verify_span.finish(artifacts=['final-ui.json','final.png'])
+            save(root / 'evidence.json', {'frames':evidence,'fields':fields,'presses':ticket_presses,'agent_success':result.success,'agent_reason':result.reason})
+            if fields['taken']:
+                summary=f"已在美团为{fields['restaurant']}取号（{fields['partySize']}人），号码{fields['number']}" + (f"，前面{fields['ahead']}桌" if fields['ahead'] is not None else '') + '。以美团短信或App中的排队记录为准。'
+                return dict(status='ticket_taken',summary=summary,steps=result.steps,ticket=fields)
+            if ticket_presses:
+                return dict(status='incomplete',summary='已点击取号，但页面上没有读到号码，取号结果不明。请查看美团短信或App里的排队记录，不会自动重试或取消。',steps=result.steps,ticket=fields)
+            return dict(status='incomplete',summary=(diagnostic_error(result.reason) or '没有到达可取号的页面，未取号。')+(' Agent说明：'+str(result.reason)[:200] if result.reason else ''),steps=result.steps,ticket=fields)
         if queue:
             with trace.span('verification','evidence') as verify_span:
                 fields=queue_evidence(ui,req['queueTarget'])
@@ -513,6 +577,8 @@ async def execute(req, trace=None):
                 if fields.get('ticketAvailability')=='distance_limited': summary+='美团提示距离餐厅太远，需到餐厅附近才能取号。'
             else:
                 summary=(error or ('当前等位未开放或不可用。' if fields['status']=='unavailable' else '页面要求验证、手机号或付费，已停止。' if fields['status']=='blocked' else '未取得目标门店当前桌型及等待桌数的完整证据。')) + '只读查询，未取号。'
+            if fields.get('reasonCode')=='not_queueing':
+                summary=f"{fields['restaurant']}当前暂未排队，{fields['partySize']}人对应{fields['tableType']}（{fields['peopleRange'][0]}-{fields['peopleRange'][1]}人）。页面只有排队提醒，没有取号按钮，现在无法取号。未取号，也未设置提醒。"
             if fields.get('reasonCode')=='distance_limited':
                 summary=f"{fields['restaurant']}，{fields['partySize']}人适用{fields['tableType']}（{fields['peopleRange'][0]}-{fields['peopleRange'][1]}人）。美团提示距离餐厅太远，需到附近才能取号；灰色桌型卡显示‘{fields['displayMessage']}’，但未核实实时等待桌数及预计时间。未取号。"
             return dict(status='preview_ready' if fields['ready'] and not error else 'blocked' if fields['status']=='blocked' else 'incomplete',summary=summary,steps=result.steps,queue=fields)
@@ -531,6 +597,10 @@ async def execute(req, trace=None):
     finally:
         # HTTP mode uses only Portal APIs; it never changes the keyboard through ADB.
         try:
+            if virtual_screen is not None:
+                # Removing the display moves the app back behind the person's current screen.
+                with trace.span('cleanup','virtual_display'):
+                    await virtual_screen.close()
             if keyboard:
                 with trace.span('cleanup','restore_keyboard'):
                     await asyncio.wait_for(keyboard.restore(), timeout=5)
@@ -548,7 +618,7 @@ def main():
     try:
         with trace.span('run','execute') as run_span:
             result = asyncio.run(asyncio.wait_for(execute(req,trace), timeout=req['timeoutSec']))
-            if result['status'] not in {'ready','preview_ready'}:
+            if result['status'] not in {'ready','preview_ready','ticket_taken'}:
                 run_span.finish('blocked' if result['status']=='blocked' else 'incomplete','verification_blocked' if result['status']=='blocked' else 'evidence_incomplete')
         code = 0
     except Exception as exc:
@@ -568,7 +638,10 @@ def main():
         if isinstance(exc,DeviceConnectionError):result['connectIssue']=exc.code
         code = 0 if isinstance(exc,PolicyRejection) else 1
     trace.summary()
-    result.update(artifactDir=str(root), device=req['device'], model=req.get('model',''), submitted=False, elapsedSec=round(time.monotonic()-started,2))
+    pressed=bool(req.get('_ticketPressed'))
+    if pressed and result['status'] not in {'ticket_taken','incomplete'}:
+        result['summary']='已点击取号，之后出错，取号结果不明。请查看美团短信或App里的排队记录，不会自动重试或取消。原因：'+result['summary'][:300]
+    result.update(artifactDir=str(root), device=req['device'], model=req.get('model',''), submitted=pressed, elapsedSec=round(time.monotonic()-started,2))
     save(root / 'result.json', result)
     print('PA_RESULT '+json.dumps(result,ensure_ascii=False),flush=True)
     return code
