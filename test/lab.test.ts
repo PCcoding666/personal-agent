@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {join} from 'node:path';
-import {readFileSync} from 'node:fs';
+import {readFileSync,mkdirSync,writeFileSync} from 'node:fs';
 import {setup} from './helpers.ts';
 import {startWeb} from '../src/web/server.ts';
 import {builtinWorkerPlugin} from '../src/plugins/workers/builtin.ts';
@@ -87,4 +87,69 @@ test('取消不等于停机：未退出的执行器仍阻止人工接管确认',
   assert.equal((await f.request(`sessions/${id}/resume`,{})).status,400);
   release();await f.app.control.idle();assert.equal((await f.request(`sessions/${id}`)).body.phone.state,'paused');
  }finally{release();await f.close();}
+});
+
+test('全局状态显示真实路由及排队请求，其他会话也能看到忙碌；失败后不再显示执行中',async()=>{
+ const f=await fixture();let release!:()=>void;const gate=new Promise<void>(r=>release=r);
+ f.app.ctx.router={decide:async()=>{await gate;throw new Error('router unavailable');}};
+ try{
+  const a=(await f.request('sessions',{})).body.id,b=(await f.request('sessions',{})).body.id;
+  await f.request(`sessions/${a}/chat`,{text:'查看餐厅',clientId:'status-route-1'});
+  await f.request(`sessions/${a}/chat`,{text:'五位',clientId:'status-route-2'});
+  let v=(await f.request(`sessions/${b}`)).body;
+  assert.equal(v.system.counts.routing,1);assert.equal(v.system.counts.queued,1);
+  assert.equal(v.activity.length,0);assert.equal(v.system.activity.length,2);
+  assert.equal(v.system.activity[0].sessionId,a);assert.equal(v.system.router.state,'running');
+  release();await f.app.control.idle();
+  v=(await f.request(`sessions/${a}`)).body;
+  assert.equal(v.system.counts.routing,0);assert.equal(v.activity.length,0);
+  assert.equal(v.system.router.state,'error');assert.equal(v.system.router.last.reason,'router_error');
+  assert.equal(v.system.phone.observation.state,'unknown');
+  await fetch(f.server.url+'/api/lab/screen');
+  assert.equal((await f.request(`sessions/${a}`)).body.system.phone.observation.state,'observed');
+ }finally{release();await f.close();}
+});
+
+test('任务卡选择本轮手机步骤；取消后的执行器显示停止中，已退出的旧轨迹不会冒充运行',async()=>{
+ const f=await fixture();let release!:()=>void;const gate=new Promise<void>(r=>release=r);
+ f.app.ctx.workers.set('builtin',{name:'builtin',run:async()=>{await gate;return {status:'done',summary:'finished'};}});
+ try{
+  const id=(await f.request('sessions',{})).body.id;
+  await f.request(`sessions/${id}/chat`,{text:'在美团测试订位',clientId:'status-worker-1'});
+  // Wait only for dispatch, not the deliberately gated worker.
+  for(let n=0;n<20&&!f.app.control.activeWorkerTaskIds().length;n++)await new Promise(r=>setTimeout(r,5));
+  const taskId=f.app.control.activeWorkerTaskIds()[0];assert.ok(taskId);
+  const traceId=f.app.control.trace.lookup(`task:${taskId}`)!;
+  const run=join(f.app.config.mobile.artifactsDir,'2026-11-01T01-00-00-000Z-1234abcd');mkdirSync(run,{recursive:true});
+  writeFileSync(join(run,'request.json'),JSON.stringify({traceId,apiKey:'must-not-leak'}));
+  writeFileSync(join(run,'trajectory.jsonl'),JSON.stringify({stepId:'1',event:'start',name:'get_state',phase:'observe',attempt:2,startedAt:f.app.now().toISOString()}));
+  let v=(await f.request(`sessions/${id}`)).body;
+  assert.equal(v.activity[0].state,'running');assert.equal(v.activity[0].step.name,'get_state');assert.equal(v.activity[0].step.attempt,2);
+  assert.equal(v.system.counts.executing,1);assert.ok(!JSON.stringify(v.system).includes('must-not-leak'));
+  await f.app.control.command(f.app.config.owner.id,{type:'cancel',taskId,cmdId:'status-cancel'});
+  v=(await f.request(`sessions/${id}`)).body;assert.equal(v.activity[0].state,'stopping');
+  assert.equal(v.system.counts.executing,1);
+  release();await f.app.control.idle();
+  v=(await f.request(`sessions/${id}`)).body;assert.equal(v.activity.length,0);assert.equal(v.system.counts.executing,0);
+ }finally{release();await f.close();}
+});
+
+test('等待用户独立显示等待起点，不被当作执行；终态保留失败与规则原因',async()=>{
+ const f=await fixture();
+ f.app.ctx.workers.set('builtin',{name:'builtin',run:async()=>({status:'waiting_user',reason:'question',prompt:'请处理验证码',checkpoint:{humanVerification:true,waitReason:'human_verification'}})});
+ try{
+  const id=(await f.request('sessions',{})).body.id;
+  await f.request(`sessions/${id}/chat`,{text:'在美团测试订位',clientId:'status-wait-1'});await f.app.control.idle();
+  const background=f.app.store.createTask(f.app.config.owner.id,'等待后台事件','follow_up','harness');f.app.store.updateTask(background.id,{state:'waiting_event'});
+  let v=(await f.request(`sessions/${id}`)).body;
+  assert.equal(v.system.counts.executing,0);assert.equal(v.system.counts.waiting,1);assert.equal(v.system.counts.watching,1);
+  assert.equal(v.activity[0].state,'waiting_user');assert.equal(v.activity[0].step.name,'answer_wait');
+  assert.equal(v.activity[0].waitReason,'human_verification');assert.ok(v.activity[0].waitingSince);
+  const taskId=v.activity[0].id;
+  f.app.store.updateTask(taskId,{state:'failed',result:'规则阻止'});
+  const traceId=f.app.control.trace.lookup(`task:${taskId}`)!;
+  f.app.control.trace.end(f.app.control.trace.start(traceId,'worker'),'blocked','policy_rejected');
+  v=(await f.request(`sessions/${id}`)).body;
+  assert.equal(v.activity.length,0);assert.equal(v.latestTask.state,'blocked');assert.equal(v.latestTask.reason,'policy_rejected');
+ }finally{await f.close();}
 });

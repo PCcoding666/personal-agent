@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto';
 import type { App } from '../app.ts';
 import type { OutboundMessage } from '../core/plugin.ts';
 import { LocalLab } from './lab.ts';
+import { TaskTraces } from './tasks.ts';
 
 const HTML = readFileSync(new URL('./index.html', import.meta.url), 'utf8');
 
@@ -21,6 +22,7 @@ function weixinStatus(app: App): { bound: boolean; status?: string; lastPollAt?:
 export function startWeb(app: App, port: number, opts: {captureScreen?:()=>Promise<Buffer>;deviceBusy?:()=>boolean} = {}): Promise<{ url: string; close(): void }> {
   const { control, store } = app;
   const lab=new LocalLab(app,opts.captureScreen,opts.deviceBusy);
+  const taskTraces=new TaskTraces(app);
   const clients = new Set<ServerResponse>();
   const history: { at: string; from: 'me' | 'agent'; msg: OutboundMessage | { type: 'text'; text: string } }[] = [];
   const push = (from: 'me' | 'agent', msg: any) => {
@@ -51,6 +53,7 @@ export function startWeb(app: App, port: number, opts: {captureScreen?:()=>Promi
   const server = createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://localhost');
     try {
+      if(await taskTraces.handle(req,res,url))return;
       if(await lab.handle(req,res,url))return;
       if (req.method === 'GET' && url.pathname === '/') {
         res.writeHead(302,{location:'/lab'});res.end();return;

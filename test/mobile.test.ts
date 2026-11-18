@@ -144,3 +144,10 @@ test('真实页面信息不完整时回传缺口，保留 incomplete 且不冒�
   assert.equal((app.store.db.prepare("SELECT status FROM execution_trace WHERE name='worker'").get() as any).status,'incomplete');
  }finally{await app.close();}
 });
+
+test('booking request carries an absolute date anchored to the original task instead of losing 明天',async()=>{
+ let request:any;
+ const app=await setup({approval:{auto:true}},[builtinWorkerPlugin({defaultCwd:'/tmp',handoffDir:'/tmp',mobile:{enabled:true,device:'test',run:async(r:any)=>{request=r;return {status:'incomplete',summary:'observed',artifactDir:'/fixture',steps:1,device:'test',model:'fixture',submitted:false};}}} as any)]);
+ app.ctx.router={decide:async()=>({action:'new_task',kind:'mobile_task',title:'明天订位',args:{goal:'明天5人17:00，只读查看',scenario:'dianping_booking',bookingTarget:{restaurantQuery:'陶陶居 万象城',partySize:5,time:'17:00'}}})};
+ try{await app.control.ingest(dm('明天订位'));await app.control.idle();assert.equal(request.bookingTarget.date,'2026-11-02');}finally{await app.close();}
+});

@@ -54,6 +54,9 @@ export class Watchdog {
         this.control.dispatch(t.id);
         findings.push({ taskId: t.id, issue: 'stuck_queued', action: 'redispatched' });
       } else if (t.state === 'waiting_user' && idle > this.opts.remindMinutes) {
+        // A previous app challenge is not the current blocker after another phone
+        // task has started in this conversation. Keep history, don't keep nagging.
+        if(t.kind==='mobile_task' && t.waitingFor==='question' && (t.checkpoint as any)?.humanVerification && this.control.hasNewerMobileTask(t))continue;
         await this.remindOnce(t, `任务「${t.title}」还在等你处理（${t.waitingFor ?? '待确认'}）。`);
         findings.push({ taskId: t.id, issue: 'user_waiting_long', action: 'reminded' });
       } else if (t.state === 'waiting_event' && t.wakeAt && minutesSince(t.wakeAt) > this.opts.stallMinutes) {

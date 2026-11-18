@@ -135,3 +135,76 @@ class RuntimeSafetyTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(node.get('labelKnown',True))
         icon=formatter._format_node({'className':'android.widget.TextView','text':'큚','isVisibleToUser':True},1)
         self.assertFalse(icon.get('labelKnown',True))
+
+
+class ConnectFailureTests(unittest.IsolatedAsyncioTestCase):
+    def test_classifies_cable_and_portal_failures_separately(self):
+        classify=run.classify_connect_failure
+        self.assertEqual(classify(None,None,None)[0],'device_offline')
+        self.assertIn('USB',classify(None,None,None)[1])
+        self.assertEqual(classify('offline',None,None)[0],'device_offline')
+        self.assertIn('无障碍',classify('device',False,None)[1])
+        self.assertIn('没有响应',classify('device',True,False)[1])
+        self.assertIn('瞬时',classify('device',True,True)[1])
+        for args in [(None,None,None),('device',False,None),('device',True,False),('device',True,True)]:
+            self.assertIn('未执行任何操作',classify(*args)[1])
+
+    async def test_unplugged_phone_reports_device_offline(self):
+        from unittest import mock
+        import async_adbutils
+        class Gone:
+            async def get_state(self): raise RuntimeError("device '74061835' not found")
+        async def device(serial): return Gone()
+        with mock.patch.object(async_adbutils,'adb',SimpleNamespace(device=device)):
+            err=await run.diagnose_usb_failure('74061835','com.mobilerun.portal')
+        self.assertEqual(err.code,'device_offline')
+        self.assertEqual(run.reason_code(err),'device_offline')
+
+    async def test_online_phone_with_silent_portal_reports_portal(self):
+        from unittest import mock
+        import async_adbutils
+        class Online:
+            async def get_state(self): return 'device'
+            async def shell(self,cmd):
+                if 'accessibility' in cmd: return 'com.mobilerun.portal/com.mobilerun.portal.service.MobilerunAccessibilityService'
+                return 'Error while accessing provider'
+        async def device(serial): return Online()
+        with mock.patch.object(async_adbutils,'adb',SimpleNamespace(device=device)):
+            err=await run.diagnose_usb_failure('74061835','com.mobilerun.portal')
+        self.assertEqual(err.code,'portal_unavailable')
+        self.assertIn('没有响应',str(err))
+
+
+class ScreenLockTests(unittest.IsolatedAsyncioTestCase):
+    def driver(self, power, window):
+        class Dev:
+            async def shell(self, cmd): return power if 'power' in cmd else window
+        return SimpleNamespace(device=Dev())
+
+    async def test_detects_screen_off_locked_and_unlocked(self):
+        state=run.screen_lock_state
+        self.assertEqual(await state(self.driver('mWakefulness=Asleep','isKeyguardShowing=true')),'screen_off')
+        self.assertEqual(await state(self.driver('mWakefulness=Awake','    isKeyguardShowing=true')),'locked')
+        self.assertEqual(await state(self.driver('mWakefulness=Awake','mDreamingLockscreen=false\n    isKeyguardShowing=false')),'unlocked')
+
+    async def test_unknown_when_not_checkable(self):
+        self.assertIsNone(await run.screen_lock_state(SimpleNamespace()))
+        class Broken:
+            async def shell(self, cmd): raise OSError('device gone')
+        self.assertIsNone(await run.screen_lock_state(SimpleNamespace(device=Broken())))
+
+    async def test_locked_phone_mid_run_is_reported_as_lock_not_foreign_app(self):
+        class Dev:
+            async def shell(self, cmd): return 'mWakefulness=Awake' if 'power' in cmd else 'isKeyguardShowing=true'
+        class Driver:
+            device=Dev()
+            async def get_ui_tree(self):
+                return {'a11y_tree':{},'phone_state':{'packageName':'com.android.systemui'},'device_context':{'screen_bounds':{'width':100,'height':200}}}
+        provider=run.RestrictedProvider(Driver(), SimpleNamespace(), run.SafetyLatch(), 'com.dianping.v1')
+        with self.assertRaises(RuntimeError) as ctx: await provider.get_state()
+        self.assertIn('锁屏',str(ctx.exception))
+
+    def test_screen_locked_has_its_own_trace_reason(self):
+        err=run.DeviceConnectionError('screen_locked',run.SCREEN_LOCKED_MESSAGE)
+        self.assertEqual(run.reason_code(err),'screen_locked')
+        self.assertIn('未执行任何操作',str(err))

@@ -62,3 +62,13 @@ test('new details do not replay an uncertain phone action automatically',async()
  app.ctx.router={decide:async(e,tasks)=>tasks.length?{action:'append',taskId:tasks[0].id,args:{goal:'陶陶居 四位'}}:{action:'new_task',title:'找陶陶居',kind:'mobile_task',args:{goal:e.text,scenario:'dianping_booking'}}};
  try{await app.control.ingest(dm('找陶陶居'));await app.control.ingest(dm('四位'));release();await app.control.idle();assert.equal(count,1);assert.match(app.last()!.text,/执行结果不明/);}finally{release();await app.close();}
 });
+
+test('GUI model questions use current runtime facts without model recall or a new task',async()=>{
+ const app=await setup({approval:{auto:true}});let modelCalls=0;
+ app.config.mobile.model='actual-gui-model';app.config.router.model='actual-router-model';
+ app.ctx.router=new LlmRouter({name:'fixture',chat:async()=>{modelCalls++;return '{"action":"reply","text":"unknown"}';}},'fixture');
+ try{
+  await app.control.ingest(dm('你当前是在用什么模型去做GUI的操作？'));await app.control.idle();
+  assert.equal(modelCalls,0);assert.match(app.last()!.text,/actual-gui-model/);assert.match(app.last()!.text,/actual-router-model/);assert.match(app.last()!.text,/没有手机任务在执行/);
+ }finally{await app.close();}
+});

@@ -48,6 +48,7 @@ export interface RouterProvider {
 }
 
 export interface RouterContext {
+  runtimeState?(): {observedAt:string;routerModel:string;mobileModel:string;mobileEnabled:boolean;activeMobileTasks:{id:string;title:string;state:string}[]};
   recentDialogue?(): {role: 'user' | 'assistant'; content: string}[];
   search(query: string, limit?: number): RecallHit[];
   recentSessions(limit?: number): SessionInfo[];

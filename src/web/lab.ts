@@ -5,6 +5,7 @@ import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { App } from '../app.ts';
+import { labStatus } from './lab-status.ts';
 
 const exec=promisify(execFile);
 const HTML=readFileSync(new URL('./lab.html',import.meta.url),'utf8');
@@ -27,6 +28,7 @@ export class LocalLab {
   private capture:()=>Promise<Buffer>;
   private deviceBusy:()=>boolean;
   private screen?:{bytes:Buffer;at:string};
+  private screenFailedAt?:string;
   private capturePending?:Promise<{bytes:Buffer;at:string}>;
   private artifactRoot:string;
   readonly controlFile:string;
@@ -70,7 +72,8 @@ export class LocalLab {
     const ids=new Set(this.app.control.activeWorkerTaskIds());
     const busy=(this.app.store.db.prepare("SELECT id,title,state FROM tasks WHERE kind='mobile_task'").all() as any[]).filter(t=>['running','queued'].includes(t.state)||ids.has(t.id));
     const locked=this.deviceBusy();
-    return {state:paused?(busy.length||locked?'pausing':'paused'):(busy.length||locked?'running':'idle'),busy,locked,device:this.app.config.mobile.device};
+    return {state:paused?(busy.length||locked?'pausing':'paused'):(busy.length||locked?'running':'idle'),busy,locked,device:this.app.config.mobile.device,
+      observation:{state:this.screenFailedAt?'error':!this.screen?'unknown':Date.now()-Date.parse(this.screen.at)>15_000?'stale':'observed',at:this.screenFailedAt??this.screen?.at}};
   }
   private setPause(paused:boolean):void {
     mkdirSync(dirname(this.controlFile),{recursive:true});const temp=this.controlFile+'.tmp';
@@ -86,10 +89,10 @@ export class LocalLab {
         if(!traceIds.has(req.traceId??req.runId))continue;
         const rows=readFileSync(join(dir,'trajectory.jsonl'),'utf8').trim().split('\n').flatMap(line=>{try{return [JSON.parse(line)];}catch{return [];}});
         const steps=new Map<string,any>();
-        for(const r of rows)if(r.stepId && ['start','end'].includes(r.event))steps.set(r.stepId,{id:`${name}:${r.stepId}`,at:r.startedAt??r.timestamp,name:r.name,phase:r.phase,attempt:r.attempt,status:r.status??'running',durationMs:r.durationMs,reason:r.ruleCode??r.reasonCode,artifacts:(r.artifacts??[]).filter((f:string)=>FRAME.test(f)).map((f:string)=>`/api/lab/evidence/${name}/${f}`)});
+        for(const r of rows)if(r.stepId && ['start','end'].includes(r.event))steps.set(r.stepId,{id:`${name}:${r.stepId}`,at:r.startedAt??r.timestamp,endedAt:r.endedAt,name:r.name,phase:r.phase,attempt:r.attempt,status:r.status??'running',durationMs:r.durationMs,reason:r.ruleCode??r.reasonCode,artifacts:(r.artifacts??[]).filter((f:string)=>FRAME.test(f)).map((f:string)=>`/api/lab/evidence/${name}/${f}`)});
         const result=existsSync(join(dir,'result.json'))?JSON.parse(readFileSync(join(dir,'result.json'),'utf8')):null;
         const frames=readdirSync(dir).filter(f=>FRAME.test(f)).sort();
-        out.push({id:name,status:result?.status??'running',elapsedSec:result?.elapsedSec,summary:result?.summary,steps:[...steps.values()],evidence:frames.length?`/api/lab/evidence/${name}/${frames.includes('final.png')?'final.png':frames.at(-1)}`:undefined});
+        out.push({id:name,traceId:req.traceId??req.runId,startedAt:rows[0]?.startedAt??rows[0]?.timestamp,status:result?.status??'running',elapsedSec:result?.elapsedSec,summary:result?.summary,steps:[...steps.values()],evidence:frames.length?`/api/lab/evidence/${name}/${frames.includes('final.png')?'final.png':frames.at(-1)}`:undefined});
       }catch{/* Partial writes become visible next refresh. */}
     }
     return out;
@@ -99,7 +102,11 @@ export class LocalLab {
     const traceIds=new Set<string>();for(const e of events){const t=this.app.control.trace.lookup(`event:${e.id}`);if(t)traceIds.add(t);}
     const trace=[...traceIds].flatMap(id=>this.app.store.db.prepare('SELECT * FROM execution_trace WHERE trace_id=? ORDER BY started_at').all(id)).map((r:any)=>({id:r.step_id,at:r.started_at,name:r.name,phase:r.category,attempt:r.attempt,status:r.status,durationMs:r.duration_ms,reason:r.reason_code,traceId:r.trace_id}));
     const approvals=(this.app.store.db.prepare("SELECT id,task_id,summary,expires_at FROM approvals WHERE state='pending'").all() as any[]).filter(a=>this.ownsTask(id,a.task_id)).map(a=>({id:a.id,taskId:a.task_id,summary:a.summary,expiresAt:a.expires_at}));
-    return {session:this.session(id),messages:this.dialogue(id),tasks:tasks.map(t=>({id:t!.id,title:t!.title,state:t!.state,waitingFor:t!.waitingFor,result:t!.result,args:(t!.checkpoint as any)?.args,waitReason:(t!.checkpoint as any)?.waitReason})),trace,runs:this.runs(traceIds),approvals,phone:this.phoneState(),capabilities:{query:true,fillContact:false,submitBooking:false,queueTicket:false,cancelTicket:false},localOnly:true};
+    const globalTraceIds=new Set(traceIds);
+    for(const taskId of this.app.control.activeWorkerTaskIds()){const tid=this.app.control.trace.lookup(`task:${taskId}`);if(tid)globalTraceIds.add(tid);}
+    const runs=this.runs(globalTraceIds),phone=this.phoneState();
+    return {session:this.session(id),messages:this.dialogue(id),tasks:tasks.map(t=>({id:t!.id,title:t!.title,state:t!.state,waitingFor:t!.waitingFor,result:t!.result,args:(t!.checkpoint as any)?.args,waitReason:(t!.checkpoint as any)?.waitReason})),trace,runs:runs.filter(r=>traceIds.has(r.traceId)),approvals,phone,
+      ...labStatus(this.app,id,new Set(tasks.map(t=>t!.id)),phone,runs),capabilities:{query:true,fillContact:false,submitBooking:false,queueTicket:false,cancelTicket:false},localOnly:true};
   }
   async handle(req:IncomingMessage,res:ServerResponse,url:URL):Promise<boolean> {
     if(url.pathname==='/lab' && req.method==='GET'){res.writeHead(200,{'content-type':'text/html; charset=utf-8','cache-control':'no-store','x-frame-options':'DENY'});res.end(HTML);return true;}
@@ -119,7 +126,7 @@ export class LocalLab {
       if(path==='/api/lab/screen' && req.method==='GET') {
         if(!this.screen || Date.now()-Date.parse(this.screen.at)>2000) {
           this.capturePending??=this.capture().then(bytes=>({bytes,at:new Date().toISOString()}));
-          try{this.screen=await this.capturePending;}finally{this.capturePending=undefined;}
+          try{this.screen=await this.capturePending;this.screenFailedAt=undefined;}catch(e){this.screenFailedAt=new Date().toISOString();throw e;}finally{this.capturePending=undefined;}
         }
         res.writeHead(200,{'content-type':'image/png','cache-control':'no-store','x-captured-at':this.screen.at});res.end(this.screen.bytes);return true;
       }

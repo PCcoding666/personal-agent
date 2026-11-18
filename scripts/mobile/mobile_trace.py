@@ -7,8 +7,15 @@ import time
 from uuid import UUID, uuid4
 
 PHASES={'run','model','retry','retry_wait','device_connect','observe','action','verification','orchestration','cleanup'}
-NAMES={'wait','inference_attempt','backoff','execute','achat','chat','connect','launch_app','get_state','screenshot','click','type','system_button','swipe','complete','queue_policy','tool_policy','evidence','agent_run','restore_keyboard','tool_report'}
-REASONS={'ok','policy_rejected','timeout','cancelled','execution_error','action_unsuccessful','evidence_incomplete','verification_blocked','tool_reported_false','provider_rate_limit','provider_bad_request'}
+NAMES={'wait','inference_attempt','backoff','execute','achat','chat','connect','check_lock','launch_app','get_state','screenshot','click','type','system_button','swipe','complete','queue_policy','tool_policy','completion_gate','evidence','agent_run','restore_keyboard','tool_report'}
+REASONS={'ok','policy_rejected','timeout','cancelled','execution_error','action_unsuccessful','evidence_incomplete','verification_blocked','tool_reported_false','provider_rate_limit','provider_bad_request','device_offline','portal_unavailable','screen_locked'}
+
+
+class DeviceConnectionError(RuntimeError):
+    """Connecting to the phone failed before any gesture; code says whether the cable or Portal is at fault."""
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code=code
 
 
 class PolicyRejection(ValueError):
@@ -35,6 +42,7 @@ class ManualTakeover(HumanVerification):
 def reason_code(exc):
     if isinstance(exc,PolicyRejection): return "policy_rejected"
     if isinstance(exc,TimeoutError): return 'timeout'
+    if isinstance(exc,DeviceConnectionError): return exc.code
     text=str(exc)
     if re.search(r'429|Throttling[.]ResourceExhausted',text): return 'provider_rate_limit'
     if re.search(r'Error code: 400|invalid_parameter_error',text): return 'provider_bad_request'

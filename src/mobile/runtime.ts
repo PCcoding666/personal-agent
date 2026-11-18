@@ -23,10 +23,21 @@ export interface MobileRequest extends Omit<MobileOptions, 'run'> {
   mode: 'preview' | 'doctor';
   scenario?: 'meituan_booking' | 'dianping_booking' | 'taobao_water' | 'meituan_queue';
   queueTarget?: QueueTarget;
-  bookingTarget?: {restaurantQuery:string;partySize?:number;time?:string};
+  bookingTarget?: {restaurantQuery:string;partySize?:number;time?:string;date?:string};
   verifyRestaurant?: boolean;
 }
 export interface QueueTarget { restaurant: string; partySize: number }
+export function normalizeBookingTarget(target:MobileRequest['bookingTarget'],goal:string,createdAt:string):MobileRequest['bookingTarget'] {
+  if(!target)return target;
+  const value={...target};
+  const relative=value.date?.match(/^(今天|明天|后天|今晚|明晚)$/)?.[0] ?? (!value.date?goal.match(/后天|明天|明晚|今天|今晚/)?.[0]:undefined);
+  if(relative){
+    const offset=/后天/.test(relative)?2:/明天|明晚/.test(relative)?1:0;
+    value.date=new Date(Date.parse(createdAt)+8*3600_000+offset*86400_000).toISOString().slice(0,10);
+  }
+  if(value.date&&(!/^\d{4}-\d{2}-\d{2}$/.test(value.date)||new Date(value.date+'T00:00:00Z').toISOString().slice(0,10)!==value.date))throw Error('订位日期无效');
+  return value;
+}
 export interface QueueSnapshot extends QueueTarget {
   ready: boolean;
   status: 'available' | 'unavailable' | 'incomplete' | 'blocked';
@@ -147,8 +158,8 @@ export function validQueueSnapshot(q: any, target: QueueTarget): q is QueueSnaps
 /** Reconstruct starts after process death; this never invents end times. */
 export function summarizeMobileTrace(artifactDir: string, processOutcome: 'completed' | 'timeout_killed' | 'exited_without_result' | 'spawn_error') {
   const phases=new Set(['run','model','retry','retry_wait','device_connect','observe','action','verification','orchestration','cleanup']);
-  const names=new Set(['wait','inference_attempt','backoff','execute','achat','chat','connect','launch_app','get_state','screenshot','click','type','system_button','swipe','complete','queue_policy','tool_policy','evidence','agent_run','restore_keyboard','tool_report']);
-  const reasons=new Set(['ok','policy_rejected','timeout','cancelled','execution_error','action_unsuccessful','evidence_incomplete','verification_blocked','tool_reported_false','provider_rate_limit','provider_bad_request']);
+  const names=new Set(['wait','inference_attempt','backoff','execute','achat','chat','connect','check_lock','launch_app','get_state','screenshot','click','type','system_button','swipe','complete','queue_policy','tool_policy','completion_gate','evidence','agent_run','restore_keyboard','tool_report']);
+  const reasons=new Set(['ok','policy_rejected','timeout','cancelled','execution_error','action_unsuccessful','evidence_incomplete','verification_blocked','tool_reported_false','provider_rate_limit','provider_bad_request','device_offline','portal_unavailable','screen_locked']);
   const rows:any[]=[];
   let source='';
   try { source=readFileSync(join(artifactDir,'trajectory.jsonl'),'utf8'); } catch {}

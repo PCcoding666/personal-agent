@@ -9,3 +9,9 @@ Build a read-only `/tasks` view of every locally owned task, independent of its 
 5. Run the focused tests, typecheck and full test suite; distinguish baseline failures from regressions. Report browser verification separately if not performed.
 
 Verification uses temporary in-memory apps and fixture files only. No real mobile or WeChat execution is authorized by viewing this page.
+
+## Standalone local viewer
+
+Run `node --no-warnings scripts/task-traces.ts` from this repository, then open `http://127.0.0.1:8789/tasks`. The entry point reads `config/config.json` when present (otherwise defaults), supports `--config <file>` and `--port <port>`, and opens the configured database with `readOnly: true` plus SQLite `query_only`. It starts no application services, writes no `server.json`, and does not replace the existing workbench. Stop the viewer with Ctrl+C. `/tasks` is also integrated in the main server for its next normal restart.
+
+Historical limitations are explicit: task lifecycle duration includes waiting; unfinished spans have no inferred end time; message timestamps record queue creation, not delivery acceptance; legacy tasks without trace links retain their persisted event/approval/message records. Mobile evidence requires an exclusive task trace association and a matching run request; neither conversation IDs nor temporal proximity establish ownership.
