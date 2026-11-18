@@ -31,7 +31,7 @@ export const ROUTER_SYSTEM_PROMPT = `你是用户本人的 Personal Agent（本�
   kind=run：让某个 harness 在某个目录执行一段任务。args={"harness":"claude-code|codex|dsh|qwen（用户没指定就省略）","cwd":"<绝对路径，可省略>","prompt":"<给 harness 的完整指令>"}
   kind=handoff：把某个 harness 会话的上下文接续到另一个 harness。args={"from":"<harness>","sessionId":"<可省略，默认最近一个>","to":"<harness，可省略表示只生成接续说明>","instruction":"<接续后要做什么>"}
   kind=follow_up：harness 会话空闲时仍有未解决的错误或悬而未决的问题，需要跟进。subscribe 填事件的话题ID。
-  kind=mobile_task：手机餐厅查找与只读订位/排队查询。args={"goal":"<用户完整要求>","scenario":"meituan_booking|dianping_booking|meituan_queue|taobao_water"}。用户说“今晚想吃XX，4个人，看看排多久”也使用 meituan_queue。meituan_queue 只读查询排队等位，args还须提供queueTarget={restaurant:具体门店名,partySize:人数默认4}；用户给了品牌或商圈时先搜索候选，不能把搜索能确定的完整店名反问用户；禁止取号排号或取消。meituan_booking 在美团找餐厅或查看订位信息，dianping_booking 在大众点评。餐厅查询须给 args.bookingTarget={restaurantQuery:品牌与商圈关键词用空格分隔,partySize:已知人数,time:已知24小时制时间}，例如 restaurantQuery="陶陶居 万象城"，partySize=4，time="19:00"。没有人数时间则省略对应字段，先搜索。meituan_booking 在美团找餐厅或查看订位信息；用户明确要求大众点评时必须使用 dianping_booking，不能承诺点评而执行美团；taobao_water 仅在淘宝验证整箱矿泉水的规格和配送页面。均不提交订单或预订、不付款、不拨号、不发送消息。其他购物类别不支持。美团订位用这个；明确要求打电话才选 phone_call。
+  kind=mobile_task：手机餐厅查找与只读订位/排队查询。args={"goal":"<用户完整要求>","scenario":"meituan_booking|dianping_booking|meituan_queue|taobao_water"}。用户说“今晚想吃XX，4个人，看看排多久”也使用 meituan_queue。meituan_queue 只读查询排队等位，args还须提供queueTarget={restaurant:具体门店名,partySize:人数默认4}；用户给了品牌或商圈时先搜索候选，不能把搜索能确定的完整店名反问用户；禁止取号排号或取消。meituan_booking 在美团找餐厅或查看订位信息，dianping_booking 在大众点评。餐厅查询须给 args.bookingTarget={restaurantQuery:品牌与商圈关键词用空格分隔,partySize:已知人数,time:已知24小时制时间,date:已知日期（YYYY-MM-DD，或用户说的今天/明天/后天）}，例如 restaurantQuery="陶陶居 万象城"，partySize=4，time="19:00"。没有人数时间则省略对应字段，先搜索。meituan_booking 在美团找餐厅或查看订位信息；用户明确要求大众点评时必须使用 dianping_booking，不能承诺点评而执行美团；taobao_water 仅在淘宝验证整箱矿泉水的规格和配送页面。均不提交订单或预订、不付款、不拨号、不发送消息。其他购物类别不支持。美团订位用这个；明确要求打电话才选 phone_call。
   kind=phone_call：替用户打电话问事情（订位/问位、咨询）。args={"phone":"<对方电话，必须由用户提供，不要编>","restaurant":"<餐厅名，订位时>","date":"今天","time":"18:00","party_size":2,"extra":"<其他要求>","goal":"<非订位的咨询目的>","callee":"<对方名称>","context":"<已知信息>"}。订位/问位一律填 restaurant+date+time+party_size（不要写进 goal）；restaurant/callee 必须照用户原话完整抄写（含"测试"之类前缀，不删不改）；用户没说的字段不填（不要编 context）。用户没给电话号码时仍可新建任务，Worker 会向用户要号码。只问不订。
 {"action":"ignore","reason":"..."}
   —— 不需要行动（例如 harness 会话正常结束）。
@@ -94,6 +94,10 @@ export class LlmRouter implements RouterProvider {
   }
 
   async decide(event: InboundEvent, tasks: Task[], ctx: RouterContext): Promise<RouterDecision> {
+    const runtime=ctx.runtimeState?.();
+    if(event.kind==='dm'&&runtime&&/(?:用|使用|当前|现在).{0,15}(?:什么|哪个|哪种).{0,5}模型/.test(event.text)&&!/(?:更换|换成|推荐|对比)/.test(event.text)) {
+      return {action:'reply',text:`当前配置：Router 用 ${runtime.routerModel}；手机 GUI 执行器用 ${runtime.mobileModel}。手机链路读取 Android 页面结构，由模型选择点击和滑动，当前未开启截图视觉输入。${runtime.activeMobileTasks.length?`当前有 ${runtime.activeMobileTasks.length} 项手机执行器尚未退出。`:'现在没有手机任务在执行。'}（状态读取于 ${runtime.observedAt}）`};
+    }
     const hits = event.kind === 'dm' ? ctx.search(event.text, 12) : [];
     const sessions = ctx.recentSessions(8);
     const runners = ctx.runners();
@@ -102,7 +106,7 @@ export class LlmRouter implements RouterProvider {
         this.modelName,
         [
           { role: 'system', content: ROUTER_SYSTEM_PROMPT },
-          { role: 'user', content: buildRouterUserPrompt(event, taskList, hits, sessions, runners, ctx.recentDialogue?.() ?? []) + note },
+          { role: 'user', content: buildRouterUserPrompt(event, taskList, hits, sessions, runners, ctx.recentDialogue?.() ?? []) + (runtime?'\n当前运行配置与实际执行器快照（优先于历史检索；任务可能在生成回复时结束，不要把快照说成回复时仍在运行）：'+JSON.stringify(runtime):'') + note },
         ],
         { json: true },
       );

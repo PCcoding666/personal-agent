@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { WorkerTools } from '../../core/plugin.ts';
 import type { Task, WorkerOutcome } from '../../core/types.ts';
-import { runMobile, formatMobileResult, normalizeQueueTarget, validQueueSnapshot, type MobileOptions, type MobileRequest } from '../../mobile/runtime.ts';
+import { runMobile, formatMobileResult, normalizeQueueTarget, normalizeBookingTarget, validQueueSnapshot, type MobileOptions, type MobileRequest } from '../../mobile/runtime.ts';
 
 export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: MobileOptions): Promise<WorkerOutcome> {
   if (!opts.enabled) return { status: 'failed', error: '手机工具未启用，请先配置 mobile.enabled 和 mobile.device' };
@@ -13,7 +13,9 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
   if (scenario === 'meituan_queue') {
     try { queueTarget=normalizeQueueTarget(cp.args?.queueTarget); } catch(e) {return {status:'failed',error:(e as Error).message};}
   }
-  const plan = { goal, device: opts.device, mode: 'preview' as const, scenario: scenario as MobileRequest['scenario'], ...(queueTarget ? {queueTarget} : {}), ...(['meituan_booking','dianping_booking'].includes(scenario) ? {bookingTarget:cp.args?.bookingTarget,verifyRestaurant:true}: {}) };
+  let bookingTarget;
+  try{bookingTarget=normalizeBookingTarget(cp.args?.bookingTarget,goal,task.createdAt);}catch(e){return {status:'failed',error:(e as Error).message};}
+  const plan = { goal, device: opts.device, mode: 'preview' as const, scenario: scenario as MobileRequest['scenario'], ...(queueTarget ? {queueTarget} : {}), ...(['meituan_booking','dianping_booking'].includes(scenario) ? {bookingTarget,verifyRestaurant:true}: {}) };
   if (!tools.autoApprove('mobile_task', plan) && (!cp.approvalId || !tools.isApproved(cp.approvalId, plan))) {
     cp.approvalId = tools.requestApproval('手机界面测试（不提交订单或预订）', plan);
     return { status: 'waiting_user', reason: 'approval', approvalId: cp.approvalId, prompt: `在 ${opts.device} 测试手机界面，不提交订单或预订：\n${goal}`, checkpoint: cp };

@@ -31,6 +31,7 @@ export class ControlService {
   readonly unavailableRunners = new Map<string, string>(); // 运行时发现不可用的执行器 → 原因
   private inflight = new Set<Promise<void>>();
   private localRouting = new Map<string,Promise<IngestResult>>();
+  private requests = new Map<number,'queued'|'routing'>();
   private logs: string[] = [];
 
   readonly ctx: PluginContext;
@@ -57,6 +58,8 @@ export class ControlService {
 
   routerContext(event?: StoredEvent): RouterContext {
     return {
+      runtimeState:()=>({observedAt:this.now().toISOString(),routerModel:this.config.router.model,mobileModel:this.config.mobile.model||this.config.worker.model,mobileEnabled:this.config.mobile.enabled,
+        activeMobileTasks:[...this.running].map(id=>this.store.getTask(id)!).filter(t=>t.kind==='mobile_task').map(t=>({id:t.id,title:t.title,state:t.state}))}),
       recentDialogue: () => {
         if(!event || event.kind!=='dm') return [];
         const cutoff=new Date(this.now().getTime()-2*60*60_000).toISOString();
@@ -88,6 +91,12 @@ export class ControlService {
   }
 
   activeWorkerTaskIds(): string[] {return [...this.running];}
+  activeRequests(): {eventId:number;state:'queued'|'routing'}[] {return [...this.requests].map(([eventId,state])=>({eventId,state}));}
+  hasNewerMobileTask(task:Task):boolean {
+    return !!this.store.db.prepare(`SELECT 1 FROM tasks t JOIN task_inbox i ON i.task_id=t.id JOIN events e ON e.id=i.event_id
+      WHERE t.owner_id=? AND t.kind='mobile_task' AND t.rowid>(SELECT rowid FROM tasks WHERE id=?)
+      AND e.source IN (SELECT old.source FROM task_inbox oi JOIN events old ON old.id=oi.event_id WHERE oi.task_id=? AND old.source!='control') LIMIT 1`).get(task.ownerId,task.id,task.id);
+  }
 
   // ---------------- 事件入口 ----------------
   async ingest(e: InboundEvent): Promise<IngestResult> {
@@ -101,6 +110,7 @@ export class ControlService {
       this.trace.end(this.trace.start(id,'receive'));
     }
     if(e.source.startsWith('lab:')) {
+      this.requests.set(ev.id,'queued');
       const previous=this.localRouting.get(e.source) ?? Promise.resolve({outcome:'duplicate'} as IngestResult);
       const next=previous.catch(()=>({outcome:'duplicate'} as IngestResult)).then(()=>this.process(ev));
       this.localRouting.set(e.source,next);
@@ -152,6 +162,11 @@ export class ControlService {
   }
 
   private async process(ev: StoredEvent): Promise<IngestResult> {
+    this.requests.set(ev.id,'routing');
+    try {return await this.processEvent(ev);} finally {this.requests.delete(ev.id);}
+  }
+
+  private async processEvent(ev: StoredEvent): Promise<IngestResult> {
     if (ev.ownerId !== this.config.owner.id) {
       this.store.setEventStatus(ev.id, 'filtered_out');
       return { outcome: 'filtered_out', reason: 'unknown_owner' };
@@ -177,7 +192,7 @@ export class ControlService {
     // A short completion answer can resume one matching human-verification wait.
     // It never approves a booking/ticket, nor wakes an unrelated waiting task.
     if(ev.kind==='dm' && /^(?:好了|已完成|完成了|验证好了|验证码好了|已验证|ok了)[。！!\s]*$/i.test(ev.text.trim())) {
-      const waiting=this.tasksForEvent(ev).filter(t=>t.kind==='mobile_task' && t.state==='waiting_user' && t.waitingFor==='question' && (t.checkpoint as any)?.humanVerification);
+      const waiting=this.tasksForEvent(ev).filter(t=>t.kind==='mobile_task' && t.state==='waiting_user' && t.waitingFor==='question' && (t.checkpoint as any)?.humanVerification && !this.hasNewerMobileTask(t));
       if(waiting.length===1) {
         const task=waiting[0],cp=task.checkpoint as any;
         const id=this.trace.lookup(`task:${task.id}`),incoming=this.trace.id(`event:${ev.id}`);

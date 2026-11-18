@@ -73,12 +73,13 @@ export class TaskTraces {
     if(lstatSync(dir).isSymbolicLink()||realpathSync(dir)!==dir||!statSync(dir).isDirectory())throw new Error('not_found');
     return dir;
   }
-  private file(dir:string,name:string,max=16*1024*1024):Buffer {
+  private safePath(dir:string,name:string,max=16*1024*1024):string {
     const path=join(dir,name);
     if(dirname(path)!==dir||lstatSync(path).isSymbolicLink()||realpathSync(path)!==path)throw new Error('not_found');
     const stat=statSync(path);if(!stat.isFile()||stat.size>max)throw new Error('not_found');
-    return readFileSync(path);
+    return path;
   }
+  private file(dir:string,name:string,max=16*1024*1024):Buffer {return readFileSync(this.safePath(dir,name,max));}
   private ownsRun(dir:string,traceId:string):boolean {
     const request=parsed(this.file(dir,'request.json',1024*1024).toString('utf8'));
     return (request.traceId??request.runId)===traceId && (request.runId===undefined||request.runId===traceId);
@@ -104,7 +105,7 @@ export class TaskTraces {
           if(typeof r.stepId!=='string'||!ID.test(r.stepId)){invalid++;continue;}
           const end=r.event==='end',artifacts:string[]=[];
           for(const file of Array.isArray(r.artifacts)?r.artifacts:[])if(typeof file==='string'&&FRAME.test(file)) {
-            try{this.file(dir,file);artifacts.push(this.evidenceUrl(taskId,run,file));}catch{}
+            try{this.safePath(dir,file);artifacts.push(this.evidenceUrl(taskId,run,file));}catch{}
           }
           const previous=steps.get(r.stepId);
           if(previous?.endedAt&&!end)continue;
@@ -117,7 +118,7 @@ export class TaskTraces {
       let result:Row={};try{result=parsed(this.file(dir,'result.json',1024*1024).toString('utf8'));}catch{}
       let outcome:string|undefined;try{outcome=code(parsed(this.file(dir,'trajectory-summary.json',4*1024*1024).toString('utf8')).processOutcome);}catch{}
       const evidence:string[]=[];
-      for(const file of readdirSync(dir).filter(f=>FRAME.test(f)).sort())try{this.file(dir,file);evidence.push(this.evidenceUrl(taskId,run,file));}catch{}
+      for(const file of readdirSync(dir).filter(f=>FRAME.test(f)).sort())try{this.safePath(dir,file);evidence.push(this.evidenceUrl(taskId,run,file));}catch{}
       runs.push({id:run,status:code(result.status,'unknown'),summary:this.text(result.summary),elapsedSec:positive(result.elapsedSec),processOutcome:outcome,
         steps:[...steps.values()].sort((a,b)=>a.at.localeCompare(b.at)),evidence,notices});
     }

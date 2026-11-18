@@ -374,3 +374,15 @@ test('测试模式 approval.auto：run 任务不发审批卡直接执行并回�
   assert.equal(done.state, 'done');
   await app.close();
 });
+
+test('旧手机验证等待不再对已经开始后续查询的同一会话发送催促，审批不受影响',async()=>{
+ const app=await setup({approval:{auto:true}});
+ app.ctx.router={decide:async e=>({action:'new_task',kind:'mobile_task',title:e.text,args:{goal:e.text}})};
+ app.ctx.workers.set('builtin',{name:'builtin',run:async()=>({status:'waiting_user',reason:'question',prompt:'请完成验证码',checkpoint:{humanVerification:true}})});
+ try {
+  const first:any=await app.control.ingest(dm('旧餐厅'));await app.control.idle();app.advance(1);
+  const second:any=await app.control.ingest(dm('新餐厅'));await app.control.idle();app.advance(121);
+  const findings=await app.watchdog.check();assert.ok(!findings.some(f=>f.taskId===first.taskId));assert.ok(findings.some(f=>f.taskId===second.taskId));
+  assert.equal(app.store.getTask(first.taskId)!.state,'waiting_user');
+ }finally{await app.close();}
+});

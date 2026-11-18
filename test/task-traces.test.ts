@@ -1,7 +1,10 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdirSync, writeFileSync, symlinkSync} from 'node:fs';
-import {join} from 'node:path';
+import {join, resolve} from 'node:path';
+import {request as httpRequest} from 'node:http';
+import {spawn} from 'node:child_process';
+import {Store} from '../src/control/store.ts';
 import {setup} from './helpers.ts';
 import {startWeb} from '../src/web/server.ts';
 import {ExecutionTrace} from '../src/control/trace.ts';
@@ -89,7 +92,10 @@ test('evidence belongs to exact task; rejects request/log paths, symlinks and tr
 test('read endpoints reject nonlocal Host, cross-origin and mutations before serving content',async()=>{
   const f=await fixture();try {
     for(const path of ['/tasks','/api/tasks',`/api/tasks/${f.a.id}`]) {
-      for(const headers of [{host:'evil.invalid'},{origin:'https://evil.invalid'},{origin:'null'},{'sec-fetch-site':'cross-site'},{origin:'http://localhost:9999'}])assert.equal((await fetch(f.server.url+path,{headers})).status,403);
+      for(const headers of [{host:'evil.invalid'},{origin:'https://evil.invalid'},{origin:'null'},{'sec-fetch-site':'cross-site'},{origin:'http://localhost:9999'}] as Record<string,string>[]) {
+        const status=await new Promise<number|undefined>((resolve,reject)=>{const req=httpRequest(f.server.url+path,{headers},res=>{res.resume();resolve(res.statusCode);});req.on('error',reject);req.end();});
+        assert.equal(status,403,JSON.stringify(headers));
+      }
       assert.equal((await fetch(f.server.url+path,{method:'POST'})).status,405);
     }
     assert.equal((await fetch(f.server.url+'/tasks',{headers:{origin:f.server.url}})).status,200);
@@ -104,4 +110,22 @@ test('public task text redacts credentials and never exports checkpoint or raw e
     const listed=JSON.stringify(listResponse.body),detail=JSON.stringify(detailResponse.body);
     for(const data of [listed,detail])assert.doesNotMatch(data,/sk-abcdefghijklmnopqrstuvwxyz|opaque-fixture-credential|some-password-value|checkpoint-private|apiKey|senderId/);
   }finally{delete process.env.PA_TRACE_TEST_SECRET;await f.close();}
+});
+
+
+test('standalone viewer reads legacy DB without schema writes or action endpoints',async()=>{
+  const f=await fixture();
+  const dbPath=join(f.app.fx.root,'viewer.db'), configPath=join(f.app.fx.root,'viewer-config.json');
+  const store=new Store(dbPath);const t=store.createTask('me','独立只读任务','generic');store.close();
+  writeFileSync(configPath,JSON.stringify({dbPath,mobile:{artifactsDir:f.app.config.mobile.artifactsDir}}));
+  const child=spawn(process.execPath,['--no-warnings',resolve('scripts/task-traces.ts'),'--config',configPath,'--port','0'],{stdio:['ignore','pipe','pipe']});
+  try {
+    const url=await new Promise<string>((accept)=>{let output='';const timer=setTimeout(()=>accept(''),3000);child.stdout.on('data',chunk=>{output+=chunk;const m=output.match(/http:\/\/127\.0\.0\.1:\d+/);if(m){clearTimeout(timer);accept(m[0]);}});child.on('exit',()=>{clearTimeout(timer);accept('');});});
+    assert.ok(url,'standalone viewer should start');
+    const list=await (await fetch(url+'/api/tasks')).json() as any;assert.equal(list.total,1);
+    const detail=await (await fetch(url+'/api/tasks/'+t.id)).json() as any;assert.equal(detail.traceCoverage,'missing');
+    assert.equal((await fetch(url+'/api/ask',{method:'POST',body:'{"text":"must not execute"}'})).status,404);
+    const root=await fetch(url+'/');assert.equal(root.url,url+'/tasks');assert.equal(root.status,200);
+    const check=new Store(dbPath);try{assert.equal(check.db.prepare("SELECT 1 FROM sqlite_master WHERE name='execution_trace'").get(),undefined);assert.equal(check.db.prepare('SELECT COUNT(*) n FROM tasks').get()!.n,1);}finally{check.close();}
+  }finally{child.kill();await f.close();}
 });

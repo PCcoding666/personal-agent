@@ -282,7 +282,7 @@ def booking_evidence(ui,target):
     from policy import preview_form
     target=target or {}
     terms=str(target.get('restaurantQuery') or '').split()
-    result=dict(ready=False,restaurant=None,timeVisible=False,partyVisible=False,partyRange=None)
+    result=dict(ready=False,restaurant=None,timeVisible=False,partyVisible=False,partyRange=None,dateMatched=not target.get('date'))
     if not terms: return result
     def visible_control(n):
         try:
@@ -316,7 +316,7 @@ def booking_evidence(ui,target):
              and all(term in own_label(n) for term in terms)]
     if len(set(matches))!=1 or not preview_form(ui.formatted_text,ui.elements):return result
     result['restaurant']=matches[0]
-    submit_tops=[int(n['bounds'].split(',')[1]) for n in nodes if re.search(r'下一步.*预订|提交预订|确认预订',own_label(n))]
+    submit_tops=[int(n['bounds'].split(',')[1]) for n in nodes if re.fullmatch(r'下一步[，,、\s]*(?:填写)?预订信息|提交预订|确认预订',own_label(n).strip())]
     form_bottom=min(submit_tops) if submit_tops else getattr(ui,'screen_height',10000)
     form_nodes=[n for n in nodes if form_top<=int(n['bounds'].split(',')[1])<int(n['bounds'].split(',')[3])<=form_bottom]
     options=[]
@@ -342,7 +342,115 @@ def booking_evidence(ui,target):
     result['timeVisible']=not target.get('time') or target['time'] in controls
     result['partyVisible']=not target.get('partySize') or f"{target['partySize']}人" in controls or f"{target['partySize']}位" in controls
     result['ready']=result['timeVisible'] and result['partyVisible']
+    # The merchant's selection summary binds date, time and party together.
+    # A time elsewhere on the page (or an unselected option) proves no availability.
+    summaries=[(n,re.fullmatch(r'(\d{1,2})月(\d{1,2})日\s*(?:今天|明天|后天|周[一二三四五六日天])?\s*(\d{1,2}:\d{2})',own_label(n).strip()))
+               for n in nodes if form_bottom-400<=int(n['bounds'].split(',')[1])<form_bottom]
+    summaries=[(n,m) for n,m in summaries if m]
+    if len(summaries)==1:
+        n,m=summaries[0];_,top,_,bottom=map(int,n['bounds'].split(','))
+        selected_parties={int(p.group(1)) for item in nodes
+                          if (p:=re.fullmatch(r'\s*(\d{1,2})\s*[人位]\s*',own_label(item)))
+                          and max(top,int(item['bounds'].split(',')[1]))<min(bottom,int(item['bounds'].split(',')[3]))}
+        result['selectedTime']=m.group(3)
+        if len(selected_parties)==1:result['selectedPartySize']=next(iter(selected_parties))
+        date=target.get('date','')
+        if re.fullmatch(r'\d{4}-\d{2}-\d{2}',date) and tuple(map(int,date.split('-')[1:]))==(int(m.group(1)),int(m.group(2))):
+            result['dateMatched']=True;result['selectedDate']=date
+    if target.get('date'):
+        result['ready']=bool(result['dateMatched'] and result.get('selectedTime')==target.get('time')
+                             and result.get('selectedPartySize')==target.get('partySize'))
     return result
+
+
+def booking_rows(ui,target):
+    """Only the three option carousels inside the verified merchant form."""
+    fields=booking_evidence(ui,target)
+    if not fields.get('restaurant') or fields.get('stage')=='confirmation':return []
+    nodes=list(visible_nodes(ui.elements))
+    heading=next(n for n in nodes if re.search(r'你好，想订什么时候|^(?:用餐|就餐)?日期$',own_label(n).strip()))
+    top=int(heading['bounds'].split(',')[3])
+    bottom=min((int(n['bounds'].split(',')[1]) for n in nodes if re.fullmatch(r'下一步[，,、\s]*(?:填写)?预订信息|提交预订|确认预订',own_label(n).strip())),default=ui.screen_height)
+    patterns={'date':r'\d{1,2}[.月/-]\d{1,2}日?(?:今天|明天|后天|周[一二三四五六日天])?', 'time':r'(?:[01]?\d|2[0-3]):[0-5]\d','party':r'[1-9]\d?[人位]'}
+    rows=[]
+    for row in nodes:
+        if 'HorizontalScrollView' not in row.get('className',''):continue
+        l,t,r,b=map(int,row['bounds'].split(','))
+        if not(0<=l<r<=ui.screen_width and top<=t<b<=bottom):continue
+        choices=[]
+        for n in nodes:
+            if not n.get('clickable') or n.get('enabled') is False:continue
+            x,y,right,down=map(int,n['bounds'].split(','))
+            if not(l<=x<right<=r and t<=y<down<=b):continue
+            label=re.sub(r'\s+','',str(n.get('guardLabel') or own_label(n)))
+            for kind,pattern in patterns.items():
+                if re.fullmatch(pattern,label):choices.append((kind,n))
+        kinds={kind for kind,n in choices}
+        if len(kinds)==1 and len(choices)>=2:rows.append({'kind':next(iter(kinds)),'bounds':(l,t,r,b),'choices':[n for kind,n in choices]})
+    return rows
+
+
+def booking_next_step(ui,target):
+    """On a verified booking form, say which requested option is still unselected and how to reach it.
+
+    Returns None when nothing is missing or the form cannot be read, so completion is never blocked
+    on pages this helper does not understand.
+    """
+    target=target or {}
+    fields=booking_evidence(ui,target)
+    if not fields.get('restaurant') or fields.get('stage')=='confirmation' or fields.get('ready'):return None
+    rows=booking_rows(ui,target)
+    if not rows:return None
+    strict=bool(target.get('date'))
+    def label(n):return re.sub(r'\s+','',str(n.get('guardLabel') or own_label(n)))
+    def value(kind,text):
+        if kind=='date':
+            m=re.search(r'(\d{1,2})[.月/-](\d{1,2})',text);return (int(m.group(1)),int(m.group(2))) if m else None
+        if kind=='time':
+            m=re.search(r'(\d{1,2}):(\d{2})',text);return int(m.group(1))*60+int(m.group(2)) if m else None
+        m=re.search(r'(\d{1,2})[人位]',text);return int(m.group(1)) if m else None
+    wanted=[]
+    if target.get('date') and not fields.get('dateMatched'):
+        m=re.fullmatch(r'\d{4}-(\d{2})-(\d{2})',str(target['date']))
+        if m:wanted.append(('date','日期',(int(m.group(1)),int(m.group(2))),f"{int(m.group(1))}.{int(m.group(2))}"))
+    if target.get('time') and (fields.get('selectedTime')!=target['time'] if strict else not fields.get('timeVisible')):
+        wanted.append(('time','时间',value('time',target['time']),target['time']))
+    if target.get('partySize') and (fields.get('selectedPartySize')!=target['partySize'] if strict else not fields.get('partyVisible')):
+        wanted.append(('party','人数',int(target['partySize']),f"{target['partySize']}人"))
+    for kind,name,goal,shown in wanted:
+        row=next((r for r in rows if r['kind']==kind),None)
+        if row is None or goal is None:continue
+        seen=[(value(kind,label(n)),label(n)) for n in row['choices']]
+        seen=[(v,l) for v,l in seen if v is not None]
+        if not seen:continue
+        if any(v==goal for v,_ in seen):
+            return f"还没有选中目标{name}{shown}：它已在{name}栏中可见，请直接点击它，再核对底部已选汇总。"
+        low,high=min(seen)[1],max(seen)[1]
+        if goal<min(seen)[0]:
+            return f"还没有选中目标{name}{shown}：{name}栏当前只显示{low}–{high}，目标在更前面。请在{name}栏内手指从左向右横滑，找到后点击，再核对底部已选汇总。"
+        if goal<max(seen)[0]:return None  # Inside the visible range but not offered: report it, do not keep searching.
+        return f"还没有选中目标{name}{shown}：{name}栏当前只显示{low}–{high}，目标在更后面。请在{name}栏内手指从右向左横滑，找到后点击，再核对底部已选汇总。"
+    return None
+
+
+def check_booking_swipe(ui,target,start,end):
+    import math
+    if not all(isinstance(p,(list,tuple)) and len(p)==2 and all(type(v) in (int,float) and math.isfinite(v) for v in p) for p in (start,end)):
+        raise ValueError('滑动坐标无效')
+    x,y=start;xx,yy=end
+    for row in booking_rows(ui,target):
+        l,t,r,b=row['bounds']
+        if l+8<x<r-8 and l+8<xx<r-8 and t+8<y<b-8 and t+8<yy<b-8 and abs(yy-y)<(b-t)*.25 and abs(xx-x)>100:
+            return row['kind']
+    raise ValueError('订位页仅允许在已核实门店的日期、时间或人数栏内横向滑动；禁止跨栏或提交区域')
+
+
+def check_booking_choice(node,ui,target):
+    from policy import labels
+    if node.get('enabled') is False:raise ValueError('该订位选项不可用')
+    for row in booking_rows(ui,target):
+        if any(n.get('bounds')==node.get('bounds') and labels(n)==labels(node) for n in row['choices']):return row['kind']
+    raise ValueError('订位页只允许选择已核实门店的日期、时间或人数；不可填写联系人或提交')
 
 
 def booking_summary(fields,target):
@@ -350,10 +458,14 @@ def booking_summary(fields,target):
     if not fields.get('restaurant'):return '尚未核实目标门店的订位信息；未提交预订。'
     if fields.get('stage')=='confirmation':
         return f"当前在{fields['restaurant']}的预订信息确认页，页面已选{fields['selectedTime']}、{fields['selectedPartySize']}人。"+('姓名/用餐人称呼尚未填写。' if fields['nameMissing'] else '')+'当前版本尚未实现联系人填写和提交预订；未提交。'
-    if fields['ready']:return f"已找到{fields['restaurant']}的订位页面，所要求的时间和人数选项在页面可见；尚未提交预订。"
+    if fields['ready']:
+        if target.get('date'):return f"已在{fields['restaurant']}的订位表单核实并选中{fields['selectedDate']} {fields['selectedTime']}、{fields['selectedPartySize']}人。这组条件在页面可选；未填写联系人，未提交预订。"
+        return f"已找到{fields['restaurant']}的订位页面，所要求的时间和人数选项在页面可见；尚未提交预订。"
     parts=[f"已找到{fields['restaurant']}并打开订位页面。"]
     if fields.get('partyRange'):
         low,high=fields['partyRange'];parts.append(f'当前页面标明{low}–{high}人可订。')
     if target.get('partySize') and not fields['partyVisible']:parts.append(f"未核实{target['partySize']}人的可订选项。")
     if target.get('time') and not fields['timeVisible']:parts.append(f"尚未核实{target['time']}是否可订。")
+    if target.get('date') and not fields['dateMatched']:parts.append(f"尚未核实日期{target['date']}。")
+    if target.get('date') and not fields['ready'] and fields.get('selectedTime'):parts.append(f"页面当前已选{fields['selectedTime']}、{fields.get('selectedPartySize','未知')}人，尚未核实目标日期、时间和人数的组合。")
     return ''.join(parts)+'未提交预订。'
