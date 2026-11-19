@@ -14,6 +14,7 @@ import { WeixinChannel, weixinChannelPlugin } from './plugins/channels/weixin.ts
 import { harnessPlugin } from './plugins/harness/index.ts';
 import { runnersPlugin } from './plugins/runners/index.ts';
 import { builtinWorkerPlugin } from './plugins/workers/builtin.ts';
+import type { PublicLookup } from './plugins/workers/public-lookup.ts';
 import { qwenRunnerPlugin } from './plugins/runners/qwen.ts';
 
 export interface App {
@@ -65,11 +66,11 @@ export async function createApp(config: AppConfig, opts: { plugins?: Plugin[]; n
       defaultCwd: config.defaultCwd,
       handoffDir: config.dbPath === ':memory:' ? join(process.cwd(), 'data', 'handoffs') : join(dirname(resolve(config.dbPath)), 'handoffs'),
       ...(config.worker.provider === 'dashscope' || config.worker.provider === 'auto' ? {
-        publicLookup: async (query: string, date: string, homepage?: string) => {
+        publicLookup: (async (query, date, homepage, trace) => {
           const model = ctx.models.get('dashscope');
           if (!(model instanceof OpenAICompatibleModel)) throw new Error('当前执行模型没有配置公开网页检索。');
-          return model.publicLookup(config.worker.model, query, date, homepage);
-        },
+          return model.publicLookup(config.worker.model, query, date, homepage, trace);
+        }) satisfies PublicLookup,
       } : {}),
       phone: config.phone,
       mobile: { ...config.mobile, model: config.mobile.model || config.worker.model },

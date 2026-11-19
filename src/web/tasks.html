@@ -2,6 +2,13 @@
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PA · 任务轨迹</title>
 <style>
 :root{--bg:#f4f5f1;--panel:#fff;--ink:#23312b;--muted:#6d7971;--line:#dfe5dc;--accent:#35614c;--soft:#eaf1e8;--warn:#8b5c17;--bad:#ae4038}*{box-sizing:border-box}body{margin:0;color:var(--ink);background:var(--bg);font:14px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif}button,select{font:inherit;color:inherit}button,select{border:1px solid var(--line);background:white;border-radius:8px;padding:8px 12px}button{cursor:pointer}button:hover,a:hover{color:var(--accent);background:var(--soft)}button:disabled{opacity:.4;cursor:default}a{color:var(--accent)}:focus-visible{outline:3px solid #8cae92;outline-offset:3px}header{height:88px;padding:16px 32px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;background:#fff;gap:20px}.brand{font-size:20px;font-weight:650;letter-spacing:-.5px}.brand span{margin-left:16px;font-size:14px;font-weight:500}.eyebrow{font-size:10px;letter-spacing:1.6px;color:var(--muted)}.head-actions{display:flex;align-items:center;gap:16px}.head-actions a{font-size:12px;text-decoration:none}.readonly{font-size:11px;padding:5px 10px;border:1px solid var(--line);border-radius:30px}.layout{display:grid;grid-template-columns:340px minmax(0,1fr);height:calc(100dvh - 88px)}.sidebar{border-right:1px solid var(--line);display:flex;flex-direction:column;min-height:0;background:#fafbf8}.filter{padding:24px 22px 16px;display:flex;align-items:center;justify-content:space-between;gap:12px}.filter label{font-size:12px;font-weight:600}.filter select{font-size:12px;max-width:160px}.count{padding:0 22px 14px;color:var(--muted);font-size:11px}.task-list{overflow:auto;flex:1;padding:0 10px}.task-button{display:block;width:100%;text-align:left;border:1px solid transparent;background:transparent;padding:17px 13px;margin-bottom:5px;border-radius:10px}.task-button[aria-current=true]{border-color:#bed0bc;background:var(--soft)}.task-top,.step-top{display:flex;justify-content:space-between;align-items:flex-start;gap:12px}.task-title{font-size:13px;font-weight:550;line-height:1.6;overflow-wrap:anywhere}.task-meta{font-size:10px;color:var(--muted);margin-top:8px}.task-id{font:10px ui-monospace,monospace;color:var(--muted)}.pager{display:flex;align-items:center;justify-content:space-between;padding:15px 20px;border-top:1px solid var(--line);font-size:11px}.pager button{padding:5px 10px}.detail{overflow:auto;padding:32px 42px 60px;scroll-behavior:smooth}.detail-inner{max-width:1080px;margin:auto}.empty{padding:15vh 20px;text-align:center;color:var(--muted)}.empty .symbol{font-size:36px;margin-bottom:12px;color:#8aa18b}.empty h1{font-size:22px;font-weight:500;color:var(--ink)}h1{font-size:26px;line-height:1.4;letter-spacing:-.5px;margin:8px 0 12px;overflow-wrap:anywhere}h2{font-size:15px;margin:0;font-weight:600}h3{font-size:13px;margin:0}.muted{color:var(--muted)}.small{font-size:11px}.state{display:inline-block;font-size:10px;white-space:nowrap;border-radius:4px;background:#edf0ec;color:var(--muted);padding:2px 6px}.state.running,.state.queued{color:#326e89;background:#e8f2f6}.state.done,.state.success,.state.channel_accepted{color:#2e6c44;background:#eaf3e8}.state.failed,.state.error,.state.blocked,.state.reported_failure{color:var(--bad);background:#fbeeea}.state.waiting_user,.state.incomplete,.state.pending_delivery{color:var(--warn);background:#fbf3df}.summary{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:1px;background:var(--line);border:1px solid var(--line);border-radius:12px;overflow:hidden;margin:24px 0}.metric{background:#fff;padding:18px}.metric b{display:block;font-size:18px;font-weight:500;margin-top:5px}.metric label{font-size:10px;color:var(--muted)}.notice{padding:12px 15px;border-left:3px solid #b69b60;background:#f8f3e8;margin:10px 0;font-size:12px;color:#705c31}.result{border:1px solid var(--line);background:white;border-radius:10px;padding:18px;margin:18px 0;white-space:pre-wrap;overflow-wrap:anywhere}.section{margin-top:32px}.section-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:18px}.section-head select{max-width:100%;font-size:11px}.timeline{padding-left:8px}.step{border-left:1px solid #cbd7c7;padding:0 0 22px 22px;position:relative}.step:before{content:'';position:absolute;left:-4px;top:6px;width:7px;height:7px;background:#8da88b;border-radius:50%}.step.blocked:before,.step.error:before{background:var(--bad)}.step-name{font-size:13px}.step-time{font:11px ui-monospace,monospace;color:var(--muted);white-space:nowrap}.step-detail{font-size:11px;color:var(--muted);margin-top:5px;overflow-wrap:anywhere}.reason{color:var(--warn);font-size:12px;margin-top:5px}.evidence{display:flex;gap:12px;flex-wrap:wrap;margin-top:10px}.evidence a{font-size:11px}.run{border:1px solid var(--line);border-radius:10px;background:white;margin:12px 0;overflow:hidden}.run>summary{padding:16px;cursor:pointer;display:flex;align-items:center;justify-content:space-between;gap:12px;overflow-wrap:anywhere}.run-body{padding:4px 20px 20px}.thumbs{display:flex;gap:10px;overflow:auto;margin:14px 0}.thumbs img{height:170px;width:90px;object-fit:contain;background:#f4f5f2;border:1px solid var(--line);border-radius:6px}.records{border-top:1px solid var(--line);margin-top:32px;padding-top:20px}.records>summary{cursor:pointer;font-size:13px}.record{padding:14px 0;border-bottom:1px solid var(--line);font-size:12px;overflow-wrap:anywhere}.record p{white-space:pre-wrap;margin:6px 0}.error{font-size:12px;color:var(--bad);background:#fbede8;padding:10px 22px}.error:empty{display:none}#refresh-state{font-size:10px;color:var(--muted)}@media(min-width:1500px){.layout{grid-template-columns:380px 1fr}.detail{padding-top:42px}}@media(max-width:850px){header{height:auto;min-height:80px;padding:16px 20px}.head-actions{gap:8px}.readonly{display:none}.layout{grid-template-columns:280px minmax(0,1fr);height:calc(100dvh - 80px)}.detail{padding:24px 20px}.summary{grid-template-columns:repeat(2,minmax(0,1fr))}.metric{padding:12px}.filter{padding:18px 12px;gap:5px}}@media(max-width:620px){.brand{font-size:18px}.brand span{font-size:12px;margin-left:8px}.head-actions a{display:none}.layout{display:block;height:auto}.sidebar{border-right:0;border-bottom:1px solid var(--line);max-height:440px}.task-list{max-height:290px}.filter{padding:14px 20px}.count{padding-bottom:6px}.task-button{padding:12px}.detail{overflow:visible;padding:24px 18px 50px}.empty{padding:60px 15px}h1{font-size:22px}.section-head{flex-wrap:wrap}.step-time{font-size:10px}}
+.public-evidence{margin-top:10px;max-width:900px}
+.public-evidence summary{font-size:12px;color:var(--accent);cursor:pointer}
+.public-evidence dl{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:5px 12px;margin:12px 0;font-size:12px}
+.public-evidence dt{color:var(--muted)}
+.public-evidence dd{margin:0;overflow-wrap:anywhere;white-space:pre-wrap}
+.public-evidence canvas{display:block;width:100%;height:auto;border:1px solid var(--line);border-radius:8px;margin:8px 0}
+.public-evidence button{font-size:11px;padding:4px 9px}
 </style></head><body>
 <header><div><div class="eyebrow">PERSONAL AGENT / OBSERVATORY</div><div class="brand">PA <span>任务轨迹</span></div></div><div class="head-actions"><span class="readonly">只读历史记录</span><a href="/lab">返回工作台 ↗</a><button id="refresh" aria-label="刷新任务轨迹">刷新</button></div></header>
 <div class="layout"><aside class="sidebar" aria-label="任务列表"><div class="filter"><label for="state">全部来源的任务</label><select id="state"><option value="">全部状态</option><option value="queued">等待执行</option><option value="running">执行中</option><option value="waiting_user">等待处理</option><option value="waiting_event">等待事件</option><option value="done">已完成</option><option value="failed">未完成</option><option value="cancelled">已取消</option></select></div><div id="count" class="count">正在读取任务…</div><div id="error" class="error" role="alert"></div><div id="task-list" class="task-list"></div><div class="pager"><button id="prev" disabled>← 上一页</button><span id="page">1</span><button id="next" disabled>下一页 →</button></div></aside><main id="detail" class="detail"><div class="empty"><div class="symbol">◎</div><h1>每个任务，一条独立轨迹。</h1><p>选择左侧任务，查看步骤、等待与历史证据。</p></div></main></div>
@@ -14,16 +21,114 @@ const sources=value=>value.startsWith('lab:')?'本地工作台':({weixin:'微信
 const stamp=value=>value?new Date(value).toLocaleString('zh-CN',{hour12:false}):'时间未记录';
 const duration=ms=>ms===null||ms===undefined?'耗时未记录':ms<1000?Math.round(ms)+' 毫秒':ms<60000?(ms/1000).toFixed(2)+' 秒':ms<3600000?(ms/60000).toFixed(1)+' 分钟':(ms/3600000).toFixed(1)+' 小时';
 const badge=state=>`<span class="state ${esc(state)}">${esc(labels[state]||state)}</span>`;
+Object.assign(names,{
+ public_homepage_model:'模型识别官网',public_homepage_parse:'读取官网判断',public_homepage_check:'检查官网地址',
+ public_page_read:'抓取公开网页',public_link_selection:'筛选同站链接',public_summary_model:'模型核对网页',
+ public_search_request:'请求公开检索服务',public_provider_search:'服务回执 · 网页搜索',
+ public_provider_extract:'服务回执 · 网页读取',public_retry_wait:'等待限流重试',
+ public_response_check:'核对模型响应',public_result_check:'核验结论与来源',
+});
+Object.assign(reasons,{
+ public_invalid_url:'地址未通过公开 HTTPS 检查',public_no_address:'域名没有可读取的公网地址',
+ public_dns_error:'域名解析失败',
+ public_non_html:'响应不是 HTML 页面',public_http_error:'服务返回 HTTP 错误',
+ public_page_too_large:'网页超过抓取上限',public_request_failed:'请求失败',
+ public_tools_incomplete:'未收到完整的工具结果',public_missing_sources:'缺少可核对的来源',
+ public_invalid_response:'返回内容无法解析',public_unverified_link:'结论包含未核对的链接',
+ public_result_incomplete:'仅取得部分结果',
+});
 let offset=0,total=0,selected=decodeURIComponent(location.hash.slice(1)),generation=0,loading=false,listSequence=0,snapshot=null;
 async function read(path){const r=await fetch(path,{cache:'no-store'});const data=await r.json();if(!r.ok)throw Error(data.error||'读取失败');return data;}
 function error(e){$('error').textContent=e.message;}
 function renderList(data){total=data.total;$('count').textContent=`共 ${total} 个任务 · 按最近更新排序`;$('page').textContent=`${Math.floor(offset/25)+1} / ${Math.max(1,Math.ceil(total/25))}`;$('prev').disabled=offset===0;$('next').disabled=offset+25>=total;
  $('task-list').innerHTML=data.tasks.map(t=>`<button class="task-button" data-task="${esc(t.id)}" aria-current="${t.id===selected}"><div class="task-top"><span class="task-title">${esc(t.title)}</span>${badge(t.state)}</div><div class="task-meta">${esc(t.sources.map(sources).join(' / ')||'来源未记录')} · ${esc(stamp(t.updatedAt))}</div><div class="task-id">${esc(t.id)}${t.traceCoverage!=='recorded'?' · 步骤记录不完整':''}</div></button>`).join('')||'<div class="empty" style="padding:50px 10px">当前筛选下没有任务。</div>';
 }
-function steps(rows){return rows.map(s=>`<div class="step ${esc(s.status)}"><div class="step-top"><div class="step-name">${esc(names[s.name]||s.name)} ${badge(s.status)}</div><span class="step-time">${esc(duration(s.durationMs))}</span></div><div class="step-detail">${esc(stamp(s.at))}${s.attempt?` · 第 ${s.attempt} 次`:''}${s.phase==='retry'||s.phase==='retry_wait'?' · 重试':''}</div>${s.reason&&reasons[s.reason]!==''?`<div class="reason">${esc(reasons[s.reason]||labels[s.reason]||s.reason)}</div>`:''}${s.artifacts?.length?`<div class="evidence">${s.artifacts.map((a,i)=>`<a target="_blank" rel="noopener" href="${esc(a)}">查看步骤证据 ${i+1} ↗</a>`).join('')}</div>`:''}</div>`).join('');}
+function steps(rows,publicOpened=new Set()){return rows.map(s=>`<div class="step ${esc(s.status)}"><div class="step-top"><div class="step-name">${esc(names[s.name]||s.name)} ${badge(s.status)}</div><span class="step-time">${esc(s.phase==='provider_report'?'服务未提供耗时':duration(s.durationMs))}</span></div><div class="step-detail">${esc(stamp(s.at))}${s.attempt?` · 第 ${s.attempt} 次`:''}${s.phase==='retry'||s.phase==='retry_wait'?' · 重试':''}</div>${s.reason&&reasons[s.reason]!==''?`<div class="reason">${esc(reasons[s.reason]||labels[s.reason]||s.reason)}</div>`:''}${s.artifacts?.length?`<div class="evidence">${s.artifacts.map((a,i)=>`<a target="_blank" rel="noopener" href="${esc(a)}">查看步骤证据 ${i+1} ↗</a>`).join('')}</div>`:''}${publicEvidence(s,publicOpened.has(s.id))}</div>`).join('');}
+function evidenceFields(step){
+ const e=step.evidence;
+ return [
+   ['服务',e.provider],['模型',e.model],['HTTP 状态',e.httpStatus],['工具状态',e.toolStatus],
+   ['搜索词',e.query],['网页地址',e.url],['返回的链接',e.urls?.join('\n')],
+   ['记录',e.summary],['抓取正文节选',e.excerpt],
+ ].filter(([,value])=>value!==undefined&&value!=='');
+}
+function evidenceTitle(step){
+ if(step.evidence.excerpt)return '抓取正文截图';
+ return step.phase==='provider_report'?'检索服务回执截图':'执行日志截图';
+}
+function publicEvidence(step,opened){
+ if(!step.evidence)return '';
+ const title=evidenceTitle(step);
+ const fields=evidenceFields(step).map(([label,value])=>'<dt>'+esc(label)+'</dt><dd>'+esc(value)+'</dd>').join('');
+ const note=step.phase==='provider_report'?'时间为收到回执的时间，服务未提供单步耗时。'
+   :step.evidence.excerpt?'截图根据当时抓取的正文节选生成。':'截图根据已保存的执行日志生成。';
+ return '<details class="public-evidence" data-public-step="'+esc(step.id)+'" '+(opened?'open':'')+'>'+
+  '<summary>查看日志与证据截图</summary><p class="small muted">'+esc(note)+'</p>'+
+  (fields?'<dl>'+fields+'</dl>':'')+'<canvas role="img" aria-label="'+esc(title)+'"></canvas>'+
+  '<button data-save-evidence type="button">下载 PNG</button></details>';
+}
+function paintEvidence(panel){
+ const s=snapshot?.trace.find(step=>step.id===panel.dataset.publicStep);
+ const canvas=panel.querySelector('canvas'),ctx=canvas.getContext('2d');
+ if(!s?.evidence||!ctx)return;
+ const width=900,padding=30,lineHeight=25,font='16px -apple-system, "PingFang SC", sans-serif';
+ const fields=[
+   ['时间',stamp(s.at)],['状态',labels[s.status]||s.status],
+   ['耗时',s.phase==='provider_report'?'服务未提供':duration(s.durationMs)],
+   ['原因',reasons[s.reason]??s.reason],...evidenceFields(s),
+ ].filter(([,value])=>value!==undefined&&value!=='');
+ ctx.font=font;
+ const lines=[];
+ for(const [label,value] of fields){
+   let line=label+'  ';
+   for(const character of String(value)){
+     if(character==='\n'||ctx.measureText(line+character).width>width-2*padding){
+       lines.push(line);
+       line=character==='\n'?'':character;
+     }else line+=character;
+   }
+   lines.push(line);
+ }
+ canvas.width=width*2;
+ canvas.height=(115+lines.length*lineHeight+padding)*2;
+ ctx.scale(2,2);
+ ctx.fillStyle='#ffffff';
+ ctx.fillRect(0,0,width,canvas.height/2);
+ ctx.fillStyle='#35614c';
+ ctx.font='600 14px -apple-system, "PingFang SC", sans-serif';
+ ctx.fillText('PA / '+evidenceTitle(s),padding,34);
+ ctx.fillStyle='#23312b';
+ ctx.font='600 24px -apple-system, "PingFang SC", sans-serif';
+ ctx.fillText(names[s.name]||s.name,padding,70);
+ ctx.font=font;
+ lines.forEach((line,index)=>ctx.fillText(line,padding,107+index*lineHeight));
+}
+$('detail').addEventListener('toggle',e=>{
+ const panel=e.target;
+ if(panel.matches?.('[data-public-step][open]'))paintEvidence(panel);
+},true);
+$('detail').addEventListener('click',e=>{
+ const button=e.target.closest('[data-save-evidence]');
+ if(!button)return;
+ const panel=button.closest('[data-public-step]');
+ const filename='pa-'+selected+'-'+panel.dataset.publicStep+'.png';
+ panel.querySelector('canvas').toBlob(blob=>{
+   if(!blob)return;
+   const url=URL.createObjectURL(blob),link=document.createElement('a');
+   link.href=url;
+   link.download=filename;
+   link.click();
+   setTimeout(()=>URL.revokeObjectURL(url),10000);
+ },'image/png');
+});
 function renderDetail(d){const t=d.task,opened=new Set([...document.querySelectorAll('details[open][data-run]')].map(el=>el.dataset.run)),recordsOpen=document.querySelector('.records')?.open,galleries=new Set([...document.querySelectorAll('details[open][data-gallery]')].map(el=>el.dataset.gallery));
- const count=d.trace.length+d.runs.reduce((n,r)=>n+r.steps.length,0),retried=d.trace.filter(s=>s.phase==='retry').length+d.runs.reduce((n,r)=>n+r.steps.filter(s=>s.phase==='retry').length,0);
- $('detail').innerHTML=`<div class="detail-inner"><div class="eyebrow">TASK / ${esc(t.id)}</div><h1>${esc(t.title)}</h1><div class="small muted">${badge(t.state)} &nbsp; ${esc(t.sources.map(sources).join(' / ')||'来源未记录')} · ${esc(({mobile_task:'手机任务',run:'Agent任务',handoff:'接续任务',follow_up:'会话跟进',phone_call:'电话任务'})[t.kind]||t.kind)}</div><div class="summary"><div class="metric"><label>任务历时${['done','failed','cancelled'].includes(t.state)?'':' · 截至当前'}</label><b>${esc(duration(t.elapsedMs))}</b></div><div class="metric"><label>已记录步骤</label><b>${count}</b></div><div class="metric"><label>手机执行次数</label><b>${d.runs.length}</b></div><div class="metric"><label>明确记录的重试步骤</label><b>${retried}</b></div></div><div class="small muted">状态来自已保存的任务记录，不表示设备实时在线。<br>创建 ${esc(stamp(t.createdAt))} · 最近更新 ${esc(stamp(t.updatedAt))}<br>任务历时包含等待；步骤可能嵌套，耗时不相加。</div>${t.waitingFor?`<div class="notice">当前等待：${esc(t.waitingFor.startsWith('approval:')?'审批':t.waitingFor==='question'?'补充信息或人工处理':t.waitingFor==='event'?'后续事件':reasons[t.waitingFor]||t.waitingFor)}${t.wakeAt?' · 唤醒时间 '+esc(stamp(t.wakeAt)):''}</div>`:''}${t.result?`<div class="result"><div class="eyebrow">最近保存的结果</div>${esc(t.result)}</div>`:''}${d.notices.map(n=>`<div class="notice">${esc(n)}</div>`).join('')}<section class="section"><div class="section-head"><h2>接收 → 路由 → 执行 → 回传</h2><span id="refresh-state">${esc(stamp(d.observedAt))} 读取</span></div><div class="timeline">${steps(d.trace)||'<p class="small muted">没有可归属的详细步骤。请查看下方已有记录。</p>'}</div></section><section class="section"><div class="section-head"><h2>手机执行与证据</h2><span class="small muted">按本任务独立关联 · ${d.runs.length} 次</span></div>${d.runs.map((r,i)=>`<details class="run" data-run="${esc(r.id)}" ${opened.has(r.id)||(!snapshot&&i===d.runs.length-1)?'open':''}><summary><div><b>第 ${i+1} 次执行</b><div class="task-id">${esc(r.id)}</div></div>${badge(r.status)}</summary><div class="run-body">${r.summary?`<p class="small">${esc(r.summary)}</p>`:''}${r.processOutcome?`<p class="small muted">进程记录：${esc(({completed:'已返回结构化结果',timeout_killed:'超时后已终止',exited_without_result:'退出时无结果',spawn_error:'启动失败'})[r.processOutcome]||r.processOutcome)}</p>`:''}${r.notices.map(n=>`<div class="notice">${esc(n)}</div>`).join('')}<div class="timeline">${steps(r.steps)||'<p class="small muted">没有步骤记录。</p>'}</div>${r.evidence.length?`<details data-gallery="${esc(r.id)}" ${galleries.has(r.id)?'open':''}><summary class="small">历史画面 · ${r.evidence.length} 张</summary><div class="thumbs">${r.evidence.map((a,j)=>`<a target="_blank" rel="noopener" href="${esc(a)}"><img loading="lazy" src="${esc(a)}" alt="第 ${i+1} 次执行历史证据 ${j+1}"></a>`).join('')}</div><p class="small muted">保存于执行时，非手机实时画面。</p></details>`:''}</div></details>`).join('')||'<p class="small muted">没有已关联的手机执行记录。</p>'}</section><details class="records" ${recordsOpen?'open':''}><summary>已有持久化记录 · ${d.records.length} 条</summary><p class="small muted">这些是事件接收、审批决定、消息入队及最近状态记录；消息时间为入队时间，不推测实际发送或审批发起时间。</p>${d.records.map(r=>`<div class="record"><div class="step-top"><b>${esc(names[r.name]||r.name)} ${badge(r.status)}</b><span class="small muted">${esc(stamp(r.at))}</span></div>${r.source?`<div class="small muted">${esc(sources(r.source))}</div>`:''}${r.text?`<p>${esc(r.text)}</p>`:''}${r.failedAttempts?`<div class="reason">回传失败记录：${r.failedAttempts} 次</div>`:''}${r.expiresAt?`<div class="small muted">审批有效期至 ${esc(stamp(r.expiresAt))}</div>`:''}</div>`).join('')}</details></div>`;snapshot=d;
+ const publicOpened=new Set([...document.querySelectorAll('details[open][data-public-step]')].map(el=>el.dataset.publicStep));
+ const count=d.trace.length+d.runs.reduce((n,r)=>n+r.steps.length,0);
+ const retried=d.trace.filter(s=>s.phase==='retry'||(['public_homepage_model','public_summary_model'].includes(s.name)&&s.attempt>1)).length
+   +d.runs.reduce((n,r)=>n+r.steps.filter(s=>s.phase==='retry').length,0);
+ const lookup=t.kind==='public_lookup';
+ const executions=lookup?d.trace.filter(s=>s.phase==='provider_report').length:d.runs.length;
+ $('detail').innerHTML=`<div class="detail-inner"><div class="eyebrow">TASK / ${esc(t.id)}</div><h1>${esc(t.title)}</h1><div class="small muted">${badge(t.state)} &nbsp; ${esc(t.sources.map(sources).join(' / ')||'来源未记录')} · ${esc(({mobile_task:'手机任务',public_lookup:'公开检索',run:'Agent任务',handoff:'接续任务',follow_up:'会话跟进',phone_call:'电话任务'})[t.kind]||t.kind)}</div><div class="summary"><div class="metric"><label>任务历时${['done','failed','cancelled'].includes(t.state)?'':' · 截至当前'}</label><b>${esc(duration(t.elapsedMs))}</b></div><div class="metric"><label>已记录步骤</label><b>${count}</b></div><div class="metric"><label>${lookup?'检索服务回执':'手机执行次数'}</label><b>${executions}</b></div><div class="metric"><label>明确记录的重试步骤</label><b>${retried}</b></div></div><div class="small muted">状态来自已保存的任务记录，不表示设备实时在线。<br>创建 ${esc(stamp(t.createdAt))} · 最近更新 ${esc(stamp(t.updatedAt))}<br>任务历时包含等待；步骤可能嵌套，耗时不相加。</div>${t.waitingFor?`<div class="notice">当前等待：${esc(t.waitingFor.startsWith('approval:')?'审批':t.waitingFor==='question'?'补充信息或人工处理':t.waitingFor==='event'?'后续事件':reasons[t.waitingFor]||t.waitingFor)}${t.wakeAt?' · 唤醒时间 '+esc(stamp(t.wakeAt)):''}</div>`:''}${t.result?`<div class="result"><div class="eyebrow">最近保存的结果</div>${esc(t.result)}</div>`:''}${d.notices.map(n=>`<div class="notice">${esc(n)}</div>`).join('')}<section class="section"><div class="section-head"><h2>接收 → 路由 → 执行 → 回传</h2><span id="refresh-state">${esc(stamp(d.observedAt))} 读取</span></div><div class="timeline">${steps(d.trace,publicOpened)||'<p class="small muted">没有可归属的详细步骤。请查看下方已有记录。</p>'}</div></section><section class="section"><div class="section-head"><h2>手机执行与证据</h2><span class="small muted">按本任务独立关联 · ${d.runs.length} 次</span></div>${d.runs.map((r,i)=>`<details class="run" data-run="${esc(r.id)}" ${opened.has(r.id)||(!snapshot&&i===d.runs.length-1)?'open':''}><summary><div><b>第 ${i+1} 次执行</b><div class="task-id">${esc(r.id)}</div></div>${badge(r.status)}</summary><div class="run-body">${r.summary?`<p class="small">${esc(r.summary)}</p>`:''}${r.processOutcome?`<p class="small muted">进程记录：${esc(({completed:'已返回结构化结果',timeout_killed:'超时后已终止',exited_without_result:'退出时无结果',spawn_error:'启动失败'})[r.processOutcome]||r.processOutcome)}</p>`:''}${r.notices.map(n=>`<div class="notice">${esc(n)}</div>`).join('')}<div class="timeline">${steps(r.steps)||'<p class="small muted">没有步骤记录。</p>'}</div>${r.evidence.length?`<details data-gallery="${esc(r.id)}" ${galleries.has(r.id)?'open':''}><summary class="small">历史画面 · ${r.evidence.length} 张</summary><div class="thumbs">${r.evidence.map((a,j)=>`<a target="_blank" rel="noopener" href="${esc(a)}"><img loading="lazy" src="${esc(a)}" alt="第 ${i+1} 次执行历史证据 ${j+1}"></a>`).join('')}</div><p class="small muted">保存于执行时，非手机实时画面。</p></details>`:''}</div></details>`).join('')||'<p class="small muted">没有已关联的手机执行记录。</p>'}</section><details class="records" ${recordsOpen?'open':''}><summary>已有持久化记录 · ${d.records.length} 条</summary><p class="small muted">这些是事件接收、审批决定、消息入队及最近状态记录；消息时间为入队时间，不推测实际发送或审批发起时间。</p>${d.records.map(r=>`<div class="record"><div class="step-top"><b>${esc(names[r.name]||r.name)} ${badge(r.status)}</b><span class="small muted">${esc(stamp(r.at))}</span></div>${r.source?`<div class="small muted">${esc(sources(r.source))}</div>`:''}${r.text?`<p>${esc(r.text)}</p>`:''}${r.failedAttempts?`<div class="reason">回传失败记录：${r.failedAttempts} 次</div>`:''}${r.expiresAt?`<div class="small muted">审批有效期至 ${esc(stamp(r.expiresAt))}</div>`:''}</div>`).join('')}</details></div>`;snapshot=d;document.querySelectorAll('details[open][data-public-step]').forEach(paintEvidence);
 }
 async function detail(){if(!selected)return;const id=selected,version=generation;try{const d=await read('/api/tasks/'+encodeURIComponent(id));if(id===selected&&version===generation){renderDetail(d);$('error').textContent='';}}catch(e){if(id===selected&&version===generation){error(e);$('detail').innerHTML='<div class="empty">任务详情读取失败。请刷新重试。</div>';snapshot=null;}}}
 async function refresh(){if(loading)return;loading=true;const seq=++listSequence;try{const q=new URLSearchParams({limit:'25',offset:String(offset)});if($('state').value)q.set('state',$('state').value);const d=await read('/api/tasks?'+q);if(seq!==listSequence)return;renderList(d);$('error').textContent='';if(!selected&&d.tasks.length)select(d.tasks[0].id,false);else await detail();}catch(e){error(e);}finally{loading=false;}}

@@ -2,6 +2,7 @@
 import { resolve4 } from 'node:dns/promises';
 import { BlockList, isIP } from 'node:net';
 import { get } from 'node:https';
+import { PublicLookupError, publicStep, type PublicLookupTrace } from '../../core/public-lookup-trace.ts';
 
 const reserved = new BlockList();
 for (const cidr of [
@@ -14,21 +15,25 @@ for (const cidr of [
 }
 
 async function readPage(url: URL, signal: AbortSignal): Promise<string> {
-  if (url.protocol !== 'https:' || url.username || url.password || url.port || !url.hostname.includes('.') || isIP(url.hostname)) throw new Error('需要公开 HTTPS 网页');
+  if (url.protocol !== 'https:' || url.username || url.password || url.port || !url.hostname.includes('.') || isIP(url.hostname)) {
+    throw new PublicLookupError('需要公开 HTTPS 网页', 'public_invalid_url');
+  }
   const address = (await resolve4(url.hostname)).find(ip => !reserved.check(ip, 'ipv4'));
-  if (!address) throw new Error('没有可读取的公网地址');
+  if (!address) throw new PublicLookupError('没有可读取的公网地址', 'public_no_address');
   return new Promise((resolve, reject) => {
     const req = get({ hostname: address, servername: url.hostname, path: url.pathname + url.search,
       headers: { Host: url.hostname, Accept: 'text/html' }, agent: false, signal }, res => {
       if (res.statusCode !== 200 || !/text\/html/i.test(res.headers['content-type'] ?? '')) {
-        res.destroy(); reject(new Error('未取得公开 HTML 页面')); return;
+        res.destroy();
+        reject(new PublicLookupError('未取得公开 HTML 页面', res.statusCode === 200 ? 'public_non_html' : 'public_http_error', res.statusCode));
+        return;
       }
       let bytes = 0;
       const chunks: Buffer[] = [];
       res.on('error', reject);
       res.on('data', (chunk: Buffer) => {
         bytes += chunk.length;
-        if (bytes > 2_000_000) res.destroy(new Error('网页超过读取上限'));
+        if (bytes > 2_000_000) res.destroy(new PublicLookupError('网页超过读取上限', 'public_page_too_large'));
         else chunks.push(chunk);
       });
       res.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
@@ -84,14 +89,18 @@ export function ticketCatalog(html: string, query: string, date: string): string
   return title + when + '。官网列出的票种：' + options.join('、') + '。具体余票和所需资料还要进入报名表核对。';
 }
 
-export async function discoverPublicPages(homepage: string, query: string, date: string): Promise<{ url: string; text: string; catalog?: string }[]> {
-  const home = new URL(homepage);
+export async function discoverPublicPages(homepage: string, query: string, date: string, trace?: PublicLookupTrace): Promise<{ url: string; text: string; catalog?: string }[]> {
+  const home = await publicStep(trace, 'public_homepage_check', { url: homepage }, () => new URL(homepage),
+    url => ({ summary: url.pathname !== '/' || url.search || url.hash ? '地址不是官网首页，跳过抓取。' : '使用此地址尝试读取官网首页。' }));
   if (home.pathname !== '/' || home.search || home.hash) return [];
   const signal = AbortSignal.timeout(12_000);
-  const html = await readPage(home, signal);
-  const links = relevantLinks(html, home, query);
+  const read = (url: URL) => publicStep(trace, 'public_page_read', { url: url.href }, () => readPage(url, signal),
+    html => ({ httpStatus: 200, excerpt: visibleText(html).slice(0, 1400) }));
+  const html = await read(home);
+  const links = await publicStep(trace, 'public_link_selection', { url: home.href }, () => relevantLinks(html, home, query),
+    links => ({ urls: links.map(url => url.href), summary: '找到 ' + links.length + ' 个相关的同站链接。' }));
   const found = await Promise.allSettled(links.map(async url => {
-    const page = await readPage(url, signal);
+    const page = await read(url);
     return { url: url.href, text: visibleText(page).slice(0, 14_000), catalog: ticketCatalog(page, query, date) };
   }));
   return found.flatMap(result => result.status === 'fulfilled' && result.value.text ? [result.value] : []);

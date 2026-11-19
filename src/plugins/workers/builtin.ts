@@ -52,7 +52,7 @@ export class BuiltinWorker implements WorkerRuntime {
 
     switch (task.kind) {
       case 'public_lookup':
-        return publicLookupTask(cp.args?.query, this.opts.publicLookup, tools.now().toLocaleDateString('sv-SE'), cp.args?.homepage);
+        return publicLookupTask(cp.args?.query, this.opts.publicLookup, tools.now().toLocaleDateString('sv-SE'), cp.args?.homepage, tools.publicLookupTrace);
       case 'mobile_task':
         if (!this.opts.mobile) return { status: 'failed', error: '没有配置手机工具（config.mobile）' };
         return mobileTask(task, cp, tools, this.opts.mobile);

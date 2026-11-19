@@ -17,6 +17,13 @@
 const $=id=>document.getElementById(id),esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const status={routing:'理解指示中',stopping:'正在停止',interrupted:'执行已中断',idle:'空闲',paused:'已暂停',pausing:'正在暂停',running:'正在执行',queued:'等待执行',success:'完成',done:'已完成',failed:'未完成',error:'执行失败',blocked:'规则阻止',waiting_user:'等待你处理',incomplete:'尚未完成',cancelled:'已取消',waiting_event:'等待事件',new:'已收到',delivered:'已派发',replied:'已回复'};
 const names={device_queue:'等待 Redmi',recovery_skip:'跳过已被后续指示替代的重试',receive:'收到指示',route:'理解与分派',worker:'执行任务',approval_policy:'检查动作权限',approval_wait:'等待审批',answer_wait:'等待你处理',result_send:'回传结果',execute:'本次手机执行',connect:'连接手机',launch_app:'启动应用',get_state:'读取页面',screenshot:'保存页面证据',achat:'模型判断',inference_attempt:'模型请求',backoff:'重试前等待',agent_run:'手机操作过程',tool_policy:'动作检查',click:'点击',type:'输入搜索词',system_button:'返回 / 搜索',swipe:'滑动',complete:'结束本轮读取',evidence:'核实页面信息',restore_keyboard:'恢复输入法',wait:'等待页面加载'};
+Object.assign(names,{
+ public_homepage_model:'模型识别官网',public_homepage_parse:'读取官网判断',public_homepage_check:'检查官网地址',
+ public_page_read:'抓取公开网页',public_link_selection:'筛选同站链接',public_summary_model:'模型核对网页',
+ public_search_request:'等待公开检索服务',public_retry_wait:'等待限流重试',
+ public_response_check:'核对模型响应',public_result_check:'核验结论与来源',
+});
+
 const why={registration_choice:'等待选择票种',registration_form:'等待处理报名表',mobile_busy:'Redmi 正被其他任务使用',mobile_paused:'手机已暂停，等待继续执行',mobile_user_wait:'前一个手机任务等待人工处理',mobile_queue:'等待前面的手机任务',worker_capacity:'等待执行名额',device_ready:'已轮到本任务',waiting_device:'手机被占用，已重新排队',router_error:'理解与分派调用失败',explicit_approval_required:'需要本次动作的明确同意',ok:'',policy_rejected:'命中操作规则',stale_target:'页面已变化，旧目标被拒绝',search_only:'只允许在搜索框输入',human_verification:'等待手动处理手机上的验证或登录',manual_takeover:'你请求了手动接管',evidence_incomplete:'页面证据不完整',verification_blocked:'页面核实被阻止',provider_rate_limit:'模型限流',channel_accepted:'接口已接受',user_answered:'已收到你的回复',read_or_configured_auto:'只读动作可执行',failed:'未完成',waiting_user:'等待你处理'};
 const emptyHTML=$('messages').innerHTML;
 let sessionId=localStorage.getItem('pa-lab-session'),snapshot,lastMessages='',lastRuns='',polling=false,screenBusy=false,screenUrl,statusFresh=false,statusReceived=0,connectionError='';

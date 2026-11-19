@@ -560,7 +560,9 @@ export class ControlService {
   private makeTools(task: Task): WorkerTools {
     const ttl = this.config.approvalTtlMinutes * 60_000;
     const holder = `agent:${task.id}`;
+    const publicTraceId = task.kind === 'public_lookup' ? this.trace.lookup('task:' + task.id) : undefined;
     return {
+      publicLookupTrace: publicTraceId ? this.trace.publicLookup(publicTraceId) : undefined,
       context: {
         search: (q, opts) => this.context.search(q, opts),
         recall: (q, opts) => this.context.recall(q, opts),

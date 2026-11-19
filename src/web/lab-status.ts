@@ -23,12 +23,13 @@ export function labStatus(app:App, sessionId:string, sessionTaskIds:Set<string>,
     const queue=t.state==='queued' ? trace.findLast(r=>r.name==='device_queue'&&!r.endedAt) : undefined;
     const currentRun=live&&worker ? runs.findLast(r=>r.traceId===traceId&&Date.parse(r.startedAt)>=Date.parse(worker.at)) : undefined;
     const child=currentRun?.status==='running' ? currentRun.steps.findLast((r:any)=>r.status==='running'&&!['execute','agent_run'].includes(r.name)) : undefined;
+    const lookupStep=live&&worker ? trace.findLast(r=>r.phase==='public_lookup'&&!r.endedAt&&r.at>=worker.at) : undefined;
     const source=(db.prepare("SELECT e.source FROM task_inbox i JOIN events e ON e.id=i.event_id WHERE i.task_id=? ORDER BY e.id LIMIT 1").get(t.id) as any)?.source;
     const local=source?.startsWith('lab:')?source.slice(4):undefined;
     // A persisted cancellation is not proof that the worker has exited.
     const state=live?(t.state==='cancelled'?'stopping':'running'):t.state==='running'?'interrupted':t.state==='failed'&&['blocked','incomplete'].includes(worker?.status)?worker.status:t.state;
     return {id:t.id,kind:'task',title:t.title,state,sessionId:local,source:local?'lab':source??'system',traceId,
-      startedAt:t.createdAt,updatedAt:t.updatedAt,step:live?(child??worker):t.state==='waiting_user'?wait:queue,
+      startedAt:t.createdAt,updatedAt:t.updatedAt,step:live?(child??lookupStep??worker):t.state==='waiting_user'?wait:queue,
       queuePosition:mobileQueue.get(t.id),
       waitingSince:t.state==='waiting_user'&&!live?(wait?.at??t.updatedAt):undefined,
       waitReason:queue?t.waitingFor:(t.checkpoint as any)?.waitReason??t.waitingFor,waitPrompt:(t.checkpoint as any)?.waitPrompt,reason:worker?.reason,result:t.result};

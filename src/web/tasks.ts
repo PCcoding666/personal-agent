@@ -126,9 +126,13 @@ export class TaskTraces {
   }
   private detail(row:Row):Row {
     const link=this.link(row.id),trace:Row[]=[],records:Row[]=[],notices:string[]=[];
-    if(link.traceId)for(const r of this.db.prepare('SELECT * FROM execution_trace WHERE trace_id=? ORDER BY started_at,rowid').all(link.traceId) as Row[]) {
+    const steps = this.has('execution_trace_evidence')
+      ? 'SELECT s.*,e.detail FROM execution_trace s LEFT JOIN execution_trace_evidence e ON e.step_id=s.step_id WHERE s.trace_id=? ORDER BY s.started_at,s.rowid'
+      : 'SELECT * FROM execution_trace WHERE trace_id=? ORDER BY started_at,rowid';
+    if(link.traceId)for(const r of this.db.prepare(steps).all(link.traceId) as Row[]) {
       trace.push({id:r.step_id,at:r.started_at,endedAt:r.ended_at,name:code(r.name),phase:code(r.category),attempt:r.attempt,
-      status:r.ended_at||['waiting_user','queued'].includes(r.status)?code(r.status):'unfinished',durationMs:positive(r.duration_ms),reason:code(r.reason_code,'')});
+        status:r.ended_at||['waiting_user','queued'].includes(r.status)?code(r.status):'unfinished',durationMs:positive(r.duration_ms),reason:code(r.reason_code,''),
+        evidence:r.detail ? parsed(r.detail) : undefined});
     }
     const coverage=link.coverage==='recorded'&&!trace.length?'missing':link.coverage;
     if(coverage==='missing')notices.push('此任务没有保存细粒度执行轨迹。下方仅显示已有持久化记录，无法还原路由、执行与等待耗时。');
@@ -144,6 +148,7 @@ export class TaskTraces {
     records.push({id:`task-${row.id}`,at:row.updated_at,name:'task_state_record',status:code(row.state),text:this.text(row.result)});
     records.sort((a,b)=>(a.at??'').localeCompare(b.at??''));
     const runs=this.runs(row.id,link.traceId);
+    if(row.kind==='public_lookup'&&!trace.some(s=>s.evidence))notices.push('此任务未保存公开检索的逐步证据。');
     if(row.kind==='mobile_task'&&!runs.length)notices.push('未找到能确认属于此任务的手机执行记录；未通过会话或时间推测关联。');
     if(trace.some(s=>!s.endedAt&&s.status!=='queued'))notices.push('未闭合的步骤没有完成记录；不代表执行器目前仍在运行。');
     return {task:this.task(row),traceCoverage:coverage,trace,records,runs,notices,observedAt:new Date().toISOString()};

@@ -108,3 +108,72 @@ test('ticket summaries require the requested event, date and ticket scope', asyn
     assert.equal(ticketCatalog(html, query, date), undefined);
   }
 });
+
+test('public lookup keeps the failed page, provider tools and evidence on the real task', async t => {
+  const { setup } = await import('./helpers.ts');
+  const { builtinWorkerPlugin } = await import('../src/plugins/workers/builtin.ts');
+  const { OpenAICompatibleModel } = await import('../src/plugins/models/index.ts');
+  const { startWeb } = await import('../src/web/server.ts');
+  const fetchLocal = globalThis.fetch;
+  const current = 'https://example.com/events/current';
+  const secret = 'sk-abcdefghijklmnopqrstuvwxyz123456';
+  let status = 200;
+  let timedOut = false;
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (url.endsWith('/chat/completions')) {
+      return Response.json({ choices: [{ message: { content: '{"homepage":"https://127.0.0.1/"}' } }] });
+    }
+    assert.match(url, /\/responses$/);
+    if (timedOut) throw new DOMException('fixture timeout', 'TimeoutError');
+    if (status !== 200) return new Response('provider error with ' + secret, { status });
+    return Response.json({ status: 'completed', output: [
+      { type: 'web_search_call', status: 'completed', action: { query: '活动官方入口 token=' + secret, sources: [{ url: current + '?token=hidden-value' }] } },
+      { type: 'web_extractor_call', status: 'completed', urls: [current] },
+      { type: 'message', content: [{ type: 'output_text', text: JSON.stringify({ complete: true, summary: '官方入口 ' + current }) }] },
+    ] });
+  });
+  const model = new OpenAICompatibleModel('fixture', 'https://api.example.test/v1', secret);
+  const app = await setup({}, [builtinWorkerPlugin({
+    defaultCwd: '/tmp', handoffDir: '/tmp', publicLookup: model.publicLookup.bind(model, 'fixture-model'),
+  })]);
+  const server = await startWeb(app, 0);
+  try {
+    app.ctx.router = new KeywordRouter();
+    const run = async () => {
+      const event = app.store.insertEvent({ ...dm(question), source: 'weixin' })!;
+      await app.control.recover();
+      await app.control.idle();
+      const id = app.store.getEvent(event.id)!.taskId!;
+      return (await fetchLocal(server.url + '/api/tasks/' + id)).json() as Promise<any>;
+    };
+    const success = await run();
+    assert.equal(success.task.state, 'done');
+    const steps = Object.fromEntries(success.trace.map((step: any) => [step.name, step]));
+    assert.equal(steps.public_homepage_model.evidence.model, 'fixture-model');
+    assert.equal(steps.public_page_read.status, 'error');
+    assert.equal(steps.public_page_read.reason, 'public_invalid_url');
+    assert.equal(steps.public_search_request.status, 'success');
+    assert.equal(steps.public_provider_search.phase, 'provider_report');
+    assert.equal(steps.public_provider_search.durationMs, undefined);
+    assert.deepEqual(steps.public_provider_extract.evidence.urls, [current]);
+    assert.match(steps.public_provider_search.evidence.query, /活动官方入口/);
+    assert.doesNotMatch(JSON.stringify(success.trace), /hidden-value|abcdefghijklmnopqrstuvwxyz123456/);
+
+    status = 429;
+    const failure = await run();
+    assert.equal(failure.task.state, 'failed');
+    assert.equal(failure.trace.find((s: any) => s.name === 'public_search_request').evidence.httpStatus, 429);
+    assert.ok(!failure.trace.some((s: any) => s.phase === 'provider_report'));
+    assert.doesNotMatch(JSON.stringify(failure.trace), /abcdefghijklmnopqrstuvwxyz123456/);
+
+    timedOut = true;
+    const timeout = await run();
+    assert.equal(timeout.task.state, 'failed');
+    const timeoutStep = timeout.trace.find((s: any) => s.name === 'public_search_request');
+    assert.equal(timeoutStep.reason, 'timeout');
+    assert.ok(!timeout.trace.some((s: any) => s.phase === 'provider_report'));
+  } finally {
+    server.close();
+    await app.close();
+  }
+});

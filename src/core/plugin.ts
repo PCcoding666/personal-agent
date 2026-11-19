@@ -88,6 +88,7 @@ export interface HarnessRunResult {
 
 /** 控制服务暴露给 Worker 的能力。Worker 不直接持有状态与凭证。 */
 export interface WorkerTools {
+  publicLookupTrace?: import('./public-lookup-trace.ts').PublicLookupTrace;
   context: {
     search(query: string, opts?: { harness?: string; limit?: number }): SearchHit[];
     recall(query: string, opts?: { harness?: string; limit?: number }): RecallHit[];
