@@ -9,7 +9,7 @@ def control(text, index, **kwargs):
 class PreviewPolicyTests(unittest.TestCase):
     def test_navigation_allowed_but_final_action_blocked(self):
         policy.check_target({'text': '在线订座'}, '餐厅详情 在线订座')
-        for label in ['提交预订', '立即支付', '联系商家', '拨打电话', '确认订座', '立即订座', '立即订位', '立即预约', '买单', '买券', '抢购', '电话', '加入购物车', '结算', '确定', '确认', '完成', '下一步']:
+        for label in ['立即支付', '确认付款', '买单', '买券', '抢购', '结算', '提交订单并下单', '立即购买']:
             with self.subTest(label=label), self.assertRaises(ValueError):
                 policy.check_target({'text': label}, '订位 人数 2人')
 
@@ -19,7 +19,7 @@ class PreviewPolicyTests(unittest.TestCase):
 
     def test_parent_cannot_hide_submit_child(self):
         with self.assertRaises(ValueError):
-            policy.check_target({'text':'操作','children':[{'text':'提交预订'}]}, '详情')
+            policy.check_target({'text':'操作','children':[{'text':'去支付'}]}, '详情')
 
     def test_form_requires_three_distinct_visible_controls(self):
         text='用餐日期 11月18日 用餐时间 18:00 就餐人数 2人 订位 联系人 提交预订'
@@ -65,7 +65,7 @@ class PreviewPolicyTests(unittest.TestCase):
         self.assertFalse(policy.preview_form(text,fields))
 
 class ReadOnlyTransactionTests(unittest.TestCase):
-    def test_every_booking_app_blocks_queue_writes_and_cancellations(self):
+    def test_only_order_and_payment_words_are_globally_blocked(self):
         from policy import check_target
-        for label in ['取号','排队取号','立即排号','取消排队','取消预订','取消订单']:
-            with self.subTest(label=label),self.assertRaises(ValueError):check_target({'text':label,'visible':True},'大众点评')
+        for label in ['确认','下一步','联系商家','取消订单']:
+            check_target({'text':label,'visible':True},'大众点评')

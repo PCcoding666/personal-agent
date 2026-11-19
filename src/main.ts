@@ -13,6 +13,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadConfig, loadEnvFiles, type AppConfig } from './core/config.ts';
 import { createApp, type App } from './app.ts';
+import {REVIEW_INTERVAL_MS} from './events/cases.ts';
 import { startWeb, serverInfoPath } from './web/server.ts';
 import { resolveHarnesses } from './plugins/harness/index.ts';
 import type { OutboundMessage } from './core/plugin.ts';
@@ -33,6 +34,15 @@ if (sub === 'ask') await askCommand(rest.join(' '));
 else if (sub === 'status') await statusCommand();
 else if (sub === 'approve' || sub === 'reject') await approveCommand(sub === 'approve', rest[0]);
 else if (sub === 'weixin') await weixinCommand(rest[0]);
+else if (sub === 'events'){
+  const app=await createApp(config);
+  try{
+    if(rest[0]==='track'&&rest[1])app.control.cases.trackRegistration(rest[1]);
+    else if(rest[0]==='stop'&&rest[1])app.control.cases.stop(rest[1]);
+    else if(rest.length&&rest[0]!=='list')throw new Error('用法：pa events list | track <任务ID> | stop <任务ID>');
+    console.log(JSON.stringify(app.control.cases.list(),null,2));
+  }finally{await app.close();}
+}
 else if (sub === 'mobile') await mobileCommand(rest);
 else if (sub === 'help' || sub === '-h' || sub === '--help') console.log(HELP_CLI());
 else await serve();
@@ -47,6 +57,7 @@ function HELP_CLI(): string {
   pa approve <审批ID>       批准执行     pa reject <审批ID>  拒绝
   pa weixin login          扫码绑定微信 ClawBot（之后微信里发给它的消息直达本服务）
   pa weixin status|logout  查看 / 解除微信绑定
+  pa events list|track|stop  查看跟踪事项，或按报名任务 ID 开始和停止跟踪
   pa mobile doctor        检查已配置的手机连接
   pa mobile queue "<目标>" --restaurant "<门店>" [--party-size 4]  只读查等位
   pa mobile meituan       美团订位流程测试（不提交预订）
@@ -236,6 +247,9 @@ async function serve(): Promise<void> {
     }
   }, config.context.scanIntervalSec * 1000);
   const wdTimer = setInterval(() => void watchdog.check().catch(() => {}), config.watchdog.intervalSec * 1000);
+  const checkCases=()=>void control.cases.tick().catch(()=>control.log('跟踪事项检查暂时失败，将在下一轮重试'));
+  checkCases();
+  const caseTimer=setInterval(checkCases,REVIEW_INTERVAL_MS);
 
   let web: { url: string; close(): void } | undefined;
   const occupied: number[] = [];
@@ -320,6 +334,7 @@ async function serve(): Promise<void> {
   async function shutdown(): Promise<void> {
     clearInterval(scanTimer);
     clearInterval(wdTimer);
+    clearInterval(caseTimer);
     web?.close();
     await app.close();
     process.exit(0);

@@ -191,3 +191,11 @@ test('有轨迹的微信回复无令牌时保留持久发件箱，收到本人�
    assert.equal(rows.at(-1).category,'retry');
  }finally{await app.close();}
 });
+
+test('微信私密收件的协议错误不带响应原文',async()=>{
+ const secret='fake-private-payload';
+ for(const status of [200,502]){
+  const api=new WeixinApi({fetch:async()=>new Response(secret,{status})});
+  await assert.rejects(api.getUpdates(''),error=>error instanceof Error && !error.message.includes(secret));
+ }
+});

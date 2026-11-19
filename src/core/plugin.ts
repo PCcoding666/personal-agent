@@ -1,5 +1,6 @@
 // "Everything is a plugin"：harness 上下文接入、harness 执行器、通知渠道、模型、Worker 运行时都按插件注册，可替换。
 import type { InboundEvent, RouterDecision, Task, WorkerOutcome } from './types.ts';
+import type { ReviewEvidence } from '../events/review-sms.ts';
 import type { AnyConnector } from '../context/connector.ts';
 import type { ContextBundle, SessionInfo } from '../context/types.ts';
 import type { SearchHit } from '../context/store.ts';
@@ -39,16 +40,19 @@ export interface ChatMessage {
 }
 export interface ModelProvider {
   name: string;
-  chat(model: string, messages: ChatMessage[], opts?: { json?: boolean }): Promise<string>;
+  chat(model: string, messages: ChatMessage[], opts?: { json?: boolean;timeoutMs?:number }): Promise<string>;
 }
 
 /** Router 会话：判断事件归属。可读取上下文检索结果，但不执行任务。 */
 export interface RouterProvider {
   decide(event: InboundEvent, activeTasks: Task[], context: RouterContext): Promise<RouterDecision>;
+  reviewCase?(goal:string,evidence:ReviewEvidence[]):Promise<{decision:'keep_open'|'close';outcome:'pending'|'approved'|'rejected';evidenceId:string}>;
 }
 
 export interface RouterContext {
+  trackedCases?():Record<string,unknown>[];
   runtimeState?(): {observedAt:string;routerModel:string;mobileModel:string;mobileEnabled:boolean;activeMobileTasks:{id:string;title:string;state:string}[]};
+  recentRegistrationPage?(): string | undefined;
   recentDialogue?(): {role: 'user' | 'assistant'; content: string}[];
   search(query: string, limit?: number): RecallHit[];
   recentSessions(limit?: number): SessionInfo[];
@@ -114,6 +118,8 @@ export interface ActionLogHandle {
   prepare(kind: string, key: string, detail?: unknown): { id: string; state: string; result?: string };
   commit(id: string, result: string): void;
   markUnknown(id: string): void;
+  /** Only when the executor confirmed that it never acquired the device lock. */
+  retryUnstarted(id: string): void;
   fail(id: string, error: string): void;
 }
 

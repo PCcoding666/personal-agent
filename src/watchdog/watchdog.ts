@@ -40,10 +40,13 @@ export class Watchdog {
   async check(): Promise<WatchdogFinding[]> {
     const findings: WatchdogFinding[] = [];
     await this.control.closeExpiredApprovals();
+    await this.control.profiles.resumeReady();
     const now = this.now().getTime();
     const minutesSince = (iso: string) => (now - new Date(iso).getTime()) / 60_000;
 
     for (const t of this.store.activeTasks()) {
+      // Saved identities wait on the phone, including legacy rows marked waiting_user.
+      if(t.waitingFor==='private_fill')continue;
       const idle = minutesSince(t.lastProgressAt);
 
       if (t.state === 'running' && idle > this.opts.stallMinutes) {

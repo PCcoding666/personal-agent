@@ -1,7 +1,7 @@
 """Conservative policy for booking previews; completion requires visible controls."""
 import re
 
-PROTECTED = re.compile(r'取号|排号|取消(?:排队|号码|订单|预订|预约|订座|订位)|买单|买券|抢购|电话|购物车|结算|提交|支付|付款|下单|购买|立即抢|确认|确定|完成|下一步|立即(?:预订|订座|订位|预约)|联系商家|拨打|呼叫|打电话|领取|登录|验证码|退出登录|删除|注销|授权|允许|开通|去开启|同意|发送')
+PROTECTED = re.compile(r'买单|买券|抢购|结算|支付|付款|下单|购买|立即抢')
 
 
 def labels(node):

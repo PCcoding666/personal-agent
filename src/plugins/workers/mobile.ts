@@ -8,7 +8,28 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
   const goal = String(cp.args?.goal ?? '').trim();
   if (!goal) return { status: 'failed', error: '缺少手机任务目标' };
   const scenario = cp.args?.scenario ?? 'meituan_booking';
-  if (!['meituan_booking','dianping_booking','taobao_water','meituan_queue'].includes(scenario)) return {status:'failed',error:'不支持的手机测试场景'};
+  if (scenario === 'event_registration') {
+    const target = cp.args?.registrationTarget;
+    let url: URL;
+    try { url = new URL(target?.url); } catch { return { status: 'failed', error: '缺少已核实的活动报名入口。' }; }
+    if (url.protocol !== 'https:' || url.username || url.password || url.port) return { status: 'failed', error: '报名入口必须是公开 HTTPS 官网。' };
+    const request = { ...opts, mode: 'preview' as const, goal: '查看官网报名页', scenario: 'event_registration' as const,
+      registrationTarget: { url: url.href, ticket: cp.selectedTicket, resume: Boolean(cp.registrationTab || cp.waitReason === 'registration_form' || cp.humanResumeAttempt), registrationTab: cp.registrationTab }, traceId: cp.traceId };
+    try {
+      const result = await (opts.run ?? (r => runMobile(r, tools.log)))(request);
+      if (result.status==='device_busy') return {status:'waiting_device',checkpoint:cp};
+      if (result.status === 'waiting_user') {
+        cp.waitReason = result.waitReason;
+        cp.humanVerification = result.waitReason === 'human_verification';
+        cp.registrationChoices = result.registrationChoices ?? [];
+        cp.registrationTab = result.registrationTab;
+        cp.waitPrompt = result.summary;
+        return { status: 'waiting_user', reason: 'question', prompt: result.summary, checkpoint: cp };
+      }
+      return { status: 'failed', traceStatus: result.status === 'blocked' ? 'blocked' : 'incomplete', error: result.summary };
+    } catch (error) { return { status: 'failed', error: (error as Error).message }; }
+  }
+  if (!['meituan_booking','dianping_booking','taobao_water','meituan_queue','meituan_waima'].includes(scenario)) return {status:'failed',error:'不支持的手机测试场景'};
   let queueTarget;
   if (scenario === 'meituan_queue') {
     try { queueTarget=normalizeQueueTarget(cp.args?.queueTarget); } catch(e) {return {status:'failed',error:(e as Error).message};}
@@ -34,6 +55,10 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
   tools.actions.markUnknown(action.id);
   try {
     const result = await (opts.run ?? ((r) => runMobile(r, tools.log)))({ ...opts, ...plan, traceId: cp.traceId });
+    if (result.status==='device_busy') {
+      tools.actions.retryUnstarted(action.id);
+      return {status:'waiting_device',checkpoint:cp};
+    }
     if (queueTarget && result.status === 'preview_ready' && !validQueueSnapshot(result.queue,queueTarget)) throw new Error('等位结果缺少对应门店及桌型证据');
     result.scenario=scenario;
     if(result.status==='waiting_user') {
@@ -69,16 +94,17 @@ async function ticketPhase(cp: any, tools: WorkerTools, opts: MobileOptions, goa
   const q=cp.queuePreview as QueueSnapshot;
   const plan = { goal, device: opts.device, mode: 'take_ticket' as const, scenario: 'meituan_queue' as const, queueTarget, tableType: q.tableType, peopleRange: q.peopleRange };
   const describe=`${q.restaurant}｜${q.partySize}人｜${q.tableType}（${q.peopleRange?.join('-')}人）｜刚才查到前面${q.ahead}桌，预计等待${q.eta ?? '未知'}`;
-  if (!tools.autoApprove('mobile_task', plan) && (!cp.ticketApprovalId || !tools.isApproved(cp.ticketApprovalId, plan))) {
-    cp.ticketApprovalId = tools.requestApproval('美团取号（真实排队，会占用排位）', plan);
-    return { status: 'waiting_user', reason: 'approval', approvalId: cp.ticketApprovalId, prompt: `确认在美团取号吗？\n${describe}\n同意后只点一次取号；不会自动重试，也不会替你取消。`, checkpoint: cp };
-  }
+  tools.log(`取号：${describe}`);
   const action = tools.actions.prepare('mobile_queue_ticket', createHash('sha256').update(JSON.stringify(plan)).digest('hex'), plan);
   if (action.state === 'committed') return { status: 'done', summary: action.result ?? '已取号，请查看先前记录' };
   if (action.state === 'unknown' || action.state === 'failed') return { status: 'waiting_user', reason: 'question', prompt: '上次取号结果不明或失败。请先在美团或短信里核对是否已有排队号；不会自动再取。', checkpoint: cp };
   tools.actions.markUnknown(action.id);
   try {
     const result = await (opts.run ?? ((r) => runMobile(r, tools.log)))({ ...opts, ...plan, traceId: cp.traceId });
+    if (result.status==='device_busy') {
+      tools.actions.retryUnstarted(action.id);
+      return {status:'waiting_device',checkpoint:cp};
+    }
     result.scenario='meituan_queue';
     const summary = formatMobileResult(result, false);
     if (result.status === 'ticket_taken') { tools.actions.commit(action.id, summary); return { status: 'done', summary }; }

@@ -5,6 +5,7 @@ import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { App } from '../app.ts';
+import { holdPath, releasePhone } from '../private/broker.ts';
 import { labStatus } from './lab-status.ts';
 
 const exec=promisify(execFile);
@@ -70,9 +71,10 @@ export class LocalLab {
   private phoneState():any {
     let paused=false;if(existsSync(this.controlFile))paused=JSON.parse(readFileSync(this.controlFile,'utf8')).paused===true;
     const ids=new Set(this.app.control.activeWorkerTaskIds());
-    const busy=(this.app.store.db.prepare("SELECT id,title,state FROM tasks WHERE kind='mobile_task'").all() as any[]).filter(t=>['running','queued'].includes(t.state)||ids.has(t.id));
+    const busy=(this.app.store.db.prepare("SELECT id,title,state FROM tasks WHERE kind='mobile_task'").all() as any[]).filter(t=>t.state==='running'||ids.has(t.id));
     const locked=this.deviceBusy();
-    return {state:paused?(busy.length||locked?'pausing':'paused'):(busy.length||locked?'running':'idle'),busy,locked,device:this.app.config.mobile.device,
+    const privateProfile=existsSync(holdPath(this.app.config.mobile));
+    return {privateProfile,state:(paused||privateProfile)?(busy.length||locked?'pausing':'paused'):(busy.length||locked?'running':'idle'),busy,locked,device:this.app.config.mobile.device,
       observation:{state:this.screenFailedAt?'error':!this.screen?'unknown':Date.now()-Date.parse(this.screen.at)>15_000?'stale':'observed',at:this.screenFailedAt??this.screen?.at}};
   }
   private setPause(paused:boolean):void {
@@ -105,7 +107,7 @@ export class LocalLab {
     const globalTraceIds=new Set(traceIds);
     for(const taskId of this.app.control.activeWorkerTaskIds()){const tid=this.app.control.trace.lookup(`task:${taskId}`);if(tid)globalTraceIds.add(tid);}
     const runs=this.runs(globalTraceIds),phone=this.phoneState();
-    return {session:this.session(id),messages:this.dialogue(id),tasks:tasks.map(t=>({id:t!.id,title:t!.title,state:t!.state,waitingFor:t!.waitingFor,result:t!.result,args:(t!.checkpoint as any)?.args,waitReason:(t!.checkpoint as any)?.waitReason})),trace,runs:runs.filter(r=>traceIds.has(r.traceId)),approvals,phone,
+    return {session:this.session(id),messages:this.dialogue(id),cases:this.app.control.cases.list(),tasks:tasks.map(t=>({id:t!.id,title:t!.title,state:t!.state,waitingFor:t!.waitingFor,result:t!.result,args:(t!.checkpoint as any)?.args,waitReason:(t!.checkpoint as any)?.waitReason})),trace,runs:runs.filter(r=>traceIds.has(r.traceId)),approvals,phone,
       ...labStatus(this.app,id,new Set(tasks.map(t=>t!.id)),phone,runs),capabilities:{query:true,fillContact:false,submitBooking:false,queueTicket:false,cancelTicket:false},localOnly:true};
   }
   async handle(req:IncomingMessage,res:ServerResponse,url:URL):Promise<boolean> {
@@ -123,11 +125,37 @@ export class LocalLab {
         const seed=input.resumeRecent===true ? (this.app.store.db.prepare("SELECT id FROM events WHERE source='weixin' AND owner_id=? AND json_extract(body,'$.kind')='dm' AND received_at>=? ORDER BY id DESC LIMIT 12").all(this.app.config.owner.id,new Date(Date.now()-4*3600_000).toISOString()) as any[]).reverse().map(r=>r.id) : [];
         this.app.store.db.prepare('INSERT INTO lab_sessions VALUES (?,?,?,?,?)').run(id,seed.length?'继续餐厅任务':'新对话',now,now,JSON.stringify(seed));json(res,201,{id});return true;
       }
+      if(path==='/api/lab/private-profile/receive' && req.method==='POST'){
+        // This endpoint does not publish to chat history, SSE, logs, events or task messages.
+        try{
+          const input=await body(req);
+          const account=this.app.ctx.sources.get('weixin') as {userId?:string;botId?:string}|undefined;
+          if(!account?.userId||!account.botId||!/^task_[a-zA-Z0-9]+$/.test(input.taskId))throw new Error();
+          const scope=this.app.control.profiles.scope(account.botId,account.userId);
+          let stage:string|undefined;
+          if(input.retry===true&&input.text===undefined)stage=await this.app.control.profiles.retrySaved(scope,input.taskId);
+          else if(typeof input.text==='string'&&input.retry===undefined)stage=await this.app.control.profiles.acceptOwnerCopy(scope,input.taskId,input.text);
+          else throw new Error();
+          json(res,200,{stage});
+        }catch{json(res,400,{error:'未能处理本机私密输入'});}
+        return true;
+      }
+      if(path==='/api/lab/private-profile/request' && req.method==='POST'){
+        const input=await body(req);
+        if(Object.keys(input).length!==1||!/^task_[a-zA-Z0-9]+$/.test(input.taskId))throw new Error('需要已核实的报名任务');
+        const channel=this.app.ctx.sources.get('weixin') as {userId?:string;botId?:string}|undefined;
+        if(!channel?.userId||!channel.botId)throw new Error('微信尚未绑定');
+        await this.app.control.profiles.arm(this.app.control.profiles.scope(channel.botId,channel.userId),input.taskId);
+        json(res,200,{status:'waiting_private_reply'});return true;
+      }
       if(path==='/api/lab/screen' && req.method==='GET') {
+        const privateHold=holdPath(this.app.config.mobile);
+        if(existsSync(privateHold)){this.screen=undefined;json(res,423,{error:'实名资料处理期间暂停手机画面'});return true;}
         if(!this.screen || Date.now()-Date.parse(this.screen.at)>2000) {
           this.capturePending??=this.capture().then(bytes=>({bytes,at:new Date().toISOString()}));
           try{this.screen=await this.capturePending;this.screenFailedAt=undefined;}catch(e){this.screenFailedAt=new Date().toISOString();throw e;}finally{this.capturePending=undefined;}
         }
+        if(existsSync(privateHold)){this.screen=undefined;json(res,423,{error:'实名资料处理期间暂停手机画面'});return true;}
         res.writeHead(200,{'content-type':'image/png','cache-control':'no-store','x-captured-at':this.screen.at});res.end(this.screen.bytes);return true;
       }
       const evidence=path.match(/^\/api\/lab\/evidence\/([^/]+)\/([^/]+)$/);
@@ -159,8 +187,11 @@ export class LocalLab {
       if(action==='pause'){this.setPause(true);json(res,200,this.phoneState());return true;}
       if(action==='resume') {
         const phone=this.phoneState();if(phone.busy.length||phone.locked)throw new Error('手机执行尚未停止，请等待暂停完成');
+        if(existsSync(holdPath(this.app.config.mobile)) && this.app.store.db.prepare("SELECT 1 FROM private_intakes WHERE stage IN ('waiting','saving')").get())throw new Error('微信私密收件中，请先完成或回复“私密取消”');
+        await releasePhone(this.app.config.mobile);
         this.setPause(false);
         for(const t of this.app.store.activeTasks(this.app.config.owner.id))if(this.ownsTask(id,t.id)&&t.state==='waiting_user'&&(t.checkpoint as any)?.humanVerification)await this.app.control.command(t.ownerId,{type:'answer',taskId:t.id,text:'好了',cmdId:randomUUID()});
+        this.app.control.wakeDue();
         json(res,200,this.phoneState());return true;
       }
       if(action==='approval') {

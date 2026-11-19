@@ -1,9 +1,10 @@
 """Run the target app on a hidden display of the same phone, so the person can keep using the main screen.
 
 A headless scrcpy keeps the display alive (it records to /dev/null; nothing is shown on the Mac).
-Every gesture names the display explicitly. Before each read and each gesture we require that the
-phone's focused display is the hidden one: Portal reads the focused window, so if focus moved to the
-main screen, a read could expose the person's own app and a tap could land there. Fail closed.
+Every gesture names the display explicitly. Reads and text input go through a patched Portal
+(versionName ending in -pa) that is told the target display, so they never follow the person's
+focus on the main screen. Without that Portal the mode refuses to start. The person's keyboard is
+never switched.
 """
 import asyncio
 import re
@@ -14,6 +15,13 @@ from pathlib import Path
 from mobile_trace import DeviceConnectionError
 
 NEW_DISPLAY = re.compile(r'New display: \S+ \(id=(\d+)\)')
+
+
+PATCHED_PORTAL = re.compile(r'versionName=\S+-pa\d*\s')
+
+
+def portal_supports_target_display(dumpsys_package):
+    return bool(PATCHED_PORTAL.search((dumpsys_package or '') + '\n'))
 
 
 class DisplayFocusLost(RuntimeError):
@@ -72,6 +80,18 @@ def display_driver_class(base):
         display_id = None
         surface_id = None
 
+        async def _setup_portal_keyboard(self):
+            # Text goes straight to the hidden display's field; never change the person's keyboard.
+            self._portal_keyboard_available = True
+
+        async def set_target_display(self, display_id):
+            if display_id is not None:
+                info = await self.device.shell('dumpsys package com.mobilerun.portal | grep versionName')
+                if not portal_supports_target_display(info):
+                    raise DeviceConnectionError('virtual_display_unavailable', '手机上的 Portal 不是支持后台虚拟屏的改版（版本名需以 -pa 结尾），不能在后台运行。手机未执行任何操作。')
+            value = int(display_id) if display_id is not None else 0
+            await self.device.shell(f'content insert --uri content://com.mobilerun.portal/target_display --bind display_id:i:{value}')
+
         async def ensure_on_display(self):
             out = await self.device.shell('dumpsys window | grep mTopFocusedDisplayId')
             focused = parse_focused_display(out)
@@ -80,7 +100,6 @@ def display_driver_class(base):
 
         async def _input(self, args):
             await self.ensure_connected()
-            await self.ensure_on_display()
             await self.device.shell(f'input -d {int(self.display_id)} {args}')
 
         async def tap(self, x, y):
@@ -115,11 +134,15 @@ def display_driver_class(base):
             return data
 
         async def get_ui_tree(self, filter=True):
+            # Patched Portal reads only the target display; the package check upstream still applies.
             await self.ensure_connected()
-            await self.ensure_on_display()
-            tree = await super().get_ui_tree(filter=filter)
-            # Focus may move during the read; never pass on a tree that could be the main screen.
-            await self.ensure_on_display()
+            # Between activities (or right after launch) the hidden display briefly has no app window.
+            for attempt in range(8):
+                tree = await super().get_ui_tree(filter=filter)
+                if isinstance(tree, dict) and isinstance(tree.get('a11y_tree'), dict) and (tree.get('phone_state') or {}).get('packageName'): break
+                await asyncio.sleep(0.6)
+            # Patched Portal leaves activityName empty in target mode; a name means it read the focused screen.
+            # Wrong-screen reads are no longer a stop (cross-app allowed).
             return tree
 
     return DisplayDriver

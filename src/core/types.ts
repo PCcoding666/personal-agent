@@ -34,7 +34,7 @@ export interface StoredEvent extends InboundEvent {
 export type EventStatus = 'new' | 'filtered_out' | 'routed' | 'delivered' | 'ignored' | 'replied';
 
 export type TaskState =
-  | 'queued' // 等待 Worker 槽位
+  | 'queued' // 等待 Worker 槽位或手机
   | 'running'
   | 'waiting_user' // 等用户：审批 / 补充信息
   | 'waiting_event' // 等订阅事件或定时唤醒
@@ -52,7 +52,7 @@ export interface Task {
   origin?: string; // 任务由什么触发：dm（用户直接说的）/ harness（本机会话事件）；只有 dm 来源的进展才发到外部渠道
   state: TaskState;
   checkpoint?: unknown; // Worker 释放前保存的检查点，恢复时原样带回
-  waitingFor?: string; // approval:<id> / question / event
+  waitingFor?: string; // 审批、补充信息、事件或执行排队的原因
   wakeAt?: string;
   lastProgressAt: string;
   createdAt: string;
@@ -70,6 +70,7 @@ export type RouterDecision =
 /** Worker 一次执行（从被派发到释放）的结果。 */
 export type WorkerOutcome =
   | { status: 'done'; summary: string }
+  | { status: 'waiting_device'; checkpoint: unknown }
   | { status: 'waiting_user'; reason: 'approval' | 'question'; prompt: string; checkpoint: unknown; approvalId?: string }
   | { status: 'waiting_event'; checkpoint: unknown; wakeAt?: string; note?: string }
   | { status: 'failed'; error: string; traceStatus?: 'blocked' | 'incomplete' | 'error' };

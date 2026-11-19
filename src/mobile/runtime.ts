@@ -23,7 +23,9 @@ export interface MobileRequest extends Omit<MobileOptions, 'run'> {
   traceId?: string;
   goal: string;
   mode: 'preview' | 'doctor' | 'take_ticket';
-  scenario?: 'meituan_booking' | 'dianping_booking' | 'taobao_water' | 'meituan_queue';
+  scenario?: 'meituan_booking' | 'dianping_booking' | 'taobao_water' | 'meituan_queue' | 'meituan_waima' | 'event_registration';
+  registrationTarget?: { url: string; ticket?: string; resume?: boolean; registrationTab?: { id: string; key: string } };
+  orderTarget?: {product:string;quantity:number;address:string;room:string;contactName:string;contactPhone:string};
   queueTarget?: QueueTarget;
   bookingTarget?: {restaurantQuery:string;partySize?:number;time?:string;date?:string};
   verifyRestaurant?: boolean;
@@ -66,7 +68,7 @@ export function parseQueueArgs(words: string[]): {goal: string; queueTarget: Que
   return {goal:parts.join(' ').trim() || '只读查询当前等位信息',queueTarget:normalizeQueueTarget({restaurant,partySize:party === undefined ? 4 : Number(party)})};
 }
 export interface MobileResult {
-  status: 'preview_ready' | 'incomplete' | 'blocked' | 'error' | 'ready' | 'waiting_user' | 'ticket_taken';
+  status: 'preview_ready' | 'incomplete' | 'blocked' | 'error' | 'ready' | 'waiting_user' | 'ticket_taken' | 'device_busy';
   summary: string;
   artifactDir: string;
   steps: number;
@@ -78,14 +80,16 @@ export interface MobileResult {
   scenario?: MobileRequest['scenario'];
   queue?: QueueSnapshot;
   trajectorySummary?: string;
-  waitReason?: 'human_verification' | 'manual_takeover';
+  registrationChoices?: string[];
+  registrationTab?: { id: string; key: string };
+  waitReason?: 'human_verification' | 'manual_takeover' | 'registration_choice' | 'registration_form';
 }
 
 export async function runMobile(request: MobileRequest, progress?: (text: string) => void): Promise<MobileResult> {
   if (!request.device) throw new Error('未选择手机，请配置 mobile.device 或使用 --device');
   if (!Number.isInteger(request.maxSteps) || request.maxSteps < 1 || request.maxSteps > 80) throw new Error('mobile.maxSteps 必须为 1–80');
   if (!Number.isFinite(request.timeoutSec) || request.timeoutSec < 10 || request.timeoutSec > 1800) throw new Error('mobile.timeoutSec 必须为 10–1800');
-  if (request.scenario && !['meituan_booking', 'dianping_booking', 'taobao_water', 'meituan_queue'].includes(request.scenario)) throw new Error('不支持的手机测试场景');
+  if (request.scenario && !['meituan_booking', 'dianping_booking', 'taobao_water', 'meituan_queue', 'meituan_waima', 'event_registration'].includes(request.scenario)) throw new Error('不支持的手机测试场景');
   if (request.scenario === 'meituan_queue') request = {...request,queueTarget:normalizeQueueTarget(request.queueTarget)};
   if (request.mode === 'take_ticket' && request.scenario !== 'meituan_queue') throw new Error('只有美团排队场景可以取号');
   const secrets = Object.entries(process.env).filter(([key,value]) => /KEY|TOKEN|SECRET|PASSWORD/i.test(key) && value && value.length >= 8).map(([,value])=>value!);
@@ -129,7 +133,14 @@ export async function runMobile(request: MobileRequest, progress?: (text: string
         if (!['preview_ready', 'incomplete', 'blocked', 'error', 'ready', 'waiting_user', ...(ticketRun?['ticket_taken']:[])].includes(raw.status) || typeof raw.submitted !== 'boolean' || (raw.submitted && !ticketRun) || typeof raw.summary !== 'string' || !Number.isInteger(raw.steps) || raw.steps < 0) throw new Error('执行端结果格式无效');
         if (raw.status==='ticket_taken' && !(raw.submitted && raw.ticket?.taken===true && typeof raw.ticket.number==='string' && raw.ticket.restaurant===request.queueTarget!.restaurant && raw.ticket.partySize===request.queueTarget!.partySize)) throw new Error('取号结果缺少号码或门店证据，结果不明，请查看美团短信或App');
         const result: MobileResult = {status:raw.status, summary:redact(raw.summary), steps:raw.steps, submitted:raw.submitted, artifactDir, device:request.device, model:request.model, scenario:request.scenario ?? 'meituan_booking',trajectorySummary:join(artifactDir,'trajectory-summary.json')};
-        if(['human_verification','manual_takeover'].includes(raw.waitReason))result.waitReason=raw.waitReason;
+        if (raw.deviceBusy===true && raw.status==='error' && !raw.submitted && raw.steps===0) {
+          return accept({...result,status:'device_busy'});
+        }
+        if (request.scenario === 'event_registration' && Array.isArray(raw.registrationChoices)) result.registrationChoices = raw.registrationChoices.filter((v: unknown) => typeof v === 'string');
+        if (request.scenario === 'event_registration' && /^[a-zA-Z0-9-]{1,96}$/.test(raw.registrationTab?.id ?? '') && /^[a-f0-9]{64}$/.test(raw.registrationTab?.key ?? '')) {
+          result.registrationTab = { id: raw.registrationTab.id, key: raw.registrationTab.key };
+        }
+        if(['human_verification','manual_takeover','registration_choice','registration_form'].includes(raw.waitReason))result.waitReason=raw.waitReason;
         if (ticketRun) result.ticket = raw.ticket;
         else if (request.scenario === 'meituan_queue') {
           result.queue = raw.queue;
@@ -160,9 +171,9 @@ export function formatMobileResult(result: MobileResult, detailed = true): strin
   return `${label}（${shopping ? '未提交订单' : '未提交预订'}）：\n${result.summary}${diagnostics}`;
 }
 
-export const MEITUAN_PREVIEW_GOAL = '在美团找到一家提供在线订座的附近餐厅，进入订位表单，查看可选日期、时间和人数。优先从首页美食或搜索“订座”找到支持在线订座的门店；不要进入外卖或团购购买流程。可以选择日期、时间和人数验证交互，但不要填写联系人信息、不要提交预订、不要拨打电话。看到订位表单后停止并报告餐厅名称及页面上的字段；若只能电话订位或需要登录则如实报告，不要声称订位成功。';
+export const MEITUAN_PREVIEW_GOAL = '在美团找到一家提供在线订座的附近餐厅，进入订位表单，查看可选日期、时间和人数。优先从首页美食或搜索“订座”找到支持在线订座的门店；不要进入外卖或团购购买流程。可以选择日期、时间和人数，按用户要求填写和提交；不要付款或下单。看到订位表单后停止并报告餐厅名称及页面上的字段；若只能电话订位或需要登录则如实报告，不要声称订位成功。';
 
-export const TAOBAO_WATER_GOAL = '在淘宝测试一箱矿泉水的商品界面。搜索矿泉水整箱，打开商品详情，查看整箱规格、价格和配送信息。目标配送地为用户公司阿里中心T2；仅核对已有地址，不新增、修改或填写个人信息。可展开规格和配送面板，但不点击立即购买、加入购物车、提交订单或付款，不发送消息。若后续页面需要登录、验证码或购买按钮则停止并如实报告未验证部分。只允许矿泉水商品，不操作酒类商品。';
+export const TAOBAO_WATER_GOAL = '在淘宝测试一箱矿泉水的商品界面。搜索矿泉水整箱，打开商品详情，查看整箱规格、价格和配送信息。目标配送地为用户公司阿里中心T2。可展开规格和配送面板，但不点击立即购买、提交订单或付款。遇验证码停下等用户处理。只允许矿泉水商品，不操作酒类商品。';
 
 export function validQueueSnapshot(q: any, target: QueueTarget): q is QueueSnapshot {
   return !!q && q.ready === true && q.status === 'available' && q.submitted === false && q.restaurant === target.restaurant && q.partySize === target.partySize && typeof q.tableType === 'string' && q.tableType.length > 0 && Array.isArray(q.peopleRange) && q.peopleRange.length === 2 && q.peopleRange.every(Number.isInteger) && q.peopleRange[0] >= 1 && q.peopleRange[0] <= target.partySize && q.peopleRange[1] >= target.partySize && Number.isInteger(q.ahead) && q.ahead >= 0 && (q.eta === null || typeof q.eta === 'string');

@@ -8,6 +8,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Plugin, WorkerRuntime, WorkerTools } from '../../core/plugin.ts';
 import type { InboundEvent, Task, WorkerOutcome } from '../../core/types.ts';
+import { publicLookupTask, type PublicLookup } from './public-lookup.ts';
 import { phoneCall, type PhoneOptions } from './phone.ts';
 import { mobileTask } from './mobile.ts';
 import type { MobileOptions } from '../../mobile/runtime.ts';
@@ -32,6 +33,7 @@ export interface BuiltinWorkerOptions {
   defaultCwd: string;
   handoffDir: string; // 接续说明的落盘目录
   followUpHours?: number;
+  publicLookup?: PublicLookup;
   phone?: PhoneOptions;
   mobile?: MobileOptions;
 }
@@ -49,6 +51,8 @@ export class BuiltinWorker implements WorkerRuntime {
     if (cmds.some((c) => c?.type === 'approval' && c.approve === false)) return { status: 'done', summary: `已按你的要求取消「${task.title}」。` };
 
     switch (task.kind) {
+      case 'public_lookup':
+        return publicLookupTask(cp.args?.query, this.opts.publicLookup, tools.now().toLocaleDateString('sv-SE'), cp.args?.homepage);
       case 'mobile_task':
         if (!this.opts.mobile) return { status: 'failed', error: '没有配置手机工具（config.mobile）' };
         return mobileTask(task, cp, tools, this.opts.mobile);

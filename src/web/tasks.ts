@@ -128,7 +128,7 @@ export class TaskTraces {
     const link=this.link(row.id),trace:Row[]=[],records:Row[]=[],notices:string[]=[];
     if(link.traceId)for(const r of this.db.prepare('SELECT * FROM execution_trace WHERE trace_id=? ORDER BY started_at,rowid').all(link.traceId) as Row[]) {
       trace.push({id:r.step_id,at:r.started_at,endedAt:r.ended_at,name:code(r.name),phase:code(r.category),attempt:r.attempt,
-        status:r.ended_at?code(r.status):r.status==='waiting_user'?'waiting_user':'unfinished',durationMs:positive(r.duration_ms),reason:code(r.reason_code,'')});
+      status:r.ended_at||['waiting_user','queued'].includes(r.status)?code(r.status):'unfinished',durationMs:positive(r.duration_ms),reason:code(r.reason_code,'')});
     }
     const coverage=link.coverage==='recorded'&&!trace.length?'missing':link.coverage;
     if(coverage==='missing')notices.push('此任务没有保存细粒度执行轨迹。下方仅显示已有持久化记录，无法还原路由、执行与等待耗时。');
@@ -145,7 +145,7 @@ export class TaskTraces {
     records.sort((a,b)=>(a.at??'').localeCompare(b.at??''));
     const runs=this.runs(row.id,link.traceId);
     if(row.kind==='mobile_task'&&!runs.length)notices.push('未找到能确认属于此任务的手机执行记录；未通过会话或时间推测关联。');
-    if(trace.some(s=>!s.endedAt))notices.push('未闭合的步骤没有完成记录；不代表执行器目前仍在运行。');
+    if(trace.some(s=>!s.endedAt&&s.status!=='queued'))notices.push('未闭合的步骤没有完成记录；不代表执行器目前仍在运行。');
     return {task:this.task(row),traceCoverage:coverage,trace,records,runs,notices,observedAt:new Date().toISOString()};
   }
   private local(req:IncomingMessage):boolean {

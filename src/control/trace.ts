@@ -2,7 +2,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import type { Clock } from './store.ts';
-export type TraceStatus = 'success' | 'error' | 'blocked' | 'incomplete' | 'waiting_user' | 'cancelled';
+export type TraceStatus = 'success' | 'error' | 'blocked' | 'incomplete' | 'waiting_user' | 'queued' | 'cancelled';
 export class ExecutionTrace {
   private db: DatabaseSync;
   private now: Clock;
@@ -26,10 +26,14 @@ export class ExecutionTrace {
     this.db.prepare('UPDATE execution_trace SET trace_id=? WHERE trace_id=?').run(target,source);
     this.db.prepare('UPDATE execution_trace_links SET trace_id=? WHERE trace_id=?').run(target,source);
   }
-  start(id: string, name: string, category='execution'): string {
+  openStep(id: string, name: string): string | undefined {
+    return (this.db.prepare('SELECT step_id FROM execution_trace WHERE trace_id=? AND name=? AND ended_at IS NULL').get(id,name) as {step_id:string}|undefined)?.step_id;
+  }
+  start(id: string, name: string, category='execution', reason?: string): string {
     const step=randomUUID();
     const attempt=(this.db.prepare('SELECT COUNT(*) AS n FROM execution_trace WHERE trace_id=? AND name=?').get(id,name) as any).n+1;
-    this.db.prepare('INSERT INTO execution_trace(step_id,trace_id,name,category,attempt,started_at,status) VALUES (?,?,?,?,?,?,?)').run(step,id,name,category,attempt,this.now().toISOString(),category==='user_wait'?'waiting_user':'running');
+    const status=category==='user_wait'?'waiting_user':category==='queue_wait'?'queued':'running';
+    this.db.prepare('INSERT INTO execution_trace(step_id,trace_id,name,category,attempt,started_at,status,reason_code) VALUES (?,?,?,?,?,?,?,?)').run(step,id,name,category,attempt,this.now().toISOString(),status,reason??null);
     return step;
   }
   end(step: string, status: TraceStatus='success', reason='ok'): void {

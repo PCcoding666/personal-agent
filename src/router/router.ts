@@ -4,6 +4,7 @@ import type { InboundEvent, RouterDecision, Task } from '../core/types.ts';
 import type { ModelProvider, RouterContext, RouterProvider } from '../core/plugin.ts';
 import type { RecallHit } from '../context/recall.ts';
 import type { SessionInfo } from '../context/types.ts';
+import type { ReviewEvidence } from '../events/review-sms.ts';
 
 export const HARNESS_ALIASES: Record<string, string> = {
   claude: 'claude-code',
@@ -26,12 +27,14 @@ export const ROUTER_SYSTEM_PROMPT = `你是用户本人的 Personal Agent（本�
   —— 能直接回答的问题，尤其是"我之前在哪个会话里做过/讨论过什么"这类跨 harness 回忆。回答要引用来源（harness、会话标题、时间），不要编造检索结果之外的内容。
 {"action":"append","taskId":"<已有任务ID>","ack":"..."}
   —— 仅当用户明确指着某个进行中的任务说话（"继续/接着/刚才那个任务/task_xxx"，或在回答该任务提出的问题）。标题相似不算；用户发来一条新指令（"让 xx 在 xx 做 xx"）一律 new_task，哪怕有个旧任务看起来差不多。
-{"action":"new_task","title":"...","kind":"run|handoff|follow_up|phone_call|mobile_task","args":{...},"subscribe":["<话题ID>"],"ack":"..."}
+{"action":"new_task","title":"...","kind":"run|handoff|follow_up|phone_call|mobile_task|public_lookup","args":{...},"subscribe":["<话题ID>"],"ack":"..."}
   —— 需要真正执行：
   kind=run：让某个 harness 在某个目录执行一段任务。args={"harness":"claude-code|codex|dsh|qwen（用户没指定就省略）","cwd":"<绝对路径，可省略>","prompt":"<给 harness 的完整指令>"}
+  kind=public_lookup：用户要求办事，且预设场景不适用时，先派发可做的公开信息查询。args={"query":"公开检索所需的主题、日期、地点与待核实事项","homepage":"可选，有把握时提供主办方公开 HTTPS 官网的首页根地址"}。只包含公开线索，排除个人资料、账号和私有会话内容。优先找官方入口、可选项、价格和下一步要求。例如活动报名先查官方票务信息；需要资料或付款时停下询问。不要把手机工具的范围当作整个 PA 的能力边界。需要查证的当前事实不得用历史回复代替。
   kind=handoff：把某个 harness 会话的上下文接续到另一个 harness。args={"from":"<harness>","sessionId":"<可省略，默认最近一个>","to":"<harness，可省略表示只生成接续说明>","instruction":"<接续后要做什么>"}
   kind=follow_up：harness 会话空闲时仍有未解决的错误或悬而未决的问题，需要跟进。subscribe 填事件的话题ID。
   kind=mobile_task：手机餐厅查找、只读订位/排队查询，以及经确认的美团取号。args={"goal":"<用户完整要求>","scenario":"meituan_booking|dianping_booking|meituan_queue|taobao_water"}。用户说“今晚想吃XX，4个人，看看排多久”也使用 meituan_queue。meituan_queue 查询排队等位，args还须提供queueTarget={restaurant:具体门店名,partySize:人数默认4}；用户给了品牌或商圈时先搜索候选，不能把搜索能确定的完整店名反问用户。只有用户明确要求“帮我取号/拿号/排个号”时才加 args.takeTicket=true：系统先只读核对，再单独发确认卡，用户同意后只取一次；只问排多久时不加。任何情况都禁止取消排队。meituan_booking 在美团找餐厅或查看订位信息，dianping_booking 在大众点评。餐厅查询须给 args.bookingTarget={restaurantQuery:品牌与商圈关键词用空格分隔,partySize:已知人数,time:已知24小时制时间,date:已知日期（YYYY-MM-DD，或用户说的今天/明天/后天）}，例如 restaurantQuery="陶陶居 万象城"，partySize=4，time="19:00"。没有人数时间则省略对应字段，先搜索。meituan_booking 在美团找餐厅或查看订位信息；用户明确要求大众点评时必须使用 dianping_booking，不能承诺点评而执行美团；taobao_water 仅在淘宝验证整箱矿泉水的规格和配送页面。均不提交订单或预订、不付款、不拨号、不发送消息。其他购物类别不支持。美团订位用这个；明确要求打电话才选 phone_call。
+  报名官网已核实且用户要实际报名或查看报名表时，使用 mobile_task，scenario=event_registration，registrationTarget={"url":"已核实的完整 HTTPS 报名入口"}，goal 写明要在手机浏览器进入官网报名流程。从手机实际页面读票种、登录或填写要求再询问，不能笼统回复不支持报名，也不能假设资料字段。未选票种时不擅自选择。用户仅问规则、价格时继续公开查询。
   kind=phone_call：替用户打电话问事情（订位/问位、咨询）。args={"phone":"<对方电话，必须由用户提供，不要编>","restaurant":"<餐厅名，订位时>","date":"今天","time":"18:00","party_size":2,"extra":"<其他要求>","goal":"<非订位的咨询目的>","callee":"<对方名称>","context":"<已知信息>"}。订位/问位一律填 restaurant+date+time+party_size（不要写进 goal）；restaurant/callee 必须照用户原话完整抄写（含"测试"之类前缀，不删不改）；用户没说的字段不填（不要编 context）。用户没给电话号码时仍可新建任务，Worker 会向用户要号码。只问不订。
 {"action":"ignore","reason":"..."}
   —— 不需要行动（例如 harness 会话正常结束）。
@@ -83,6 +86,19 @@ export function isMobileDetailAnswer(text: string, tasks: Task[]): boolean {
     && /[0-9一二三四五六七八九十两].*(?:点|人|位)/.test(text));
 }
 
+// Offline routing and recovery of an unsupported-scenario reply use only public requests.
+function publicRequest(text: string): boolean {
+  return /(?:帮我|替我|给我|请).{0,12}(?:订|买|预约|报名|查|找)/u.test(text)
+    && /大会|活动|门票|航班|机票|酒店|景点|展览|演出|博物馆|赛事|票价|营业时间|报名|官网|公开|价格/.test(text)
+    && !/为什么|为啥|为何|怎么回事|之前|刚才|聊天记录|验证码|密码|身份证|手机号|我的订单|我的账户|我的账号|我的文件|本地|代码库/.test(text)
+    && !/[\w.+-]+@[\w.-]+|\d{7,}/.test(text);
+}
+
+function lookupDecision(query: string): RouterDecision {
+  return { action: 'new_task', kind: 'public_lookup', title: '查询' + query.slice(0, 36),
+    args: { query }, ack: '我先查公开信息，核对官方入口和当前可选项。' };
+}
+
 export class LlmRouter implements RouterProvider {
   private model: ModelProvider;
   private modelName: string;
@@ -93,24 +109,45 @@ export class LlmRouter implements RouterProvider {
     this.trace = trace;
   }
 
+  async reviewCase(goal:string,evidence:ReviewEvidence[]){
+    const raw=await this.model.chat(this.modelName,[
+      {role:'system',content:'你是 PA 中控，负责判断跟踪事项何时结案。根据用户目标和有来源的证据独立判断。submitted 和 pending 只说明已提交或审核中；unclear 或矛盾证据不足以结案。明确的最终审核通过 approved 或拒绝 rejected 都可以完成“获知审核结果”的目标。仅输出 JSON，decision 为 keep_open 或 close，outcome 为 pending、approved 或 rejected，evidenceId 必须引用所给证据。close 的决定在结果通知送达微信接口后生效。'},
+      {role:'user',content:JSON.stringify({goal,evidence})}
+    ],{json:true,timeoutMs:40000});
+    const value=JSON.parse(raw);
+    if(!['keep_open','close'].includes(value?.decision)||!['approved','rejected','pending'].includes(value.outcome)||typeof value.evidenceId!=='string')throw new Error('invalid_case_decision');
+    return {decision:value.decision,outcome:value.outcome,evidenceId:value.evidenceId};
+  }
+
   async decide(event: InboundEvent, tasks: Task[], ctx: RouterContext): Promise<RouterDecision> {
     const runtime=ctx.runtimeState?.();
     if(event.kind==='dm'&&runtime&&/(?:用|使用|当前|现在).{0,15}(?:什么|哪个|哪种).{0,5}模型/.test(event.text)&&!/(?:更换|换成|推荐|对比)/.test(event.text)) {
       return {action:'reply',text:`当前配置：Router 用 ${runtime.routerModel}；手机 GUI 执行器用 ${runtime.mobileModel}。手机链路读取 Android 页面结构，由模型选择点击和滑动，当前未开启截图视觉输入。${runtime.activeMobileTasks.length?`当前有 ${runtime.activeMobileTasks.length} 项手机执行器尚未退出。`:'现在没有手机任务在执行。'}（状态读取于 ${runtime.observedAt}）`};
     }
+    const registrationPage = ctx.recentRegistrationPage?.();
+    if (event.kind === 'dm' && registrationPage && /^(?:那|好的[，, ]*)?(?:你(?:可以|能|能不能)?|请)?(?:直接)?帮我报名(?:吗|吧|一下)?(?:[？?，,。！!].*)?$/u.test(event.text.trim())) {
+      return { action: 'new_task', kind: 'mobile_task', title: '在手机浏览器打开报名流程',
+        args: { scenario: 'event_registration', goal: event.text, registrationTarget: { url: registrationPage } },
+        ack: '我用手机打开刚查到的官方报名入口，查看票种和表单。' };
+    }
     const hits = event.kind === 'dm' ? ctx.search(event.text, 12) : [];
+    const cases=event.kind==='dm'&&/报名|审核|探索票|跟踪|事项|结案|事件/u.test(event.text)?ctx.trackedCases?.():undefined;
     const sessions = ctx.recentSessions(8);
     const runners = ctx.runners();
     const ask = async (taskList: Task[], note: string, attempt: number): Promise<RouterDecision> => {
       const raw = await this.model.chat(
         this.modelName,
         [
-          { role: 'system', content: ROUTER_SYSTEM_PROMPT },
+          { role: 'system', content: ROUTER_SYSTEM_PROMPT+(cases?.length?'\n以下是事件管理的当前记录，优先于历史回忆。open 表示仍在跟进，notifying 表示终审结论待通知，closed 表示已通知并结案。办理任务 done 只能证明提交完成。回答进度时使用最新证据。\n'+JSON.stringify(cases):'') },
           { role: 'user', content: buildRouterUserPrompt(event, taskList, hits, sessions, runners, ctx.recentDialogue?.() ?? []) + (runtime?'\n当前运行配置与实际执行器快照（优先于历史检索；任务可能在生成回复时结束，不要把快照说成回复时仍在运行）：'+JSON.stringify(runtime):'') + note },
         ],
         { json: true },
       );
-      const decision = parseDecision(raw, taskList, event.kind);
+      let decision = parseDecision(raw, taskList, event.kind);
+      if (event.kind === 'dm' && decision.action === 'reply' && publicRequest(event.text)
+          && /(?:不支持|未支持|没有预设|不能转成|只能处理)/.test(decision.text)) {
+        decision = lookupDecision(event.text);
+      }
       this.trace?.({
         at: new Date().toISOString(),
         model: this.modelName,
@@ -130,7 +167,7 @@ export class LlmRouter implements RouterProvider {
   }
 }
 
-const TASK_KINDS = ['run', 'handoff', 'follow_up', 'phone_call', 'mobile_task'];
+const TASK_KINDS = ['run', 'handoff', 'follow_up', 'phone_call', 'mobile_task', 'public_lookup'];
 
 /** 解析并校验模型输出；不合法时：用户消息退化为直接回复原文，harness 事件则忽略（不把模型的原始输出发给用户）。 */
 export function parseDecision(raw: string, tasks: Task[], eventKind: InboundEvent['kind'] = 'dm'): RouterDecision {
@@ -261,6 +298,7 @@ export class KeywordRouter implements RouterProvider {
         .trim();
       return { action: 'new_task', title: prompt.slice(0, 24) || '执行任务', kind: 'run', args: { harness, cwd: findPath(text), prompt: prompt || text }, ack: `好的，准备${harness ? `让 ${harness} ` : ''}执行，执行前会请你审批。` };
     }
+    if (publicRequest(text)) return lookupDecision(text);
     // 默认：跨 harness 召回
     return { action: 'reply', text: renderRecallReply(text, ctx.search(text, 8), ctx.recentSessions(5)) };
   }

@@ -8,7 +8,7 @@ import { ControlService } from './control/service.ts';
 import { KeywordRouter, LlmRouter } from './router/router.ts';
 import { Watchdog } from './watchdog/watchdog.ts';
 import { Ingestor } from './context/ingest.ts';
-import { dashscopePlugin, deepseekPlugin, mockModelPlugin } from './plugins/models/index.ts';
+import { OpenAICompatibleModel, dashscopePlugin, deepseekPlugin, mockModelPlugin } from './plugins/models/index.ts';
 import { consoleChannelPlugin, CompositeChannel } from './plugins/channels/index.ts';
 import { WeixinChannel, weixinChannelPlugin } from './plugins/channels/weixin.ts';
 import { harnessPlugin } from './plugins/harness/index.ts';
@@ -64,6 +64,13 @@ export async function createApp(config: AppConfig, opts: { plugins?: Plugin[]; n
     builtinWorkerPlugin({
       defaultCwd: config.defaultCwd,
       handoffDir: config.dbPath === ':memory:' ? join(process.cwd(), 'data', 'handoffs') : join(dirname(resolve(config.dbPath)), 'handoffs'),
+      ...(config.worker.provider === 'dashscope' || config.worker.provider === 'auto' ? {
+        publicLookup: async (query: string, date: string, homepage?: string) => {
+          const model = ctx.models.get('dashscope');
+          if (!(model instanceof OpenAICompatibleModel)) throw new Error('当前执行模型没有配置公开网页检索。');
+          return model.publicLookup(config.worker.model, query, date, homepage);
+        },
+      } : {}),
       phone: config.phone,
       mobile: { ...config.mobile, model: config.mobile.model || config.worker.model },
     }),
@@ -127,6 +134,7 @@ export async function createApp(config: AppConfig, opts: { plugins?: Plugin[]; n
     routerName,
     async close() {
       await control.idle();
+      await control.cases.idle();
       await ctx.dispose();
       store.close();
     },

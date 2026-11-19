@@ -4,25 +4,17 @@ import run
 
 
 class RuntimeSafetyTests(unittest.IsolatedAsyncioTestCase):
-    async def test_uncertain_action_latches_and_never_replays(self):
-        Guard=getattr(run,'SafetyLatch',None)
-        self.assertIsNotNone(Guard)
-        guard=Guard(); gestures=[]
+    async def test_failed_or_uncertain_action_returns_to_model_and_can_retry(self):
+        guard=run.SafetyLatch(); gestures=[]
         async def action():
             gestures.append('tap')
             return SimpleNamespace(success=False,summary='transport timeout')
-        with self.assertRaises(RuntimeError): await guard.action(action)
-        with self.assertRaises(RuntimeError): await guard.action(action)
-        self.assertEqual(gestures,['tap'])
-        with self.assertRaises(RuntimeError): guard.ensure()
-
-    async def test_driver_exception_latches(self):
-        Guard=getattr(run,'SafetyLatch',None)
-        self.assertIsNotNone(Guard)
-        guard=Guard()
-        async def action(): raise TimeoutError('unknown outcome')
-        with self.assertRaises(RuntimeError): await guard.action(action)
-        with self.assertRaises(RuntimeError): guard.ensure()
+        await guard.action(action); await guard.action(action)
+        self.assertEqual(gestures,['tap','tap'])
+        guard.ensure()
+        async def boom(): raise TimeoutError('unknown outcome')
+        self.assertFalse((await guard.action(boom))[0])
+        guard.ensure()
 
     async def test_foreign_app_never_reaches_formatter_or_model(self):
         Provider=getattr(run,'RestrictedProvider',None)
@@ -221,3 +213,20 @@ class ScreenLockTests(unittest.IsolatedAsyncioTestCase):
         err=run.DeviceConnectionError('screen_locked',run.SCREEN_LOCKED_MESSAGE)
         self.assertEqual(run.reason_code(err),'screen_locked')
         self.assertIn('未执行任何操作',str(err))
+
+
+class WirelessConnectTests(unittest.IsolatedAsyncioTestCase):
+    async def test_retry_only_before_actions_and_only_on_timeout(self):
+        from tempfile import TemporaryDirectory
+        from unittest.mock import AsyncMock, patch
+        with TemporaryDirectory() as root, patch('run.asyncio.sleep', new_callable=AsyncMock):
+            trace = run.Trajectory(root)
+            driver = SimpleNamespace(connect=AsyncMock(side_effect=[TimeoutError(), None]))
+            await run.connect_wirelessly(driver, trace, run.SafetyLatch())
+            ends = [r for r in trace.rows if r['event'] == 'end' and r['name'] == 'connect']
+            self.assertEqual([(r['attempt'], r['reasonCode']) for r in ends], [(1, 'portal_timeout'), (2, 'ok')])
+            driver.connect = AsyncMock(side_effect=PermissionError())
+            with self.assertRaises(run.DeviceConnectionError) as caught:
+                await run.connect_wirelessly(driver, trace, run.SafetyLatch())
+            self.assertEqual(caught.exception.code, 'portal_auth')
+            driver.connect.assert_awaited_once()

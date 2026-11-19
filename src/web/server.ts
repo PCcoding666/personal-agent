@@ -117,6 +117,7 @@ export function startWeb(app: App, port: number, opts: {captureScreen?:()=>Promi
           active: app.ingestor.activeSessions(),
           sessions: control.context.recentSessions({ limit: 25 }),
           tasks,
+          cases:control.cases.list(),
           approvals,
           weixin: weixinStatus(app),
         });
