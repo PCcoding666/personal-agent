@@ -5,9 +5,9 @@
 流程沿用 [Super_Error_Log](https://github.com/PCcoding666/Super_Error_Log/blob/ce36306d9a9685182d6a1ab1922210fa232175b5/AGENTS.md#issue-流程)。
 
 1. **方案待确认 `plan-proposed`**
-   在 Issue 写清问题理解、方案、影响范围、测试计划和风险，等维护者确认开工。缺陷和需求可用 GitHub 模板。日志和截图先脱敏。
+   在 Issue 写清问题理解、方案、影响范围、测试计划和风险，等维护者确认开工。缺陷和需求可用 GitHub 模板。提交前把标题、正文、日志和截图脱敏。
 2. **开发中 `in-progress`**
-   从最新的 `origin/main` 开 `codex/issue-<编号>`，运行下述测试，向 `main` 开 PR。正文用 `Closes #<编号>` 关联 Issue，分别记录本地测试、Actions、实际运行和用户验收。安排另一名助手独立验证关键回归，把结果写进 PR。
+   在独立工作树里从最新的 `origin/main` 开 `codex/issue-<编号>`，运行下述测试，向 `main` 开 PR。正文用 `Closes #<编号>` 关联 Issue，分别记录本地测试、Actions、实际运行和用户验收。安排另一名助手独立验证关键回归，把结果写进 PR。
 3. **待审查 `in-review`**
    看 Codex 自动审查结果（需要仓库启用 GitHub 集成），另安排独立代码审查。修复有效意见后重新验证受影响的部分，把结果写进 PR。
 4. **待合并 `ready-to-merge`**

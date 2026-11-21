@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        提交前请从正文和附件中去除密钥、账号标识和私人聊天内容。
+        提交前请从标题、正文和附件中去除密钥、账号标识和私人聊天内容。
 
   - type: textarea
     id: goal
