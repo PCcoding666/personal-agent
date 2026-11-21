@@ -1,0 +1,32 @@
+name: 需求
+description: 提出新功能或改动
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提交前请从正文和附件中去除密钥、账号标识和私人聊天内容。
+
+  - type: textarea
+    id: goal
+    attributes:
+      label: 目标
+      description: 希望解决什么问题？
+    validations:
+      required: true
+
+  - type: textarea
+    id: scenario
+    attributes:
+      label: 使用场景
+      description: 用户会从哪个入口开始，执行什么操作？
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: 验收标准
+      description: 可以用哪些操作和结果确认需求已经完成？
+    validations:
+      required: true

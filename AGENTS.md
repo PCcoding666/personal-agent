@@ -1,0 +1,26 @@
+# personal-agent
+
+## 从 Issue 到合并
+
+流程沿用 [Super_Error_Log](https://github.com/PCcoding666/Super_Error_Log/blob/ce36306d9a9685182d6a1ab1922210fa232175b5/AGENTS.md#issue-流程)。
+
+1. **方案待确认 `plan-proposed`**
+   在 Issue 写清问题理解、方案、影响范围、测试计划和风险，等维护者确认开工。缺陷和需求可用 GitHub 模板。日志和截图先脱敏。
+2. **开发中 `in-progress`**
+   从最新的 `origin/main` 开 `codex/issue-<编号>`，运行下述测试，向 `main` 开 PR。正文用 `Closes #<编号>` 关联 Issue，分别记录本地测试、Actions、实际运行和用户验收。安排另一名助手独立验证关键回归，把结果写进 PR。
+3. **待审查 `in-review`**
+   看 Codex 自动审查结果（需要仓库启用 GitHub 集成），另安排独立代码审查。修复有效意见后重新验证受影响的部分，把结果写进 PR。
+4. **待合并 `ready-to-merge`**
+   PR 的 `verify` 通过、审查完成后，请维护者确认。确认后 squash 合并并跟踪 `main` 的 CI。涉及实际任务时，按 Issue 的验收标准验证真实入口、结果以及任务页的日志和截图。
+
+阶段标签贴在 Issue，每次流转时替换上一阶段标签。GitHub 计划支持分支保护时，将 `verify` 设为 `main` 的必过检查，并要求通过 PR 合并。仓库计划无法配置分支保护时，由维护者在 GitHub 上检查这些条件。
+
+## 本地验证与 CI
+
+使用 Node.js 官方发行版 24 和 Python 3.13。运行 `npm ci`、`npm run typecheck`、`npm test`，用 Python 虚拟环境安装 `scripts/mobile/requirements.txt`，再运行 `python -m unittest discover -s scripts/mobile -p 'test_*.py'`。GitHub Actions 在 PR 和 `main` 运行相同的验证任务。变更 GitHub Actions 时另运行 `actionlint`。
+
+CI 使用测试数据。ClawBot 发布、重启和真实设备验收独立记录。
+
+## 新 Issue 通知
+
+人类作者的新 Issue 可通过 GitHub Actions 通知 Grok Bot。维护者在仓库的 Actions Secrets 配置 `GROKBOT_ISSUE_WEBHOOK_URL` 和 `GROKBOT_ISSUE_WEBHOOK_AUTH`，后者是完整的 Authorization 头值。工作流发送仓库、Issue 编号、标题、链接和作者，缺少任一 Secret 时会在 Actions 中记录跳过。通知接通前，维护者或代理可直接在 Issue 贴方案并维护状态标签。
