@@ -64,12 +64,16 @@ jobs:
             '{repo: $repo, number: $number, title: $title, url: $url, author: $author}')"
 
           echo "Posting issue notification."
-          curl --fail-with-body --max-time 20 --retry 2 \
+          http_status="$(curl --fail-with-body --max-time 20 --retry 2 \
             --silent --show-error \
             --request POST \
             --header "Authorization: ${WEBHOOK_AUTH}" \
             --header "Content-Type: application/json" \
             --data "${payload}" \
-            --output /tmp/grokbot-issue-webhook-body \
-            "${WEBHOOK_URL}"
+            --output /dev/null --write-out '%{http_code}' \
+            "${WEBHOOK_URL}")"
+          if ! [[ "${http_status}" =~ ^2[0-9][0-9]$ ]]; then
+            echo "::error::Issue notification returned HTTP ${http_status}"
+            exit 1
+          fi
           echo "Issue notification delivered."
