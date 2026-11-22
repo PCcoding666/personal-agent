@@ -91,3 +91,5 @@ data/mobile/venv/bin/python -m unittest discover -s scripts/mobile -p 'test_*.py
 无线任务需要手机 Portal 的鉴权接口 `GET /device_status`。本地 PA 版 Portal 可以将 `deploy/portal/pa2-to-pa3.patch` 应用到匹配的 pa2 源码，在 Android 项目中运行 `./gradlew -PversionName=0.7.28-pa3 -PversionCode=556 assembleDebug`。升级已安装版本需要同签名。该版本响应标准成功封包，result 中包含布尔值 interactive 与 keyguardLocked。
 
 附近查询检测到锁屏后会保留任务编号。解锁前任务只探测设备状态。若在查询中途锁屏，请回到美团，以便确认目标应用可读。任务页展示等待与恢复、每次请求的接口、耗时和请求编号，以及可用的步骤截图。客户端和 Android 日志使用相同的请求编号。对未取得响应头的请求，手机端日志可以进一步区分是否收到完整请求和是否开始处理。
+
+若美团启动后连续读取超时，可用客户端请求编号核对手机日志。在实测的 Redmi 上，系统在启动美团时冻结了仍持有前台服务的 Portal 进程。结合小米冻结记录、进程 cgroup 的 frozen 状态与 socket-acceptor 线程状态，可以确认该原因。仅凭读取超时无法判定系统冻结。

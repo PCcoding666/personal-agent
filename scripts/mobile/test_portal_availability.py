@@ -98,7 +98,7 @@ class WirelessReadTests(unittest.IsolatedAsyncioTestCase):
         def timeout():
             raise httpx.ReadTimeout('private-token')
         self.responses['/state_full'] = timeout
-        with self.assertRaises(DeviceConnectionError):
+        with self.assertRaisesRegex(DeviceConnectionError, '/state_full.*等待手机响应超时.*后台'):
             await availability.read_ui(self.driver,self.trace,PACKAGE,True)
         ends = [r for r in self.trace.rows if r.get('portalPath') == '/state_full' and r['event'] == 'end']
         self.assertEqual([r['errorPhase'] for r in ends], ['read','read'])

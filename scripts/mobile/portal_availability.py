@@ -24,8 +24,12 @@ class WrongApp(RuntimeError):
 
 
 class PortalReadFailure(DeviceConnectionError):
-    def __init__(self, route, phase, retryable=False):
-        super().__init__('portal_unavailable', f'无线 Portal 读取 {route} 失败（{phase}）。请检查手机 Portal 的版本和运行状态。')
+    def __init__(self, route, phase, retryable=False, *, read_timeout=False):
+        if read_timeout:
+            message = f'无线 Portal 读取 {route} 时等待手机响应超时。请检查手机是否允许 Portal 在后台运行。'
+        else:
+            message = f'无线 Portal 读取 {route} 失败（{phase}）。请检查手机 Portal 的版本和运行状态。'
+        super().__init__('portal_unavailable', message)
         self.retryable = retryable
 
 
@@ -145,7 +149,7 @@ async def _read_once(driver, route, trace, *, filtered=True, require_content=Fal
             if span:
                 span.row['errorPhase'] = phase
                 span.finish('error', 'portal_unavailable', artifacts)
-            raise PortalReadFailure(route, phase, retryable) from None
+            raise PortalReadFailure(route, phase, retryable, read_timeout=isinstance(exc, httpx.ReadTimeout)) from None
 
 
 async def _get(driver, route, trace, *, recheck=None, **kwargs):
