@@ -17,6 +17,7 @@ import { startWeb, serverInfoPath } from './web/server.ts';
 import { resolveHarnesses } from './plugins/harness/index.ts';
 import type { OutboundMessage } from './core/plugin.ts';
 import { WeixinState, loginWithQr } from './plugins/channels/weixin.ts';
+import { watchPortal } from './mobile/portal-watch.ts';
 import { runMobile, formatMobileResult, parseQueueArgs, MEITUAN_PREVIEW_GOAL, TAOBAO_WATER_GOAL } from './mobile/runtime.ts';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -33,6 +34,7 @@ if (sub === 'ask') await askCommand(rest.join(' '));
 else if (sub === 'status') await statusCommand();
 else if (sub === 'approve' || sub === 'reject') await approveCommand(sub === 'approve', rest[0]);
 else if (sub === 'weixin') await weixinCommand(rest[0]);
+else if (sub === 'mobile' && rest[0] === 'watch-portal') watchPortal(config.mobile);
 else if (sub === 'mobile') await mobileCommand(rest);
 else if (sub === 'help' || sub === '-h' || sub === '--help') console.log(HELP_CLI());
 else await serve();
@@ -48,6 +50,7 @@ function HELP_CLI(): string {
   pa weixin login          扫码绑定微信 ClawBot（之后微信里发给它的消息直达本服务）
   pa weixin status|logout  查看 / 解除微信绑定
   pa mobile doctor        检查已配置的手机连接
+  pa mobile watch-portal  每分钟检查无线 Portal，记录断线和恢复
   pa mobile queue "<目标>" --restaurant "<门店>" [--party-size 4]  只读查等位
   pa mobile meituan       美团订位流程测试（不提交预订）
   pa mobile taobao-water  淘宝整箱矿泉水流程测试（不提交订单）
