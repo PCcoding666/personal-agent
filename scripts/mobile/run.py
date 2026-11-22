@@ -277,7 +277,7 @@ async def execute(req, trace=None):
     # Lazy imports keep policy tests independent of the large runtime.
     from mobilerun import MobileAgent, MobileConfig, DeviceConfig, AgentConfig, FastAgentConfig, ToolsConfig, LoggingConfig, TelemetryConfig, AppCardConfig
     from mobilerun.tools import AndroidDriver
-    from mobilerun_core_local.driver.android.http import AndroidPortalHttpDriver
+    from portal_connection import portal_driver
     from mobilerun.agent.utils import actions
     from mobilerun.tools.ui.provider import AndroidStateProvider
     from mobilerun.tools.filters import DetailedFilter
@@ -303,11 +303,7 @@ async def execute(req, trace=None):
     latch.ensure()
     keyboard = None
     if device.startswith(('http://', 'https://')):
-        token = os.environ.get('MOBILERUN_DEVICE_TOKEN')
-        if not token and req.get('tokenFile'):
-            token = Path(req['tokenFile']).read_text().strip()
-        if not token: raise RuntimeError('无线 Portal 缺少令牌，请配置 mobile.tokenFile')
-        driver = AndroidPortalHttpDriver(device, token, timeout=20)
+        driver = portal_driver(device, token_file=req.get('tokenFile'))
     else:
         driver = AndroidDriver(serial=device, use_tcp=True, portal_mode='required')
         from async_adbutils import adb

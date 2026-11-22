@@ -46,6 +46,8 @@ data/mobile/venv/bin/mobilerun setup --device YOUR_SERIAL
 
 Portal 提供带令牌的 HTTP 控制接口，不需要一直插 USB。可将 `mobile.device` 配为 `http://PHONE_PRIVATE_IP:8080`，`mobile.tokenFile` 指向本地权限为 0600 的令牌文件。也可以临时使用 `--device <URL>`。运行时的 HTTP-only driver 不依赖 ADB，不自动退回 USB。
 
+微信手机任务、本地真机测试（例如 `./bin/pa mobile doctor`）和常驻连接检查共用同一无线驱动。把 `mobile.device` 设置为手机的 Tailscale 地址，三者就会直连该地址。仅手机 Portal 使用独立的 HTTP 传输，模型客户端继续使用各自的代理配置。
+
 同一 Wi-Fi 是一种连接方法。手机使用移动网络时，可让手机和 Mac 加入同一 Tailscale 私网，再使用手机的私网地址。手机加入私网需要本人登录、确认 VPN 请求；不要把 Portal 的端口直接暴露到公网，不启用公共隧道。Mac 已有私网连接不代表手机已接入。
 
 USB 运行会保存原输入法，结束时仅在当前仍为 Portal 输入法的情况下还原，保留用户中途手动切换。HTTP 模式不会调用 ADB 设置输入法；无线中文输入需要单独验收。
