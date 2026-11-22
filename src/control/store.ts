@@ -2,9 +2,19 @@
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import type { InboundEvent, StoredEvent, EventStatus, Task, TaskState } from '../core/types.ts';
+import type { OutboundMessage } from '../core/plugin.ts';
 import { ACTIVE_STATES } from '../core/types.ts';
 
 export type Clock = () => Date;
+export const MESSAGE_DISCARDED = 2;
+
+export interface PendingMessage {
+  id: number;
+  ownerId: string;
+  body: OutboundMessage;
+  attempts: number;
+  createdAt: string;
+}
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS events (
@@ -78,7 +88,7 @@ CREATE TABLE IF NOT EXISTS messages (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   owner_id TEXT NOT NULL,
   body TEXT NOT NULL,
-  sent INTEGER NOT NULL DEFAULT 0,
+  sent INTEGER NOT NULL DEFAULT 0, -- 0 pending, 1 sent, 2 discarded
   attempts INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL
 );
@@ -350,13 +360,32 @@ export class Store {
     return Number(r.lastInsertRowid);
   }
 
-  unsentMessages(): { id: number; ownerId: string; body: any; attempts: number }[] {
+  unsentMessages(): PendingMessage[] {
     return (this.db.prepare('SELECT * FROM messages WHERE sent = 0 ORDER BY id').all() as Row[]).map((r) => ({
       id: r.id,
       ownerId: r.owner_id,
       body: JSON.parse(r.body),
       attempts: r.attempts,
+      createdAt: r.created_at,
     }));
+  }
+
+  latestWaitQuestion(task: Task): string | undefined {
+    const row = this.db.prepare(`
+      SELECT json_extract(body, '$.text') AS text FROM messages
+      WHERE owner_id = ? AND created_at >= ? AND json_extract(body, '$.taskId') = ?
+        AND json_extract(body, '$.type') = 'question' AND json_extract(body, '$.waitReminder') IS NULL
+      ORDER BY id DESC LIMIT 1
+    `).get(task.ownerId, task.lastProgressAt, task.id);
+    return typeof row?.text === 'string' ? row.text : undefined;
+  }
+
+  updatePendingMessage(id: number, body: OutboundMessage): void {
+    this.db.prepare('UPDATE messages SET body = ? WHERE id = ? AND sent = 0').run(JSON.stringify(body), id);
+  }
+
+  discardMessage(id: number): void {
+    this.db.prepare('UPDATE messages SET sent = ? WHERE id = ? AND sent = 0').run(MESSAGE_DISCARDED, id);
   }
 
   markMessage(id: number, sent: boolean): void {

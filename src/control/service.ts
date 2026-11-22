@@ -3,10 +3,11 @@
 import type { InboundEvent, StoredEvent, Task, WorkerOutcome } from '../core/types.ts';
 import type { PluginContext, OutboundMessage, WorkerTools, RouterContext } from '../core/plugin.ts';
 import type { AppConfig } from '../core/config.ts';
-import { Store, type Clock } from './store.ts';
+import { MESSAGE_DISCARDED, Store, type Clock, type PendingMessage } from './store.ts';
 import { programFilter } from './filter.ts';
 import { ExecutionTrace } from './trace.ts';
 import { ContextStore, renderBundle } from '../context/store.ts';
+import { normalizeBookingTarget, type MobileRequest } from '../mobile/runtime.ts';
 
 export type IngestResult =
   | { outcome: 'duplicate' }
@@ -25,6 +26,35 @@ export function quietFor(task: Task): { quiet: true } | undefined {
   return task.origin === 'dm' ? undefined : { quiet: true };
 }
 
+type WaitReminder = OutboundMessage & { taskId: string };
+
+const LEGACY_WAIT_REMINDER = /^任务「[\s\S]*」还在等你处理（([^）]+)）。$/;
+
+function legacyWaitReason(message: OutboundMessage): string | undefined {
+  return message.type === 'text' && message.taskId ? LEGACY_WAIT_REMINDER.exec(message.text)?.[1] : undefined;
+}
+
+function bookingWindowEnded(task: Task, args: Pick<MobileRequest, 'scenario' | 'goal' | 'bookingTarget'> | undefined, now: Date): boolean {
+  if (task.kind !== 'mobile_task' || args?.scenario === 'taobao_water') return false;
+  try {
+    const goal = args?.goal ?? task.title;
+    const dates = [...new Set(goal.match(/\b\d{4}-\d{2}-\d{2}\b|后天|明天|明晚|今天|今晚/g))];
+    const times = [...new Set(goal.match(/(?<![\d:])(?:[01]?\d|2[0-3]):[0-5]\d(?![\d:])/g))];
+    const target = normalizeBookingTarget({
+      restaurantQuery: '',
+      ...args?.bookingTarget,
+      date: args?.bookingTarget?.date ?? (dates.length === 1 ? dates[0] : undefined),
+      time: args?.bookingTarget?.time ?? (times.length === 1 ? times[0] : undefined),
+    }, '', task.createdAt);
+    if (!target?.date) return false;
+    const time = target.time && /^(?:[01]?\d|2[0-3]):[0-5]\d$/.test(target.time) ? target.time.padStart(5, '0') + ':00' : '23:59:59.999';
+    return now.getTime() > Date.parse(`${target.date}T${time}+08:00`);
+  } catch {
+    // An unparseable historical target has no known deadline.
+    return false;
+  }
+}
+
 export class ControlService {
   readonly trace: ExecutionTrace;
   private running = new Set<string>(); // 运行中的 taskId
@@ -33,6 +63,9 @@ export class ControlService {
   private localRouting = new Map<string,Promise<IngestResult>>();
   private requests = new Map<number,'queued'|'routing'>();
   private logs: string[] = [];
+  private inboundReplies = new Map<string, number>();
+  private outboundFlush: Promise<void> = Promise.resolve();
+  private flushRequest = 0;
 
   readonly ctx: PluginContext;
   readonly store: Store;
@@ -69,7 +102,7 @@ export class ControlService {
         for(const row of previous.reverse()) {
           dialogue.push({role:'user',content:String(JSON.parse(row.body).text).slice(0,1500)});
           const next=this.store.db.prepare("SELECT received_at FROM events WHERE owner_id=? AND source=? AND id>? AND id<=? ORDER BY id LIMIT 1").get(event.ownerId,event.source,row.id,event.id) as any;
-          const replies=this.store.db.prepare("SELECT m.body FROM messages m LEFT JOIN execution_trace_messages em ON em.message_id=m.id JOIN execution_trace_links l ON l.key='message:'||m.id WHERE m.created_at<=? AND (em.event_id=? OR (em.event_id IS NULL AND l.trace_id=(SELECT trace_id FROM execution_trace_links WHERE key=?) AND m.created_at>=? AND m.created_at<?)) ORDER BY m.id DESC LIMIT 2").all(event.receivedAt,row.id,`event:${row.id}`,row.received_at,next?.received_at ?? event.receivedAt) as any[];
+          const replies=this.store.db.prepare(`SELECT m.body FROM messages m LEFT JOIN execution_trace_messages em ON em.message_id=m.id JOIN execution_trace_links l ON l.key='message:'||m.id WHERE m.sent!=${MESSAGE_DISCARDED} AND m.created_at<=? AND (em.event_id=? OR (em.event_id IS NULL AND l.trace_id=(SELECT trace_id FROM execution_trace_links WHERE key=?) AND m.created_at>=? AND m.created_at<?)) ORDER BY m.id DESC LIMIT 2`).all(event.receivedAt,row.id,`event:${row.id}`,row.received_at,next?.received_at ?? event.receivedAt) as any[];
           for(const reply of replies.reverse()) dialogue.push({role:'assistant',content:String(JSON.parse(reply.body).text).slice(0,1200)});
         }
         return dialogue;
@@ -153,12 +186,22 @@ export class ControlService {
 
   /** 重启后补处理状态为 new 的事件。 */
   async recover(): Promise<void> {
-    await this.closeExpiredApprovals();
-    for (const ev of this.store.pendingEvents()) await this.process(ev);
+    const events = this.store.pendingEvents();
+    const recoverEvents = async () => {
+      await this.closeExpiredApprovals();
+      for (const ev of events) await this.process(ev);
+    };
+    const ownerId = this.config.owner.id;
+    if (events.some(ev => ev.ownerId === ownerId && ev.source === 'weixin' && ev.kind === 'dm')) {
+      await this.withInboundReply(ownerId, recoverEvents);
+    } else {
+      await recoverEvents();
+    }
     for (const t of this.store.activeTasks()) {
       if (t.state === 'running') this.store.updateTask(t.id, { state: 'queued' });
       if (t.state === 'queued') this.dispatch(t.id);
     }
+    this.pendingDelivery();
   }
 
   private async process(ev: StoredEvent): Promise<IngestResult> {
@@ -512,12 +555,64 @@ export class ControlService {
     return woken;
   }
 
+  waitingReminder(task: Task): WaitReminder | undefined {
+    if (task.state !== 'waiting_user') return;
+    const checkpoint = task.checkpoint as {
+      args?: Pick<MobileRequest, 'scenario' | 'goal' | 'bookingTarget'>;
+      humanVerification?: boolean;
+      waitPrompt?: string;
+    } | undefined;
+    const now = this.now();
+    if (bookingWindowEnded(task, checkpoint?.args, now)) return;
+    if (task.kind === 'mobile_task' && task.waitingFor === 'question' && checkpoint?.humanVerification && this.hasNewerMobileTask(task)) return;
+
+    let prompt: string;
+    if (task.waitingFor?.startsWith('approval:')) {
+      const id = task.waitingFor.slice('approval:'.length);
+      const approval = this.store.getApproval(id);
+      if (!approval || approval.state !== 'pending' || approval.expires_at <= now.toISOString()) return;
+      prompt = `待审批：${approval.summary}。可回复「同意 ${id}」或「拒绝 ${id}」。`;
+    } else {
+      const question = this.store.latestWaitQuestion(task)?.trim() || checkpoint?.waitPrompt?.trim() || '需要你补充信息。';
+      prompt = checkpoint?.humanVerification ? question : `${question}
+可回复「回答 ${task.id} 你的内容」继续。`;
+    }
+
+    return {
+      type: 'text',
+      text: `任务「${task.title}」还需要你处理：${prompt}`,
+      taskId: task.id,
+      waitReminder: { since: task.lastProgressAt, reason: task.waitingFor },
+      data: quietFor(task),
+    };
+  }
+
+  private currentWaitReminder(message: PendingMessage): WaitReminder | undefined {
+    if (!message.body.taskId) return;
+    const task = this.store.getTask(message.body.taskId);
+    if (!task || task.ownerId !== message.ownerId) return;
+    const tag = message.body.waitReminder;
+    if (tag) {
+      if (tag.since !== task.lastProgressAt || tag.reason !== task.waitingFor) return;
+    } else if (message.createdAt < task.lastProgressAt || legacyWaitReason(message.body) !== (task.waitingFor ?? '待确认')) {
+      return;
+    }
+    return this.waitingReminder(task);
+  }
+
   // ---------------- 消息发送（先落库，后发送，失败可重试） ----------------
   async send(ownerId: string, msg: OutboundMessage, requestTraceId?: string, requestEventId?: number): Promise<void> {
     const source=requestEventId ? (this.store.db.prepare('SELECT source FROM events WHERE id=?').get(requestEventId) as any)?.source : undefined;
     const taskSource=msg.taskId ? (this.store.db.prepare("SELECT e.source FROM task_inbox i JOIN events e ON e.id=i.event_id WHERE i.task_id=? AND e.source LIKE 'lab:%' LIMIT 1").get(msg.taskId) as any)?.source : undefined;
     const local=source?.startsWith('lab:') ? source : taskSource;
     if(local) msg={...msg,data:{...msg.data,localOnly:true,localSession:local.slice(4)}};
+    if (msg.waitReminder && this.store.unsentMessages().some(pending =>
+      pending.ownerId === ownerId && pending.body.taskId === msg.taskId
+      && this.currentWaitReminder(pending)
+    )) {
+      await this.flushMessages();
+      return;
+    }
     const messageId=this.store.queueMessage(ownerId, msg);
     const traceId=requestTraceId ?? (msg.taskId ? this.trace.lookup(`task:${msg.taskId}`) : undefined);
     if(traceId) this.trace.link(`message:${messageId}`,traceId);
@@ -533,20 +628,87 @@ export class ControlService {
     await this.flushMessages();
   }
 
-  async flushMessages(): Promise<void> {
+  async withInboundReply(ownerId: string, respond: () => Promise<void>): Promise<void> {
+    this.inboundReplies.set(ownerId, (this.inboundReplies.get(ownerId) ?? 0) + 1);
+    let responded = false;
+    try {
+      await respond();
+      responded = true;
+    } finally {
+      const remaining = this.inboundReplies.get(ownerId)! - 1;
+      if (remaining > 0) {
+        this.inboundReplies.set(ownerId, remaining);
+      } else {
+        this.inboundReplies.delete(ownerId);
+        if (responded) await this.flushMessages({ remindersOnly: true });
+      }
+    }
+  }
+
+  async flushMessages({ remindersOnly = false } = {}): Promise<void> {
+    // A watchdog tick and a reply may race. Only one flush can send a row at a time.
+    const request = ++this.flushRequest;
+    const flush = this.outboundFlush.then(() => this.deliverMessages(request, remindersOnly));
+    this.outboundFlush = flush.catch(() => {});
+    await flush;
+  }
+
+  private pendingDelivery() {
+    const ordinary: PendingMessage[] = [];
+    const reminders = new Map<string, PendingMessage>();
+    for (const message of this.store.unsentMessages()) {
+      if (!message.body.waitReminder && !legacyWaitReason(message.body)) {
+        ordinary.push(message);
+        continue;
+      }
+      const current = this.currentWaitReminder(message);
+      if (!current || reminders.has(current.taskId)) {
+        this.store.discardMessage(message.id);
+      } else {
+        reminders.set(current.taskId, message);
+      }
+    }
+
+    return { ordinary, reminders: [...reminders.values()] };
+  }
+
+  private async deliverMessages(request: number, remindersOnly: boolean): Promise<void> {
     const channel = this.ctx.require(this.ctx.channels, this.config.channel, '消息渠道');
-    for (const m of this.store.unsentMessages()) {
-      const traceId=this.trace.lookup(`message:${m.id}`);
-      const span=traceId ? this.trace.start(traceId,'result_send',m.attempts>0?'retry':'execution') : undefined;
+    const { ordinary, reminders } = this.pendingDelivery();
+    const blockedOwners = new Set(remindersOnly ? ordinary.map(message => message.ownerId) : []);
+
+    // Preserve the order of replies and other messages. Waiting reminders go last.
+    for (const message of remindersOnly ? reminders : [...ordinary, ...reminders]) {
+      let body = message.body;
+      if (body.waitReminder || legacyWaitReason(body)) {
+        // Yield unsent reminders when another flush is waiting, such as a new reply.
+        if (request !== this.flushRequest) break;
+        if (this.inboundReplies.has(message.ownerId) || blockedOwners.has(message.ownerId)) continue;
+        const current = this.currentWaitReminder(message);
+        if (!current) {
+          this.store.discardMessage(message.id);
+          continue;
+        }
+        body = { ...current, data: { ...body.data, ...current.data } };
+        if (!message.body.waitReminder || body.text !== message.body.text) {
+          this.store.updatePendingMessage(message.id, body);
+        }
+      }
+      const traceId = this.trace.lookup(`message:${message.id}`);
+      const span = traceId ? this.trace.start(traceId, 'result_send', message.attempts > 0 ? 'retry' : 'execution') : undefined;
       try {
-        const outbound=traceId ? {...m.body,data:{...(m.body.data as any),durableDelivery:true}} : m.body;
-        const receipt=outbound.data?.localOnly ? {status:'accepted' as const} : await channel.send(m.ownerId, outbound);
-        if(span) this.trace.end(span,receipt?.status==='deferred'?'waiting_user':'success',receipt?.status==='deferred'?'channel_buffered':'channel_accepted');
-        this.store.markMessage(m.id, !traceId || receipt?.status!=='deferred');
+        const durable = !!(traceId || body.waitReminder);
+        const outbound = durable ? { ...body, data: { ...body.data, durableDelivery: true } } : body;
+        const receipt = outbound.data?.localOnly ? { status: 'accepted' as const } : await channel.send(message.ownerId, outbound);
+        if (span) this.trace.end(span, receipt?.status === 'deferred' ? 'waiting_user' : 'success', receipt?.status === 'deferred' ? 'channel_buffered' : 'channel_accepted');
+        const sent = !durable || receipt?.status !== 'deferred';
+        this.store.markMessage(message.id, sent);
+        if (!sent && !body.waitReminder) blockedOwners.add(message.ownerId);
       } catch (err) {
-        if(span) this.trace.end(span,'error','channel_send_failed');
-        this.store.markMessage(m.id, false);
-        this.log(`消息发送失败（第 ${m.attempts + 1} 次）：${(err as Error).message}`);
+        if (span) this.trace.end(span, 'error', 'channel_send_failed');
+        this.store.markMessage(message.id, false);
+        if (!body.waitReminder) blockedOwners.add(message.ownerId);
+        this.log(`消息发送失败（第 ${message.attempts + 1} 次）：${(err as Error).message}`);
       }
     }
   }

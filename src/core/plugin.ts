@@ -29,6 +29,7 @@ export interface OutboundMessage {
   text: string;
   taskId?: string;
   approvalId?: string;
+  waitReminder?: { since: string; reason?: string };
   data?: Record<string, unknown>;
 }
 
