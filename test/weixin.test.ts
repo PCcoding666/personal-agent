@@ -235,3 +235,41 @@ test('微信恢复后，新消息先收到答复，同一次等待最多补发�
     await app.close();
   }
 });
+
+test('微信新消息正在路由时，定时刷新不会抢先补发旧提醒', async () => {
+  const fake = fakeApi();
+  const dir = mkdtempSync(join(tmpdir(), 'pa-wx-routing-reminder-'));
+  new WeixinState(dir).saveAccount({ token: 'tok-1', baseUrl: 'https://ilinkai.weixin.qq.com', userId: OWNER_WX, botId: 'bot-1', savedAt: 'now' });
+  const channel = new WeixinChannel({ stateDir: dir, fetch: fake.fetch });
+  const app = await setup({ channel: 'console+weixin' }, [weixinChannelPlugin(channel)]);
+  let enterRouter!: () => void;
+  let releaseRouter!: () => void;
+  const routerEntered = new Promise<void>(resolve => { enterRouter = resolve; });
+  const routerReleased = new Promise<void>(resolve => { releaseRouter = resolve; });
+  try {
+    const task = app.store.createTask('me', '仍需处理的查询', 'mobile_task', 'dm');
+    app.store.updateTask(task.id, { state: 'waiting_user', waitingFor: 'question' }, true);
+    app.store.queueMessage('me', { type: 'text', taskId: task.id, text: `任务「${task.title}」还在等你处理（question）。` });
+    const router = app.ctx.router!;
+    router.decide = async () => {
+      enterRouter();
+      await routerReleased;
+      return { action: 'reply', text: '新消息的回复' };
+    };
+
+    const processing = channel.handle(app.control, wxMsg('什么问题？'));
+    await routerEntered;
+    await app.control.flushMessages();
+    const sentWhileRouting = fake.sent.map(record => record.text);
+    releaseRouter();
+    await processing;
+
+    assert.deepEqual(sentWhileRouting, []);
+    assert.equal(fake.sent[0].text, '新消息的回复');
+    assert.match(fake.sent[1].text, /仍需处理的查询/);
+    assert.equal(fake.sent.length, 2);
+  } finally {
+    releaseRouter();
+    await app.close();
+  }
+});

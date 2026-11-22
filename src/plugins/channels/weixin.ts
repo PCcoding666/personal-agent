@@ -488,13 +488,17 @@ export class WeixinChannel implements ChannelProvider, InboundSource {
       this.log(`微信：丢弃非本人消息 from=${from.slice(0, 6)}…`);
       return;
     }
+    const owner = control.config.owner.id;
+    await control.withInboundReply(owner, () => this.handleOwnerMessage(control, m, from, owner));
+  }
+
+  private async handleOwnerMessage(control: ControlService, m: WeixinMessage, from: string, owner: string): Promise<void> {
     if (m.context_token) {
       this.contextTokens[from] = m.context_token;
       this.state.saveContextToken(from, m.context_token);
     }
     const text = inboundText(m);
     if (!text) return;
-    const owner = control.config.owner.id;
     const cmd = parseCommand(text);
     if (!cmd) {
       await control.ingest({ source: 'weixin', externalId: String(m.message_id ?? m.seq ?? randomUUID()), ownerId: owner, kind: 'dm', senderId: owner, text, occurredAt: m.create_time_ms ? new Date(m.create_time_ms).toISOString() : undefined });

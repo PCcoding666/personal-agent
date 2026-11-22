@@ -35,11 +35,19 @@ function legacyWaitReason(message: OutboundMessage): string | undefined {
 }
 
 function bookingWindowEnded(task: Task, args: Pick<MobileRequest, 'scenario' | 'goal' | 'bookingTarget'> | undefined, now: Date): boolean {
-  if (task.kind !== 'mobile_task' || (args?.scenario && !['meituan_booking', 'dianping_booking'].includes(args.scenario))) return false;
+  if (task.kind !== 'mobile_task' || args?.scenario === 'taobao_water') return false;
   try {
-    const target = normalizeBookingTarget(args?.bookingTarget ?? { restaurantQuery: '' }, args?.goal ?? task.title, task.createdAt);
+    const goal = args?.goal ?? task.title;
+    const dates = [...new Set(goal.match(/\b\d{4}-\d{2}-\d{2}\b|后天|明天|明晚|今天|今晚/g))];
+    const times = [...new Set(goal.match(/(?<![\d:])(?:[01]?\d|2[0-3]):[0-5]\d(?![\d:])/g))];
+    const target = normalizeBookingTarget({
+      restaurantQuery: '',
+      ...args?.bookingTarget,
+      date: args?.bookingTarget?.date ?? (dates.length === 1 ? dates[0] : undefined),
+      time: args?.bookingTarget?.time ?? (times.length === 1 ? times[0] : undefined),
+    }, '', task.createdAt);
     if (!target?.date) return false;
-    const time = target.time && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(target.time) ? target.time + ':00' : '23:59:59.999';
+    const time = target.time && /^(?:[01]?\d|2[0-3]):[0-5]\d$/.test(target.time) ? target.time.padStart(5, '0') + ':00' : '23:59:59.999';
     return now.getTime() > Date.parse(`${target.date}T${time}+08:00`);
   } catch {
     // An unparseable historical target has no known deadline.
@@ -55,6 +63,7 @@ export class ControlService {
   private localRouting = new Map<string,Promise<IngestResult>>();
   private requests = new Map<number,'queued'|'routing'>();
   private logs: string[] = [];
+  private inboundReplies = new Map<string, number>();
   private outboundFlush: Promise<void> = Promise.resolve();
   private flushRequest = 0;
 
@@ -177,12 +186,22 @@ export class ControlService {
 
   /** 重启后补处理状态为 new 的事件。 */
   async recover(): Promise<void> {
-    await this.closeExpiredApprovals();
-    for (const ev of this.store.pendingEvents()) await this.process(ev);
+    const events = this.store.pendingEvents();
+    const recoverEvents = async () => {
+      await this.closeExpiredApprovals();
+      for (const ev of events) await this.process(ev);
+    };
+    const ownerId = this.config.owner.id;
+    if (events.some(ev => ev.ownerId === ownerId && ev.source === 'weixin' && ev.kind === 'dm')) {
+      await this.withInboundReply(ownerId, recoverEvents);
+    } else {
+      await recoverEvents();
+    }
     for (const t of this.store.activeTasks()) {
       if (t.state === 'running') this.store.updateTask(t.id, { state: 'queued' });
       if (t.state === 'queued') this.dispatch(t.id);
     }
+    this.pendingDelivery();
   }
 
   private async process(ev: StoredEvent): Promise<IngestResult> {
@@ -554,8 +573,9 @@ export class ControlService {
       if (!approval || approval.state !== 'pending' || approval.expires_at <= now.toISOString()) return;
       prompt = `待审批：${approval.summary}。可回复「同意 ${id}」或「拒绝 ${id}」。`;
     } else {
-      prompt = checkpoint?.waitPrompt?.trim() || this.store.latestWaitQuestion(task)?.trim()
-        || `需要你补充信息。可回复「回答 ${task.id} …」继续。`;
+      const question = this.store.latestWaitQuestion(task)?.trim() || checkpoint?.waitPrompt?.trim() || '需要你补充信息。';
+      prompt = checkpoint?.humanVerification ? question : `${question}
+可回复「回答 ${task.id} 你的内容」继续。`;
     }
 
     return {
@@ -608,16 +628,32 @@ export class ControlService {
     await this.flushMessages();
   }
 
-  async flushMessages(): Promise<void> {
+  async withInboundReply(ownerId: string, respond: () => Promise<void>): Promise<void> {
+    this.inboundReplies.set(ownerId, (this.inboundReplies.get(ownerId) ?? 0) + 1);
+    let responded = false;
+    try {
+      await respond();
+      responded = true;
+    } finally {
+      const remaining = this.inboundReplies.get(ownerId)! - 1;
+      if (remaining > 0) {
+        this.inboundReplies.set(ownerId, remaining);
+      } else {
+        this.inboundReplies.delete(ownerId);
+        if (responded) await this.flushMessages({ remindersOnly: true });
+      }
+    }
+  }
+
+  async flushMessages({ remindersOnly = false } = {}): Promise<void> {
     // A watchdog tick and a reply may race. Only one flush can send a row at a time.
     const request = ++this.flushRequest;
-    const flush = this.outboundFlush.then(() => this.deliverMessages(request));
+    const flush = this.outboundFlush.then(() => this.deliverMessages(request, remindersOnly));
     this.outboundFlush = flush.catch(() => {});
     await flush;
   }
 
-  private async deliverMessages(request: number): Promise<void> {
-    const channel = this.ctx.require(this.ctx.channels, this.config.channel, '消息渠道');
+  private pendingDelivery() {
     const ordinary: PendingMessage[] = [];
     const reminders = new Map<string, PendingMessage>();
     for (const message of this.store.unsentMessages()) {
@@ -633,12 +669,21 @@ export class ControlService {
       }
     }
 
+    return { ordinary, reminders: [...reminders.values()] };
+  }
+
+  private async deliverMessages(request: number, remindersOnly: boolean): Promise<void> {
+    const channel = this.ctx.require(this.ctx.channels, this.config.channel, '消息渠道');
+    const { ordinary, reminders } = this.pendingDelivery();
+    const blockedOwners = new Set(remindersOnly ? ordinary.map(message => message.ownerId) : []);
+
     // Preserve the order of replies and other messages. Waiting reminders go last.
-    for (const message of [...ordinary, ...reminders.values()]) {
+    for (const message of remindersOnly ? reminders : [...ordinary, ...reminders]) {
       let body = message.body;
       if (body.waitReminder || legacyWaitReason(body)) {
         // Yield unsent reminders when another flush is waiting, such as a new reply.
         if (request !== this.flushRequest) break;
+        if (this.inboundReplies.has(message.ownerId) || blockedOwners.has(message.ownerId)) continue;
         const current = this.currentWaitReminder(message);
         if (!current) {
           this.store.discardMessage(message.id);
@@ -656,10 +701,13 @@ export class ControlService {
         const outbound = durable ? { ...body, data: { ...body.data, durableDelivery: true } } : body;
         const receipt = outbound.data?.localOnly ? { status: 'accepted' as const } : await channel.send(message.ownerId, outbound);
         if (span) this.trace.end(span, receipt?.status === 'deferred' ? 'waiting_user' : 'success', receipt?.status === 'deferred' ? 'channel_buffered' : 'channel_accepted');
-        this.store.markMessage(message.id, !durable || receipt?.status !== 'deferred');
+        const sent = !durable || receipt?.status !== 'deferred';
+        this.store.markMessage(message.id, sent);
+        if (!sent && !body.waitReminder) blockedOwners.add(message.ownerId);
       } catch (err) {
         if (span) this.trace.end(span, 'error', 'channel_send_failed');
         this.store.markMessage(message.id, false);
+        if (!body.waitReminder) blockedOwners.add(message.ownerId);
         this.log(`消息发送失败（第 ${message.attempts + 1} 次）：${(err as Error).message}`);
       }
     }
