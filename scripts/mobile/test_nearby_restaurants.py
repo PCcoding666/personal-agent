@@ -132,6 +132,54 @@ class NearbyTests(unittest.IsolatedAsyncioTestCase):
         data['a11y_tree']['children'].append(element('确认支付', (80,300,900,900), cls='android.app.Dialog'))
         self.assertEqual(nb.inspect(data, '粤菜', submitted=True)[0], 'blocked')
 
+    async def test_restored_listing_with_verified_toolbar_returns_once_and_rereads(self):
+        old = listing()
+        header = old['a11y_tree']['children'].pop(0)
+        back = element('返回 按钮', (0,115,75,191), 'back_layout', isClickable=True)
+        old['a11y_tree']['children'].extend([
+            element(box=(0,90,1000,205), children=[back, header]),
+            element(box=(0,100,1000,200), isClickable=True)])
+        self.assertEqual(nb.inspect(old, '粤菜')[0], 'leave_results')
+        header_box = header['boundsInScreen']
+        for top, bottom in ((-150,1),(194,202)):
+            header['boundsInScreen'] = dict(header_box,top=top,bottom=bottom)
+            self.assertNotEqual(nb.inspect(old, '粤菜')[0], 'leave_results')
+        header['boundsInScreen'] = header_box
+        popup = element('选择优惠券', (125,350,900,950), 'popup_window_container', isClickable=True)
+        old['a11y_tree']['children'].append(popup)
+        self.assertEqual(nb.inspect(old, '粤菜')[0], 'blocked')
+        old['a11y_tree']['children'].pop()
+        driver = Mock(start_app=AsyncMock(), press_button=AsyncMock(), tap=AsyncMock(), screenshot=AsyncMock())
+        with TemporaryDirectory() as tmp, patch.object(nb,'read_ui',AsyncMock(return_value=old)), patch.object(nb.asyncio,'sleep',AsyncMock()):
+            result = await nb.search_nearby(driver, {'nearbyQuery':'粤菜'}, Trajectory(tmp), Mock())
+        self.assertEqual(result['status'], 'incomplete')
+        driver.press_button.assert_awaited_once_with('back')
+        driver.tap.assert_not_awaited()
+        driver.screenshot.assert_not_awaited()
+        old['a11y_tree']['children'].append(element('确认支付', (80,300,900,900), cls='android.app.Dialog'))
+        self.assertEqual(nb.inspect(old, '粤菜')[0], 'blocked')
+
+    def test_delivery_listing_requires_dine_in_and_uses_merchant_distance_only(self):
+        def mixed_card(badge):
+            return [element(box=(0,375,1000,985)),element('广府小馆',(182,400,525,440)),
+                    element('外卖',(906,405,974,439)),element('★ 4.7 月售99+ 起送￥30',(175,461,690,495)),
+                    element('25分钟',(860,461,980,495)),element(badge,(610,516,825,548)),
+                    element('982m',(900,516,982,548)),element('¥58',(190,870,280,903))]
+        self.assertEqual(nb.candidates_from_page(mixed_card('可堂食 明厨亮灶'),SIZE),
+                         [dict(name='广府小馆',price=None,distance='982m',rating='4.7')])
+        for badge in ('仅配送','不可堂食','暂不支持堂食'):
+            self.assertEqual(nb.candidates_from_page(mixed_card(badge), SIZE), [])
+        conflict=mixed_card('可堂食')
+        conflict.append(element('暂不支持堂食',(615,510,809,549)))
+        self.assertEqual(nb.candidates_from_page(conflict,SIZE),[])
+        missing_badge=mixed_card('不可堂食')
+        missing_badge[2]['text']=''
+        missing_badge[3]['text']='★ 4.7 982m 月售99+ 起送￥30'
+        self.assertEqual(nb.candidates_from_page(missing_badge,SIZE),[])
+        card=mixed_card('可堂食')
+        card[6]['text']='305km'
+        self.assertEqual(nb.candidates_from_page(card, SIZE), [])
+
     def test_clipped_distance_cannot_establish_a_local_merchant(self):
         nodes = [element(box=(0,1910,1000,2250)), element('广府小馆',(230,1945,620,1988)),
                  element('660m',(775,1999,929,2055))]

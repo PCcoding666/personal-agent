@@ -45,7 +45,7 @@ def unique_id(nodes, name):
     return found[0] if len(found) == 1 else None
 
 
-DIALOG = re.compile(r'Dialog|PopupWindow|BottomSheet|popover|modal', re.I)
+DIALOG = re.compile(r'Dialog|Popup[_-]?Window|Bottom[_-]?Sheet|popover|modal', re.I)
 CONFIRMATION = re.compile(r'(?:确认|立即|继续)(?:支付|付款|下单|取号)|提交订单|确认预订|请输入支付密码|同意并继续|是否.{0,12}(?:确认|离开|放弃)')
 INTERACTIVE = ('isClickable','isLongClickable','isEditable','isCheckable','isScrollable')
 
@@ -133,8 +133,24 @@ def inspect(page, query, *, submitted=False):
             if 0 <= left < right <= width and 0 <= top < bottom <= height:
                 return 'results', header, nodes
             return 'unknown', None, nodes
-        # A restored listing must re-enter search through a safe control.
-        return target('open', header)
+        # A restored listing must re-enter search. A full-width feed can overlap
+        # the toolbar in the tree. Android Back returns without tapping that feed.
+        opening = target('open', header)
+        if opening[0] == 'blocked' and not submitted:
+            back = unique_id(nodes, 'back_layout')
+            if back and label(back) in {'返回', '返回按钮', '返回 按钮'}:
+                path = ancestry(page['a11y_tree'], back)
+                x, y, right, bottom = bounds(back)
+                hx, hy, hr, hb = bounds(header)
+                same_row = (0 <= x < right <= hx < hr <= width and
+                            0 <= min(y, hy) and max(y, hy) < min(bottom, hb) and max(bottom, hb) <= height * .18)
+                def contains_controls(parent):
+                    px, py, pr, pb = bounds(parent)
+                    return (px <= x and pr >= hr and py <= min(y, hy) and max(bottom, hb) <= pb <= height * .18
+                            and bool(ancestry(parent, header)))
+                if same_row and any(contains_controls(parent) for parent in path[:-1]) and all(n.get('isEnabled') is not False for n in path):
+                    return 'leave_results', back, nodes
+        return opening
     bar = unique_id(nodes, 'search_layout_area')
     if bar and unique_id(nodes, 'address_twoLine_name'):
         return target('open', bar)
@@ -224,6 +240,22 @@ def candidates_from_page(nodes, size, recognized=()):
                     box[0] >= width*.12 and conf >= .15]
         row = ' '.join(word for word,_ in metadata)
         distance = DISTANCE.search(row)
+        details = [(text,box) for text,box,confidence,_ in cells if confidence >= .2 and
+                   title_box[3] <= (box[1]+box[3])/2 <= min(bottom, top+width*.19)]
+        if any(re.search(r'(?:不可|不支持|暂停|不提供|无)堂食|仅(?:限|支持)?(?:配送|外卖)', text) for text,_ in details):
+            continue
+        delivery = ('月售' in row and ('起送' in row or '配送费' in row)) or any(
+            text == '外卖' and box[0] >= width*.80 and top <= (box[1]+box[3])/2 <= title_box[3]
+            for text,box,confidence,_ in cells if confidence >= .3)
+        if delivery:
+            # These cards place the dine-in badge and distance on a separate row from
+            # the delivery minimum and time. Keep product and delivery prices out.
+            if not any(re.fullmatch(r'可堂食(?:\s+.*)?', text) for text,_ in details):
+                continue
+            distances = {text for text,box in details if box[0] >= width*.8 and DISTANCE.fullmatch(text)}
+            if len(distances) != 1:
+                continue
+            distance = DISTANCE.fullmatch(distances.pop())
         if (distance and not local_distance(distance.group(1))) or (not distance and not nearby_scope):
             continue
         price = PRICE.search(row)
@@ -286,6 +318,7 @@ async def search_nearby(driver, req, trace, latch):
         raise ValueError('缺少有效的附近餐厅搜索关键词')
     frames, candidates = [], []
     submitted = False
+    left_restored_results = False
     step = 0
 
     def end(status, message):
@@ -323,6 +356,8 @@ async def search_nearby(driver, req, trace, latch):
                 await asyncio.sleep(.7)
                 continue
             return end('incomplete','已进入美团，当前页面没有识别到可核对的餐厅搜索入口或结果。')
+        if stage == 'leave_results' and left_restored_results:
+            return end('incomplete','返回后仍显示上一次的结果，未能重新发起搜索。')
         if repeats > 1:
             return end('incomplete','美团页面未切换，已停在最后一个可核对的步骤。')
         # Home and editable controls may show an earlier search. Recheck every stage,
@@ -374,11 +409,15 @@ async def search_nearby(driver, req, trace, latch):
             with trace.span('action','click'):
                 await driver.tap(*center(next_node))
             submitted = stage == 'submit'
+        elif stage == 'leave_results':
+            with trace.span('action', 'system_button'):
+                await driver.press_button('back')
+            left_restored_results = True
         elif stage == 'type':
             with trace.span('action','type'):
                 if await driver.input_text(query, clear=True) is False:
                     return end('incomplete','未能把搜索词输入美团搜索框。')
         step += 1
-        print('PA_PROGRESS '+{'open':'打开美团搜索','focus':'选中搜索框','type':'输入餐厅搜索词','submit':'查询附近商家','back':'返回门店列表'}[stage],file=sys.stderr,flush=True)
+        print('PA_PROGRESS '+{'open':'打开美团搜索','focus':'选中搜索框','type':'输入餐厅搜索词','submit':'查询附近商家','back':'返回门店列表','leave_results':'退出上一次的搜索结果'}[stage],file=sys.stderr,flush=True)
         await asyncio.sleep(.7)
     return end('incomplete','已停止本次查询，尚未取得可核实的门店候选。')
