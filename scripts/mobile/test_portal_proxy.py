@@ -46,6 +46,7 @@ class PortalProxyTests(unittest.IsolatedAsyncioTestCase):
             }
             with patch.dict(os.environ, proxy_env, clear=True):
                 await check_connection({"device": phone})
+                self.assertEqual(device_requests, [("GET", "/version", "Bearer test-device-token")])
                 driver = portal_driver(phone, "test-device-token", timeout=2)
                 await driver.connect()
                 # Exercise the same authenticated client after the handshake as well.
