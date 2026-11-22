@@ -27,6 +27,14 @@ export function quietFor(task: Task): { quiet: true } | undefined {
   return task.origin === 'dm' ? undefined : { quiet: true };
 }
 
+function changedScenarioWait(checkpoint: Record<string, unknown>): Extract<WorkerOutcome, {status:'waiting_user'}> {
+  const prompt = '手机任务已按你的新要求更新。请解锁手机并回复“好了”，继续更新后的任务。';
+  return {status:'waiting_user', reason:'question', prompt, checkpoint:{
+    ...checkpoint, humanVerification:true, waitPrompt:prompt, waitReason:undefined,
+    unlockNoticeSent:undefined, unlockBeforeLaunch:undefined, screenWaitDevice:undefined, screenResumeAttempt:undefined,
+  }};
+}
+
 type WaitReminder = OutboundMessage & { taskId: string };
 
 const LEGACY_WAIT_REMINDER = /^任务「[\s\S]*」还在等你处理（([^）]+)）。$/;
@@ -306,7 +314,12 @@ export class ControlService {
         if(traceId && taskTrace) this.trace.merge(traceId,taskTrace);
         if(task.kind==='mobile_task' && decision.args) {
           const cp=(task.checkpoint ?? {}) as any;
-          this.store.updateTask(task.id,{checkpoint:{...cp,args:{...cp.args,...decision.args}}});
+          const updated={...cp,args:{...cp.args,...decision.args}};
+          this.store.updateTask(task.id,{checkpoint:updated});
+          if (task.waitingFor==='screen_unlock' && updated.args.scenario!=='nearby_restaurants') {
+            if (taskTrace) this.trace.finishWait(taskTrace,'cancelled','scenario_changed');
+            await this.applyOutcome(task,changedScenarioWait(updated));
+          }
         }
         if (decision.ack) await this.send(ev.ownerId, { type: 'text', text: decision.ack, taskId: task.id, data: ev.kind === 'dm' ? undefined : { quiet: true } },traceId,ev.id);
         this.deliver(this.store.getTask(task.id)!, ev);
@@ -457,6 +470,7 @@ export class ControlService {
       const current=this.store.getTask(task.id);
       if (current?.state!=='waiting_user' || current.waitingFor!=='screen_unlock' || current.updatedAt!==task.updatedAt || unavailable()) return;
       const cp=current.checkpoint as any;
+      if (cp?.args?.scenario!=='nearby_restaurants' || cp.screenWaitDevice!==mobile.device) return;
       const traceId=this.trace.lookup(`task:${task.id}`);
       if (traceId) this.trace.finishWait(traceId, 'success', 'screen_unlocked');
       this.store.updateTask(task.id, {state:'queued', waitingFor:undefined, checkpoint:{
@@ -483,18 +497,22 @@ export class ControlService {
         this.store.updateTask(task.id, { state: 'waiting_event', checkpoint: o.checkpoint, waitingFor: 'event', wakeAt: o.wakeAt }, true);
         break;
       case 'waiting_user': {
+        const current=this.store.getTask(task.id)?.checkpoint as any;
         const wait=o.checkpoint as Record<string, unknown> | undefined;
         if (task.kind==='mobile_task' && wait?.waitReason==='screen_unlock' && (wait.args as any)?.scenario==='nearby_restaurants') {
-          this.store.updateTask(task.id, {state:'waiting_user', waitingFor:'screen_unlock', checkpoint:{...wait, unlockNoticeSent:true}}, true);
-          const traceId=this.trace.lookup(`task:${task.id}`);
-          if (traceId) this.trace.start(traceId, 'screen_unlock_wait', 'user_wait');
-          if (wait.unlockNoticeSent!==true) await this.send(task.ownerId, {
-            type:'text', text:o.prompt, taskId:task.id, data:{...quietFor(task), screenUnlockNotice:true},
-          });
-          break;
+          const args=current?.args ?? wait.args;
+          if (args?.scenario==='nearby_restaurants') {
+            this.store.updateTask(task.id, {state:'waiting_user', waitingFor:'screen_unlock', checkpoint:{...wait, args, unlockNoticeSent:true}}, true);
+            const traceId=this.trace.lookup(`task:${task.id}`);
+            if (traceId) this.trace.start(traceId, 'screen_unlock_wait', 'user_wait');
+            if (wait.unlockNoticeSent!==true) await this.send(task.ownerId, {
+              type:'text', text:o.prompt, taskId:task.id, data:{...quietFor(task), screenUnlockNotice:true},
+            });
+            break;
+          }
+          o=changedScenarioWait({...wait,args});
         }
         const waitingFor = o.reason === 'approval' ? `approval:${o.approvalId}` : o.reason;
-        const current=this.store.getTask(task.id)?.checkpoint as any;
         const checkpoint=task.kind==='mobile_task' && (o.checkpoint as any)?.humanVerification
           ? {...(o.checkpoint as any),args:current?.args ?? (o.checkpoint as any).args} : o.checkpoint;
         this.store.updateTask(task.id, { state: 'waiting_user', checkpoint, waitingFor }, true);
