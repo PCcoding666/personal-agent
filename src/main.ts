@@ -238,6 +238,9 @@ async function serve(): Promise<void> {
       busy = false;
     }
   }, config.context.scanIntervalSec * 1000);
+  const unlockTimer = setInterval(() => {
+    void control.refreshScreenUnlock().catch(() => control.log('手机解锁检查暂时不可用'));
+  }, 10_000);
   const wdTimer = setInterval(() => void watchdog.check().catch(() => {}), config.watchdog.intervalSec * 1000);
 
   let web: { url: string; close(): void } | undefined;
@@ -323,6 +326,7 @@ async function serve(): Promise<void> {
   async function shutdown(): Promise<void> {
     clearInterval(scanTimer);
     clearInterval(wdTimer);
+    clearInterval(unlockTimer);
     web?.close();
     await app.close();
     process.exit(0);

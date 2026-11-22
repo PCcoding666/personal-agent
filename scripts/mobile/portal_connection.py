@@ -20,15 +20,19 @@ def portal_driver(device, token=None, *, token_file=None, timeout=20):
     return AndroidPortalHttpDriver(device, token, timeout=timeout, transport=httpx.AsyncHTTPTransport())
 
 
-async def check_connection(config):
+async def connect_read_only(driver):
+    # Skip Android's optional deep-link POST probes. Nearby only needs the base API.
     from mobilerun_core_local.driver.portal_http import PortalHttpDriver
+    await PortalHttpDriver.connect(driver)
 
+
+async def check_connection(config):
     driver = portal_driver(config['device'], token_file=config.get('tokenFile'))
     # The SDK accepts an owned transport but exposes no public driver close method.
     async with driver.transport:
         # Use the same authenticated /version handshake as tasks. Android's later
         # optional capability probes have independent timeouts and do not measure reachability.
-        await PortalHttpDriver.connect(driver)
+        await connect_read_only(driver)
 
 
 if __name__ == '__main__':

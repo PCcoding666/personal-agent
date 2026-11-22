@@ -83,3 +83,11 @@ data/mobile/venv/bin/python -m unittest discover -s scripts/mobile -p 'test_*.py
 当前支持只读搜索/排队/订位信息核对。联系人填写、提交预订、取号与取消尚未实现；明确授权不会把这些未实现动作自动变成可执行动作。工作台显示能力缺口，PA 不应再承诺正在填写/提交。
 
 验收见 `docs/mobile-harness-acceptance-2026-11-17.md`。人工暂停的活动任务边界已有回归；本轮真机只验证只读任务和空闲时暂停/继续，没有声称验证过所有中途接管情形。
+
+## 附近餐厅查询与锁屏
+
+“帮我查一下我现在位置附近的粤菜聚餐地点”使用美团的只读附近搜索。任务页列出已核对的门店，距离、人均和评分缺失时标为“未显示”。位置权限或地点切换页面需要用户确认时，先在手机处理。
+
+无线任务需要手机 Portal 的鉴权接口 `GET /device_status`。本地 PA 版 Portal 可以将 `deploy/portal/pa2-to-pa3.patch` 应用到匹配的 pa2 源码，在 Android 项目中运行 `./gradlew -PversionName=0.7.28-pa3 -PversionCode=556 assembleDebug`。升级已安装版本需要同签名。该版本响应标准成功封包，result 中包含布尔值 interactive 与 keyguardLocked。
+
+附近查询检测到锁屏后会保留任务编号。解锁前任务只探测设备状态。若在查询中途锁屏，请回到美团，以便确认目标应用可读。任务页展示等待与恢复、每次请求的接口、耗时和请求编号，以及可用的步骤截图。客户端和 Android 日志使用相同的请求编号。对未取得响应头的请求，手机端日志可以进一步区分是否收到完整请求和是否开始处理。
