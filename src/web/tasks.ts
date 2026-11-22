@@ -1,3 +1,4 @@
+import { MESSAGE_DISCARDED } from '../control/store.ts';
 // Read-only task inspection. No ControlService, collector or device calls belong here.
 import {readFileSync, readdirSync, realpathSync, lstatSync, statSync} from 'node:fs';
 import {join, resolve, dirname} from 'node:path';
@@ -139,7 +140,7 @@ export class TaskTraces {
     }
     // Explicit taskId is authoritative; no conversation-wide message joins.
     for(const m of this.db.prepare("SELECT id,body,sent,attempts,created_at FROM messages WHERE owner_id=? AND json_valid(body) AND json_extract(body,'$.taskId')=? ORDER BY id").all(this.owner,row.id) as Row[]) {
-      const msg=parsed(m.body);records.push({id:`message-${m.id}`,at:m.created_at,name:'message_record',status:m.sent?'channel_accepted':'pending_delivery',text:this.text(msg.text),failedAttempts:m.attempts});
+      const msg=parsed(m.body);records.push({id:`message-${m.id}`,at:m.created_at,name:'message_record',status:m.sent===MESSAGE_DISCARDED?'delivery_discarded':m.sent?'channel_accepted':'pending_delivery',text:this.text(msg.text),failedAttempts:m.attempts});
     }
     records.push({id:`task-${row.id}`,at:row.updated_at,name:'task_state_record',status:code(row.state),text:this.text(row.result)});
     records.sort((a,b)=>(a.at??'').localeCompare(b.at??''));

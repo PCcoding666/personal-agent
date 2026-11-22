@@ -191,3 +191,47 @@ test('有轨迹的微信回复无令牌时保留持久发件箱，收到本人�
    assert.equal(rows.at(-1).category,'retry');
  }finally{await app.close();}
 });
+
+test('微信恢复后，新消息先收到答复，同一次等待最多补发一条提醒', async () => {
+  const fake = fakeApi();
+  const dir = mkdtempSync(join(tmpdir(), 'pa-wx-reminder-'));
+  const state = new WeixinState(dir);
+  state.saveAccount({ token: 'tok-1', baseUrl: 'https://ilinkai.weixin.qq.com', userId: OWNER_WX, botId: 'bot-1', savedAt: 'now' });
+  let unavailable = false;
+  const channel = new WeixinChannel({
+    stateDir: dir,
+    fetch: async (url, init) => unavailable && String(url).includes('/sendmessage')
+      ? new Response(JSON.stringify({ ret: 1, errcode: 40014 }), { status: 200 })
+      : fake.fetch(url, init),
+  });
+  const app = await setup({ channel: 'console+weixin' }, [weixinChannelPlugin(channel)]);
+  try {
+    await channel.handle(app.control, wxMsg('你好'));
+    fake.sent.length = 0;
+    const title = '模拟手机查询';
+    const task = app.store.createTask('me', title, 'mobile_task', 'dm');
+    app.store.updateTask(task.id, {
+      state: 'waiting_user',
+      waitingFor: 'question',
+      checkpoint: { waitPrompt: '手机暂时离线，请打开 Redmi 上的 Portal。' },
+    }, true);
+
+    unavailable = true;
+    for (let cycle = 0; cycle < 3; cycle++) {
+      app.advance(121);
+      await app.watchdog.check();
+    }
+    const pendingBeforeRecovery = app.store.unsentMessages().filter(m => m.body.taskId === task.id);
+
+    unavailable = false;
+    await channel.handle(app.control, wxMsg('你好'));
+    assert.equal(fake.sent.length, 2);
+    assert.doesNotMatch(fake.sent[0].text, /模拟手机查询/);
+    assert.match(fake.sent[1].text, /手机暂时离线，请打开 Redmi 上的 Portal/);
+    assert.doesNotMatch(fake.sent[1].text, /question/);
+    assert.equal(pendingBeforeRecovery.length, 1);
+    assert.equal(app.store.unsentMessages().length, 0);
+  } finally {
+    await app.close();
+  }
+});
