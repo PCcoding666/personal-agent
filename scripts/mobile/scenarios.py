@@ -13,6 +13,7 @@ WATER_GOAL = (
 
 
 def scenario_for(name):
+    if name == 'nearby_restaurants': return {'package':'com.sankuai.meituan','goal':None}
     if name == 'meituan_queue': return {'package':'com.sankuai.meituan','goal':QUEUE_GOAL}
     if name == 'dianping_booking': return {'package':'com.dianping.v1','goal':None}
     if name == 'meituan_booking': return {'package':'com.sankuai.meituan','goal':None}

@@ -46,6 +46,8 @@ data/mobile/venv/bin/mobilerun setup --device YOUR_SERIAL
 
 Portal 提供带令牌的 HTTP 控制接口，不需要一直插 USB。可将 `mobile.device` 配为 `http://PHONE_PRIVATE_IP:8080`，`mobile.tokenFile` 指向本地权限为 0600 的令牌文件。也可以临时使用 `--device <URL>`。运行时的 HTTP-only driver 不依赖 ADB，不自动退回 USB。
 
+微信手机任务、本地真机测试（例如 `./bin/pa mobile doctor`）和常驻连接检查共用同一无线驱动。把 `mobile.device` 设置为手机的 Tailscale 地址，三者就会直连该地址。仅手机 Portal 使用独立的 HTTP 传输，模型客户端继续使用各自的代理配置。
+
 同一 Wi-Fi 是一种连接方法。手机使用移动网络时，可让手机和 Mac 加入同一 Tailscale 私网，再使用手机的私网地址。手机加入私网需要本人登录、确认 VPN 请求；不要把 Portal 的端口直接暴露到公网，不启用公共隧道。Mac 已有私网连接不代表手机已接入。
 
 USB 运行会保存原输入法，结束时仅在当前仍为 Portal 输入法的情况下还原，保留用户中途手动切换。HTTP 模式不会调用 ADB 设置输入法；无线中文输入需要单独验收。
@@ -81,3 +83,13 @@ data/mobile/venv/bin/python -m unittest discover -s scripts/mobile -p 'test_*.py
 当前支持只读搜索/排队/订位信息核对。联系人填写、提交预订、取号与取消尚未实现；明确授权不会把这些未实现动作自动变成可执行动作。工作台显示能力缺口，PA 不应再承诺正在填写/提交。
 
 验收见 `docs/mobile-harness-acceptance-2026-11-17.md`。人工暂停的活动任务边界已有回归；本轮真机只验证只读任务和空闲时暂停/继续，没有声称验证过所有中途接管情形。
+
+## 附近餐厅查询与锁屏
+
+“帮我查一下我现在位置附近的粤菜聚餐地点”使用美团的只读附近搜索。任务页列出已核对的门店，距离、人均和评分缺失时标为“未显示”。位置权限或地点切换页面需要用户确认时，先在手机处理。
+
+无线任务需要手机 Portal 的鉴权接口 `GET /device_status`。本地 PA 版 Portal 可以将 `deploy/portal/pa2-to-pa3.patch` 应用到匹配的 pa2 源码，在 Android 项目中运行 `./gradlew -PversionName=0.7.28-pa3 -PversionCode=556 assembleDebug`。升级已安装版本需要同签名。该版本响应标准成功封包，result 中包含布尔值 interactive 与 keyguardLocked。
+
+附近查询检测到锁屏后会保留任务编号。解锁前任务只探测设备状态。若在查询中途锁屏，请回到美团，以便确认目标应用可读。任务页展示等待与恢复、每次请求的接口、耗时和请求编号，以及可用的步骤截图。客户端和 Android 日志使用相同的请求编号。对未取得响应头的请求，手机端日志可以进一步区分是否收到完整请求和是否开始处理。
+
+若美团启动后连续读取超时，可用客户端请求编号核对手机日志。在实测的 Redmi 上，系统在启动美团时冻结了仍持有前台服务的 Portal 进程。结合小米冻结记录、进程 cgroup 的 frozen 状态与 socket-acceptor 线程状态，可以确认该原因。仅凭读取超时无法判定系统冻结。

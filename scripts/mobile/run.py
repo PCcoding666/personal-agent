@@ -11,6 +11,7 @@ import sys
 import time
 from typing import ClassVar
 from contextlib import nullcontext
+from portal_availability import read_ui, require_unlocked, screen_lock_state, validate_tree, ScreenUnlockWait
 from mobile_trace import Trajectory, reason_code, PolicyRejection, HumanVerification, ManualTakeover, DeviceConnectionError
 
 from policy import check_target, preview_form, assert_same_target, check_search_target, flatten, labels
@@ -43,6 +44,7 @@ class SafetyLatch:
     def __init__(self, trace=None, control_file=None): self.failure = None; self.trace = trace; self.policy_failure = False; self.human_required = False; self.manual_takeover = False; self.reobservations = 0; self.control_file=control_file
 
     def ensure(self):
+        if isinstance(self.failure, (DeviceConnectionError, ScreenUnlockWait)): raise self.failure
         if self.failure: raise (ManualTakeover if self.manual_takeover else HumanVerification if self.human_required else PolicyRejection if self.policy_failure else RuntimeError)(self.failure)
         if self.control_file and Path(self.control_file).exists() and json.loads(Path(self.control_file).read_text()).get('paused') is True:
             self.manual_takeover=True;self.human_required=True;self.policy_failure=True
@@ -51,7 +53,7 @@ class SafetyLatch:
 
     def fail(self, reason):
         if not self.failure:
-            self.failure = str(reason) or '执行结果不明，停止操作'
+            self.failure = reason if isinstance(reason, (DeviceConnectionError, ScreenUnlockWait)) else str(reason) or '执行结果不明，停止操作'
             self.policy_failure = isinstance(reason,PolicyRejection)
             self.human_required = isinstance(reason,HumanVerification)
             self.manual_takeover = isinstance(reason,ManualTakeover)
@@ -88,14 +90,6 @@ class SafetyLatch:
             self.fail(exc)
 
 
-def validate_tree(data):
-    if not isinstance(data, dict) or not isinstance(data.get('a11y_tree'), dict) or not isinstance(data.get('phone_state'), dict) or not isinstance(data.get('device_context'), dict):
-        raise ValueError('Portal 界面数据格式无效')
-    bounds = data['device_context'].get('screen_bounds', {})
-    if not data['phone_state'].get('packageName') or not all(isinstance(bounds.get(k), (int,float)) and bounds[k] > 0 for k in ['width','height']):
-        raise ValueError('Portal 缺少前台应用或屏幕尺寸')
-
-
 class KeyboardRestore:
     """Restore USB keyboard only while our Portal keyboard is still selected."""
     def __init__(self, device, portal_ime):
@@ -119,20 +113,6 @@ class KeyboardRestore:
 
 MAX_EARLY_COMPLETIONS=5
 SCREEN_LOCKED_MESSAGE='手机已熄屏或锁屏。请点亮并解锁手机后重试；测试期间可在开发者选项中打开“充电时保持唤醒”。手机未执行任何操作。'
-
-
-async def screen_lock_state(driver):
-    """USB only: 'screen_off', 'locked', 'unlocked', or None when it cannot be checked (e.g. HTTP Portal)."""
-    dev = getattr(driver, 'device', None)
-    if dev is None or not hasattr(dev, 'shell'): return None
-    try:
-        power = str(await asyncio.wait_for(dev.shell('dumpsys power'), 5))
-        window = str(await asyncio.wait_for(dev.shell('dumpsys window'), 5))
-    except Exception:
-        return None
-    if re.search(r'mWakefulness=(Asleep|Dozing)', power): return 'screen_off'
-    if re.search(r'(isKeyguardShowing|mKeyguardShowing|mShowingLockscreen|mDreamingLockscreen)=true', window): return 'locked'
-    return 'unlocked'
 
 
 def classify_connect_failure(state, accessibility_enabled, portal_responds):
@@ -244,12 +224,7 @@ class RestrictedProvider:
         self.latch.ensure()
         try:
             print('PA_PROGRESS 正在读取目标应用界面', file=sys.stderr, flush=True)
-            data = await self.driver.get_ui_tree()
-            validate_tree(data)
-            if data['phone_state']['packageName'] != self.package:
-                if await screen_lock_state(self.driver) in ('locked','screen_off'):
-                    self.latch.fail('运行中手机熄屏或锁屏，已停止操作。请点亮并解锁手机后重新发起任务。')
-                self.latch.fail('当前已离开目标应用，停止操作')
+            data = await read_ui(self.driver, self.latch.trace, expected_package=self.package)
             ui = self.provider._state_from_data(data)
             if queue_barrier_reason(ui.formatted_text,ui.elements)=='human_verification':
                 trace=self.latch.trace
@@ -277,7 +252,7 @@ async def execute(req, trace=None):
     # Lazy imports keep policy tests independent of the large runtime.
     from mobilerun import MobileAgent, MobileConfig, DeviceConfig, AgentConfig, FastAgentConfig, ToolsConfig, LoggingConfig, TelemetryConfig, AppCardConfig
     from mobilerun.tools import AndroidDriver
-    from mobilerun_core_local.driver.android.http import AndroidPortalHttpDriver
+    from portal_connection import connect_read_only, portal_driver
     from mobilerun.agent.utils import actions
     from mobilerun.tools.ui.provider import AndroidStateProvider
     from mobilerun.tools.filters import DetailedFilter
@@ -292,6 +267,7 @@ async def execute(req, trace=None):
     except BlockingIOError: raise RuntimeError('另一项手机任务正在运行，请等待完成')
     scenario = scenario_for(req.get('scenario', 'meituan_booking'))
     package = scenario['package']
+    nearby = req.get('scenario') == 'nearby_restaurants'
     shopping = req.get('scenario') == 'taobao_water'
     queue = req.get('scenario') == 'meituan_queue'
     if queue:
@@ -303,11 +279,7 @@ async def execute(req, trace=None):
     latch.ensure()
     keyboard = None
     if device.startswith(('http://', 'https://')):
-        token = os.environ.get('MOBILERUN_DEVICE_TOKEN')
-        if not token and req.get('tokenFile'):
-            token = Path(req['tokenFile']).read_text().strip()
-        if not token: raise RuntimeError('无线 Portal 缺少令牌，请配置 mobile.tokenFile')
-        driver = AndroidPortalHttpDriver(device, token, timeout=20)
+        driver = portal_driver(device, token_file=req.get('tokenFile'))
     else:
         driver = AndroidDriver(serial=device, use_tcp=True, portal_mode='required')
         from async_adbutils import adb
@@ -316,25 +288,32 @@ async def execute(req, trace=None):
     try:
         with trace.span("device_connect","connect"):
             try:
-                if keyboard: await keyboard.capture()
-                await driver.connect()
+                if keyboard:
+                    await keyboard.capture()
+                if nearby and keyboard is None:
+                    await connect_read_only(driver)
+                else:
+                    await driver.connect()
             except Exception as exc:
                 # Upstream says "Portal is not available" for every failed probe,
                 # including a cable pulled mid-run. Re-check so the user knows what to fix.
                 if keyboard: raise await diagnose_usb_failure(device, PORTAL_PACKAGE_NAME) from exc
-                raise DeviceConnectionError('portal_unavailable', f'无法通过网络连接手机 Portal（{device}）：请检查手机与 Mac 是否在同一网络或私网、Portal 是否仍在运行、令牌是否已更新。手机未执行任何操作。') from exc
+                raise DeviceConnectionError('portal_unavailable', '无法通过网络连接手机 Portal：请检查手机与 Mac 是否在同一网络或私网、Portal 是否仍在运行、令牌是否已更新。手机未执行任何操作。') from exc
         if req['mode'] == 'doctor':
             with trace.span('observe','get_state'):
-                doctor_tree=await driver.get_ui_tree()
+                doctor_tree=await read_ui(driver, trace)
             with trace.span('verification','evidence'):
                 validate_tree(doctor_tree)
             return dict(status='ready', summary='Portal 已连接，界面结构读取和格式校验通过；尚未验证导航。', steps=0)
-        key = os.environ.get(req['apiKeyEnv'])
-        if not key: raise RuntimeError('没有配置模型凭据：' + req['apiKeyEnv'])
-        if not req.get('model'): raise RuntimeError('没有配置手机模型')
+        key = None if nearby else os.environ.get(req['apiKeyEnv'])
+        if not nearby and not key: raise RuntimeError('没有配置模型凭据：' + req['apiKeyEnv'])
+        if not nearby and not req.get('model'): raise RuntimeError('没有配置手机模型')
         with trace.span("device_connect","check_lock"):
-            if await screen_lock_state(driver) in ('locked','screen_off'):
-                raise DeviceConnectionError('screen_locked', SCREEN_LOCKED_MESSAGE)
+            await require_unlocked(driver, trace, allow_unlock_wait=nearby, before_launch=True)
+            latch.ensure()
+        if nearby:
+            from nearby_restaurants import search_nearby
+            return await search_nearby(driver, req, trace, latch)
         with trace.span("device_connect","launch_app"):
             await driver.start_app(package)
         await asyncio.sleep(1)
@@ -565,6 +544,10 @@ def main():
             observed_steps=sum(json.loads(line).get('event')=='FastAgentResponseEvent' for line in (root/'events.jsonl').read_text().splitlines())
         result = dict(status='waiting_user' if isinstance(exc,HumanVerification) else 'blocked' if isinstance(exc,PolicyRejection) else 'error', summary=message.replace('human_verification: ','')[:1200], steps=observed_steps)
         if isinstance(exc,HumanVerification):result['waitReason']='manual_takeover' if isinstance(exc,ManualTakeover) else 'human_verification'
+        if isinstance(exc, ScreenUnlockWait):
+            result['waitReason'] = 'screen_unlock'
+            if exc.before_launch:
+                result['unlockBeforeLaunch'] = True
         if isinstance(exc,DeviceConnectionError):result['connectIssue']=exc.code
         code = 0 if isinstance(exc,PolicyRejection) else 1
     trace.summary()

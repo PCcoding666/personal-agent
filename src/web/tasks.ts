@@ -112,7 +112,13 @@ export class TaskTraces {
           if(previous?.endedAt&&!end)continue;
           steps.set(r.stepId,{id:r.stepId,at,name:code(r.name),phase:code(r.phase),attempt:Number.isInteger(r.attempt)&&r.attempt>0?r.attempt:1,
             endedAt:end?date(r.endedAt??r.timestamp):undefined,status:end?code(r.status):'unfinished',durationMs:end?positive(r.durationMs):undefined,
-            reason:end?code(r.ruleCode??r.reasonCode):undefined,artifacts});
+            reason:end?code(r.ruleCode??r.reasonCode):undefined,artifacts,
+            portalTimingMs:r.portalTimingMs && typeof r.portalTimingMs==='object' ? Object.fromEntries(
+              ['queue','headers','handler'].filter(k=>Number.isInteger(r.portalTimingMs[k]) && r.portalTimingMs[k]>=0 && r.portalTimingMs[k]<=60000)
+                .map(k=>[k,r.portalTimingMs[k]])) : undefined,
+            portalPath:['/device_status','/state_full','/version'].includes(r.portalPath)?r.portalPath:undefined,
+            errorPhase:['connect','read','response','decode','validate'].includes(r.errorPhase)?r.errorPhase:undefined,
+            requestId:typeof r.requestId==='string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(r.requestId)?r.requestId:undefined});
         }catch{invalid++;}
       }
       if(invalid)notices.push(`${invalid} 条不完整或不属于此任务的记录未展示。`);

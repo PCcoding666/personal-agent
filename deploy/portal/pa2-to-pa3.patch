@@ -1,0 +1,307 @@
+--- a/app/src/main/java/com/mobilerun/portal/api/ApiHandler.kt
++++ b/app/src/main/java/com/mobilerun/portal/api/ApiHandler.kt
+@@ -2,6 +2,8 @@
+
+ import android.accessibilityservice.AccessibilityService
+ import android.app.ActivityOptions
++import android.app.KeyguardManager
++import android.os.PowerManager
+ import android.app.ActivityManager
+ import android.Manifest
+ import android.content.ActivityNotFoundException
+@@ -190,6 +192,16 @@
+     // Queries
+     fun ping() = ApiResponse.Success("pong")
+
++    fun getDeviceStatus(): ApiResponse {
++        val power = context.getSystemService(PowerManager::class.java)
++        val keyguard = context.getSystemService(KeyguardManager::class.java)
++        if (power == null || keyguard == null) return ApiResponse.Error("Device status unavailable")
++        return ApiResponse.Success(JSONObject().apply {
++            put("interactive", power.isInteractive)
++            put("keyguardLocked", keyguard.isKeyguardLocked)
++        })
++    }
++
+     private fun requireAccessibilityService(): ApiResponse.Error? {
+         return if (stateRepo.hasAccessibilityService) {
+             null
+--- a/app/src/main/java/com/mobilerun/portal/service/SocketServer.kt
++++ b/app/src/main/java/com/mobilerun/portal/service/SocketServer.kt
+@@ -2,6 +2,7 @@
+
+ import android.content.ContentValues
+ import android.net.Uri
++import android.os.SystemClock
+ import android.util.Log
+ import com.mobilerun.portal.api.ApiHandler
+ import com.mobilerun.portal.api.ApiResponse
+@@ -46,6 +47,7 @@
+         private const val UNAUTHORIZED = "Unauthorized"
+     }
+
++    private val traceBudget = ProbeLogBudget()
+     private var serverSocket: ServerSocket? = null
+     private var isRunning = AtomicBoolean(false)
+     private var executorService: ExecutorService? = null
+@@ -121,11 +123,12 @@
+                 } catch (e: java.net.SocketTimeoutException) {
+                     continue // periodic wake to re-check isRunning
+                 }
++                val receivedAt = SystemClock.elapsedRealtime()
+                 // Bound per-request reads so a stuck client/handler can't own a
+                 // worker forever.
+                 try { clientSocket.soTimeout = CLIENT_SOCKET_TIMEOUT_MS } catch (_: Exception) {}
+                 try {
+-                    executorService?.submit { handleClient(clientSocket) }
++                    executorService?.submit { handleClient(clientSocket, receivedAt) }
+                 } catch (e: java.util.concurrent.RejectedExecutionException) {
+                     // Pool + queue full: fail fast with 503 instead of blocking.
+                     Log.w(TAG, "handler pool saturated; rejecting request with 503")
+@@ -150,7 +153,8 @@
+         }
+     }
+
+-    private fun handleClient(clientSocket: Socket) {
++    private fun handleClient(clientSocket: Socket, receivedAt: Long) {
++        val workerAt = SystemClock.elapsedRealtime()
+         try {
+             clientSocket.use { socket ->
+                 val reader = BufferedReader(InputStreamReader(socket.getInputStream()))
+@@ -172,6 +176,8 @@
+                 var authToken: String? = null
+                 var bearer: String? = null
+                 var authHeaders = 0
++                var requestIdHeaders = 0
++                var requestId: String? = null
+                 var lengthHeaders = 0
+                 var transferEncoding = false
+
+@@ -186,6 +192,9 @@
+                         bearer = value.takeIf { it.startsWith(BEARER_PREFIX, ignoreCase = true) }
+                             ?.substring(BEARER_PREFIX.length)?.trim()
+                         authHeaders++
++                    } else if (line.startsWith("X-Request-ID:", ignoreCase = true)) {
++                        requestIdHeaders++
++                        if (line.length <= 64) requestId = line.substringAfter(':').trim()
+                     } else if (line.startsWith("Content-Length:", ignoreCase = true)) {
+                         contentLength = line.substring(15).trim().toIntOrNull() ?: 0
+                         lengthHeaders++
+@@ -211,12 +220,26 @@
+                 }
+
+                 // Keep the existing unauthenticated liveness probe.
+-                if (path != "/ping" && authToken != configManager.authToken) {
++                val endpoint = path.substringBefore('?')
++                val expectedToken = configManager.authToken
++                if ((path != "/ping" && authToken != expectedToken) ||
++                    (endpoint == "/device_status" && (authHeaders != 1 || expectedToken.isEmpty()))) {
+                     sendErrorResponse(outputStream, HTTP_STATUS_UNAUTHORIZED, UNAUTHORIZED)
+                     return
+                 }
+                 when (method) {
+-                    "GET" -> handleGetRequest(path, outputStream)
++                    "GET" -> {
++                        val trace = ProbeTrace.create(
++                            endpoint, requestId.takeIf { requestIdHeaders == 1 }, expectedToken, authToken,
++                            receivedAt, workerAt, SystemClock.elapsedRealtime(), traceBudget,
++                        )
++                        try {
++                            if (trace?.logEnabled == true) Log.i(TAG, trace.startLine())
++                            handleGetRequest(path, outputStream, trace)
++                        } finally {
++                            if (trace?.logEnabled == true) Log.i(TAG, trace.finishLine(SystemClock.elapsedRealtime()))
++                        }
++                    }
+                     "POST" -> {
+                         handlePostRequest(path, reader, outputStream, contentLength)
+                     }
+@@ -255,7 +278,7 @@
+         sendHttpResponse(outputStream, response.toString())
+     }
+
+-    private fun handleGetRequest(path: String, outputStream: OutputStream) {
++    private fun handleGetRequest(path: String, outputStream: OutputStream, trace: ProbeTrace?) {
+         try {
+             // Special handling for legacy endpoints that map to dispatcher
+             // This project reuses dispatcher for everything now
+@@ -287,6 +310,7 @@
+                 path.startsWith("/a11y_tree") -> apiHandler.getTree()
+                 path.startsWith("/state_full") -> apiHandler.getStateFull(parseFilterParam(path))
+                 path.startsWith("/state") -> apiHandler.getState()
++                path.substringBefore('?') == "/device_status" -> apiHandler.getDeviceStatus()
+                 path.startsWith("/phone_state") -> apiHandler.getPhoneState()
+                 path.startsWith("/version") -> apiHandler.getVersion()
+                 path.startsWith("/packages") -> apiHandler.getPackages()
+@@ -296,12 +320,13 @@
+             if (response is ApiResponse.Binary) {
+                 sendBinaryResponse(outputStream, response.data, "image/png")
+             } else {
+-                sendHttpResponse(outputStream, response.toJson())
++                sendHttpResponse(outputStream, response.toJson(), trace)
+             }
+         } catch (e: Exception) {
+             sendHttpResponse(
+                 outputStream,
+                 ApiResponse.Error("Internal server error: ${e.message}").toJson(),
++                trace,
+             )
+         }
+     }
+@@ -416,10 +441,11 @@
+         return !queryString.contains("filter=false")
+     }
+
+-    private fun sendHttpResponse(outputStream: OutputStream, response: String) {
++    private fun sendHttpResponse(outputStream: OutputStream, response: String, trace: ProbeTrace? = null) {
+         try {
+             val responseBytes = response.toByteArray(Charsets.UTF_8)
+             val headers = "HTTP/1.1 $HTTP_STATUS_OK $HTTP_REASON_OK\r\n" +
++                    (trace?.responseHeaders(SystemClock.elapsedRealtime()) ?: "") +
+                     "Content-Type: application/json\r\n" +
+                     "Content-Length: ${responseBytes.size}\r\n" +
+                     "Access-Control-Allow-Origin: *\r\n" +
+--- /dev/null
++++ b/app/src/main/java/com/mobilerun/portal/service/ProbeTrace.kt
+@@ -0,0 +1,56 @@
++package com.mobilerun.portal.service
++
++import java.util.UUID
++
++/** Limit logcat traffic independently of whether the client gets timing headers. */
++internal class ProbeLogBudget {
++    private var windowAt = -1L
++    private var count = 0
++
++    @Synchronized fun acquire(now: Long): Boolean {
++        if (windowAt < 0 || now - windowAt >= 60_000) {
++            windowAt = now
++            count = 0
++        }
++        if (count >= 120) return false
++        count++
++        return true
++    }
++}
++
++internal class ProbeTrace private constructor(
++    private val route: String,
++    private val id: String,
++    private val receivedAt: Long,
++    private val workerAt: Long,
++    private val startAt: Long,
++    val logEnabled: Boolean,
++) {
++    companion object {
++        private val routes = setOf("/device_status", "/version", "/ping", "/state_full")
++        private val uuidV4 = Regex("[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
++
++        fun create(
++            route: String, candidate: String?, expectedToken: String, suppliedToken: String?,
++            receivedAt: Long, workerAt: Long, startAt: Long, budget: ProbeLogBudget,
++        ): ProbeTrace? {
++            if (route !in routes) return null
++            val id = candidate?.takeIf {
++                uuidV4.matches(it) && !it.equals(expectedToken, ignoreCase = true) &&
++                    !it.equals(suppliedToken, ignoreCase = true)
++            } ?: UUID.randomUUID().toString()
++            return ProbeTrace(route, id, receivedAt, workerAt, startAt, budget.acquire(startAt))
++        }
++    }
++
++    private fun prefix() = "probe id=$id route=$route"
++
++    fun startLine() = "${prefix()} receivedMs=$receivedAt workerMs=$workerAt startMs=$startAt"
++
++    fun finishLine(now: Long) = "${prefix()} finishMs=$now totalMs=${now - receivedAt}"
++
++    // The handler duration ends at response construction. finishMs also covers socket writes.
++    fun responseHeaders(now: Long) = "X-Request-ID: $id\r\n" +
++        "Server-Timing: queue;dur=${workerAt - receivedAt}, headers;dur=${startAt - workerAt}, " +
++        "handler;dur=${now - startAt}\r\n"
++}
+--- /dev/null
++++ b/app/src/test/java/com/mobilerun/portal/api/DeviceStatusTest.kt
+@@ -0,0 +1,38 @@
++package com.mobilerun.portal.api
++
++import android.app.KeyguardManager
++import android.content.Context
++import android.os.PowerManager
++import com.mobilerun.portal.core.StateRepository
++import io.mockk.every
++import io.mockk.mockk
++import org.json.JSONObject
++import org.junit.Assert.*
++import org.junit.Test
++
++class DeviceStatusTest {
++    @Test fun systemPowerAndLockReadWithoutAccessibility() {
++        val ctx = mockk<Context>()
++        val power = mockk<PowerManager>()
++        val keyguard = mockk<KeyguardManager>()
++        every { ctx.getSystemService(PowerManager::class.java) } returns power
++        every { ctx.getSystemService(KeyguardManager::class.java) } returns keyguard
++        val handler = ApiHandler(StateRepository(null), { null }, { error("unused") }, { "test" }, ctx)
++        try {
++            for (interactive in listOf(false, true)) for (locked in listOf(false, true)) {
++                every { power.isInteractive } returns interactive
++                every { keyguard.isKeyguardLocked } returns locked
++                val result = JSONObject(handler.getDeviceStatus().toJson())
++                assertEquals("success", result.getString("status"))
++                val flags = result.getJSONObject("result")
++                assertEquals(2, flags.length())
++                assertEquals(interactive, flags.get("interactive"))
++                assertEquals(locked, flags.get("keyguardLocked"))
++            }
++            every { ctx.getSystemService(PowerManager::class.java) } returns null
++            assertTrue(handler.getDeviceStatus() is ApiResponse.Error)
++        } finally {
++            handler.close()
++        }
++    }
++}
+--- /dev/null
++++ b/app/src/test/java/com/mobilerun/portal/service/ProbeTraceTest.kt
+@@ -0,0 +1,41 @@
++package com.mobilerun.portal.service
++
++import org.junit.Assert.*
++import org.junit.Test
++
++class ProbeTraceTest {
++    private val id = "2a509d12-44a9-4772-aad4-006ad1864519"
++
++    private fun trace(route: String, candidate: String?, token: String = "token", supplied: String? = null) =
++        ProbeTrace.create(route, candidate, token, supplied, 50, 52, 54, ProbeLogBudget())
++
++    @Test fun keepsOnlyExplicitDiagnosticRoutesAndCanonicalIds() {
++        for (route in listOf("/ping", "/version", "/state_full", "/device_status")) {
++            val t = trace(route, id)!!
++            assertEquals("probe id=$id route=$route receivedMs=50 workerMs=52 startMs=54", t.startLine())
++            assertEquals("probe id=$id route=$route finishMs=68 totalMs=18", t.finishLine(68))
++            assertEquals("X-Request-ID: $id\r\nServer-Timing: queue;dur=2, headers;dur=2, handler;dur=12\r\n",
++                t.responseHeaders(66))
++        }
++        assertNull(trace("/state_full?filter=secret", id))
++        assertNull(trace("/private_input", id))
++        assertNull(trace("/pingX", id))
++    }
++
++    @Test fun replacesMalformedIdsAndCredentialsBeforeRecordingOrEchoingThem() {
++        for ((bad, token, supplied) in listOf(
++            Triple("\nX-secret", "token", null), Triple("manager@example.com", "token", null),
++            Triple(id, id.uppercase(), null), Triple(id, "token", id),
++        )) {
++            val t = trace("/ping", bad, token, supplied)!!
++            assertFalse((t.startLine() + t.finishLine(98) + t.responseHeaders(99)).contains(bad))
++        }
++    }
++
++    @Test fun capsLogVolumeEvenWhenTheEndpointIsPublic() {
++        val budget = ProbeLogBudget()
++        repeat(120) { assertTrue(budget.acquire(5)) }
++        assertFalse(budget.acquire(60_004))
++        assertTrue(budget.acquire(60_005))
++    }
++}
