@@ -34,7 +34,7 @@ def listing():
 
 class NearbyTests(unittest.IsolatedAsyncioTestCase):
     def test_each_card_has_its_own_visible_fields(self):
-        stage,_,nodes=nb.inspect(listing(), '粤菜')
+        stage,_,nodes=nb.inspect(listing(), '粤菜', submitted=True)
         self.assertEqual(stage, 'results')
         self.assertEqual(nb.candidates_from_page(nodes,SIZE),[
             dict(name='广府小馆',price='¥68',distance=None,rating='4.8'),
@@ -118,6 +118,25 @@ class NearbyTests(unittest.IsolatedAsyncioTestCase):
         title={'text':'陈记粤菜（云谷店）','bounds':[.23,.174,.71,.193],'confidence':.89}
         self.assertEqual([c['name'] for c in nb.candidates_from_page(nodes,SIZE,[title])],['陈记粤菜（云谷店）'])
 
+    def test_result_read_is_bound_to_this_submission_and_rejects_real_dialog(self):
+        data = listing()
+        data['a11y_tree']['children'].append(element(box=(300,115,670,188), isClickable=True))
+        self.assertEqual(nb.inspect(data, '粤菜', submitted=False)[0], 'blocked')
+        self.assertEqual(nb.inspect(data, '川菜', submitted=True)[0], 'blocked')
+        self.assertEqual(nb.inspect(data, '粤菜', submitted=True)[0], 'results')
+        header = data['a11y_tree']['children'][0]
+        bounds = header['boundsInScreen']
+        header['boundsInScreen'] = dict(bounds, top=-200, bottom=1)
+        self.assertNotEqual(nb.inspect(data, '粤菜', submitted=True)[0], 'results')
+        header['boundsInScreen'] = bounds
+        data['a11y_tree']['children'].append(element('确认支付', (80,300,900,900), cls='android.app.Dialog'))
+        self.assertEqual(nb.inspect(data, '粤菜', submitted=True)[0], 'blocked')
+
+    def test_clipped_distance_cannot_establish_a_local_merchant(self):
+        nodes = [element(box=(0,1910,1000,2250)), element('广府小馆',(230,1945,620,1988)),
+                 element('660m',(775,1999,929,2055))]
+        self.assertEqual(nb.candidates_from_page(nodes, SIZE), [])
+
     def test_search_history_wrong_query_and_verification_never_complete(self):
         history=page(element('粤菜',(70,150,700,230),'search_edit_text',cls='android.widget.EditText',isFocused=True),
                      element('搜索',(811,150,980,230),'search_button'),element('广府小馆',(70,400,740,520)))
@@ -138,7 +157,9 @@ class NearbyTests(unittest.IsolatedAsyncioTestCase):
             return page(element(text,(75,150,800,220),'search_edit_text',cls='android.widget.EditText',isFocused=True),
                         element('搜索',(830,150,985,220),'search_button'))
         home=page(element('已选位置',(45,18,255,70),'address_twoLine_name'),element(box=(40,150,950,230),rid='search_layout_area'))
-        sequence=[home,editing(''),editing('粤菜'),listing()]
+        results = listing()
+        results['a11y_tree']['children'].append(element(box=(300,115,670,188), isClickable=True))
+        sequence=[home,editing(''),editing('粤菜'),results]
         read=AsyncMock(side_effect=[p for p in sequence for _ in range(2)])
         with TemporaryDirectory() as tmp, patch.object(nb,'read_ui',read), patch.object(nb,'recognize',AsyncMock(return_value=[])), patch.object(nb.asyncio,'sleep',AsyncMock()):
             trace=Trajectory(tmp)

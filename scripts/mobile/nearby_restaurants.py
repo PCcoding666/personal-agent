@@ -1,5 +1,6 @@
 """Search Meituan's nearby merchants using only the app's search controls."""
 import asyncio
+from contextlib import nullcontext
 import json
 from pathlib import Path
 import re
@@ -86,7 +87,7 @@ def safe_target(root, node, nodes):
     return True
 
 
-def inspect(page, query):
+def inspect(page, query, *, submitted=False):
     size = page['device_context']['screen_bounds']
     width, height = size['width'], size['height']
     # A partly off-screen overlay can still intercept a tap even when its own center is off-screen.
@@ -127,7 +128,13 @@ def inspect(page, query):
         if len(possible) == 1:
             header, is_results = possible[0], True
     if is_results:
-        return target('results' if label(header) == query else 'open', header)
+        if submitted and label(header) == query:
+            left, top, right, bottom = bounds(header)
+            if 0 <= left < right <= width and 0 <= top < bottom <= height:
+                return 'results', header, nodes
+            return 'unknown', None, nodes
+        # A restored listing must re-enter search through a safe control.
+        return target('open', header)
     bar = unique_id(nodes, 'search_layout_area')
     if bar and unique_id(nodes, 'address_twoLine_name'):
         return target('open', bar)
@@ -179,6 +186,8 @@ def candidates_from_page(nodes, size, recognized=()):
     for row in recognized:
         x,y,r,b = row['bounds']
         cells.append((row['text'], (x*width,y*height,r*width,b*height), row['confidence'], 'ocr'))
+    cells = [(s, box, confidence, source) for s, box, confidence, source in cells
+             if 0 <= box[0] < box[2] <= width and 0 <= box[1] < box[3] <= height]
     nearby_scope = local_scope(nodes)
     cutoff = min((box[1] for s,box,_,_ in cells if UNRELATED.search(s)), default=height)
     filter_bottom = max((bounds(n)[3] for n in nodes if n.get('resourceId') == RESOURCE + 'filter_container'
@@ -299,7 +308,7 @@ async def search_nearby(driver, req, trace, latch):
     repeats = 0
     for turn in range(12):
         page = await read()
-        stage, node, nodes = inspect(page, query)
+        stage, node, nodes = inspect(page, query, submitted=submitted)
         signature = (stage, target_signature(node))
         repeats = repeats+1 if previous == signature else 0
         previous = signature
@@ -316,29 +325,28 @@ async def search_nearby(driver, req, trace, latch):
             return end('incomplete','已进入美团，当前页面没有识别到可核对的餐厅搜索入口或结果。')
         if repeats > 1:
             return end('incomplete','美团页面未切换，已停在最后一个可核对的步骤。')
-        with trace.span('observe','screenshot') as span:
-            try:
-                screenshot = await driver.screenshot()
-            except Exception:
-                # A failed screenshot may be the first symptom of a sleeping device.
-                # Re-observe through the authenticated reader, without replaying any input.
-                await read()
-                span.finish('error','execution_error',frames[-1:])
-                raise RuntimeError('手机截图接口 /screenshot 读取失败，已保留此前的任务证据。') from None
+        # Home and editable controls may show an earlier search. Recheck every stage,
+        # and fetch screenshots only for the regions that can be saved.
+        needs_frame = stage in ('submit', 'results')
+        with trace.span('observe','screenshot') if needs_frame else nullcontext() as span:
+            if needs_frame:
+                try:
+                    screenshot = await driver.screenshot()
+                except Exception:
+                    await read()
+                    span.finish('error','execution_error',frames[-1:])
+                    raise RuntimeError('手机截图接口 /screenshot 读取失败，已保留此前的任务证据。') from None
             # A lock, app switch or live animation can invalidate the preceding observation.
             fresh = await read()
-            next_stage, next_node, next_nodes = inspect(fresh, query)
+            next_stage, next_node, next_nodes = inspect(fresh, query, submitted=submitted)
             if (next_stage,target_signature(next_node)) != signature:
                 continue
             if stage == 'results':
                 card_signature = lambda ns: [(bounds(n),label(n)) for n in ns if n.get('className','').endswith('Button') or label(n)]
                 if card_signature(nodes) != card_signature(next_nodes):
                     continue
-            if stage == 'results' and not submitted:
-                # A restored result page can be stale. Re-submit the query before using it.
-                stage = 'open'
             filename = f'{turn+1:03d}-nearby-{stage}.png'
-            if save_frame(screenshot, trace.root/filename, stage, next_node, next_nodes, fresh['device_context']['screen_bounds']):
+            if needs_frame and save_frame(screenshot, trace.root/filename, stage, next_node, next_nodes, fresh['device_context']['screen_bounds']):
                 frames.append(filename)
                 span.finish(artifacts=[filename])
         if stage == 'results':
