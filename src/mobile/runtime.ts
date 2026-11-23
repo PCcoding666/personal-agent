@@ -84,14 +84,15 @@ export function normalizeBookingTarget(target:MobileRequest['bookingTarget'],goa
 }
 export interface QueueSnapshot extends QueueTarget {
   ready: boolean;
-  status: 'available' | 'unavailable' | 'closed' | 'incomplete' | 'blocked';
+  status: 'available' | 'unavailable' | 'closed' | 'open' | 'incomplete' | 'blocked';
   tableType: string | null;
   peopleRange: [number, number] | null;
   ahead: number | null;
   eta: string | null;
   submitted: false;
   ticketAvailability?: 'distance_limited' | 'not_queueing' | 'unknown';
-  /** not_queueing: the queue page says no one is waiting; shop_closed: the shop page shows it is not open now. */
+  /** not_queueing: the queue page says no one is waiting; shop_closed: the shop page shows it is not open now;
+   *  no_queue_entry: the shop is open and its page offers no online queue. */
   reasonCode?: string;
   businessStatus?: string;
   hours?: string;
@@ -286,10 +287,10 @@ export const MEITUAN_PREVIEW_GOAL = '在美团找到一家提供在线订座的�
 
 export const TAOBAO_WATER_GOAL = '在淘宝测试一箱矿泉水的商品界面。搜索矿泉水整箱，打开商品详情，查看整箱规格、价格和配送信息。目标配送地为用户公司阿里中心T2。可展开规格和配送面板，但不点击立即购买、提交订单或付款。遇验证码停下等用户处理。只允许矿泉水商品，不操作酒类商品。';
 
-/** A verified page that says there is no wait right now (shop closed, or not queueing). */
+/** A verified page that answers without a wait count: shop closed, not queueing, or open with no online queue. */
 export function noWaitAnswer(q: any, target: QueueTarget): q is QueueSnapshot {
   if (!q || q.ready !== false || q.submitted !== false || q.restaurant !== target.restaurant) return false;
-  if (q.status === 'closed') return q.reasonCode === 'shop_closed' && typeof q.businessStatus === 'string' && typeof q.hours === 'string';
+  if (q.status === 'closed' || q.status === 'open') return q.reasonCode === (q.status === 'closed' ? 'shop_closed' : 'no_queue_entry') && typeof q.businessStatus === 'string' && typeof q.hours === 'string';
   return q.status === 'unavailable' && q.reasonCode === 'not_queueing' && q.ticketAvailability === 'not_queueing';
 }
 
@@ -300,7 +301,7 @@ export function validQueueSnapshot(q: any, target: QueueTarget): q is QueueSnaps
 /** Reconstruct starts after process death; this never invents end times. */
 export function summarizeMobileTrace(artifactDir: string, processOutcome: 'completed' | 'timeout_killed' | 'exited_without_result' | 'spawn_error') {
   const phases=new Set(['run','model','retry','retry_wait','device_connect','observe','action','verification','orchestration','cleanup']);
-  const names=new Set(['wait','inference_attempt','backoff','execute','achat','chat','connect','virtual_display','check_lock','launch_app','get_state','screenshot','click','type','system_button','swipe','complete','take_ticket','queue_policy','tool_policy','completion_gate','evidence','agent_run','restore_keyboard','tool_report']);
+  const names=new Set(['wait','inference_attempt','backoff','execute','achat','chat','connect','virtual_display','check_lock','launch_app','get_state','screenshot','click','type','system_button','swipe','tap_text','complete','take_ticket','queue_policy','tool_policy','completion_gate','evidence','agent_run','restore_keyboard','tool_report']);
   const reasons=new Set(['ok','policy_rejected','timeout','cancelled','execution_error','action_unsuccessful','evidence_incomplete','verification_blocked','tool_reported_false','provider_rate_limit','provider_bad_request','device_offline','portal_unavailable','screen_locked','screen_unlock','virtual_display_unavailable']);
   const rows:any[]=[];
   let source='';

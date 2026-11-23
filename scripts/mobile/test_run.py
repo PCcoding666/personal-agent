@@ -3,6 +3,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 import run
+from mobile_trace import DeviceConnectionError
 
 
 class RuntimeSafetyTests(unittest.IsolatedAsyncioTestCase):
@@ -368,6 +369,224 @@ class LinkLostRetryTests(unittest.IsolatedAsyncioTestCase):
         with patch('run.asyncio.create_subprocess_exec', fake(lambda a: next(answers))):
             self.assertTrue(await run.adb_reachable(serial))
         self.assertEqual([a[2] if a[0] == '-s' else a[0] for a in seen], ['shell', 'disconnect', 'connect', 'shell'])
+
+
+class AppFrozenTests(unittest.IsolatedAsyncioTestCase):
+    LOG = ('11-23 13:10:40.399  2411  4166 D GreezeManager: triggerL ignore uid = 10290\n'
+           '11-23 13:10:48.687  2411  4195 D GreezeManager: FZ uid = 10290 reason =tobg success !\n'
+           '11-23 13:10:49.000  2411  4195 D GreezeManager: FZ uid = 102901 reason =other success !\n'
+           '11-23 13:11:31.413  2411  4195 D GreezeManager: FZ uid = 10290 reason =from system success !\n')
+
+    async def frozen(self, listing, log):
+        calls = []
+        async def adb_text(*args, timeout=15):
+            calls.append(args)
+            return listing if 'package' in ' '.join(args) else log
+        with patch('run.adb_text', adb_text):
+            return await run.app_frozen('100.86.1.119:5555', run.MEITUAN, 1795410630.0), calls
+
+    async def test_freeze_is_read_from_the_system_log_for_this_app_only(self):
+        reason, calls = await self.frozen('package:com.sankuai.meituan uid:10290\n', self.LOG)
+        self.assertEqual(reason, 'tobg')
+        self.assertIn(('-s', '100.86.1.119:5555', 'logcat', '-d', '-b', 'system', '-t', '1795410630.000', '-s', 'GreezeManager'), calls)
+        self.assertIsNone((await self.frozen('package:com.sankuai.meituan uid:10385\n', self.LOG))[0])
+        self.assertIsNone((await self.frozen('', self.LOG))[0])
+
+
+class QueueFallbackTests(unittest.IsolatedAsyncioTestCase):
+    async def test_frozen_queue_lookup_moves_to_the_main_screen_and_says_why(self):
+        from portal_availability import PortalReadFailure
+        calls = []
+        async def execute(req, trace):
+            calls.append(dict(req))
+            if req.get('virtualDisplay'):
+                req['_hiddenDisplay'] = True
+                raise PortalReadFailure('/state_full', 'stale')
+            return {'status': 'preview_ready'}
+        req = {'scenario': 'meituan_queue', 'mode': 'preview', 'virtualDisplay': True, 'adbSerial': '100.86.1.119:5555'}
+        with patch('run.execute', execute), patch('run.app_frozen', AsyncMock(return_value='tobg')):
+            self.assertEqual((await run.run_with_fallback(req, None))['status'], 'preview_ready')
+        self.assertEqual([c.get('virtualDisplay') for c in calls], [True, False])
+        self.assertEqual(req['_appFrozen'], 'tobg')
+
+    async def test_ticket_run_is_never_moved(self):
+        from portal_availability import PortalReadFailure
+        calls = []
+        async def execute(req, trace):
+            calls.append(req); req['_hiddenDisplay'] = True
+            raise PortalReadFailure('/state_full', 'stale')
+        with patch('run.execute', execute), self.assertRaises(PortalReadFailure):
+            await run.run_with_fallback({'scenario': 'meituan_queue', 'mode': 'take_ticket', 'virtualDisplay': True}, None)
+        self.assertEqual(len(calls), 1)
+
+    def test_frozen_app_task_is_named_but_not_repeated(self):
+        import io, json
+        from portal_availability import PortalReadFailure
+        calls = []
+        async def execute(req, trace):
+            calls.append(dict(req))
+            req['_hiddenDisplay'] = True; req['_package'] = 'ctrip.android.view'
+            raise PortalReadFailure('/state_full', 'stale')
+        frozen = AsyncMock(return_value='new process')
+        with TemporaryDirectory() as root:
+            request = {'artifactDir': root, 'scenario': 'generic_mobile', 'mode': 'preview', 'virtualDisplay': True, 'appName': '携程',
+                       'adbSerial': '100.86.1.119:5555', 'device': 'http://fixture.invalid', 'timeoutSec': 5}
+            with patch.object(run.sys, 'stdin', io.StringIO(json.dumps(request))), \
+                    patch.object(run.sys, 'stdout', io.StringIO()) as output, \
+                    patch('run.execute', execute), patch('run.app_frozen', frozen):
+                run.main()
+            result = json.loads(output.getvalue().strip().splitlines()[-1].removeprefix('PA_RESULT '))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(frozen.await_args.args[1], 'ctrip.android.view')
+        self.assertIn('携程在锁屏时被小米省电冻结了', result['summary'])
+        self.assertIn('把手机里携程的省电策略设为「无限制」', result['summary'])
+
+    def test_failed_reply_tells_how_to_stop_the_freeze(self):
+        import io, json
+        from portal_availability import PortalReadFailure
+        async def execute(req, trace):
+            if req.get('virtualDisplay'):
+                req['_hiddenDisplay'] = True
+                raise PortalReadFailure('/state_full', 'stale')
+            raise DeviceConnectionError('screen_locked', '手机已熄屏或锁屏，请点亮并解锁手机后重新发起任务。')
+        with TemporaryDirectory() as root:
+            request = {'artifactDir': root, 'scenario': 'meituan_queue', 'mode': 'preview', 'virtualDisplay': True,
+                       'adbSerial': '100.86.1.119:5555', 'device': 'http://fixture.invalid', 'timeoutSec': 5}
+            with patch.object(run.sys, 'stdin', io.StringIO(json.dumps(request))), \
+                    patch.object(run.sys, 'stdout', io.StringIO()) as output, \
+                    patch('run.execute', execute), patch('run.app_frozen', AsyncMock(return_value='tobg')):
+                run.main()
+            result = json.loads(output.getvalue().strip().splitlines()[-1].removeprefix('PA_RESULT '))
+        self.assertEqual(result['status'], 'error')
+        self.assertTrue(result['summary'].startswith('手机已熄屏或锁屏'))
+        self.assertIn('省电策略设为「无限制」', result['summary'])
+        self.assertEqual(result['appFrozen'], 'tobg')
+
+
+class QueueAnswerTests(unittest.TestCase):
+    SHOP = '黑山牛肉汤火锅（维家思西门店）'
+
+    def page(self, *cells):
+        return SimpleNamespace(elements=[dict(text=t, index=i, className='TextView', visible=True, bounds=b)
+                                         for i, (t, b) in enumerate(cells)], formatted_text='', screen_width=1220, screen_height=2712)
+
+    def test_popup_over_the_final_page_falls_back_to_the_page_read_just_before(self):
+        shop = self.page((self.SHOP, '33,603,1187,680'), ('营业中', '33,890,132,934'), ('11:30-23:30', '149,890,328,934'))
+        popup = self.page(('com.sankuai.meituan:id/mmz', '962,894,1028,960'))   # 13:56: a verification covered the page
+        target = {'restaurant': '黑山牛肉汤火锅', 'partySize': 4}
+        fields = run.queue_answer(popup, [shop], target)
+        self.assertEqual((fields['reasonCode'], fields['shopName'], fields['fromEarlierPage']), ('no_queue_entry', self.SHOP, True))
+        self.assertNotIn('fromEarlierPage', run.queue_answer(shop, [popup], target))
+        # A page that never showed the answer gives nothing to fall back on.
+        self.assertEqual(run.queue_answer(popup, [popup], target)['status'], 'incomplete')
+        # A barrier seen on the final page is never papered over by an earlier page.
+        slider = self.page(('请拖动下方滑块完成拼图', '200,848,1019,917'))
+        self.assertEqual(run.queue_answer(slider, [shop], target)['status'], 'blocked')
+
+
+class OcrTapTests(unittest.IsolatedAsyncioTestCase):
+    """携程 2026-11-23: the date picker is drawn, so day cells exist only as pixels read by on-device OCR."""
+    def row(self, text, box, confidence=1.0):
+        return {'text': text, 'confidence': confidence, 'box': list(box)}
+
+    def calendar(self):
+        return [self.row('选择出发日期', (468, 173, 752, 221)), self.row('2026年11月', (39, 504, 307, 556)),
+                self.row('24', (405, 654, 472, 698)), self.row('¥220', (397, 702, 476, 733), .3),
+                self.row('25', (579, 654, 641, 698), .5), self.row('¥247', (571, 706, 645, 737), .3),
+                self.row('2026年12月', (39, 1017, 315, 1073)), self.row('25', (917, 1695, 980, 1742))]
+
+    def test_heading_anchor_picks_the_month_and_repeats_are_refused_without_it(self):
+        rows = self.calendar()
+        self.assertEqual(run.pick_ocr_target(rows, '25', '2026年11月')['box'], [579, 654, 641, 698])
+        self.assertEqual(run.pick_ocr_target(rows, '25', '2026年12月')['box'], [917, 1695, 980, 1742])
+        self.assertEqual(run.pick_ocr_target(rows, ' 24 ')['box'], [405, 654, 472, 698])
+        for args in (('25', None), ('25', '2027年1月'), ('26', None), ('¥247', None)):   # repeat, no anchor, absent, too uncertain
+            with self.subTest(args=args), self.assertRaises(run.RecoverableObservation):
+                run.pick_ocr_target(rows, *args)
+        self.assertEqual(run.check_ocr_tap(run.pick_ocr_target(rows, '25', '2026年11月'), rows, []), (610, 676))
+
+    def test_payment_submit_and_button_text_are_never_tapped(self):
+        for text, error in (('立即支付', run.PolicyRejection), ('提交订单', run.PolicyRejection), ('买单', run.PolicyRejection),
+                            ('预订', run.RecoverableObservation), ('同意', run.RecoverableObservation)):
+            with self.subTest(text=text), self.assertRaises(error) as caught:
+                run.check_ocr_tap(self.row(text, (100, 100, 300, 160)), [], [])
+            if error is run.PolicyRejection:
+                self.assertNotIsInstance(caught.exception, run.RecoverableObservation)   # ends the run, like click
+
+    def test_a_date_drawn_on_a_payment_control_is_refused(self):
+        target = self.row('25', (579, 654, 641, 698))
+        drawn_button = self.row('¥247 去支付', (500, 600, 700, 760))
+        with self.assertRaises(run.PolicyRejection):
+            run.check_ocr_tap(target, [target, drawn_button], [])
+        labelled = [{'text': '立即购买', 'bounds': '560,640,660,720', 'children': []}]
+        with self.assertRaises(run.PolicyRejection):
+            run.check_ocr_tap(target, [target], labelled)
+        elsewhere = [{'text': '立即购买', 'bounds': '0,2500,1220,2700', 'children': []}]
+        self.assertEqual(run.check_ocr_tap(target, [target], elsewhere), (610, 676))
+
+    async def test_private_page_is_never_read(self):
+        ocr = AsyncMock(return_value=self.calendar())
+        with patch('run.ocr_screen', ocr):
+            with self.assertRaises(run.PrivateHandoff):
+                await run.ocr_tap_point('shot.png', '25', '2026年11月', [], private=True)
+            ocr.assert_not_awaited()
+            target, rows, x, y = await run.ocr_tap_point('shot.png', '25', '2026年11月', [])
+        self.assertEqual((target['text'], x, y), ('25', 610, 676))
+
+    def test_screen_text_reads_top_to_bottom_and_names_blocked_capture(self):
+        rows = [self.row('¥247', (571, 706, 645, 737), .3), self.row('25', (579, 654, 641, 698), .5),
+                self.row('2026年11月', (39, 504, 307, 556)), self.row('噪点', (0, 0, 5, 5), .1)]
+        summary = run.screen_text_summary(rows)
+        self.assertLess(summary.index('2026年11月'), summary.index('25 @(610,676)'))
+        self.assertLess(summary.index('25 @'), summary.index('¥247'))
+        self.assertNotIn('噪点', summary)
+        self.assertIn('不允许截图', run.screen_text_summary([], captured=False))
+
+    def test_tap_is_a_known_trace_step(self):
+        from tempfile import TemporaryDirectory
+        from mobile_trace import Trajectory
+        with TemporaryDirectory() as root, Trajectory(root).span('action', 'tap_text'):
+            pass
+
+    def test_vision_rows_become_screen_pixels(self):
+        rows = run.ocr_pixels([{'text': '25', 'confidence': .5, 'bounds': [.475, .2412, .5254, .2574]}, {'text': 'bad'}], 1220, 2712)
+        self.assertEqual(rows, [{'text': '25', 'confidence': .5, 'box': [580, 654, 641, 698]}])
+
+
+class UsageTests(unittest.TestCase):
+    def test_tokens_are_read_from_both_reply_shapes_and_summed_per_task(self):
+        dashscope = SimpleNamespace(raw={'usage': {'prompt_tokens': 12000, 'completion_tokens': 80, 'prompt_tokens_details': {'cached_tokens': 9000}}})
+        astra = SimpleNamespace(raw=SimpleNamespace(usage=SimpleNamespace(input_tokens=19607, cached_input_tokens=15872, output_tokens=69,
+                                                                            prompt_tokens=None, completion_tokens=None, prompt_tokens_details=None)))
+        self.assertEqual(run.call_usage(dashscope), {'inputTokens': 12000, 'cachedInputTokens': 9000, 'outputTokens': 80})
+        self.assertEqual(run.call_usage(astra), {'inputTokens': 19607, 'cachedInputTokens': 15872, 'outputTokens': 69})
+        self.assertIsNone(run.call_usage(SimpleNamespace(raw={})))
+        first, second = run.call_usage(dashscope), run.call_usage(astra)
+        # Each call appears as a start and an end row; the span mutates the start dict, so both carry usage (2026-11-23 bug).
+        trace = SimpleNamespace(rows=[{'name': 'achat', 'event': 'start', 'usage': first}, {'name': 'achat', 'event': 'end', 'usage': first},
+                                      {'name': 'achat', 'event': 'start', 'usage': second}, {'name': 'achat', 'event': 'end', 'usage': second},
+                                      {'name': 'get_state', 'event': 'end'}, {'name': 'achat', 'event': 'end'}])
+        self.assertEqual(run.run_usage(trace), {'modelCalls': 2, 'inputTokens': 31607, 'cachedInputTokens': 24872, 'outputTokens': 149})
+        self.assertIsNone(run.run_usage(SimpleNamespace(rows=[])))
+
+    def test_task_cost_prices_cached_input_separately_and_skips_unpriced_models(self):
+        usage = {'modelCalls': 10, 'inputTokens': 200_000, 'cachedInputTokens': 120_000, 'outputTokens': 1_000}
+        # kimi-k3.1-pro: 80k fresh × 13 + 120k cached × 1.3 + 1k out × 68, per million tokens
+        self.assertEqual(run.task_cost(usage, 'kimi-k3.1-pro'), round((80_000*13 + 120_000*1.3 + 1_000*68) / 1e6, 4))
+        self.assertIsNone(run.task_cost(usage, 'qwen4-max'))
+        self.assertIsNone(run.task_cost(usage, 'gpt-6.2-astra'))
+        self.assertIsNone(run.task_cost(None, 'kimi-k3.1-pro'))
+
+
+class RealScreenshotTests(unittest.IsolatedAsyncioTestCase):
+    async def test_ocr_tools_need_a_real_screenshot(self):
+        import io
+        from PIL import Image
+        def png(w, h):
+            out = io.BytesIO(); Image.new('RGB', (w, h)).save(out, 'PNG'); return out.getvalue()
+        for shot, expected in ((png(1, 1), False), (png(1220, 2712), True)):   # the bench's PRIVATE_IMAGE, a phone frame
+            self.assertEqual(await run.real_screenshots(Mock(screenshot=AsyncMock(return_value=shot))), expected)
+        self.assertFalse(await run.real_screenshots(Mock(screenshot=AsyncMock(side_effect=RuntimeError('no frame')))))
 
 
 class HiddenDisplayFallbackTests(unittest.IsolatedAsyncioTestCase):

@@ -8,6 +8,57 @@ def control(text, index, **kwargs):
 
 
 class PreviewPolicyTests(unittest.TestCase):
+    def test_route_role_requires_two_aligned_fields_and_a_unique_focus(self):
+        def row(i, label, box, focused):
+            return [dict(index=i, className='ViewGroup', text=label, bounds=box),
+                    dict(index=i+1, className='EditText', text='', bounds=box, editable=True, focused=focused)]
+        start, editor = row(1, '起点，我的位置', '8,9,50,21', True)
+        end, other = row(3, '终点，输入终点', '8,21,50,33', False)
+        def role(*nodes):
+            return policy.route_editor_role(editor, SimpleNamespace(elements=[start,editor,*nodes]))
+        self.assertEqual(role(end,other), '起点')
+        for nodes in [(end,dict(other,focused=True)), (dict(end,text='联系人'),other),
+                      (dict(end,bounds='8,17,50,33'),other), (end,dict(other,paPrivate=True))]:
+            self.assertIsNone(role(*nodes))
+        self.assertTrue(policy.requested_public_place('科技园站','从科技园站出发',set()))
+        self.assertFalse(policy.requested_public_place('科技园站','从火车站出发',set()))
+        self.assertFalse(policy.requested_public_place('13800138000','电话13800138000',set()))
+        # 2026-11-23 AD-09: the model types the formal name of the place the person named.
+        request='从北京首都机场 T3 去西单大悦城，现在开车大概多久？'
+        known={'北京首都机场','首都机场','T3','西单大悦城'}
+        for typed in ('北京首都国际机场T3航站楼','北京首都机场T3','首都机场 T3','西单大悦城','北京首都国际机场3号航站楼'):
+            self.assertTrue(policy.requested_public_place(typed,request,known),typed)
+        for typed in ('北京大兴国际机场','西单','我家','首都机场T2'):
+            self.assertFalse(policy.requested_public_place(typed,request,known),typed)
+
+    def test_cart_popularity_excluded_only_on_an_isolated_product_card(self):
+        text = '无线鼠标｜1千+人加购｜229元99%好评'
+        card = dict(text=text, guardLabel=text, className='ViewGroup', clickable=False,
+                    tapBlockers=['100,200,200,250'])
+        self.assertNotIn('加购', policy.transaction_action_text(card, text))
+        for other in (dict(card, className='Button'), dict(card, clickable=True), dict(card, tapBlockers=[]),
+                      dict(card, guardLabel=text+' 立刻加购'), dict(card, children=[{'text':'加购'}])):
+            self.assertEqual(policy.transaction_action_text(other, text), text)
+        mixed = text + ' 立即加购'
+        self.assertIn('立即加购', policy.transaction_action_text(dict(card, guardLabel=mixed), mixed))
+
+    def test_search_entry_rebinding_requires_a_unique_matching_control_on_both_screens(self):
+        def screen(entries, package='shop'):
+            return SimpleNamespace(elements=entries, phone_state={'packageName': package})
+        old = dict(index=4, bounds='20,40,90,70', resourceId='shop:id/switcher', className='ViewSwitcher',
+                   text='shop:id/switcher', guardLabel='搜索家电', clickable=True)
+        new = dict(old, index=5, guardLabel='搜索耳机')
+        self.assertIs(policy.rebound_search_entry(old, screen([old]), screen([new])), new)
+        for current in (screen([new, new]), screen([new], 'other'), screen([dict(new, editable=True)]),
+                        screen([dict(new, guardLabel='加入购物车')]), screen([dict(new, tapBlockers=['0,0,60,70'])])):
+            self.assertIsNone(policy.rebound_search_entry(old, screen([old]), current))
+
+    def test_detect_search_landing_on_a_product_vs_an_editable_search(self):
+        buttons = [control('加入购物车',1),control('立即购买',2)]
+        self.assertTrue(policy.landed_on_product_detail(SimpleNamespace(elements=buttons)))
+        self.assertFalse(policy.landed_on_product_detail(SimpleNamespace(elements=buttons[:1])))
+        self.assertFalse(policy.landed_on_product_detail(SimpleNamespace(elements=buttons+[control('搜索',3,editable=True)])))
+
     def test_app_privacy_agreement_controls(self):
         package = 'com.example.video'
         parent = control('android.view.View', 2, guardLabel='  同意并继续  ')
@@ -76,6 +127,37 @@ class PreviewPolicyTests(unittest.TestCase):
         for other in [dict(button,bounds='1000,1400,1150,1500'),dict(button,text='查找联系人')]:
             with self.assertRaises(ValueError): policy.check_search_target(field,elements=[field,other])
         with self.assertRaises(ValueError): policy.check_search_target(field,elements=[field,button,control('地址',3,className='EditText')])
+
+    def test_refreshed_page_rebinds_only_the_identical_control(self):
+        route=dict(text='路线',bounds='900,300,1100,380',className='TextView',resourceId='')
+        moved=dict(route,index=7)
+        # 高德 redrew the map and renumbered nodes: the same label, class, id and position is the same control.
+        self.assertIs(policy.rebind_target(route,[dict(text='我的位置',bounds='0,0,10,10'),moved]),moved)
+        for other in ([dict(route,bounds='900,400,1100,480',index=7)],            # moved on screen
+                      [dict(route,text='路线详情',index=7)],                       # different label
+                      [dict(route,index=7),dict(route,index=9)]):                  # not unique
+            self.assertIsNone(policy.rebind_target(route,other))
+        self.assertIsNone(policy.rebind_target(dict(route,text=''),[dict(route,text='',index=7)]))  # unlabelled
+
+    def test_search_bar_layouts_seen_in_the_redmi_bench(self):
+        node=lambda label,bounds,**kw: dict(text=label,bounds=bounds,visible=True,**kw)
+        # 高德 (2026-11-21 OL-05 and five more): a suggestion editor stacked over the real input, 搜索 one row below.
+        suggestion=node('android.widget.EditText','148,170,1148,234',className='EditText',editable=True)
+        typing=dict(suggestion,focused=True)
+        amap=[node('返回','71,174,126,229'),suggestion,typing,node('深度搜索','71,274,298,357'),node('搜索','993,274,1147,357')]
+        self.assertTrue(policy.search_toolbar(typing,amap))
+        policy.check_search_target(typing,require_focus=True,elements=amap)
+        # 腾讯视频 (AD-05): 返回 · input · 取消 above a page labelled 搜索首页; searched from the keyboard.
+        field=node('com.tencent.qqlive:id/arg','149,147,958,235',className='EditText',editable=True,focused=True)
+        qq=[node('返回','28,158,94,224'),field,node('取消','1098,147,1220,235'),node('搜索首页','0,280,1220,2668')]
+        self.assertTrue(policy.search_toolbar(field,qq))
+        # Still refused: 取消 without a search page, a 搜索 not under the input, a second field (login form).
+        self.assertFalse(policy.search_toolbar(field,qq[:3]))
+        self.assertFalse(policy.search_toolbar(typing,amap[:4]+[node('搜索','10,300,120,360'),node('搜索','993,800,1147,860')]))
+        login=[typing,node('android.widget.EditText','148,300,1148,364',className='EditText',editable=True),node('搜索','993,274,1147,357')]
+        self.assertFalse(policy.search_toolbar(typing,login))
+        with self.assertRaises(ValueError):
+            policy.check_search_target(dict(typing,hint='请输入手机号'),elements=amap)
 
     def test_booking_choice_rows_are_structural_form_evidence(self):
         text='你好，想订什么时候，几位？ 预订说明 下一步，填写预订信息'

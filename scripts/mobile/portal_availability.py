@@ -7,6 +7,7 @@ The probe itself never launches, unlocks, or interacts with an app.
 """
 import asyncio
 from contextlib import nullcontext
+from contextvars import ContextVar
 import json
 import re
 import sys
@@ -222,6 +223,31 @@ def _previous_evidence(trace):
     return ()
 
 
+def install_guarded_http_reader(driver, trace):
+    """Put validated HTTP reads below the privacy and observation wrappers."""
+    if not wireless_driver(driver):
+        return
+    if isinstance(getattr(driver, '_pa_read_options', None), ContextVar):
+        return
+    options = ContextVar('portal_read_options', default=None)
+
+    async def get_ui_tree(filter=True):
+        scoped = options.get()
+        if scoped is None:
+            async def check():
+                await require_unlocked(driver, trace)
+            await check()
+            data = await _get(driver, '/state_full', trace, filtered=filter, recheck=check)
+            await check()
+            return data
+        check, require_content, artifacts = scoped
+        return await _get(driver, '/state_full', trace, filtered=filter, require_content=require_content,
+                          recheck=check, artifacts=artifacts)
+
+    driver.get_ui_tree = get_ui_tree
+    driver._pa_read_options = options
+
+
 async def read_ui(driver, trace, expected_package=None, allow_unlock_wait=False, **kwargs):
     """Return a validated tree; retry transient wireless GETs once, never gestures."""
     if wireless_driver(driver):
@@ -229,8 +255,19 @@ async def read_ui(driver, trace, expected_package=None, allow_unlock_wait=False,
         async def check():
             await require_unlocked(driver, trace, allow_unlock_wait, artifacts=artifacts)
         await check()
-        data = await _get(driver, '/state_full', trace, filtered=kwargs.get('filter', True),
-                          require_content=allow_unlock_wait, recheck=check, artifacts=artifacts)
+        options = getattr(driver, '_pa_read_options', None)
+        if isinstance(options, ContextVar):
+            token = options.set((check, allow_unlock_wait, artifacts))
+            try:
+                data = await driver.get_ui_tree(**kwargs)
+            finally:
+                options.reset(token)
+            validate_tree(data)
+            if allow_unlock_wait:
+                validate_visible_tree(data)
+        else:
+            data = await _get(driver, '/state_full', trace, filtered=kwargs.get('filter', True),
+                              require_content=allow_unlock_wait, recheck=check, artifacts=artifacts)
         await check()  # The screen may have locked during tree collection.
     else:
         transitional = 0

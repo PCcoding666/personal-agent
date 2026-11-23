@@ -240,6 +240,8 @@ test('只有核对过的“现在不用排队”页面才算查完', () => {
   assert.equal(noWaitAnswer({...closed,status:'incomplete',reasonCode:undefined},target),false);
   assert.equal(noWaitAnswer({ready:false,status:'unavailable',reasonCode:'not_queueing',ticketAvailability:'not_queueing',restaurant:target.restaurant,partySize:4,submitted:false},target),true);
   assert.equal(noWaitAnswer({ready:false,status:'unavailable',reasonCode:'distance_limited',restaurant:target.restaurant,partySize:4,submitted:false},target),false);
+  assert.equal(noWaitAnswer({...closed,status:'open',reasonCode:'no_queue_entry',businessStatus:'营业中'},target),true);
+  assert.equal(noWaitAnswer({...closed,status:'open',reasonCode:'shop_closed',businessStatus:'营业中'},target),false);
   const text=formatMobileResult({status:'preview_ready',summary:'现在休息中，现在不用排队。',steps:3,submitted:false,artifactDir:'/fixture',device:'fixture',model:'fixture',scenario:'meituan_queue',queue:closed} as any,false);
   assert.equal(text,'现在休息中，现在不用排队。');
 });

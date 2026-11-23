@@ -77,6 +77,26 @@ class WirelessReadTests(unittest.IsolatedAsyncioTestCase):
         self.responses['/state_full'] = lambda: dict(TREE,a11y_tree={})
         self.assertEqual(await self.check(), 'unavailable')
 
+    async def test_http_guard_transforms_only_fresh_observations_and_keeps_lock_checks(self):
+        availability.install_guarded_http_reader(self.driver, self.trace)
+        checked_read = self.driver.get_ui_tree
+        async def guarded(**kwargs):
+            raw = await checked_read(**kwargs)
+            return dict(raw, a11y_tree={'className':'FrameLayout','text':'guarded and augmented'})
+        self.driver.get_ui_tree = guarded
+        responses = iter([dict(TREE, degraded=True), TREE])
+        self.responses['/state_full'] = lambda: next(responses)
+        with patch.object(availability.asyncio, 'sleep', AsyncMock()):
+            view = await availability.read_ui(self.driver, self.trace, PACKAGE, True, filter=False)
+        self.assertEqual(view['a11y_tree']['text'], 'guarded and augmented')
+        paths = [p for _, p, _ in self.calls if p != '/version']
+        self.assertEqual(paths[-5:], ['/device_status', '/state_full', '/device_status', '/state_full', '/device_status'])
+        self.responses['/state_full'] = lambda: TREE
+        locks = iter([state(), state(locked=True)])
+        self.responses['/device_status'] = lambda: next(locks)
+        with self.assertRaises(availability.ScreenUnlockWait):
+            await availability.read_ui(self.driver, self.trace, PACKAGE, True, filter=False)
+
     async def test_transient_tree_retries_once_and_traces_safe_fields(self):
         results = iter([httpx.Response(503, text='secret-query', headers={}), TREE])
         self.responses['/state_full'] = lambda: next(results)

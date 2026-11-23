@@ -1,6 +1,7 @@
 import unittest
 from types import SimpleNamespace
 from scenarios import check_water_query, check_water_target, water_evidence, scenario_for
+import scenarios as s
 
 
 def ui(*texts):
@@ -42,6 +43,40 @@ class WaterScenarioTests(unittest.TestCase):
         page.elements[4]['visible']=False
         self.assertFalse(water_evidence(page)['ready'])
 
+
+
+class AppNameTests(unittest.TestCase):
+    APPS=[{'label':'携程旅行','package':'ctrip.android.view'},{'label':'美团','package':'com.sankuai.meituan'},
+          {'label':'美团外卖','package':'com.sankuai.meituan.takeoutnew'},{'label':'淘宝','package':'com.taobao.taobao'}]
+
+    def test_short_name_finds_the_one_app_it_starts(self):
+        self.assertEqual(list(s.app_matches(self.APPS,'携程')),['ctrip.android.view'])
+        self.assertEqual(list(s.app_matches(self.APPS,'携程旅行')),['ctrip.android.view'])
+
+    def test_exact_name_wins_and_ambiguous_or_tiny_names_do_not_guess(self):
+        self.assertEqual(list(s.app_matches(self.APPS,'美团')),['com.sankuai.meituan'])
+        self.assertEqual(set(s.app_matches(self.APPS+[{'label':'美团优选','package':'x.youxuan'}],'美团外')),{'com.sankuai.meituan.takeoutnew'})
+        self.assertEqual(len(s.app_matches(self.APPS+[{'label':'淘宝特价版','package':'x.tejia'}],'淘宝特')),1)
+        self.assertEqual(s.app_matches(self.APPS,'淘'),{})
+        self.assertEqual(s.app_matches(self.APPS,'飞猪'),{})
+
+    def test_everyday_ways_of_naming_an_app(self):
+        for said in ('携程旅行App','携程 旅行','携程ＡＰＰ','携程客户端','携程'):
+            with self.subTest(said=said):
+                self.assertEqual(list(s.app_matches(self.APPS,said)),['ctrip.android.view'])
+        self.assertEqual(list(s.app_matches(self.APPS,'外卖')),['com.sankuai.meituan.takeoutnew'])      # label contains the name
+        only_meituan=[a for a in self.APPS if a['package']!='com.sankuai.meituan.takeoutnew']
+        self.assertEqual(list(s.app_matches(only_meituan,'美团外卖')),['com.sankuai.meituan'])          # name contains the label
+        # Several matches in the first matching tier come back together, so the caller asks instead of guessing.
+        self.assertEqual(set(s.app_matches(self.APPS,'美')),set())
+        self.assertEqual(len(s.app_matches(self.APPS+[{'label':'饿了么外卖','package':'me.ele'}],'外卖')),2)
+
+    def test_ambiguous_name_lists_the_choices(self):
+        import asyncio
+        apps=self.APPS+[{'label':'携程商旅','package':'ctrip.biz'}]
+        driver=type('D',(),{'get_apps':lambda self, include_system=True: asyncio.sleep(0, apps)})()
+        with self.assertRaisesRegex(ValueError,'携程商旅、携程旅行'):
+            asyncio.run(s.generic_target(driver,{'appName':'携程'}))
 
 if __name__=='__main__': unittest.main()
 

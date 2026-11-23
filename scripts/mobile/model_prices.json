@@ -1,0 +1,14 @@
+{
+  "currency": "CNY",
+  "unit": "per million tokens",
+  "source": "百炼模型广场 list prices (bailian-docs-llm-wiki models/models.jsonl, updated 2026-11-14): input_token, input_token_cache (implicit cache hit), output_token",
+  "models": {
+    "kimi-k3.1-pro": {"input": 13, "cachedInput": 1.3, "output": 68},
+    "qwen3.8-max": {"input": 12, "cachedInput": 1.5, "output": 36},
+    "qwen3.8-flash": {"input": 0.8, "cachedInput": 0.1, "output": 2.7}
+  },
+  "unpriced": {
+    "qwen4-max": "百炼文档只列出 qwen4-max-preview：仅 Token Plan、不支持按量计费，预览期 2026-11-11 至 11-25；按套餐 Credits 扣减，没有按 token 的单价。",
+    "gpt-6.2-astra": "经 ChatGPT 套餐内的 Codex CLI 调用，按套餐额度计，不按 token 计费。"
+  }
+}

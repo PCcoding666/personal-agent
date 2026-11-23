@@ -7,7 +7,7 @@ import time
 from uuid import UUID, uuid4
 
 PHASES={'run','model','retry','retry_wait','device_connect','observe','action','verification','orchestration','cleanup'}
-NAMES={'wait','inference_attempt','backoff','execute','achat','chat','connect','virtual_display','check_lock','launch_app','get_state','screenshot','click','type','system_button','swipe','complete','take_ticket','queue_policy','tool_policy','completion_gate','evidence','agent_run','restore_keyboard','tool_report'}
+NAMES={'wait','inference_attempt','backoff','execute','achat','chat','connect','virtual_display','check_lock','launch_app','get_state','screenshot','click','type','system_button','swipe','tap_text','switch_app','complete','take_ticket','queue_policy','tool_policy','completion_gate','evidence','agent_run','restore_keyboard','tool_report'}
 REASONS={'user_input_required','portal_timeout','portal_auth','portal_refused','ok','policy_rejected','timeout','cancelled','execution_error','action_unsuccessful','evidence_incomplete','verification_blocked','tool_reported_false','provider_rate_limit','provider_bad_request','device_offline','portal_unavailable','screen_locked','virtual_display_unavailable'}
 
 
