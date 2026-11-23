@@ -1,9 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { runMobile, formatMobileResult } from '../src/mobile/runtime.ts';
+import { join, resolve } from 'node:path';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { setTimeout as wait } from 'node:timers/promises';
+import { runMobile, formatMobileResult, PRIVATE_MOBILE_EVIDENCE, PRIVATE_MOBILE_FILLED, type MobileRequest } from '../src/mobile/runtime.ts';
 
 test('mobile runner redacts token-file credentials from split progress, logs and results', async () => {
   const root = mkdtempSync(join(tmpdir(), 'pa-mobile-redaction-'));
@@ -32,6 +35,69 @@ test('water preview result never claims a restaurant reservation or purchase', (
   assert.match(text, /淘宝.*矿泉水/);
   assert.match(text, /未提交订单/);
   assert.doesNotMatch(text, /美团|购买成功/);
+});
+
+test('generic private context goes only to the runner and private outcomes expose a fixed status',async()=>{
+  const root=mkdtempSync(join(tmpdir(),'pa-generic-runtime-'));
+  const exe=join(root,'fake-runner'),owner='a'.repeat(64),privateValue='Synthetic-private-runner-value';
+  writeFileSync(exe,`#!${process.execPath}
+import assert from 'node:assert/strict';
+import {resolve,dirname} from 'node:path';
+import {writeFileSync} from 'node:fs';
+let input='';for await(const c of process.stdin)input+=c;
+const req=JSON.parse(input);
+assert.equal(req.scenario,'generic_mobile');
+assert.equal(req.currentApp,true);
+assert.equal(req.privateFormOnly,true);
+const {owner,taskId,holdFile,cancelFile,brokerPath}=req.privateContext;
+assert.equal(owner,${JSON.stringify(owner)});
+assert.equal(taskId,'task_fixture');
+assert.equal(holdFile,resolve(dirname(req.controlFile),'private-fill.json'));
+assert.equal(cancelFile,resolve(req.artifactDir,'cancel.json'));
+assert.ok(brokerPath.endsWith('/data/private-bin/pa-profile'));
+writeFileSync(holdFile,'{}',{mode:0o600});
+process.stderr.write('PA_PROGRESS '+${JSON.stringify(privateValue)}+'\\n');
+console.log('PA_RESULT '+JSON.stringify({status:'preview_ready',privateOutcome:'filled',steps:0,submitted:false,summary:${JSON.stringify(privateValue)}}));
+`,{mode:0o700});
+  try{
+    const progress:string[]=[];
+    const result=await runMobile({enabled:true,device:'fixture',python:exe,model:'fixture',apiBase:'https://example.invalid',
+      apiKeyEnv:'NO_KEY',maxSteps:3,timeoutSec:10,artifactsDir:root,controlFile:join(root,'control.json'),
+      privateContext:{owner,taskId:'task_fixture'},goal:'填写目前的表单',scenario:'generic_mobile',
+      currentApp:true,privateFormOnly:true,mode:'preview'},x=>progress.push(x));
+    assert.equal(result.summary,PRIVATE_MOBILE_FILLED);
+    assert.equal(result.privateOutcome,'filled');
+    assert.equal(result.submitted,false);
+    const request=readFileSync(join(result.artifactDir,'request.json'),'utf8');
+    const log=readFileSync(join(result.artifactDir,'runner.log'),'utf8');
+    assert.ok(existsSync(join(result.artifactDir,PRIVATE_MOBILE_EVIDENCE)));
+    assert.doesNotMatch(request,/privateContext|task_fixture|aaaaaaaaaa/);
+    assert.ok(![result.summary,request,log,...progress].some(value=>value.includes(privateValue)));
+  }finally{rmSync(root,{recursive:true,force:true});}
+});
+
+test('legacy delivery target retains product and quantity but omits plaintext private fields from the runner',async()=>{
+  const root=mkdtempSync(join(tmpdir(),'pa-waima-runtime-'));
+  const exe=join(root,'fake-runner'), privateValue='Synthetic-private-delivery-value';
+  writeFileSync(exe,`#!${process.execPath}
+import assert from 'node:assert/strict';
+let input='';for await(const c of process.stdin)input+=c;
+const req=JSON.parse(input);
+assert.deepEqual(req.orderTarget,{product:'测试商品',quantity:3,privateDelivery:true});
+assert.ok(!input.includes(${JSON.stringify(privateValue)}));
+assert.ok(req.privateViewOnly);
+console.log('PA_RESULT '+JSON.stringify({status:'incomplete',steps:0,submitted:false,summary:'需要本人核对配送'}));
+`,{mode:0o700});
+  try{
+    const oldTarget={product:'测试商品',quantity:3,contactName:privateValue,address:privateValue,room:privateValue,contactPhone:privateValue};
+    const result=await runMobile({enabled:true,device:'fixture',python:exe,model:'fixture',apiBase:'https://example.invalid',
+      apiKeyEnv:'NO_KEY',maxSteps:3,timeoutSec:10,artifactsDir:root,controlFile:join(root,'control.json'),
+      goal:`不要填写个人资料，使用 ${privateValue}`,scenario:'meituan_waima',
+      orderTarget:oldTarget as MobileRequest['orderTarget'],mode:'preview'});
+    assert.equal(result.status,'incomplete');
+    const request=readFileSync(join(result.artifactDir,'request.json'),'utf8');
+    assert.doesNotMatch(request,/contactName|contactPhone|Synthetic-private-delivery-value/);
+  }finally{rmSync(root,{recursive:true,force:true});}
 });
 
 test('queue cannot start without an explicit valid shop target', async () => {
@@ -68,6 +134,60 @@ process.kill(process.pid,'SIGKILL');
   } finally {rmSync(root,{recursive:true,force:true});}
 });
 
+test('an unexpected runner death terminates its native-helper process group',{skip:process.platform==='win32'},async()=>{
+  const root=mkdtempSync(join(tmpdir(),'pa-mobile-helper-group-'));
+  const exe=join(root,'fake-runner'),started=join(root,'helper-started'),orphan=join(root,'helper-escaped');
+  const helper=`const f=require('node:fs'); f.writeFileSync(${JSON.stringify(started)},'ready');`
+    +`setTimeout(()=>f.writeFileSync(${JSON.stringify(orphan)},'orphan'),300);`;
+  writeFileSync(exe,`#!${process.execPath}
+import {spawn} from 'node:child_process';
+import {existsSync} from 'node:fs';
+import {setTimeout as wait} from 'node:timers/promises';
+for await(const _ of process.stdin){}
+spawn(process.execPath,['-e',${JSON.stringify(helper)}],{stdio:'ignore'});
+while(!existsSync(${JSON.stringify(started)}))await wait(10);
+process.kill(process.pid,'SIGKILL');
+`,{mode:0o700});
+  try{
+    await assert.rejects(runMobile({enabled:true,device:'fixture',python:exe,model:'fixture',apiBase:'https://example.invalid',
+      apiKeyEnv:'NO_KEY',maxSteps:3,timeoutSec:10,artifactsDir:root,controlFile:join(root,'control.json'),
+      goal:'fixture',mode:'preview'}),/没有结构化结果/);
+    assert.ok(existsSync(started));
+    await wait(450);
+    assert.equal(existsSync(orphan),false);
+  } finally {rmSync(root,{recursive:true,force:true});}
+});
+
+test('standalone mobile CLI interrupts the worker through its scoped cancellation file',{skip:process.platform==='win32',timeout:5000},async()=>{
+  const root=mkdtempSync(join(tmpdir(),'pa-mobile-standalone-interrupt-'));
+  const config=join(root,'config.json'),exe=join(root,'fake-runner'),observed=join(root,'cancellation-observed');
+  writeFileSync(config,JSON.stringify({dbPath:':memory:',envFiles:[],weixin:{enabled:false},
+    mobile:{enabled:true,device:'fixture',python:exe,artifactsDir:join(root,'runs'),controlFile:join(root,'control.json')}}));
+  writeFileSync(exe,`#!${process.execPath}
+import {existsSync,writeFileSync} from 'node:fs';
+import {setTimeout as wait} from 'node:timers/promises';
+let input='';for await(const c of process.stdin)input+=c;
+const request=JSON.parse(input);
+process.stderr.write('PA_PROGRESS offline-worker-ready\\n');
+const deadline=Date.now()+3500;
+while(!existsSync(request.privateContext.cancelFile)&&Date.now()<deadline)await wait(10);
+if(existsSync(request.privateContext.cancelFile))writeFileSync(${JSON.stringify(observed)},'cancelled');
+`,{mode:0o700});
+  const cli=spawn(process.execPath,['--no-warnings',resolve('src/main.ts'),'--config',config,'mobile','form'],{stdio:['ignore','pipe','pipe']});
+  try{
+    const exited=once(cli,'close');
+    await new Promise<void>((accept,reject)=>{
+      let output='';
+      cli.stdout.on('data',chunk=>{output+=chunk;if(output.includes('offline-worker-ready'))accept();});
+      cli.once('exit',()=>reject(new Error('standalone worker never became ready')));
+    });
+    cli.kill('SIGINT');
+    const [code]=await exited;
+    assert.equal(code,130);
+    assert.ok(existsSync(observed));
+  }finally{if(cli.exitCode===null&&cli.signalCode===null)cli.kill('SIGTERM');rmSync(root,{recursive:true,force:true});}
+});
+
 test('trace summary excludes unexpected payload text and separates blocked/error/reported-false', async()=>{
   const runtime=await import('../src/mobile/runtime.ts');
   const summarize=(runtime as any).summarizeMobileTrace;
@@ -82,4 +202,31 @@ test('trace summary excludes unexpected payload text and separates blocked/error
     assert.equal(summary.slowest[0].durationMs,20); assert.equal(summary.reportedToolFailures,1);
     assert.doesNotMatch(readFileSync(join(root,'trajectory-summary.json'),'utf8'),/secret|13812345678/);
   } finally {rmSync(root,{recursive:true,force:true});}
+});
+
+test('trace reconstruction preserves safe Portal timings, timeout correlation and screen wait reason', async () => {
+  const { summarizeMobileTrace } = await import('../src/mobile/runtime.ts');
+  const dir = mkdtempSync(join(tmpdir(), 'pa-portal-trace-'));
+  try {
+    const id = '10dc6f81-83a5-4904-9e25-1d64895c74a9';
+    const base = {runId:id, phase:'observe', name:'get_state', timestamp:'2026-11-22T00:00:00Z', monotonicMs:2,
+      stepId:'1', event:'end', portalPath:'/state_full', requestId:id, durationMs:2, status:'error',
+      reasonCode:'portal_unavailable', errorPhase:'read', attempt:2};
+    const rows = [{...base, portalTimingMs:{queue:0, headers:2, handler:60_000, secret:'ignored'}},
+      {...base, stepId:'2', event:'start', requestId:'ignored', errorPhase:'ignored', portalTimingMs:{queue:-1, headers:'4', handler:60_001}},
+      {...base, stepId:'3', status:'waiting_user', ruleCode:'screen_unlock', reasonCode:'screen_locked', portalPath:'/device_status?ignored'}];
+    writeFileSync(join(dir,'trajectory.jsonl'), rows.map(row => JSON.stringify(row)).join('\n'));
+    const result = summarizeMobileTrace(dir, 'timeout_killed');
+    assert.deepEqual(result.failed[0].portalTimingMs, {queue:0, headers:2, handler:60_000});
+    assert.equal(result.failed[0].requestId, id);
+    assert.equal(result.failed[0].errorPhase, 'read');
+    assert.equal(result.failed[0].attempt, 2);
+    assert.equal(result.unfinished[0].portalPath, '/state_full');
+    assert.equal(result.unfinished[0].requestId, undefined);
+    assert.equal(result.unfinished[0].portalTimingMs, undefined);
+    const wait = result.slowest.find(row => row.ruleCode === 'screen_unlock');
+    assert.equal(wait.reasonCode, 'screen_locked');
+    assert.equal(wait.portalPath, undefined);
+    assert.doesNotMatch(JSON.stringify(result), /ignored|secret/);
+  } finally { rmSync(dir, {recursive:true, force:true}); }
 });

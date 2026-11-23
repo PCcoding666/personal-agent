@@ -26,7 +26,10 @@ INSPECT = r"""(() => {
   const sms = inputs.some(e=>/验证码/.test([e.placeholder,e.getAttribute('aria-label'),...(Array.from(e.labels||[],text))].join(' '))) &&
     [...document.querySelectorAll('button')].some(e=>visible(e)&&/获取验证码|发送验证码/.test(text(e)));
   const loginPage = /(?:^|[./_-])(?:login|passport|signin|sign-in)(?:$|[./_-])/i.test(location.hostname+location.pathname);
-  return {origin, ready:document.readyState, loaded:body.trim().length>0, tickets:[...new Set(labels)], fields, sms, login:loginPage||/请先登录|扫码登录|验证码登录|登录后报名|登录火山引擎|登录\/注册|火山引擎账号登录/.test(modal||body),
+  const privateControl = inputs.some(e => ['password','email','tel'].includes(e.type) ||
+    /(?:password|one-time-code|cc-number|cc-csc|passport|national-id)/i.test(e.autocomplete || '') ||
+    /护照|账号|密码|住址|银行卡|验证码/.test([e.placeholder,e.getAttribute('aria-label'),...(Array.from(e.labels||[],text))].join(' ')));
+  return {origin, ready:document.readyState, loaded:body.trim().length>0, tickets:fields.length || privateControl ? [] : [...new Set(labels)], fields, sms, privateControl, login:loginPage||/请先登录|扫码登录|验证码登录|登录后报名|登录火山引擎|登录\/注册|火山引擎账号登录/.test(modal||body),
     scan:/扫码|扫描二维码|长按识别|微信扫一扫/.test(modal||body),payment:/确认支付|立即付款/.test(modal||''),
     modal:!!dialogs.length};
 })()"""
@@ -91,10 +94,10 @@ class ChromePage:
 
 
 def reached_gate(page):
-    return page and any(page.get(k) for k in ('login', 'sms', 'fields', 'payment', 'scan'))
+    return page and any(page.get(k) for k in ('login', 'sms', 'privateControl', 'fields', 'payment', 'scan'))
 
 
-async def usb_registration(serial, target, trace, latch, artifact_dir):
+async def usb_registration(serial, target, trace, latch, artifact_dir, private_input=None):
     import websockets
     url = target['url']
     official = urlsplit(url)
@@ -140,6 +143,13 @@ async def usb_registration(serial, target, trace, latch, artifact_dir):
                                                            open_timeout=4, max_size=1_000_000))
                 return ChromePage(socket)
 
+            async def protect(page, reader):
+                if not private_input or not reached_gate(page):
+                    return
+                location = await reader.evaluate('location.href')
+                legacy_form = bool(page.get('fields')) and not any(page.get(k) for k in ('login', 'sms', 'payment', 'scan'))
+                await private_input.registration({'packageName':'com.android.chrome'}, target, [location or ''], legacy_form)
+
             with trace.span('observe', 'get_state'):
                 tab = None
                 for _ in range(5):
@@ -170,6 +180,7 @@ async def usb_registration(serial, target, trace, latch, artifact_dir):
                     page = await reader.evaluate(INSPECT)
             if not page:
                 return end('incomplete', '报名页尚未加载出可核对的内容。')
+            await protect(page, reader)
             record('resume' if resume else 'event', page)
             chosen = target.get('ticket')
             if chosen and chosen in page['tickets'] and not resume and not reached_gate(page):
@@ -201,6 +212,7 @@ async def usb_registration(serial, target, trace, latch, artifact_dir):
                                                      + ' ? ' + INSPECT + ' : null')
                     if reached_gate(page):
                         break
+                await protect(page, reader)
                 record('after_ticket_selection', dict(ticket=chosen, new_tab=reader is not original, **(page or {})))
 
             if reached_gate(page):

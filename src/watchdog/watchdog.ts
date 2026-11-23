@@ -46,7 +46,7 @@ export class Watchdog {
 
     for (const t of this.store.activeTasks()) {
       // Saved identities wait on the phone, including legacy rows marked waiting_user.
-      if(t.waitingFor==='private_fill')continue;
+      if(t.waitingFor==='private_fill' || t.waitingFor==='screen_unlock')continue;
       const idle = minutesSince(t.lastProgressAt);
 
       if (t.state === 'running' && idle > this.opts.stallMinutes) {

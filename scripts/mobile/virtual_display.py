@@ -1,20 +1,28 @@
 """Run the target app on a hidden display of the same phone, so the person can keep using the main screen.
 
-A headless scrcpy keeps the display alive (it records to /dev/null; nothing is shown on the Mac).
+The scrcpy server (run directly with app_process, no scrcpy client) creates and holds the display.
+Its video is drained and discarded on the Mac; at 1 fps it costs well under 1 KB/s, so the mode also
+works over a slow Tailscale relay and with adb over the network (adb tcpip). The server jar is kept on
+the phone once and copied locally for each run, because a large adb push over a relay drops the link.
 Every gesture names the display explicitly. Reads and text input go through a patched Portal
 (versionName ending in -pa) that is told the target display, so they never follow the person's
 focus on the main screen. Without that Portal the mode refuses to start. The person's keyboard is
-never switched.
+never switched. When the person has to take over, the app's task moves to the main screen intact.
 """
 import asyncio
+import hashlib
+import random
 import re
 import shlex
+import shutil
+import subprocess
 import time
 from pathlib import Path
 
 from mobile_trace import DeviceConnectionError
 
 NEW_DISPLAY = re.compile(r'New display: \S+ \(id=(\d+)\)')
+DEVICE_DIR = '/data/local/tmp'
 
 
 PATCHED_PORTAL = re.compile(r'versionName=\S+-pa\d*\s')
@@ -44,34 +52,149 @@ def parse_scrcpy_surface(dumpsys_ids):
     return int(ids[0]) if len(ids) == 1 else None
 
 
+def root_tasks(stack_list, display_id, package):
+    """Root task ids on display_id whose tasks belong to package, from `am stack list`."""
+    found, current = [], None
+    for line in (stack_list or '').splitlines():
+        match = re.match(r'\s*RootTask id=(\d+)\b.*\bdisplayId=(-?\d+)', line)
+        if match:
+            current = int(match[1]) if int(match[2]) == display_id else None
+        elif current is not None and re.match(r'\s*taskId=\d+: ' + re.escape(package) + '/', line):
+            if current not in found: found.append(current)
+    return found
+
+
+def scrcpy_server(scrcpy='scrcpy'):
+    """(version, path) of the server jar shipped with the Mac's scrcpy; the versions must match."""
+    binary = shutil.which(scrcpy)
+    if not binary:
+        raise DeviceConnectionError('virtual_display_unavailable', 'Mac 上没有安装 scrcpy，无法创建后台虚拟屏。手机未执行任何操作。')
+    output = subprocess.run([binary, '--version'], capture_output=True, text=True, timeout=10).stdout
+    version = re.search(r'scrcpy (\d+(?:\.\d+)+)', output)
+    jar = Path(binary).resolve().parent.parent / 'share/scrcpy/scrcpy-server'
+    if not version or not jar.is_file():
+        raise DeviceConnectionError('virtual_display_unavailable', '找不到 scrcpy 自带的服务端文件，无法创建后台虚拟屏。手机未执行任何操作。')
+    return version[1], jar
+
+
 class VirtualDisplay:
+    max_fps = 1
+    bit_rate = 50_000
+
     def __init__(self, serial, log_path, size='1220x2712/440', scrcpy='scrcpy'):
         self.serial, self.log_path, self.size, self.scrcpy = serial, Path(log_path), size, scrcpy
         self.proc = None
         self.display_id = None
+        self.port = None
+        self._reader = self._writer = self._drain = None
+
+    async def _adb(self, *args, timeout=30):
+        proc = await asyncio.create_subprocess_exec('adb', '-s', self.serial, *args, stdout=asyncio.subprocess.PIPE,
+                                                    stderr=asyncio.subprocess.STDOUT, stdin=asyncio.subprocess.DEVNULL)
+        try:
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout)
+        except asyncio.TimeoutError:
+            proc.kill(); await proc.wait()
+            raise
+        return proc.returncode, out.decode(errors='replace')
+
+    async def _install_server(self):
+        version, jar = scrcpy_server(self.scrcpy)
+        keep = f'{DEVICE_DIR}/pa-scrcpy-{version}.keep'
+        digest = hashlib.sha256(jar.read_bytes()).hexdigest()
+        _, out = await self._adb('shell', f'sha256sum {keep} 2>/dev/null')
+        if not out.startswith(digest):
+            try:
+                code, _ = await self._adb('push', str(jar), keep, timeout=180)
+            except asyncio.TimeoutError:
+                code = 1
+            if code != 0:
+                raise DeviceConnectionError('virtual_display_unavailable', '后台虚拟屏组件没能装到手机上（网络传输中断）。请用 USB 连接一次后重试。手机未执行任何操作。')
+        return version, keep
 
     async def open(self, timeout=20):
-        log = self.log_path.open('w')
-        self.proc = await asyncio.create_subprocess_exec(
-            self.scrcpy, '-s', self.serial, f'--new-display={self.size}', '--no-audio', '--no-window',
-            '--no-control', '--record=/dev/null', '--record-format=mkv', '--max-fps=2', '--video-bit-rate=200K',
-            stdout=log, stderr=log, stdin=asyncio.subprocess.DEVNULL)
-        log.close()
+        version, keep = await self._install_server()
+        scid = '%08x' % random.randrange(1, 0x7fffffff)
+        code, out = await self._adb('forward', 'tcp:0', f'localabstract:scrcpy_{scid}')
+        if code != 0 or not out.strip().isdigit():
+            raise DeviceConnectionError('virtual_display_unavailable', '无法为后台虚拟屏建立 adb 转发。手机未执行任何操作。')
+        self.port = int(out.strip())
+        run = f'{DEVICE_DIR}/pa-scrcpy-{scid}.jar'
+        options = ['scid=' + scid, 'log_level=info', 'video=true', 'audio=false', 'control=false', 'tunnel_forward=true',
+                   'new_display=' + self.size, f'max_fps={self.max_fps}', f'video_bit_rate={self.bit_rate}', 'send_device_meta=false',
+                   'send_frame_meta=false', 'send_dummy_byte=true', 'power_on=false', 'cleanup=true']
+        # The server deletes its own jar on start (cleanup), so each run gets a fresh local copy.
+        command = f'cp {keep} {run} && CLASSPATH={run} app_process / com.genymobile.scrcpy.Server {version} ' + ' '.join(options)
+        self.proc = await self._spawn(command)
         deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            self.display_id = parse_new_display(self.log_path.read_text(errors='replace'))
-            if self.display_id is not None: return self.display_id
-            if self.proc.returncode is not None: break
+        while time.monotonic() < deadline and self.proc.returncode is None:
+            if self._reader is None:
+                await self._connect_video()
+            else:
+                self.display_id = parse_new_display(self.log_path.read_text(errors='replace'))
+                if self.display_id is not None:
+                    self._drain = asyncio.create_task(self._discard_video())
+                    return self.display_id
             await asyncio.sleep(0.3)
         await self.close()
         raise DeviceConnectionError('virtual_display_unavailable', '无法在手机上创建后台虚拟屏（scrcpy 没有返回显示编号）。手机未执行任何操作。')
 
+    async def _spawn(self, command):
+        with self.log_path.open('w') as log:
+            return await asyncio.create_subprocess_exec('adb', '-s', self.serial, 'shell', command,
+                                                        stdout=log, stderr=log, stdin=asyncio.subprocess.DEVNULL)
+
+    async def _connect_video(self):
+        # adb accepts the forwarded connection before the server listens; the dummy byte proves it does.
+        try:
+            reader, writer = await asyncio.wait_for(asyncio.open_connection('127.0.0.1', self.port), 3)
+        except (OSError, asyncio.TimeoutError):
+            return
+        try:
+            if await asyncio.wait_for(reader.read(1), 3):
+                self._reader, self._writer = reader, writer
+                return
+        except (OSError, asyncio.TimeoutError):
+            pass
+        writer.close()
+
+    async def _discard_video(self):
+        try:
+            while await self._reader.read(65536):
+                pass
+        except (OSError, asyncio.CancelledError):
+            pass
+
+    async def hand_over(self, package):
+        """Move the app's task to the main screen so the person can take over where the run stopped."""
+        if self.display_id is None:
+            return False
+        try:
+            _, before = await self._adb('shell', 'am stack list', timeout=15)
+            moved = root_tasks(before, self.display_id, package)
+            for task in moved:
+                await self._adb('shell', f'am display move-stack {task} 0', timeout=15)
+            _, after = await self._adb('shell', 'am stack list', timeout=15)
+        except asyncio.TimeoutError:
+            return False
+        return bool(moved) and all(task in root_tasks(after, 0, package) for task in moved)
+
     async def close(self):
+        if self._drain:
+            self._drain.cancel()
+        if self._writer:
+            self._writer.close()
+        self._reader = self._writer = self._drain = None
+        # Closing the video socket ends the server; the display and anything left on it go with it.
         if self.proc and self.proc.returncode is None:
             self.proc.terminate()
             try: await asyncio.wait_for(self.proc.wait(), 5)
             except asyncio.TimeoutError:
                 self.proc.kill(); await self.proc.wait()
+        if self.port:
+            try: await self._adb('forward', '--remove', f'tcp:{self.port}', timeout=10)
+            except asyncio.TimeoutError: pass
+            self.port = None
 
 
 def display_driver_class(base):
@@ -79,6 +202,16 @@ def display_driver_class(base):
     class DisplayDriver(base):
         display_id = None
         surface_id = None
+
+        async def _probe_portal(self, portal):
+            # The upstream probe reads the main screen, which may be locked or mid-transition.
+            # This mode reads only the hidden display, so a version answer proves the Portal is up.
+            try:
+                await portal.connect()
+                version = await asyncio.wait_for(portal.get_version(), 10)
+                return bool(re.match(r'\d+\.\d+', str(version)))
+            except Exception:
+                return False
 
         async def _setup_portal_keyboard(self):
             # Text goes straight to the hidden display's field; never change the person's keyboard.

@@ -4,6 +4,7 @@ import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { App } from '../app.ts';
+import { looksLikePrivateIdentity, privateInputNotice } from '../private/inbox.ts';
 import type { OutboundMessage } from '../core/plugin.ts';
 import { LocalLab } from './lab.ts';
 import { TaskTraces } from './tasks.ts';
@@ -72,6 +73,7 @@ export function startWeb(app: App, port: number, opts: {captureScreen?:()=>Promi
       if (req.method === 'POST' && url.pathname === '/api/chat') {
         const { text } = await body(req);
         if (!text?.trim()) return json(res, 400, { error: 'empty' });
+        if (looksLikePrivateIdentity(text)) return json(res, 400, {error: privateInputNotice});
         push('me', { type: 'text', text });
         json(res, 202, { ok: true });
         await control.ingest({ source: 'web', externalId: randomUUID(), ownerId: app.config.owner.id, kind: 'dm', senderId: app.config.owner.id, text: text.trim() });
@@ -82,6 +84,7 @@ export function startWeb(app: App, port: number, opts: {captureScreen?:()=>Promi
       if (req.method === 'POST' && url.pathname === '/api/ask') {
         const { text } = await body(req);
         if (!text?.trim()) return json(res, 400, { error: 'empty' });
+        if (looksLikePrivateIdentity(text)) return json(res, 400, {error: privateInputNotice});
         push('me', { type: 'text', text });
         const got: OutboundMessage[] = [];
         const off = control.onMessage((_o, m) => void got.push(m));

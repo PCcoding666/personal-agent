@@ -1,6 +1,7 @@
+import { nearbySummary, validNearbyQuery, validNearbyCandidates, type NearbyCandidate } from './nearby.ts';
 import { spawn } from 'node:child_process';
-import { mkdirSync, writeFileSync, readFileSync } from 'node:fs';
-import { resolve, join } from 'node:path';
+import { existsSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs';
+import { resolve, join, dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
 export interface MobileOptions {
@@ -14,8 +15,11 @@ export interface MobileOptions {
   timeoutSec: number;
   artifactsDir: string;
   tokenFile?: string;
-  /** USB only: run the app on a hidden display so the main screen stays free. */
+  /** Run the app on a hidden display so the main screen stays free and a locked phone still works.
+   * Needs adb: a USB serial as `device`, or `adbSerial` (adb over the network, `adb tcpip`) next to an HTTP Portal. */
   virtualDisplay?: boolean;
+  /** adb address of the same phone over the network, e.g. 100.86.1.119:5555. Falls back to the Portal when unreachable. */
+  adbSerial?: string;
   controlFile?: string;
   run?: (request: MobileRequest) => Promise<MobileResult>;
 }
@@ -23,12 +27,46 @@ export interface MobileRequest extends Omit<MobileOptions, 'run'> {
   traceId?: string;
   goal: string;
   mode: 'preview' | 'doctor' | 'take_ticket';
-  scenario?: 'meituan_booking' | 'dianping_booking' | 'taobao_water' | 'meituan_queue' | 'meituan_waima' | 'event_registration';
+  nearbyQuery?: string;
+  scenario?: 'nearby_restaurants' | 'meituan_booking' | 'dianping_booking' | 'taobao_water' | 'meituan_queue' | 'meituan_waima' | 'event_registration' | 'generic_mobile';
+  expectedPackage?: string;
+  currentApp?: true;
+  appName?: string;
+  privateFormOnly?: true;
+  privateViewOnly?: true;
+  /** Supplied by the authenticated host, never by routed task args. */
+  privateContext?: MobilePrivateContext;
+  signal?: AbortSignal;
   registrationTarget?: { url: string; ticket?: string; resume?: boolean; registrationTab?: { id: string; key: string } };
-  orderTarget?: {product:string;quantity:number;address:string;room:string;contactName:string;contactPhone:string};
+  orderTarget?: {product?:string;quantity?:number;privateDelivery?:true};
   queueTarget?: QueueTarget;
   bookingTarget?: {restaurantQuery:string;partySize?:number;time?:string;date?:string};
   verifyRestaurant?: boolean;
+}
+export interface MobilePrivateContext { owner: string; taskId: string }
+
+export function validAndroidPackage(value: unknown): value is string {
+  return typeof value==='string'&&value.length<=255&&/^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+$/i.test(value);
+}
+export function validAppName(value: unknown): value is string {
+  return typeof value==='string'&&value.length>0&&value.length<=100&&value.trim()===value&&!/[\p{Cc}]/u.test(value);
+}
+
+export const PRIVATE_MOBILE_WAIT = '手机页面正在处理私密资料。请按 Mac 上的 PA 私密填写窗口或手机界面提示操作。PA 会在受保护的页面清除后恢复其他手机任务。';
+export const PRIVATE_MOBILE_FILLED = '已在目标应用填入并核对所需的私密资料。请在手机上查看表单。';
+export const PRIVATE_MOBILE_EVIDENCE = 'private-evidence';
+export function requestsPrivateViewOnly(goal:string){
+  return /(?:不要|不用|无需|禁止|先别)(?:自动)?(?:填写|填入|输入)(?:个人资料|私密资料|实名资料|表单)|只(?:查看|看|预览)(?:表单|填写界面)/u.test(goal);
+}
+
+export function publicWaimaTarget(target:unknown):MobileRequest['orderTarget']{
+  if(!target||typeof target!=='object')return;
+  const fields=target as Record<string,unknown>;
+  const product=typeof fields.product==='string'&&fields.product.trim().length<=140&&!/[\p{Cc}]/u.test(fields.product)
+    ?fields.product.trim():undefined;
+  const quantity=typeof fields.quantity==='number'&&Number.isInteger(fields.quantity)&&fields.quantity>=1&&fields.quantity<=30?fields.quantity:undefined;
+  const privateDelivery=fields.privateDelivery===true||['address','room','contactName','contactPhone'].some(key=>Boolean(fields[key]));
+  return {product,quantity,privateDelivery:privateDelivery?true:undefined};
 }
 export interface QueueTarget { restaurant: string; partySize: number }
 export interface TicketSnapshot { taken: boolean; number: string | null; ahead: number | null; restaurant: string; partySize: number }
@@ -78,18 +116,30 @@ export interface MobileResult {
   submitted: boolean;
   ticket?: TicketSnapshot;
   scenario?: MobileRequest['scenario'];
+  candidates?: NearbyCandidate[];
   queue?: QueueSnapshot;
   trajectorySummary?: string;
   registrationChoices?: string[];
   registrationTab?: { id: string; key: string };
-  waitReason?: 'human_verification' | 'manual_takeover' | 'registration_choice' | 'registration_form';
+  unlockBeforeLaunch?: boolean;
+  waitReason?: 'screen_unlock' | 'human_verification' | 'manual_takeover' | 'registration_choice' | 'registration_form' | 'private_input' | 'private_review';
+  privateOutcome?: 'filled';
 }
 
 export async function runMobile(request: MobileRequest, progress?: (text: string) => void): Promise<MobileResult> {
   if (!request.device) throw new Error('未选择手机，请配置 mobile.device 或使用 --device');
   if (!Number.isInteger(request.maxSteps) || request.maxSteps < 1 || request.maxSteps > 80) throw new Error('mobile.maxSteps 必须为 1–80');
   if (!Number.isFinite(request.timeoutSec) || request.timeoutSec < 10 || request.timeoutSec > 1800) throw new Error('mobile.timeoutSec 必须为 10–1800');
-  if (request.scenario && !['meituan_booking', 'dianping_booking', 'taobao_water', 'meituan_queue', 'meituan_waima', 'event_registration'].includes(request.scenario)) throw new Error('不支持的手机测试场景');
+  if (request.scenario === 'nearby_restaurants' && !validNearbyQuery(request.nearbyQuery)) throw new Error('缺少有效的附近餐厅搜索关键词');
+  if (request.scenario && !['nearby_restaurants', 'meituan_booking', 'dianping_booking', 'taobao_water', 'meituan_queue', 'meituan_waima', 'event_registration', 'generic_mobile'].includes(request.scenario)) throw new Error('不支持的手机测试场景');
+  if(request.expectedPackage!==undefined&&!validAndroidPackage(request.expectedPackage))throw new Error('手机目标应用包名无效');
+  if(request.appName!==undefined&&!validAppName(request.appName))throw new Error('目标应用名称无效');
+  if(request.scenario==='generic_mobile'&&((!request.expectedPackage&&!request.appName&&request.currentApp!==true)||
+    ((request.expectedPackage||request.appName)&&request.currentApp===true)))throw new Error('请指定目标应用，或明确使用手机当前应用。');
+  if(request.privateFormOnly!==undefined&&(request.privateFormOnly!==true||request.scenario!=='generic_mobile'))throw new Error('私密填写模式必须指定目标应用。');
+  if(request.privateContext&&(!/^[0-9a-f]{64}$/.test(request.privateContext.owner)||
+    !/^task_[a-z0-9]+$/i.test(request.privateContext.taskId)))throw new Error('私密处理任务上下文无效');
+  if(request.signal?.aborted)throw new Error('手机任务已取消');
   if (request.scenario === 'meituan_queue') request = {...request,queueTarget:normalizeQueueTarget(request.queueTarget)};
   if (request.mode === 'take_ticket' && request.scenario !== 'meituan_queue') throw new Error('只有美团排队场景可以取号');
   const secrets = Object.entries(process.env).filter(([key,value]) => /KEY|TOKEN|SECRET|PASSWORD/i.test(key) && value && value.length >= 8).map(([,value])=>value!);
@@ -97,14 +147,46 @@ export async function runMobile(request: MobileRequest, progress?: (text: string
   const redact = (s: string) => secrets.filter(Boolean).reduce((v, secret) => v.split(secret).join('[REDACTED]'), s);
   const artifactDir = resolve(request.artifactsDir, `${new Date().toISOString().replace(/[:.]/g, '-')}-${randomUUID().slice(0, 8)}`);
   mkdirSync(artifactDir, { recursive: true, mode: 0o700 });
-  const payload = { ...request, controlFile:resolve(request.controlFile ?? join(request.artifactsDir,'..','control.json')), artifactDir, runId:request.traceId ?? randomUUID() };
-  writeFileSync(join(artifactDir, 'request.json'), JSON.stringify(payload, null, 2), { mode: 0o600 });
+  const {privateContext,signal,orderTarget,...ordinaryRequest}=request;
+  const controlFile=resolve(request.controlFile ?? join(request.artifactsDir,'..','control.json'));
+  const holdFile=join(dirname(controlFile),'private-fill.json');
+  const cancelFile=join(artifactDir,'cancel.json');
+  const publicPayload={...ordinaryRequest,controlFile,artifactDir,runId:request.traceId ?? randomUUID(),
+    privateViewOnly:request.privateViewOnly===true||requestsPrivateViewOnly(request.goal)?true:undefined,
+    ...(request.scenario==='meituan_waima'?{goal:'为歪马送酒准备购物车，结算前停止。',orderTarget:publicWaimaTarget(orderTarget)}:{})};
+  const protectedContext=privateContext&&{owner:privateContext.owner,taskId:privateContext.taskId,
+    holdFile,cancelFile,brokerPath:resolve('data/private-bin/pa-profile')};
+  const payload={...publicPayload,privateContext:protectedContext};
+  writeFileSync(join(artifactDir, 'request.json'), JSON.stringify(publicPayload, null, 2), { mode: 0o600 });
   return new Promise((accept, reject) => {
-    const child = spawn(resolve(request.python), [resolve('scripts/mobile/run.py')], { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, PYTHONUNBUFFERED: '1' } });
-    let out = '', err = '', pendingProgress = '', timedOut = false;
-    const timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL'); }, (request.timeoutSec + 20) * 1000);
+    const processGroup=process.platform!=='win32';
+    const child = spawn(resolve(request.python), [resolve('scripts/mobile/run.py')], { stdio: ['pipe', 'pipe', 'pipe'],
+      detached:processGroup,env: { ...process.env, PYTHONUNBUFFERED: '1' } });
+    const killRunner=(signal:NodeJS.Signals)=>{
+      if(child.pid===undefined)return;
+      try{if(processGroup)process.kill(-child.pid,signal);else child.kill(signal);}
+      catch(error){if((error as NodeJS.ErrnoException).code!=='ESRCH')child.kill(signal);}
+    };
+    child.once('exit',()=>{if(processGroup)killRunner('SIGKILL');});
+    let out = '', err = '', pendingProgress = '', timedOut = false, privateActive = false;
+    let cancelTimer:ReturnType<typeof setTimeout>|undefined;
+    const cancel=()=>{
+      try{writeFileSync(cancelFile,'{}',{mode:0o600,flag:'wx'});}
+      catch(error){if((error as NodeJS.ErrnoException).code!=='EEXIST')killRunner('SIGTERM');}
+      cancelTimer=setTimeout(()=>killRunner('SIGKILL'),8000);
+    };
+    signal?.addEventListener('abort',cancel,{once:true});
+    const timer = setTimeout(() => { timedOut = true; killRunner('SIGKILL'); }, (request.timeoutSec + 20) * 1000);
     child.stdout.on('data', (b) => { out = (out + b).slice(-1_000_000); });
     child.stderr.on('data', (b) => {
+      if(privateActive||existsSync(holdFile)){
+        if(!privateActive){
+          try{writeFileSync(join(artifactDir,PRIVATE_MOBILE_EVIDENCE),'',{mode:0o600,flag:'wx'});}catch{}
+        }
+        privateActive=true;
+        pendingProgress='';
+        return;
+      }
       const s = String(b);
       err = (err + s).slice(-100_000);
       // Keep bounded diagnostics available while the phone appears idle.
@@ -114,17 +196,22 @@ export async function runMobile(request: MobileRequest, progress?: (text: string
       pendingProgress = lines.pop()!.slice(-100_000);
       for (const line of lines) if (line.startsWith('PA_PROGRESS ')) progress?.(redact(line.slice(12)));
     });
-    child.on('error', (e) => { clearTimeout(timer); summarizeMobileTrace(artifactDir, 'spawn_error'); reject(new Error(`手机执行端无法启动：${redact(e.message)}。请先运行安装步骤。`)); });
+    child.on('error', (e) => {
+      clearTimeout(timer);clearTimeout(cancelTimer);signal?.removeEventListener('abort',cancel);
+      summarizeMobileTrace(artifactDir, 'spawn_error'); reject(new Error(`手机执行端无法启动：${redact(e.message)}。请先运行安装步骤。`));
+    });
     child.stdin.on('error', () => {});
     child.on('close', (code) => {
-      clearTimeout(timer);
+      clearTimeout(timer);clearTimeout(cancelTimer);signal?.removeEventListener('abort',cancel);
       // Upstream libraries can log provider errors. Never persist environment secrets.
       writeFileSync(join(artifactDir, 'runner.log'), redact(err), { mode: 0o600 });
       const hasResult=out.split('\n').some(s=>s.startsWith('PA_RESULT '));
       const trajectory=summarizeMobileTrace(artifactDir, timedOut ? 'timeout_killed' : hasResult ? 'completed' : 'exited_without_result');
+      if(signal?.aborted)return reject(new Error('手机任务已取消'));
       const slowest=trajectory.slowest.find((s:any)=>!['run','orchestration'].includes(s.phase));
       if (slowest) progress?.(`轨迹最慢阶段：${slowest.phase}/${slowest.name} ${Math.round(slowest.durationMs)}毫秒；错误阶段${trajectory.failed.length}，规则拒绝${trajectory.policyBlocked.length}，未结束${trajectory.unfinished.length}`);
       if (timedOut) return reject(new Error(`手机任务超时，执行结果不明，请先查看手机再决定下一步。证据：${artifactDir}`));
+      const onPrivateScreen=privateActive||existsSync(holdFile);
       try {
         const line = out.split('\n').findLast((s) => s.startsWith('PA_RESULT '));
         if (!line) throw new Error(`执行端退出 ${code}，没有结构化结果`);
@@ -132,7 +219,11 @@ export async function runMobile(request: MobileRequest, progress?: (text: string
         const ticketRun=request.mode==='take_ticket';
         if (!['preview_ready', 'incomplete', 'blocked', 'error', 'ready', 'waiting_user', ...(ticketRun?['ticket_taken']:[])].includes(raw.status) || typeof raw.submitted !== 'boolean' || (raw.submitted && !ticketRun) || typeof raw.summary !== 'string' || !Number.isInteger(raw.steps) || raw.steps < 0) throw new Error('执行端结果格式无效');
         if (raw.status==='ticket_taken' && !(raw.submitted && raw.ticket?.taken===true && typeof raw.ticket.number==='string' && raw.ticket.restaurant===request.queueTarget!.restaurant && raw.ticket.partySize===request.queueTarget!.partySize)) throw new Error('取号结果缺少号码或门店证据，结果不明，请查看美团短信或App');
-        const result: MobileResult = {status:raw.status, summary:redact(raw.summary), steps:raw.steps, submitted:raw.submitted, artifactDir, device:request.device, model:request.model, scenario:request.scenario ?? 'meituan_booking',trajectorySummary:join(artifactDir,'trajectory-summary.json')};
+        const privateWait=raw.waitReason==='private_input'||raw.waitReason==='private_review';
+        const privateFilled=raw.privateOutcome==='filled'&&raw.status==='preview_ready'&&!raw.submitted;
+        const summary=privateFilled?PRIVATE_MOBILE_FILLED:privateWait||onPrivateScreen?PRIVATE_MOBILE_WAIT:redact(raw.summary);
+        const result: MobileResult = {status:raw.status, summary, steps:raw.steps, submitted:raw.submitted, artifactDir, device:request.device, model:request.model, scenario:request.scenario ?? 'meituan_booking',trajectorySummary:join(artifactDir,'trajectory-summary.json')};
+        if(privateFilled)result.privateOutcome='filled';
         if (raw.deviceBusy===true && raw.status==='error' && !raw.submitted && raw.steps===0) {
           return accept({...result,status:'device_busy'});
         }
@@ -140,22 +231,33 @@ export async function runMobile(request: MobileRequest, progress?: (text: string
         if (request.scenario === 'event_registration' && /^[a-zA-Z0-9-]{1,96}$/.test(raw.registrationTab?.id ?? '') && /^[a-f0-9]{64}$/.test(raw.registrationTab?.key ?? '')) {
           result.registrationTab = { id: raw.registrationTab.id, key: raw.registrationTab.key };
         }
-        if(['human_verification','manual_takeover','registration_choice','registration_form'].includes(raw.waitReason))result.waitReason=raw.waitReason;
+        if(raw.waitReason==='screen_unlock' && raw.status==='waiting_user') {
+          result.waitReason='screen_unlock';
+          result.unlockBeforeLaunch=raw.unlockBeforeLaunch===true;
+        }
+        if(['human_verification','manual_takeover','registration_choice','registration_form','private_input','private_review'].includes(raw.waitReason))result.waitReason=raw.waitReason;
         if (ticketRun) result.ticket = raw.ticket;
         else if (request.scenario === 'meituan_queue') {
           result.queue = raw.queue;
           if (result.status === 'preview_ready' && !validQueueSnapshot(raw.queue, request.queueTarget!)) throw new Error('等位结果缺少对应门店及桌型证据');
         }
+        if (request.scenario === 'nearby_restaurants' && result.status === 'preview_ready') {
+          if (!validNearbyCandidates(raw.candidates) || raw.submitted !== false) throw new Error('尚未从手机页面核对到门店候选');
+          result.candidates = raw.candidates;
+          result.summary = redact(nearbySummary(request.nearbyQuery!, raw.candidates));
+        }
         if (code !== 0 || result.status === 'error') throw new Error(result.summary);
         accept(result);
-      } catch (e) { reject(new Error(`${redact((e as Error).message)}。证据：${artifactDir}`)); }
+      } catch (e) { reject(new Error(onPrivateScreen?PRIVATE_MOBILE_WAIT:`${redact((e as Error).message)}。证据：${artifactDir}`)); }
     });
     child.stdin.end(JSON.stringify(payload));
   });
 }
 
 export function formatMobileResult(result: MobileResult, detailed = true): string {
+  if (result.scenario === 'nearby_restaurants') return result.summary + (detailed ? `\n手机操作步数：${result.steps}\n证据：${result.artifactDir}` : '');
   const diagnostics=detailed ? `\n模型轮次：${result.steps}｜模型：${result.model}\n证据：${result.artifactDir}` : '';
+  if(result.scenario==='generic_mobile'||result.privateOutcome==='filled')return `${result.summary}${diagnostics}`;
   if (result.scenario === 'meituan_queue' && (result.ticket || result.submitted || result.status==='ticket_taken')) {
     const head=result.status==='ticket_taken' ? '美团已取号' : result.submitted ? '美团取号结果不明（已点击取号，不会重试或取消）' : '美团未取号';
     return `${head}：\n${result.summary}${diagnostics}`;
@@ -183,7 +285,7 @@ export function validQueueSnapshot(q: any, target: QueueTarget): q is QueueSnaps
 export function summarizeMobileTrace(artifactDir: string, processOutcome: 'completed' | 'timeout_killed' | 'exited_without_result' | 'spawn_error') {
   const phases=new Set(['run','model','retry','retry_wait','device_connect','observe','action','verification','orchestration','cleanup']);
   const names=new Set(['wait','inference_attempt','backoff','execute','achat','chat','connect','virtual_display','check_lock','launch_app','get_state','screenshot','click','type','system_button','swipe','complete','take_ticket','queue_policy','tool_policy','completion_gate','evidence','agent_run','restore_keyboard','tool_report']);
-  const reasons=new Set(['ok','policy_rejected','timeout','cancelled','execution_error','action_unsuccessful','evidence_incomplete','verification_blocked','tool_reported_false','provider_rate_limit','provider_bad_request','device_offline','portal_unavailable','screen_locked','virtual_display_unavailable']);
+  const reasons=new Set(['ok','policy_rejected','timeout','cancelled','execution_error','action_unsuccessful','evidence_incomplete','verification_blocked','tool_reported_false','provider_rate_limit','provider_bad_request','device_offline','portal_unavailable','screen_locked','screen_unlock','virtual_display_unavailable']);
   const rows:any[]=[];
   let source='';
   try { source=readFileSync(join(artifactDir,'trajectory.jsonl'),'utf8'); } catch {}
@@ -196,10 +298,24 @@ export function summarizeMobileTrace(artifactDir: string, processOutcome: 'compl
       if(!['start','end'].includes(r.event) || !/^\d+$/.test(r.stepId) || !phases.has(r.phase) || !names.has(r.name)) {invalidRows++; continue;}
       const row:any={runId:r.runId,stepId:r.stepId,event:r.event,phase:r.phase,name:r.name,timestamp:r.timestamp,monotonicMs:r.monotonicMs};
       if(Number.isInteger(r.attempt) && r.attempt>0) row.attempt=r.attempt;
+      if (['/ping', '/version', '/device_status', '/state_full'].includes(r.portalPath)) {
+        row.portalPath = r.portalPath;
+        if (typeof r.requestId === 'string' &&
+            /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(r.requestId)) {
+          row.requestId = r.requestId;
+        }
+        if (['connect', 'read', 'response', 'decode', 'validate'].includes(r.errorPhase)) row.errorPhase = r.errorPhase;
+        const timing: Record<string, number> = {};
+        for (const metric of ['queue', 'headers', 'handler']) {
+          const value = r.portalTimingMs?.[metric];
+          if (Number.isInteger(value) && value >= 0 && value <= 60_000) timing[metric] = value;
+        }
+        if (Object.keys(timing).length) row.portalTimingMs = timing;
+      }
       row.trace_id=r.runId;
       if(typeof r.startedAt==='string' && /^\d{4}-\d{2}-\d{2}T[\d:.+Z-]+$/.test(r.startedAt)) row.startedAt=r.startedAt;
       if(typeof r.endedAt==='string' && /^\d{4}-\d{2}-\d{2}T[\d:.+Z-]+$/.test(r.endedAt)) row.endedAt=r.endedAt;
-      if(['manual_takeover','human_verification','contact_required','payment_required','queue_readonly','stale_target','search_only','unknown_navigation','protected_action','policy_rejected'].includes(r.ruleCode)) row.ruleCode=r.ruleCode;
+      if(['screen_unlock','manual_takeover','human_verification','contact_required','payment_required','queue_readonly','stale_target','search_only','unknown_navigation','protected_action','policy_rejected'].includes(r.ruleCode)) row.ruleCode=r.ruleCode;
       if(r.event==='end') {
         if(!Number.isFinite(r.durationMs) || r.durationMs<0 || !['success','blocked','error','incomplete','waiting_user','cancelled'].includes(r.status) || !reasons.has(r.reasonCode)) {invalidRows++; continue;}
         Object.assign(row,{durationMs:r.durationMs,status:r.status,reasonCode:r.reasonCode,artifacts:Array.isArray(r.artifacts)?r.artifacts.filter((s:any)=>typeof s==='string' && /^(?:\d{3}-[a-z-]+|final|final-ui|evidence)\.(?:json|png)$/.test(s)):[]});

@@ -6,8 +6,9 @@ import { join } from 'node:path';
 import type { PluginContext, OutboundMessage, WorkerTools, RouterContext } from '../core/plugin.ts';
 import type { AppConfig } from '../core/config.ts';
 import { Store, type Clock } from './store.ts';
+import { mobileControlPaused, probeScreenUnlock, type UnlockProbe } from '../mobile/screen-unlock.ts';
 import { programFilter } from './filter.ts';
-import { ProfileInbox } from '../private/inbox.ts';
+import { ProfileInbox, looksLikePrivateIdentity, privateInputNotice } from '../private/inbox.ts';
 import { holdPath } from '../private/broker.ts';
 import { CaseManager } from '../events/cases.ts';
 import { ExecutionTrace } from './trace.ts';
@@ -30,13 +31,24 @@ export function quietFor(task: Task): { quiet: true } | undefined {
   return task.origin === 'dm' ? undefined : { quiet: true };
 }
 
+function changedScenarioWait(checkpoint: Record<string, unknown>): Extract<WorkerOutcome, {status:'waiting_user'}> {
+  const prompt = '手机任务已按你的新要求更新。请解锁手机并回复“好了”，继续更新后的任务。';
+  return {status:'waiting_user', reason:'question', prompt, checkpoint:{
+    ...checkpoint, humanVerification:true, waitPrompt:prompt, waitReason:undefined,
+    unlockNoticeSent:undefined, unlockBeforeLaunch:undefined, screenWaitDevice:undefined, screenResumeAttempt:undefined,
+  }};
+}
+
 type MobileWait = 'mobile_busy' | 'mobile_paused' | 'mobile_user_wait' | 'mobile_queue' | 'worker_capacity';
 
 export class ControlService {
   readonly trace: ExecutionTrace;
   readonly profiles: ProfileInbox;
   readonly cases: CaseManager;
+  private checkingUnlock = false;
+  private sendingUnlockNotice = new Set<number>();
   private running = new Set<string>(); // 运行中的 taskId
+  private mobileCancellations = new Map<string,AbortController>();
   readonly unavailableRunners = new Map<string, string>(); // 运行时发现不可用的执行器 → 原因
   private inflight = new Set<Promise<void>>();
   private localRouting = new Map<string,Promise<IngestResult>>();
@@ -160,6 +172,7 @@ export class ControlService {
 
   // ---------------- 事件入口 ----------------
   async ingest(e: InboundEvent): Promise<IngestResult> {
+    if (e.kind === 'dm' && looksLikePrivateIdentity(e.text)) return { outcome: 'filtered_out', reason: privateInputNotice };
     const ev = this.store.insertEvent(e);
     if (!ev) {
       this.log(`去重：${e.source}/${e.externalId}`);
@@ -213,6 +226,7 @@ export class ControlService {
 
   /** 重启后补处理状态为 new 的事件。 */
   async recover(): Promise<void> {
+    await this.profiles.reconcile();
     await this.closeExpiredApprovals();
     for (const ev of this.store.pendingEvents()) await this.process(ev);
     for (const t of this.store.activeTasks()) {
@@ -349,7 +363,12 @@ export class ControlService {
         if(traceId && taskTrace) this.trace.merge(traceId,taskTrace);
         if(task.kind==='mobile_task' && decision.args) {
           const cp=(task.checkpoint ?? {}) as any;
-          this.store.updateTask(task.id,{checkpoint:{...cp,args:{...cp.args,...decision.args}}});
+          const updated={...cp,args:{...cp.args,...decision.args}};
+          this.store.updateTask(task.id,{checkpoint:updated});
+          if (task.waitingFor==='screen_unlock' && updated.args.scenario!=='nearby_restaurants') {
+            if (taskTrace) this.trace.finishWait(taskTrace,'cancelled','scenario_changed');
+            await this.applyOutcome(task,changedScenarioWait(updated));
+          }
         }
         if (decision.ack) await this.send(ev.ownerId, { type: 'text', text: decision.ack, taskId: task.id, data: ev.kind === 'dm' ? undefined : { quiet: true } },traceId,ev.id);
         this.deliver(this.store.getTask(task.id)!, ev);
@@ -378,7 +397,7 @@ export class ControlService {
         if(traceId) this.trace.finishWait(traceId,cmd.approve?'success':'cancelled',cmd.approve?'approved':'rejected');
       } else if (cmd.type === 'cancel') {
         const t = this.store.getTask(cmd.taskId);
-        if (!t) throw new Error(`任务不存在：${cmd.taskId}`);
+        if (!t||t.ownerId!==ownerId) throw new Error(`任务不存在：${cmd.taskId}`);
         const traceId=this.trace.lookup(`task:${t.id}`);
         if(traceId) {
           this.trace.finishWait(traceId,'cancelled','user_cancelled');
@@ -388,11 +407,19 @@ export class ControlService {
         const cancelled={state:'cancelled' as const};
         this.store.updateTask(t.id,t.kind==='mobile_task'?{...cancelled,waitingFor:undefined,wakeAt:undefined}:cancelled,true);
         this.store.unsubscribeTask(t.id);
+        if (t.kind === 'mobile_task'){
+          this.mobileCancellations.get(t.id)?.abort();
+          await this.profiles.taskCancelled(t.id);
+        }
         await this.send(ownerId, { type: 'text', text: `已取消任务「${t.title}」`, taskId: t.id });
         if (t.kind==='mobile_task') this.dispatchQueued(ownerId);
         return { outcome: 'routed', decision: 'cancel', taskId: t.id };
       } else {
+        if (looksLikePrivateIdentity(cmd.text)) return { outcome: 'error', error: privateInputNotice };
         taskId = cmd.taskId;
+        if (this.store.getTask(taskId)?.waitingFor==='screen_unlock') {
+          return {outcome:'error',error:'任务正在等待手机解锁，检测到后会自动继续。'};
+        }
         const task=this.store.getTask(taskId),cp=task?.checkpoint as any;
         if (cp?.waitReason === 'registration_choice') {
           const name = cmd.text.trim().replace(/^(?:我选|我要|选择|选|要)/u, '').trim();
@@ -462,6 +489,11 @@ export class ControlService {
   private afterRun(ownerId: string, taskId: string): void {
     // 运行期间又收到事件且任务仍在等事件：再派发一次
     const t = this.store.getTask(taskId);
+    if(t?.kind==='mobile_task'&&existsSync(holdPath(this.config.mobile))){
+      const recovery=this.profiles.reconcile().then(released=>{if(released)this.dispatchQueued(ownerId);})
+        .catch(()=>{}).finally(()=>this.inflight.delete(recovery));
+      this.inflight.add(recovery);
+    }
     if (t?.state === 'waiting_event') {
       const pending = this.store.db
         .prepare('SELECT COUNT(*) AS n FROM task_inbox WHERE task_id = ? AND consumed = 0')
@@ -482,6 +514,7 @@ export class ControlService {
     const task = this.store.getTask(taskId)!;
     const runtime = this.ctx.require(this.ctx.workers, this.config.worker.runtime, 'Worker 运行时');
     const inbox = this.store.takeInbox(taskId);
+    if(task.kind==='mobile_task')this.mobileCancellations.set(task.id,new AbortController());
     const tools = this.makeTools(task);
     this.log(`Worker 开始：${taskId}（收件 ${inbox.length} 条）`);
     const traceId=this.trace.lookup(`task:${task.id}`);
@@ -491,6 +524,7 @@ export class ControlService {
       outcome = await runtime.run(task, inbox, tools);
       if(span) this.trace.end(span,outcome.status==='failed'?(outcome.traceStatus ?? 'error'):outcome.status==='waiting_user'?'waiting_user':outcome.status==='waiting_device'?'queued':'success',outcome.status);
     } catch(e) {if(span) this.trace.end(span,'error','worker_exception'); throw e;}
+    finally{this.mobileCancellations.delete(task.id);}
     // A read-only mobile search may receive time/headcount while it is running.
     // Finish the current read safely, then consume the updated request once.
     const current=this.store.getTask(taskId);
@@ -501,6 +535,34 @@ export class ControlService {
     // 运行期间被用户取消：丢弃结果
     if (this.store.getTask(taskId)?.state === 'cancelled') return;
     await this.applyOutcome(task, outcome);
+  }
+
+  async refreshScreenUnlock(probe: UnlockProbe = probeScreenUnlock): Promise<void> {
+    const mobile=this.config.mobile;
+    if (this.checkingUnlock || !mobile.enabled || !/^https?:\/\//.test(mobile.device)) return;
+    const waiting=this.store.activeTasks(this.config.owner.id).filter(t => t.kind==='mobile_task' && t.state==='waiting_user' && t.waitingFor==='screen_unlock'
+      && (t.checkpoint as any)?.args?.scenario==='nearby_restaurants' && (t.checkpoint as any)?.screenWaitDevice===mobile.device);
+    if (!waiting.length) return;
+    const unavailable = () => mobileControlPaused(mobile) || [...this.running].some(id => this.store.getTask(id)?.kind==='mobile_task') || existsSync(holdPath(mobile));
+    if (unavailable()) return;
+    this.checkingUnlock=true;
+    try {
+      const allowLaunch=waiting.some(t=>(t.checkpoint as any).unlockBeforeLaunch===true);
+      const status=await probe(mobile, allowLaunch);
+      const task=waiting.find(t=>status==='ready' || (status==='unlocked' && (t.checkpoint as any).unlockBeforeLaunch===true));
+      if (!task) return;
+      const current=this.store.getTask(task.id);
+      if (current?.state!=='waiting_user' || current.waitingFor!=='screen_unlock' || current.updatedAt!==task.updatedAt || unavailable()) return;
+      const cp=current.checkpoint as any;
+      if (cp?.args?.scenario!=='nearby_restaurants' || cp.screenWaitDevice!==mobile.device) return;
+      const traceId=this.trace.lookup(`task:${task.id}`);
+      if (traceId) this.trace.finishWait(traceId, 'success', 'screen_unlocked');
+      this.store.updateTask(task.id, {state:'queued', waitingFor:undefined, checkpoint:{
+        ...cp, waitReason:undefined, waitPrompt:undefined, unlockBeforeLaunch:undefined, screenWaitDevice:undefined,
+        screenResumeAttempt:(cp.screenResumeAttempt ?? 0)+1,
+      }}, true);
+      this.dispatch(task.id);
+    } finally { this.checkingUnlock=false; }
   }
 
   private async applyOutcome(task: Task, o: WorkerOutcome): Promise<void> {
@@ -532,20 +594,38 @@ export class ControlService {
         this.store.updateTask(task.id, { state: 'waiting_event', checkpoint: o.checkpoint, waitingFor: 'event', wakeAt: o.wakeAt }, true);
         break;
       case 'waiting_user': {
-        const waitingFor = o.reason === 'approval' ? `approval:${o.approvalId}` : o.reason;
         const current=this.store.getTask(task.id)?.checkpoint as any;
+        const wait=o.checkpoint as Record<string, unknown> | undefined;
+        if (task.kind==='mobile_task' && wait?.waitReason==='screen_unlock' && (wait.args as any)?.scenario==='nearby_restaurants') {
+          const args=current?.args ?? wait.args;
+          if (args?.scenario==='nearby_restaurants') {
+            this.store.updateTask(task.id, {state:'waiting_user', waitingFor:'screen_unlock', checkpoint:{...wait, args, unlockNoticeSent:true}}, true);
+            const traceId=this.trace.lookup(`task:${task.id}`);
+            if (traceId) this.trace.start(traceId, 'screen_unlock_wait', 'user_wait');
+            if (wait.unlockNoticeSent!==true) await this.send(task.ownerId, {
+              type:'text', text:o.prompt, taskId:task.id, data:{...quietFor(task), screenUnlockNotice:true},
+            });
+            break;
+          }
+          o=changedScenarioWait({...wait,args});
+        }
+        const waitReason=(o.checkpoint as {waitReason?:string}|undefined)?.waitReason;
+        const privateWait=task.kind==='mobile_task'&&(waitReason==='private_input'||waitReason==='private_review');
+        const waitingFor = o.reason === 'approval' ? `approval:${o.approvalId}` : privateWait ? waitReason : o.reason;
         let checkpoint=task.kind==='mobile_task' && (o.checkpoint as any)?.humanVerification
           ? {...(o.checkpoint as any),args:current?.args ?? (o.checkpoint as any).args} : o.checkpoint;
         if (task.kind==='mobile_task' && o.reason==='question' &&
           ['human_verification','registration_choice','registration_form'].includes((checkpoint as any)?.waitReason)) {
           checkpoint={...(checkpoint as Record<string,unknown>),holdMobileQueue:true};
         }
+        if(privateWait)checkpoint={...(checkpoint as Record<string,unknown>),holdMobileQueue:false};
         this.store.updateTask(task.id, { state: 'waiting_user', checkpoint, waitingFor }, true);
         if((checkpoint as any)?.waitReason==='registration_form' && (checkpoint as any)?.selectedTicket==='探索票'){
-          const account=this.ctx.sources.get('weixin') as {botId?:string;userId?:string}|undefined;
-          if(account?.botId && account.userId){
-            try {await this.profiles.arm(this.profiles.scope(account.botId,account.userId),task.id);break;}
-            catch { /* Keep the existing phone handoff when the paired USB form cannot be verified. */ }
+          try {
+            await this.profiles.arm(this.profiles.scopeForOwner(), task.id);
+            break;
+          } catch {
+            // Fall back to the existing handoff if the dedicated form is unavailable.
           }
         }
         const traceId=this.trace.lookup(`task:${task.id}`);
@@ -563,6 +643,8 @@ export class ControlService {
     const publicTraceId = task.kind === 'public_lookup' ? this.trace.lookup('task:' + task.id) : undefined;
     return {
       publicLookupTrace: publicTraceId ? this.trace.publicLookup(publicTraceId) : undefined,
+      mobilePrivateContext:task.kind==='mobile_task'&&task.ownerId===this.config.owner.id?{owner:this.profiles.scopeForOwner(),taskId:task.id}:undefined,
+      mobileSignal:this.mobileCancellations.get(task.id)?.signal,
       context: {
         search: (q, opts) => this.context.search(q, opts),
         recall: (q, opts) => this.context.recall(q, opts),
@@ -675,6 +757,14 @@ export class ControlService {
   async flushMessages(): Promise<void> {
     const channel = this.ctx.require(this.ctx.channels, this.config.channel, '消息渠道');
     for (const m of this.store.unsentMessages()) {
+      const noticeTask=m.body.data?.screenUnlockNotice ? this.store.getTask(m.body.taskId ?? '') : undefined;
+      if (m.body.data?.screenUnlockNotice && (noticeTask?.state!=='waiting_user' || noticeTask.waitingFor!=='screen_unlock')) {
+        this.store.markMessage(m.id,true); continue;
+      }
+      if (noticeTask) {
+        if (this.sendingUnlockNotice.has(m.id) || !this.store.unsentMessages().some(p=>p.id===m.id)) continue;
+        this.sendingUnlockNotice.add(m.id);
+      }
       const traceId=this.trace.lookup(`message:${m.id}`);
       const span=traceId ? this.trace.start(traceId,'result_send',m.attempts>0?'retry':'execution') : undefined;
       try {
@@ -686,7 +776,7 @@ export class ControlService {
         if(span) this.trace.end(span,'error','channel_send_failed');
         this.store.markMessage(m.id, false);
         this.log(`消息发送失败（第 ${m.attempts + 1} 次）：${(err as Error).message}`);
-      }
+      } finally { if (noticeTask) this.sendingUnlockNotice.delete(m.id); }
     }
   }
 

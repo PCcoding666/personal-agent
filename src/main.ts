@@ -18,6 +18,9 @@ import { startWeb, serverInfoPath } from './web/server.ts';
 import { resolveHarnesses } from './plugins/harness/index.ts';
 import type { OutboundMessage } from './core/plugin.ts';
 import { WeixinState, loginWithQr } from './plugins/channels/weixin.ts';
+import { createStandaloneMobilePrivateContext, looksLikePrivateIdentity, privateInputNotice } from './private/inbox.ts';
+import { reconcileStandaloneGenericHold } from './private/broker.ts';
+import { watchPortal } from './mobile/portal-watch.ts';
 import { runMobile, formatMobileResult, parseQueueArgs, MEITUAN_PREVIEW_GOAL, TAOBAO_WATER_GOAL } from './mobile/runtime.ts';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -43,6 +46,7 @@ else if (sub === 'events'){
     console.log(JSON.stringify(app.control.cases.list(),null,2));
   }finally{await app.close();}
 }
+else if (sub === 'mobile' && rest[0] === 'watch-portal') watchPortal(config.mobile);
 else if (sub === 'mobile') await mobileCommand(rest);
 else if (sub === 'help' || sub === '-h' || sub === '--help') console.log(HELP_CLI());
 else await serve();
@@ -59,27 +63,67 @@ function HELP_CLI(): string {
   pa weixin status|logout  查看 / 解除微信绑定
   pa events list|track|stop  查看跟踪事项，或按报名任务 ID 开始和停止跟踪
   pa mobile doctor        检查已配置的手机连接
+  pa mobile watch-portal  每分钟检查无线 Portal，记录断线和恢复
   pa mobile queue "<目标>" --restaurant "<门店>" [--party-size 4]  只读查等位
   pa mobile meituan       美团订位流程测试（不提交预订）
   pa mobile taobao-water  淘宝整箱矿泉水流程测试（不提交订单）
-  pa mobile run "<目标>"   自定义美团界面测试；可加 --device <序列号或Portal地址>
+  pa mobile form           填写手机当前表单；可用 --app "<应用名称>" 指定 App
+  pa mobile run "<目标>"   默认使用美团；加 --app "<应用名称>" 或 --current 可操作其他 App
   --config <路径>           指定配置文件`;
 }
 
 async function mobileCommand(args: string[]): Promise<void> {
-  const parts = [...args];
-  const di = parts.indexOf('--device');
-  const device = di >= 0 ? parts.splice(di, 2)[1] : config.mobile.device;
-  const [action, ...words] = parts;
-  if (!['doctor', 'run', 'meituan', 'taobao-water', 'queue'].includes(action)) { console.error('用法：pa mobile doctor|meituan|taobao-water|queue|run "<目标>" [--device <设备>]'); process.exitCode = 2; return; }
-  const goal = action === 'meituan' ? MEITUAN_PREVIEW_GOAL : action === 'taobao-water' ? TAOBAO_WATER_GOAL : words.join(' ');
-  if (action === 'run' && !goal.trim()) { console.error('请提供手机任务目标'); process.exitCode = 2; return; }
+  const [action, ...words] = args;
+  if (!['doctor', 'run', 'form', 'meituan', 'taobao-water', 'queue'].includes(action)) {
+    console.error('用法：pa mobile doctor|meituan|taobao-water|queue|run|form'); process.exitCode = 2; return;
+  }
+  const cancellation=new AbortController();
+  let signalExitCode:number|undefined;
+  const interrupt=()=>{signalExitCode??=130;cancellation.abort();};
+  const terminate=()=>{signalExitCode??=143;cancellation.abort();};
+  process.on('SIGINT',interrupt);
+  process.on('SIGTERM',terminate);
   try {
+    const option = (flag: string) => {
+      const i = words.indexOf(flag);
+      if (i < 0) return undefined;
+      const value = words[i+1];
+      if (!value || value.startsWith('--')) throw Error(flag + ' 缺少参数');
+      words.splice(i, 2);
+      return value;
+    };
+    const device = option('--device') ?? config.mobile.device;
+    const appName = option('--app');
+    const expectedPackage = option('--package');
+    const currentIndex = words.indexOf('--current');
+    const currentApp = currentIndex >= 0 || (action === 'form' && !appName && !expectedPackage);
+    if (currentIndex >= 0) words.splice(currentIndex,1);
+    const generic = Boolean(appName || expectedPackage || currentApp);
+    if (generic && (!['run','form'].includes(action) || [appName,expectedPackage,currentApp].filter(Boolean).length !== 1)) {
+      throw Error('请为 run 或 form 选择一个目标应用。');
+    }
+    const goal = action === 'meituan' ? MEITUAN_PREVIEW_GOAL : action === 'taobao-water' ? TAOBAO_WATER_GOAL :
+      action === 'form' ? '填写当前页面的私密字段' : words.join(' ');
+    if (action === 'run' && !goal.trim()) throw Error('请提供手机任务目标');
+    if (looksLikePrivateIdentity(goal)) throw Error(privateInputNotice);
     const queue = action === 'queue' ? parseQueueArgs(words) : undefined;
-    const result = await runMobile({ ...config.mobile, ...(queue ?? {}), device, model: config.mobile.model || config.worker.model, goal: queue?.goal ?? goal, scenario: action === 'queue' ? 'meituan_queue' : action === 'taobao-water' ? 'taobao_water' : 'meituan_booking', mode: action === 'doctor' ? 'doctor' : 'preview' }, (s) => console.log(s));
+    const privateContext=createStandaloneMobilePrivateContext(config);
+    await reconcileStandaloneGenericHold(config.mobile,privateContext.owner,cancellation.signal);
+    const result = await runMobile({ ...config.mobile, ...queue, device, model: config.mobile.model || config.worker.model,
+      privateContext,signal:cancellation.signal,goal:queue?.goal ?? goal,
+      scenario:generic ? 'generic_mobile' : action === 'queue' ? 'meituan_queue' : action === 'taobao-water' ? 'taobao_water' : 'meituan_booking',
+      ...(generic ? {appName,expectedPackage} : {}), ...(currentApp ? {currentApp:true} : {}),
+      ...(action === 'form' ? {privateFormOnly:true} : {}),
+      mode: action === 'doctor' ? 'doctor' : 'preview' }, (s) => console.log(s));
     console.log(formatMobileResult(result));
     if (!['ready', 'preview_ready'].includes(result.status)) process.exitCode = 1;
-  } catch (e) { console.error((e as Error).message); process.exitCode = 1; }
+  } catch (e) {
+    console.error(cancellation.signal.aborted?'手机任务已取消':(e as Error).message);
+    process.exitCode=signalExitCode??1;
+  } finally {
+    process.off('SIGINT',interrupt);
+    process.off('SIGTERM',terminate);
+  }
 }
 
 /** 找到正在运行的服务地址：先看服务写下的 data/server.json，再并行探测端口。 */
@@ -119,6 +163,12 @@ async function askCommand(text: string): Promise<void> {
   const server = await findServer();
   if (server) {
     const r = await fetch(`${server}/api/ask`, { method: 'POST', body: JSON.stringify({ text }) });
+    if (!r.ok) {
+      const body = await r.json().catch(() => ({})) as {error?:string};
+      console.error(body.error ?? 'PA 请求失败');
+      process.exitCode = 1;
+      return;
+    }
     const data = (await r.json()) as { messages: OutboundMessage[] };
     for (const m of data.messages) printMsg(m);
     if (!data.messages.length) console.log('（没有回复：事件被过滤或 Router 判断无需行动）');
@@ -246,6 +296,9 @@ async function serve(): Promise<void> {
       busy = false;
     }
   }, config.context.scanIntervalSec * 1000);
+  const unlockTimer = setInterval(() => {
+    void control.refreshScreenUnlock().catch(() => control.log('手机解锁检查暂时不可用'));
+  }, 10_000);
   const wdTimer = setInterval(() => void watchdog.check().catch(() => {}), config.watchdog.intervalSec * 1000);
   const checkCases=()=>void control.cases.tick().catch(()=>control.log('跟踪事项检查暂时失败，将在下一轮重试'));
   checkCases();
@@ -334,6 +387,7 @@ async function serve(): Promise<void> {
   async function shutdown(): Promise<void> {
     clearInterval(scanTimer);
     clearInterval(wdTimer);
+    clearInterval(unlockTimer);
     clearInterval(caseTimer);
     web?.close();
     await app.close();

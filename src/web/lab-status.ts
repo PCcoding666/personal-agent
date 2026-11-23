@@ -1,4 +1,7 @@
 import type { App } from '../app.ts';
+import {looksLikePrivateIdentity,privateInputNotice} from '../private/inbox.ts';
+
+const safeText=(text:unknown)=>typeof text==='string'?(looksLikePrivateIdentity(text)?privateInputNotice:text):undefined;
 
 // State is grounded in live controller ownership, not unfinished historical spans.
 // No model probe, device action, credentials or request payloads are exposed here.
@@ -28,11 +31,11 @@ export function labStatus(app:App, sessionId:string, sessionTaskIds:Set<string>,
     const local=source?.startsWith('lab:')?source.slice(4):undefined;
     // A persisted cancellation is not proof that the worker has exited.
     const state=live?(t.state==='cancelled'?'stopping':'running'):t.state==='running'?'interrupted':t.state==='failed'&&['blocked','incomplete'].includes(worker?.status)?worker.status:t.state;
-    return {id:t.id,kind:'task',title:t.title,state,sessionId:local,source:local?'lab':source??'system',traceId,
+    return {id:t.id,kind:'task',title:safeText(t.title),state,sessionId:local,source:local?'lab':source??'system',traceId,
       startedAt:t.createdAt,updatedAt:t.updatedAt,step:live?(child??lookupStep??worker):t.state==='waiting_user'?wait:queue,
       queuePosition:mobileQueue.get(t.id),
       waitingSince:t.state==='waiting_user'&&!live?(wait?.at??t.updatedAt):undefined,
-      waitReason:queue?t.waitingFor:(t.checkpoint as any)?.waitReason??t.waitingFor,waitPrompt:(t.checkpoint as any)?.waitPrompt,reason:worker?.reason,result:t.result};
+      waitReason:queue?t.waitingFor:(t.checkpoint as any)?.waitReason??t.waitingFor,waitPrompt:safeText((t.checkpoint as any)?.waitPrompt),reason:worker?.reason,result:safeText(t.result)};
   };
   const activity:any[]=tasks.filter(t=>workers.has(t.id)||['queued','running','waiting_user','waiting_event'].includes(t.state)).map(describeTask);
   for(const active of app.control.activeRequests()) {

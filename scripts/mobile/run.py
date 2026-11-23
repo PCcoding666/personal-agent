@@ -11,14 +11,18 @@ import sys
 import time
 from typing import ClassVar
 from contextlib import nullcontext
+from portal_availability import read_ui, require_unlocked, screen_lock_state, validate_tree, ScreenUnlockWait
 from mobile_trace import Trajectory, reason_code, PolicyRejection, HumanVerification, ManualTakeover, DeviceConnectionError
+from private_input import PrivateInput, PrivateHandoff
 
-from policy import check_target, preview_form, assert_same_target, check_search_target, flatten, labels, PROTECTED
+from policy import (APP_PRIVACY_CONSENT_INSTRUCTION, PROTECTED, app_consent_action,
+                    assert_same_target, check_search_target, check_target, flatten,
+                    is_app_privacy_consent, labels, preview_form)
 
 from waima import waima_goal, waima_evidence, unlabeled_click_ok
 from virtual_display import VirtualDisplay, display_driver_class
 from gui_verification import GuiVerification, VERIFICATION_RULE
-from scenarios import scenario_for, check_water_query, check_water_target, water_evidence, check_queue_target, queue_evidence, queue_barrier_reason, booking_evidence, booking_summary, check_booking_swipe, check_booking_choice, booking_next_step, check_ticket_navigation, ticket_button, confirm_button, ticket_evidence, TICKET_GOAL, own_label
+from scenarios import scenario_for, generic_target, check_water_query, check_water_target, water_evidence, check_queue_target, queue_evidence, queue_barrier_reason, booking_evidence, booking_summary, check_booking_swipe, check_booking_choice, booking_next_step, check_ticket_navigation, ticket_button, confirm_button, ticket_evidence, TICKET_GOAL, own_label
 
 
 def traced_policy(trace, fn, *args, **kwargs):
@@ -37,7 +41,7 @@ def traced_policy(trace, fn, *args, **kwargs):
 
 
 def editable_node(node):
-    return bool(node) and (node.get('editable') is True or node.get('isEditable') is True or 'EditText' in str(node.get('className','')))
+    return bool(node) and not node.get('paPrivate') and (node.get('editable') is True or node.get('isEditable') is True or 'EditText' in str(node.get('className','')))
 
 
 def reject_policy(trace, message):
@@ -56,12 +60,29 @@ class DeviceBusy(RuntimeError):
 
 class SafetyLatch:
     """An uncertain action or invalid observation ends this run permanently."""
-    def __init__(self, trace=None, control_file=None): self.failure = None; self.trace = trace; self.policy_failure = False; self.human_required = False; self.manual_takeover = False; self.reobservations = 0; self.control_file=control_file
+    def __init__(self, trace=None, control_file=None, cancel_file=None):
+        self.failure = None
+        self.trace = trace
+        self.policy_failure = self.human_required = self.manual_takeover = self.private_handoff = False
+        self.reobservations = 0
+        self.control_file, self.cancel_file = control_file, cancel_file
+        self.private_nonce = None
 
     def ensure(self):
-        if self.failure: raise (ManualTakeover if self.manual_takeover else HumanVerification if self.human_required else PolicyRejection if self.policy_failure else RuntimeError)(self.failure)
-        if self.control_file and Path(self.control_file).with_name('private-fill.json').exists():
-            raise ManualTakeover('PA 正在私密处理实名资料，普通手机任务已暂停。')
+        if isinstance(self.failure, (DeviceConnectionError, ScreenUnlockWait)): raise self.failure
+        if self.failure: raise (ManualTakeover if self.manual_takeover else PrivateHandoff if self.private_handoff else HumanVerification if self.human_required else PolicyRejection if self.policy_failure else RuntimeError)(self.failure)
+        if self.cancel_file and Path(self.cancel_file).exists():
+            raise ManualTakeover('手机任务已取消。')
+        hold = Path(self.control_file).with_name('private-fill.json') if self.control_file else None
+        if hold and hold.exists():
+            try:
+                owner = json.loads(hold.read_text()) if self.private_nonce else {}
+            except (OSError, ValueError):
+                owner = {}
+            if not self.private_nonce or owner.get('nonce') != self.private_nonce or owner.get('pid') != os.getpid() or owner.get('kind') != 'generic_mobile':
+                raise ManualTakeover('PA 正在私密填写，普通手机任务已暂停。')
+        elif self.private_nonce:
+            raise ManualTakeover('手机私密填写已中断。')
         if self.control_file and Path(self.control_file).exists() and json.loads(Path(self.control_file).read_text()).get('paused') is True:
             self.manual_takeover=True;self.human_required=True;self.policy_failure=True
             self.failure='手机操作已暂停，可以在手机上手动处理；完成后点击工作台“继续执行”。'
@@ -69,10 +90,11 @@ class SafetyLatch:
 
     def fail(self, reason):
         if not self.failure:
-            self.failure = str(reason) or '执行结果不明，停止操作'
+            self.failure = reason if isinstance(reason, (DeviceConnectionError, ScreenUnlockWait)) else str(reason) or '执行结果不明，停止操作'
             self.policy_failure = isinstance(reason,PolicyRejection)
             self.human_required = isinstance(reason,HumanVerification)
             self.manual_takeover = isinstance(reason,ManualTakeover)
+            self.private_handoff = isinstance(reason,PrivateHandoff)
         self.ensure()
 
     def wrap(self, fn):
@@ -103,14 +125,6 @@ class SafetyLatch:
         except Exception as exc:
             if span: span.finish("error",reason_code(exc))
             return (False, f'动作执行失败，结果不明：{exc}')
-
-
-def validate_tree(data):
-    if not isinstance(data, dict) or not isinstance(data.get('a11y_tree'), dict) or not isinstance(data.get('phone_state'), dict) or not isinstance(data.get('device_context'), dict):
-        raise ValueError('Portal 界面数据格式无效')
-    bounds = data['device_context'].get('screen_bounds', {})
-    if not data['phone_state'].get('packageName') or not all(isinstance(bounds.get(k), (int,float)) and bounds[k] > 0 for k in ['width','height']):
-        raise ValueError('Portal 缺少前台应用或屏幕尺寸')
 
 
 class KeyboardRestore:
@@ -145,20 +159,6 @@ MAX_EARLY_COMPLETIONS=5
 SCREEN_LOCKED_MESSAGE='手机已熄屏或锁屏。请点亮并解锁手机后重试；测试期间可在开发者选项中打开“充电时保持唤醒”。手机未执行任何操作。'
 
 
-async def screen_lock_state(driver):
-    """USB only: 'screen_off', 'locked', 'unlocked', or None when it cannot be checked (e.g. HTTP Portal)."""
-    dev = getattr(driver, 'device', None)
-    if dev is None or not hasattr(dev, 'shell'): return None
-    try:
-        power = str(await asyncio.wait_for(dev.shell('dumpsys power'), 5))
-        window = str(await asyncio.wait_for(dev.shell('dumpsys window'), 5))
-    except Exception:
-        return None
-    if re.search(r'mWakefulness=(Asleep|Dozing)', power): return 'screen_off'
-    if re.search(r'(isKeyguardShowing|mKeyguardShowing|mShowingLockscreen|mDreamingLockscreen)=true', window): return 'locked'
-    return 'unlocked'
-
-
 def classify_connect_failure(state, accessibility_enabled, portal_responds):
     """Map facts re-checked after a failed connect to a reason code and an actionable message."""
     if state != 'device':
@@ -186,16 +186,57 @@ def wireless_connect_error(exc):
     return DeviceConnectionError('portal_unavailable', '与手机 Portal 建立连接失败。')
 
 
-async def connect_wirelessly(driver, trace, latch):
+ADB_SERIAL = re.compile(r'[A-Za-z0-9._-]+:\d{2,5}|[A-Za-z0-9]{6,32}')
+
+
+async def adb_reachable(serial, timeout=15):
+    """adb over the network survives until the phone reboots; reconnect it before every run."""
+    async def adb(*args):
+        proc = await asyncio.create_subprocess_exec('adb', *args, stdout=asyncio.subprocess.PIPE,
+                                                    stderr=asyncio.subprocess.STDOUT, stdin=asyncio.subprocess.DEVNULL)
+        try:
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout)
+        except asyncio.TimeoutError:
+            proc.kill(); await proc.wait()
+            return ''
+        return out.decode(errors='replace').strip()
+    try:
+        if await adb('-s', serial, 'get-state') == 'device':
+            return True
+        if ':' in serial:
+            # A stale entry (phone switched network) must be dropped before connect succeeds again.
+            await adb('disconnect', serial)
+            await adb('connect', serial)
+        return await adb('-s', serial, 'get-state') == 'device'
+    except OSError:
+        return False
+
+
+async def clear_target_display(serial, timeout=15):
+    proc = await asyncio.create_subprocess_exec(
+        'adb', '-s', serial, 'shell', 'content insert --uri content://com.mobilerun.portal/target_display --bind display_id:i:0',
+        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL, stdin=asyncio.subprocess.DEVNULL)
+    try:
+        await asyncio.wait_for(proc.wait(), timeout)
+    except asyncio.TimeoutError:
+        proc.kill(); await proc.wait()
+
+
+async def connect_wirelessly(driver, trace, latch, handshake=None):
     for attempt in (1, 2):
         latch.ensure()
         try:
             with trace.span('device_connect', 'connect'):
                 try:
-                    await driver.connect()
+                    if handshake:
+                        await handshake(driver)
+                    else:
+                        await driver.connect()
                 except Exception as exc:
                     issue = wireless_connect_error(exc)
                     raise DeviceConnectionError(issue.code, f'{issue}已尝试 {attempt} 次，尚未操作手机。') from exc
+            from portal_connection import tolerate_slow_link
+            tolerate_slow_link(driver)
             return
         except DeviceConnectionError as exc:
             if exc.code != 'portal_timeout' or attempt == 2:
@@ -280,6 +321,8 @@ def make_formatter():
         def _format_node(self, node, index):
             result = super()._format_node(node, index)
             result.update(focused=node.get('isFocused',False), editable=node.get('isEditable',False), clickable=node.get('isClickable',False), visible=node.get('isVisibleToUser',False), enabled=node.get('isEnabled',True), hint=node.get('hint',''), guardLabel=labels(node), labelKnown=bool(re.search(r'[A-Za-z0-9\u3400-\u9fff]',labels(node))))
+            if node.get('paPrivate'):
+                result['paPrivate'] = True
             return result
     return SafetyFormatter()
 
@@ -292,6 +335,7 @@ class RestrictedProvider:
     def __init__(self, driver, provider, latch, package):
         self.driver, self.provider, self.latch, self.package = driver, provider, latch, package
         self.verification = None
+        self.private_input = None
 
     def __getattr__(self, name): return getattr(self.provider, name)
 
@@ -308,13 +352,17 @@ class RestrictedProvider:
         self.latch.ensure()
         try:
             print('PA_PROGRESS 正在读取目标应用界面', file=sys.stderr, flush=True)
-            data = await self.driver.get_ui_tree()
-            validate_tree(data)
+            options = {'filter': False} if self.private_input else {}
+            data = await read_ui(self.driver, self.latch.trace, **options)
             # Cross-app work is allowed; only a locked screen stops the run.
-            if data['phone_state']['packageName'] != self.package and await screen_lock_state(self.driver) in ('locked','screen_off'):
+            if not getattr(self.driver, 'url', None) and data['phone_state']['packageName'] != self.package and await screen_lock_state(self.driver) in ('locked','screen_off'):
                 self.latch.fail('运行中手机熄屏或锁屏，已停止操作。请点亮并解锁手机后重新发起任务。')
+            if self.private_input:
+                data = await self.private_input.observe(data)
+                if data is None:
+                    return None
             ui = self.provider._state_from_data(data)
-            if queue_barrier_reason(ui.formatted_text,ui.elements)=='human_verification':
+            if not (self.private_input and (self.private_input.fill_only or self.private_input.protected)) and queue_barrier_reason(ui.formatted_text,ui.elements)=='human_verification':
                 if self.verification and await self.verification.step(ui, data):
                     # Re-read the device after every GUI attempt; never trust a model's success claim.
                     return None
@@ -339,11 +387,21 @@ def save(path, value):
     path.chmod(0o600)
 
 
+async def complete_preview(success, reason, message, *, prefer_message, ctx):
+    from mobilerun.agent.utils.actions import complete
+
+    if prefer_message and success:
+        # MobileRun treats these as aliases and otherwise selects reason first.
+        user_answer = message.strip() if isinstance(message, str) else ''
+        return await complete(success, reason=user_answer or reason, ctx=ctx)
+    return await complete(success, reason, message, ctx=ctx)
+
+
 async def execute(req, trace=None):
     # Lazy imports keep policy tests independent of the large runtime.
     from mobilerun import MobileAgent, MobileConfig, DeviceConfig, AgentConfig, FastAgentConfig, ToolsConfig, LoggingConfig, TelemetryConfig, AppCardConfig
     from mobilerun.tools import AndroidDriver
-    from mobilerun_core_local.driver.android.http import AndroidPortalHttpDriver
+    from portal_connection import connect_read_only, portal_driver
     from mobilerun.agent.utils import actions
     from mobilerun.tools.ui.provider import AndroidStateProvider
     from mobilerun.tools.filters import DetailedFilter
@@ -360,6 +418,10 @@ async def execute(req, trace=None):
         raise DeviceBusy('另一项手机任务正在运行，请等待完成')
     scenario = scenario_for(req.get('scenario', 'meituan_booking'))
     package = scenario['package']
+    generic = req.get('scenario') == 'generic_mobile'
+    current_app = generic and req.get('currentApp') is True
+    fill_only = generic and req.get('privateFormOnly') is True
+    nearby = req.get('scenario') == 'nearby_restaurants'
     shopping = req.get('scenario') == 'taobao_water'
     queue = req.get('scenario') == 'meituan_queue'
     if queue:
@@ -370,34 +432,45 @@ async def execute(req, trace=None):
     ticket = queue and req.get('mode') == 'take_ticket'
     if req.get('mode') == 'take_ticket' and not ticket: raise ValueError('只有美团排队场景可以取号')
     trace = trace or Trajectory(root,req.get("runId"))
-    latch = SafetyLatch(trace,req.get('controlFile'))
+    latch = SafetyLatch(trace,req.get('controlFile'),(req.get('privateContext') or {}).get('cancelFile'))
     latch.ensure()
     if req.get('scenario') == 'event_registration' and not device.startswith(('http://', 'https://')):
         from chrome_registration import usb_registration
         try:
-            return await usb_registration(device, req['registrationTarget'], trace, latch, root)
+            guard = PrivateInput(req, None, 'com.android.chrome', latch)
+            return await usb_registration(device, req['registrationTarget'], trace, latch, root, private_input=guard)
         finally:
             lock.close()
             trace.summary()
     keyboard = None
     virtual_screen = None
-    if req.get('virtualDisplay') is True and device.startswith(('http://', 'https://')): raise ValueError('后台虚拟屏只支持 USB 连接的手机')
-    if req.get('virtualDisplay') is True: virtual_screen = VirtualDisplay(device, root / 'virtual-display.log')
+    handoff = False
+    virtual = req.get('virtualDisplay') is True and not (current_app or fill_only)
+    if virtual and device.startswith(('http://', 'https://')):
+        # Wireless hidden display: adb over the network (adb tcpip) next to the HTTP Portal.
+        serial = req.get('adbSerial')
+        if not isinstance(serial, str) or not ADB_SERIAL.fullmatch(serial):
+            raise ValueError('无线后台虚拟屏需要配置 mobile.adbSerial（例如 100.86.1.119:5555）')
+        with trace.span('device_connect', 'connect') as span:
+            if await adb_reachable(serial):
+                device = serial
+                # A run killed mid-task leaves the Portal reading a display that no longer exists.
+                await clear_target_display(serial)
+            else:
+                virtual = False
+                span.finish('error', 'device_offline')
+                print('PA_PROGRESS 网络调试（adb）未连上，改用主屏模式：需要手机保持解锁', file=sys.stderr, flush=True)
+    if virtual: virtual_screen = VirtualDisplay(device, root / 'virtual-display.log')
     if device.startswith(('http://', 'https://')):
-        token = os.environ.get('MOBILERUN_DEVICE_TOKEN')
-        if not token and req.get('tokenFile'):
-            token = Path(req['tokenFile']).read_text().strip()
-        if not token: raise RuntimeError('无线 Portal 缺少令牌，请配置 mobile.tokenFile')
-        driver = AndroidPortalHttpDriver(device, token, timeout=20)
+        driver = portal_driver(device, token_file=req.get('tokenFile'))
     else:
-        virtual = req.get('virtualDisplay') is True
         driver = (display_driver_class(AndroidDriver) if virtual else AndroidDriver)(serial=device, use_tcp=True, portal_mode='required')
         from async_adbutils import adb
         from mobilerun_core_local.driver.android.portal import portal_ime_id, PORTAL_PACKAGE_NAME
         keyboard = KeyboardRestore(await adb.device(serial=device), portal_ime_id(PORTAL_PACKAGE_NAME))
     try:
         if keyboard is None:
-            await connect_wirelessly(driver, trace, latch)
+            await connect_wirelessly(driver, trace, latch, connect_read_only if nearby else None)
         else:
             with trace.span("device_connect", "connect"):
                 try:
@@ -409,27 +482,49 @@ async def execute(req, trace=None):
             with trace.span("device_connect","virtual_display"):
                 driver.display_id = await virtual_screen.open()
                 await driver.set_target_display(driver.display_id)
-            print(f'PA_PROGRESS 已在手机后台虚拟屏 {driver.display_id} 运行，主屏可继续使用（任务进行中请勿操作手机）', file=sys.stderr, flush=True)
+            req['_hiddenDisplay'] = True
+            print(f'PA_PROGRESS 已在手机后台虚拟屏 {driver.display_id} 运行，锁屏也能继续，主屏可照常使用', file=sys.stderr, flush=True)
         if req['mode'] == 'doctor':
             with trace.span('observe','get_state'):
-                doctor_tree=await driver.get_ui_tree()
+                doctor_tree=await read_ui(driver, trace)
             with trace.span('verification','evidence'):
                 validate_tree(doctor_tree)
             return dict(status='ready', summary='Portal 已连接，界面结构读取和格式校验通过；尚未验证导航。', steps=0)
         if req.get('scenario') == 'event_registration':
+            await require_unlocked(driver, trace, before_launch=True)
+            latch.ensure()
             from registration_browser import inspect_registration
-            return await inspect_registration(driver, req['registrationTarget'], trace, latch, root)
-        key = os.environ.get(req['apiKeyEnv'])
-        if not key: raise RuntimeError('没有配置模型凭据：' + req['apiKeyEnv'])
-        if not req.get('model'): raise RuntimeError('没有配置手机模型')
+            guard = PrivateInput(req, driver, 'com.android.chrome', latch)
+            return await inspect_registration(driver, req['registrationTarget'], trace, latch, root, private_input=guard)
+        key = None if nearby else os.environ.get(req['apiKeyEnv'])
+        if not nearby and not fill_only and not key: raise RuntimeError('没有配置模型凭据：' + req['apiKeyEnv'])
+        if not nearby and not fill_only and not req.get('model'): raise RuntimeError('没有配置手机模型')
         with trace.span("device_connect","check_lock"):
             # The hidden display keeps running while the phone is locked (verified 2026-11-18 on the Redmi).
-            if virtual_screen is None and await screen_lock_state(driver) in ('locked','screen_off'):
-                raise DeviceConnectionError('screen_locked', SCREEN_LOCKED_MESSAGE)
+            if virtual_screen is None:
+                await require_unlocked(driver, trace, allow_unlock_wait=nearby, before_launch=True)
+            latch.ensure()
+        if nearby:
+            from nearby_restaurants import search_nearby
+            return await search_nearby(driver, req, trace, latch)
         with trace.span("device_connect","launch_app"):
-            await driver.start_app(package)
-        await asyncio.sleep(1)
+            if generic:
+                package = await generic_target(driver, req)
+            on_form = current_app
+            if fill_only and not current_app:
+                observed = await read_ui(driver, trace)
+                on_form = (observed.get('phone_state') or {}).get('packageName') == package
+            if not on_form:
+                await driver.start_app(package)
+                await asyncio.sleep(1)
         provider = RestrictedProvider(driver, AndroidStateProvider(driver, DetailedFilter(), make_formatter()), latch, package)
+        provider.private_input = PrivateInput(req, driver, package, latch)
+        provider.private_input.guard_screenshots()
+        if fill_only:
+            await provider.get_state()
+            if provider.private_input.filled:
+                return dict(status='preview_ready', privateOutcome='filled', summary='已填入并核对当前 App 的私密字段。', steps=0)
+            return dict(status='incomplete', summary='当前页面没有识别到需要补填的私密字段。', steps=0)
         evidence = []
         step = 0
 
@@ -445,6 +540,9 @@ async def execute(req, trace=None):
                 shot_span.finish(artifacts=[filename+".json",filename+".png"])
             (root / (filename + '.png')).write_bytes(shot)
             evidence.append(filename)
+            if provider.private_input.screenshot_changed:
+                provider.private_input.screenshot_changed = False
+                ui = await ctx.state_provider.get_state()
             if queue:
                 # Captchas are handled by the state provider; only paid tickets stop here.
                 if queue_barrier_reason(ui.formatted_text,ui.elements)=='payment_required': reject_policy(trace,'payment_required')
@@ -455,11 +553,20 @@ async def execute(req, trace=None):
             before = ctx.ui.get_element(index) if ctx.ui else None
             ui = await snapshot(ctx, 'before-click')
             after = ui.get_element(index)
+            if provider.private_input.protected and not provider.private_input.can_click(after):
+                raise PrivateHandoff('请在手机上核对该控件后继续。')
             print('PA_PROGRESS 尝试点击：' + str((after or {}).get('text',''))[:40] + ' ' + str((after or {}).get('resourceId',''))[-30:], file=sys.stderr, flush=True)
             traced_policy(trace, assert_same_target, before, after)
+            consent = not provider.private_input.protected and app_consent_action(after)
+            if consent and not (is_app_privacy_consent(before, ctx.ui, package) and
+                                is_app_privacy_consent(after, ui, package) and
+                                ctx.ui.phone_state.get('packageName') == ui.phone_state.get('packageName')):
+                reject_policy(trace, '当前按钮未核实为目标应用自身的隐私政策或用户服务协议。')
+            if generic and re.search(r'提交|确认订单|付款|支付|取号|下单|发送|删除|注销|授权|publish|send|submit|purchase|checkout|delete', own_label(after or {}), re.I):
+                reject_policy(trace, 'protected_action')
             # Only the global order/payment block and target visibility remain.
             # Input boxes may have no text; in 歪马送酒, icon-only buttons are fine unless they overlap checkout/payment.
-            if not (editable_node(after) and after.get('visible') is not False):
+            if not consent and not (editable_node(after) and after.get('visible') is not False):
                 if not (req.get('scenario') == 'meituan_waima' and after and not PROTECTED.search(labels(after)) and unlabeled_click_ok(after, ui.elements, PROTECTED)):
                     traced_policy(trace, check_target, after, ui.formatted_text)
             ctx.ui = ui
@@ -468,6 +575,8 @@ async def execute(req, trace=None):
 
         async def guarded_type(text, index=None, clear=False, *, ctx):
             ui = await snapshot(ctx, 'before-type')
+            if provider.private_input.protected:
+                raise PrivateHandoff('私密页面的文字只通过本机填写窗口输入。')
             if not isinstance(text, str): reject_policy(trace, '输入内容无效')
             if shopping: traced_policy(trace, check_water_query, text)
             if index is not None:
@@ -497,11 +606,15 @@ async def execute(req, trace=None):
 
         async def guarded_button(button, *, ctx):
             ui = await snapshot(ctx, 'before-button')
+            if provider.private_input.protected and str(button).lower() not in ('back', 'home'):
+                raise PrivateHandoff('请在手机上核对该步骤。')
             ctx.ui = ui
             return await latch.action(lambda: actions.system_button(button, ctx=ctx), 'system_button')
 
         async def guarded_swipe(coordinate, coordinate2, duration=0.5, *, ctx):
             ui = await snapshot(ctx, 'before-swipe')
+            if provider.private_input.protected:
+                raise PrivateHandoff('请在手机上核对并操作私密页面。')
             ctx.ui = ui
             return await latch.action(lambda: actions.swipe(coordinate, coordinate2, duration=min(max(duration,.2),1), ctx=ctx), 'swipe')
 
@@ -551,11 +664,15 @@ async def execute(req, trace=None):
                     # A failed tool result goes back to the model; the run continues.
                     return (False, hint + f'（第{early_completions}/{MAX_EARLY_COMPLETIONS}次提醒，仍无法完成时再调用complete并如实说明）')
             with trace.span("action","complete"):
-                return await actions.complete(success, reason, message, ctx=ctx)
+                return await complete_preview(success, reason, message, ctx=ctx,
+                                              prefer_message=generic and not (root / 'private-evidence').exists())
 
         custom = {
             'wait': {'function':guarded_wait,'parameters':{'duration':{'type':'number','required':False}},'description':'Wait 0-10 seconds for the page to load; this is execution time, not approval waiting.'},
-            'complete': {'function':guarded_complete, 'parameters':{'success':{'type':'boolean','required':True},'reason':{'type':'string','required':False},'message':{'type':'string','required':False}},'description':'Finish the preview and report observations.'},
+            'complete': {'function':guarded_complete, 'parameters':{'success':{'type':'boolean','required':True},'reason':{'type':'string','required':False},'message':{'type':'string','required':False}},
+                         'description': 'Finish the preview and report observations.' + (
+                             ' For a successful public task, put the concrete answer for the user in message. '
+                             'If message is empty, reason is returned.' if generic else '')},
             'click': {'function': guarded_click, 'parameters': {'index': {'type':'number','required':True}}, 'description':'Click a visible labelled UI element by index. Payment and order placement are blocked.'},
             'type': {'function': guarded_type, 'parameters': {'text':{'type':'string','required':True},'index':{'type':'number','required':False},'clear':{'type':'boolean','required':False}}, 'description':'Type text into an editable field.'},
             'system_button': {'function':guarded_button,'parameters':{'button':{'type':'string','required':True}},'description':'Press a system button such as back, home or enter.'},
@@ -567,7 +684,7 @@ async def execute(req, trace=None):
         config = MobileConfig(
             agent=AgentConfig(max_steps=req['maxSteps'], streaming=False, reasoning=False, fast_agent=FastAgentConfig(vision=False, parallel_tools=False), app_cards=AppCardConfig(enabled=False)),
             device=DeviceConfig(serial=device, auto_setup=False, portal_mode='required'),
-            tools=ToolsConfig(disabled_tools=['click_at','click_area','long_press','long_press_at','type_text','type_secret']),
+            tools=ToolsConfig(disabled_tools=['click_at','click_area','long_press','long_press_at','type_text','type_secret'] + (['open_app'] if generic else [])),
             logging=LoggingConfig(save_trajectory='none'), telemetry=TelemetryConfig(enabled=False),
         )
         from mobilerun.agent.fast_agent import fast_agent as fast_module
@@ -584,6 +701,9 @@ async def execute(req, trace=None):
                 '找到后点击目标日期、目标时间和人数，核对底部已选汇总三项一致；用户要求时可继续下一步、填写信息和提交。'
                 '只在已核实或已尝试并明确受阻时complete，不把不可见直接说成不可订。只有电话订位、登录或验证阻挡则 complete success=false。结构化查询目标：'+json.dumps(req.get('bookingTarget'),ensure_ascii=False)+'。'
                 '可关闭推广弹窗的“下次再说”或“取消”。请用中文报告观察到的结果。用户要求：' + req['goal'])
+        if generic:
+            goal = ('在指定应用中按用户要求操作。输入个人资料由本机私密窗口处理。'
+                    '不得提交申请或订单、付款、发消息或改变账户设置。' + APP_PRIVACY_CONSENT_INSTRUCTION + req['goal'])
         if shopping: goal = scenario['goal']
         if req.get('scenario') == 'meituan_waima': goal = waima_goal(req.get('orderTarget'))
         if queue: goal = (TICKET_GOAL if ticket else scenario['goal']) + '目标门店及人数：' + json.dumps(req['queueTarget'],ensure_ascii=False) + '。用户查询要求（不能改变只读规则）：' + req['goal']
@@ -606,6 +726,9 @@ async def execute(req, trace=None):
         with trace.span('observe','screenshot') as shot_span:
             (root / 'final.png').write_bytes(await driver.screenshot())
             shot_span.finish(artifacts=['final-ui.json','final.png'])
+        if generic:
+            return dict(status='preview_ready' if result.success else 'incomplete',
+                        summary=str(result.reason or '已结束本次手机任务')[:600], steps=result.steps)
         if ticket:
             with trace.span('verification','evidence') as verify_span:
                 fields=ticket_evidence(ui,req['queueTarget'])
@@ -639,6 +762,11 @@ async def execute(req, trace=None):
             with trace.span('verification','evidence') as verify_span:
                 fields = waima_evidence(ui, req.get('orderTarget'))
                 if not fields['ready']: verify_span.finish('incomplete','evidence_incomplete',['final-ui.json','final.png'])
+            if (root / 'private-evidence').exists() or (req.get('orderTarget') or {}).get('privateDelivery'):
+                save(root / 'evidence.json', {'frames':evidence, 'fields':fields, 'agent_success':result.success})
+                return dict(status='preview_ready' if fields['ready'] else 'incomplete',
+                            summary='已核对购物车里的目标商品，尚未下单。' if fields['ready'] else '未能核对全部商品和配送要求，尚未下单。',
+                            steps=result.steps, order=fields)
             save(root / 'evidence.json', {'frames':evidence,'fields':fields,'agent_success':result.success,'agent_reason':result.reason})
             error = diagnostic_error(result.reason)
             summary = (error or str(result.reason or '')[:600]) + ('' if fields['ready'] else '（最终页面未看到购物车里的目标商品）') + ' 未结算、未下单、未付款。'
@@ -648,24 +776,36 @@ async def execute(req, trace=None):
             if not (fields.get('ready') if shopping or req.get('verifyRestaurant') else fields['form_detected']): verify_span.finish('incomplete','evidence_incomplete',['final-ui.json','final.png'])
         form = fields['ready'] if shopping or req.get('verifyRestaurant') else fields['form_detected']
         save(root / 'evidence.json', {'frames':evidence, 'fields':fields, 'agent_success':result.success, 'agent_reason':result.reason})
-        summary = ('已核对矿泉水整箱商品、规格、价格和配送信息；公司地址' + ('在页面可见，尚未提交订单。' if fields['companyVisible'] else '尚未验证，未提交订单。')) if shopping and form else '已核对日期、时间、人数三个独立订位控件，未填写联系人或提交预订。' if form else '最终页面未满足独立界面证据要求，预览尚未完成，未提交。'
+        summary = ('已核对矿泉水整箱商品、规格、价格和配送信息；公司地址' + ('在页面可见，尚未提交订单。' if fields['companyVisible'] else '尚未验证，未提交订单。')) if shopping and form else '已核对日期、时间、人数三个独立订位控件，尚未提交预订。' if form else '最终页面未满足独立界面证据要求，预览尚未完成，未提交。'
         if req.get('verifyRestaurant'):
             summary=booking_summary(fields,req.get('bookingTarget'))
         error = diagnostic_error(result.reason)
         if error: summary = error + '未提交。'
         elif not form and re.search(r'请依次点击|图形验证|安全验证',ui.formatted_text): summary = '页面出现图形或安全验证，测试已停止；未提交。'
+        if provider.private_input.filled:
+            summary += '本机已填入并核对本次识别到的私密字段。'
         return dict(status='preview_ready' if form and not error else 'incomplete', summary=summary, steps=result.steps)
+    except HumanVerification:
+        # The person has to act (verification, private input, workbench pause): show them this page.
+        cancelled = latch.cancel_file and Path(latch.cancel_file).exists()
+        handoff = virtual_screen is not None and not cancelled
+        raise
     finally:
         # HTTP mode uses only Portal APIs; it never changes the keyboard through ADB.
         try:
             if virtual_screen is not None:
-                # Removing the display moves the app back behind the person's current screen.
                 with trace.span('cleanup','virtual_display'):
                     # Only clear what was set; a phone that never connected has nothing to clear.
                     try:
                         if getattr(driver, 'display_id', None) is not None and getattr(driver, 'device', None) is not None:
                             await asyncio.wait_for(driver.set_target_display(None), 5)
-                    finally: await virtual_screen.close()
+                    finally:
+                        try:
+                            if handoff:
+                                req['_handedOver'] = await virtual_screen.hand_over(package)
+                        finally:
+                            # Anything still on the hidden display closes with it.
+                            await virtual_screen.close()
             if keyboard:
                 with trace.span('cleanup','restore_keyboard'):
                     await asyncio.wait_for(keyboard.restore(), timeout=5)
@@ -674,15 +814,39 @@ async def execute(req, trace=None):
             trace.summary()
 
 
+async def run_with_fallback(req, trace):
+    """A hidden display whose app stops answering falls back once to the main screen.
+
+    Some apps (Meituan on HyperOS) intermittently stop answering accessibility reads on a
+    virtual display. The nearby search is read-only, so it is safe to run again on the main
+    screen, which asks the person to unlock when needed.
+    """
+    from portal_availability import PortalReadFailure
+    try:
+        return await execute(req, trace)
+    except PortalReadFailure as exc:
+        if not (req.get('_hiddenDisplay') and req.get('scenario') == 'nearby_restaurants' and exc.phase == 'stale'):
+            raise
+    print('PA_PROGRESS 后台虚拟屏里的美团没有响应，改用手机主屏继续（手机锁着时会提醒解锁）', file=sys.stderr, flush=True)
+    fallback = {**req, 'virtualDisplay': False}
+    fallback.pop('_hiddenDisplay', None)
+    try:
+        return await execute(fallback, trace)
+    finally:
+        req.update({k: v for k, v in fallback.items() if k.startswith('_')})
+
+
 def main():
     os.umask(0o077)
+    from portal_connection import bypass_proxy_for_loopback
+    bypass_proxy_for_loopback()
     req = json.load(sys.stdin)
     root = Path(req['artifactDir'])
     started = time.monotonic()
     trace=Trajectory(root,req.get('runId'))
     try:
         with trace.span('run','execute') as run_span:
-            result = asyncio.run(asyncio.wait_for(execute(req,trace), timeout=req['timeoutSec']))
+            result = asyncio.run(asyncio.wait_for(run_with_fallback(req,trace), timeout=req['timeoutSec']))
             if result['status'] == 'waiting_user':
                 run_span.finish('waiting_user', 'user_input_required')
             elif result['status'] not in {'ready','preview_ready','ticket_taken'}:
@@ -697,15 +861,24 @@ def main():
             except OSError: pass
         for k, v in os.environ.items():
             if re.search('KEY|TOKEN|SECRET|PASSWORD',k,re.I) and len(v)>=8: message=message.replace(v,'[REDACTED]')
+        if (root / 'private-evidence').exists() and not isinstance(exc, (PrivateHandoff, ManualTakeover)):
+            message = '私密页面上的手机操作已停止，请在手机上核对当前状态。'
         observed_steps=0
         if (root/'events.jsonl').exists():
             observed_steps=sum(json.loads(line).get('event')=='FastAgentResponseEvent' for line in (root/'events.jsonl').read_text().splitlines())
         result = dict(status='waiting_user' if isinstance(exc,HumanVerification) else 'blocked' if isinstance(exc,PolicyRejection) else 'error', summary=message.replace('human_verification: ','')[:1200], steps=observed_steps)
         if isinstance(exc,DeviceBusy):result['deviceBusy']=True
-        if isinstance(exc,HumanVerification):result['waitReason']='manual_takeover' if isinstance(exc,ManualTakeover) else 'human_verification'
+        if isinstance(exc,HumanVerification):result['waitReason']='manual_takeover' if isinstance(exc,ManualTakeover) else 'private_input' if isinstance(exc,PrivateHandoff) else 'human_verification'
+        if isinstance(exc, ScreenUnlockWait):
+            result['waitReason'] = 'screen_unlock'
+            if exc.before_launch:
+                result['unlockBeforeLaunch'] = True
         if isinstance(exc,DeviceConnectionError):result['connectIssue']=exc.code
         code = 0 if isinstance(exc,PolicyRejection) else 1
     trace.summary()
+    if result['status'] == 'waiting_user' and req.get('_handedOver'):
+        result['summary'] += '已把这个页面移到手机主屏，解锁后可以直接接着操作。'
+        result['handedOver'] = True
     pressed=bool(req.get('_ticketPressed'))
     if pressed and result['status'] not in {'ticket_taken','incomplete'}:
         result['summary']='已点击取号，之后出错，取号结果不明。请查看美团短信或App里的排队记录，不会自动重试或取消。原因：'+result['summary'][:300]

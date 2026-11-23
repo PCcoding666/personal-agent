@@ -13,13 +13,34 @@ WATER_GOAL = (
 
 
 def scenario_for(name):
+    if name == 'generic_mobile': return {'package': None, 'goal': None}
     if name == 'event_registration': return {'package': 'com.android.chrome', 'goal': None}
+    if name == 'nearby_restaurants': return {'package':'com.sankuai.meituan','goal':None}
     if name == 'meituan_queue': return {'package':'com.sankuai.meituan','goal':QUEUE_GOAL}
     if name == 'dianping_booking': return {'package':'com.dianping.v1','goal':None}
     if name == 'meituan_booking': return {'package':'com.sankuai.meituan','goal':None}
     if name == 'taobao_water': return {'package':'com.taobao.taobao','goal':WATER_GOAL}
     if name == 'meituan_waima': return {'package':'com.sankuai.meituan','goal':None}
     raise ValueError('不支持的手机场景：'+str(name))
+
+
+async def generic_target(driver, req):
+    """Bind to exactly one user-selected launcher app, or the explicitly requested foreground."""
+    if req.get('currentApp') is True:
+        data = await driver.get_ui_tree()
+        package = (data.get('phone_state') or {}).get('packageName')
+        if not isinstance(package, str) or not re.fullmatch(r'[A-Za-z]\w*(?:\.\w+)+', package):
+            raise ValueError('当前手机前台应用无法识别')
+        return package
+    name = req.get('appName')
+    package = req.get('expectedPackage')
+    apps = await driver.get_apps(include_system=True)
+    matches = {app['package'] for app in apps if isinstance(app.get('package'), str) and
+               (app['package'] == package if package else
+                isinstance(name, str) and str(app.get('label', '')).strip().casefold() == name.strip().casefold())}
+    if len(matches) != 1:
+        raise ValueError('没有找到唯一匹配的已安装应用。可打开目标 App 后让 PA 处理当前页面。')
+    return matches.pop()
 
 
 def visible_nodes(nodes):
@@ -544,9 +565,9 @@ def booking_summary(fields,target):
     target=target or {}
     if not fields.get('restaurant'):return '尚未核实目标门店的订位信息；未提交预订。'
     if fields.get('stage')=='confirmation':
-        return f"当前在{fields['restaurant']}的预订信息确认页，页面已选{fields['selectedTime']}、{fields['selectedPartySize']}人。"+('姓名/用餐人称呼尚未填写。' if fields['nameMissing'] else '')+'当前版本尚未实现联系人填写和提交预订；未提交。'
+        return f"当前在{fields['restaurant']}的预订信息确认页，页面已选{fields['selectedTime']}、{fields['selectedPartySize']}人。"+('页面显示姓名/用餐人称呼尚未填写。' if fields['nameMissing'] else '')+'预订尚未提交。'
     if fields['ready']:
-        if target.get('date'):return f"已在{fields['restaurant']}的订位表单核实并选中{fields['selectedDate']} {fields['selectedTime']}、{fields['selectedPartySize']}人。这组条件在页面可选；未填写联系人，未提交预订。"
+        if target.get('date'):return f"已在{fields['restaurant']}的订位表单核实并选中{fields['selectedDate']} {fields['selectedTime']}、{fields['selectedPartySize']}人。预订尚未提交。"
         return f"已找到{fields['restaurant']}的订位页面，所要求的时间和人数选项在页面可见；尚未提交预订。"
     parts=[f"已找到{fields['restaurant']}并打开订位页面。"]
     if fields.get('partyRange'):

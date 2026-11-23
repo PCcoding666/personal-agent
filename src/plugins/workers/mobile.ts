@@ -1,19 +1,21 @@
+import { validNearbyCandidates, validNearbyQuery } from '../../mobile/nearby.ts';
 import { createHash } from 'node:crypto';
 import type { WorkerTools } from '../../core/plugin.ts';
 import type { Task, WorkerOutcome } from '../../core/types.ts';
-import { runMobile, formatMobileResult, normalizeQueueTarget, normalizeBookingTarget, validQueueSnapshot, type MobileOptions, type MobileRequest, type QueueSnapshot, type QueueTarget } from '../../mobile/runtime.ts';
+import { runMobile, formatMobileResult, normalizeQueueTarget, normalizeBookingTarget, validAndroidPackage, validAppName, validQueueSnapshot, publicWaimaTarget, requestsPrivateViewOnly, PRIVATE_MOBILE_WAIT, type MobileOptions, type MobileRequest, type QueueSnapshot, type QueueTarget } from '../../mobile/runtime.ts';
 
 export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: MobileOptions): Promise<WorkerOutcome> {
   if (!opts.enabled) return { status: 'failed', error: '手机工具未启用，请先配置 mobile.enabled 和 mobile.device' };
   const goal = String(cp.args?.goal ?? '').trim();
   if (!goal) return { status: 'failed', error: '缺少手机任务目标' };
   const scenario = cp.args?.scenario ?? 'meituan_booking';
+  const privateRun={privateContext:tools.mobilePrivateContext,signal:tools.mobileSignal};
   if (scenario === 'event_registration') {
     const target = cp.args?.registrationTarget;
     let url: URL;
     try { url = new URL(target?.url); } catch { return { status: 'failed', error: '缺少已核实的活动报名入口。' }; }
     if (url.protocol !== 'https:' || url.username || url.password || url.port) return { status: 'failed', error: '报名入口必须是公开 HTTPS 官网。' };
-    const request = { ...opts, mode: 'preview' as const, goal: '查看官网报名页', scenario: 'event_registration' as const,
+    const request = { ...opts, ...privateRun, mode: 'preview' as const, goal: '查看官网报名页', scenario: 'event_registration' as const,
       registrationTarget: { url: url.href, ticket: cp.selectedTicket, resume: Boolean(cp.registrationTab || cp.waitReason === 'registration_form' || cp.humanResumeAttempt), registrationTab: cp.registrationTab }, traceId: cp.traceId };
     try {
       const result = await (opts.run ?? (r => runMobile(r, tools.log)))(request);
@@ -23,13 +25,28 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
         cp.humanVerification = result.waitReason === 'human_verification';
         cp.registrationChoices = result.registrationChoices ?? [];
         cp.registrationTab = result.registrationTab;
-        cp.waitPrompt = result.summary;
-        return { status: 'waiting_user', reason: 'question', prompt: result.summary, checkpoint: cp };
+        cp.waitPrompt = result.waitReason==='private_input'||result.waitReason==='private_review'?PRIVATE_MOBILE_WAIT:result.summary;
+        return { status: 'waiting_user', reason: 'question', prompt: cp.waitPrompt, checkpoint: cp };
       }
       return { status: 'failed', traceStatus: result.status === 'blocked' ? 'blocked' : 'incomplete', error: result.summary };
     } catch (error) { return { status: 'failed', error: (error as Error).message }; }
   }
-  if (!['meituan_booking','dianping_booking','taobao_water','meituan_queue','meituan_waima'].includes(scenario)) return {status:'failed',error:'不支持的手机测试场景'};
+  if (scenario === 'nearby_restaurants' && !validNearbyQuery(cp.args?.nearbyQuery)) return {status:'failed',error:'缺少有效的附近餐厅搜索关键词'};
+  if (!['nearby_restaurants','meituan_booking','dianping_booking','taobao_water','meituan_queue','meituan_waima','generic_mobile'].includes(scenario)) return {status:'failed',error:'不支持的手机测试场景'};
+  let genericTarget: Pick<MobileRequest,'expectedPackage'|'currentApp'|'appName'|'privateFormOnly'>={};
+  if(scenario==='generic_mobile'){
+    const {expectedPackage,currentApp}=cp.args;
+    const appName=typeof cp.args.appName==='string'?cp.args.appName.trim():undefined;
+    if(expectedPackage!==undefined&&!validAndroidPackage(expectedPackage))return {status:'failed',error:'目标应用包名无效。'};
+    if(appName!==undefined&&!validAppName(appName))return {status:'failed',error:'目标应用名称无效。'};
+    if(expectedPackage||appName){
+      if(currentApp===true)return {status:'failed',error:'请指定一个手机目标应用。'};
+      genericTarget={expectedPackage,appName};
+    }else if(currentApp===true){
+      genericTarget={currentApp:true};
+    }else return {status:'failed',error:'请指定目标应用，或明确使用手机当前应用。'};
+    if(cp.args.privateFormOnly===true)genericTarget.privateFormOnly=true;
+  }
   let queueTarget;
   if (scenario === 'meituan_queue') {
     try { queueTarget=normalizeQueueTarget(cp.args?.queueTarget); } catch(e) {return {status:'failed',error:(e as Error).message};}
@@ -39,31 +56,54 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
   const takeTicket = scenario === 'meituan_queue' && cp.args?.takeTicket === true;
   // Phase 2 of a ticket request: the read-only check already passed.
   if (takeTicket && cp.queuePreview) return ticketPhase(cp, tools, opts, goal, queueTarget!);
-  const plan = { goal, device: opts.device, mode: 'preview' as const, scenario: scenario as MobileRequest['scenario'], ...(queueTarget ? {queueTarget} : {}), ...(['meituan_booking','dianping_booking'].includes(scenario) ? {bookingTarget,verifyRestaurant:true}: {}) };
+  const plan = { goal:scenario==='meituan_waima'?'为歪马送酒准备购物车，结算前停止。':goal, device: opts.device, mode: 'preview' as const, scenario: scenario as MobileRequest['scenario'], ...genericTarget,
+    privateViewOnly:cp.args?.privateViewOnly===true||requestsPrivateViewOnly(goal)?true as const:undefined,
+    ...(scenario==='meituan_waima'?{orderTarget:publicWaimaTarget(cp.args?.orderTarget)}:{}),
+    ...(scenario === 'nearby_restaurants' ? {nearbyQuery:cp.args.nearbyQuery.trim()} : {}), ...(queueTarget ? {queueTarget} : {}), ...(['meituan_booking','dianping_booking'].includes(scenario) ? {bookingTarget,verifyRestaurant:true}: {}) };
   if (!tools.autoApprove('mobile_task', plan) && (!cp.approvalId || !tools.isApproved(cp.approvalId, plan))) {
     cp.approvalId = tools.requestApproval('手机界面测试（不提交订单或预订）', plan);
-    return { status: 'waiting_user', reason: 'approval', approvalId: cp.approvalId, prompt: `在 ${opts.device} 测试手机界面，不提交订单或预订：\n${goal}`, checkpoint: cp };
+    return { status: 'waiting_user', reason: 'approval', approvalId: cp.approvalId, prompt: `在 ${opts.device} 测试手机界面，不提交订单或预订：\n${plan.goal}`, checkpoint: cp };
   }
   if(cp.humanVerification) {
     // Only an explicit user answer can resume this paused, read-only action.
     return {status:'waiting_user',reason:'question',prompt:cp.waitPrompt ?? '请先在手机上完成验证码，完成后回复“好了”。',checkpoint:cp};
   }
-  const key = createHash('sha256').update(JSON.stringify(cp.humanResumeAttempt ? [plan,cp.humanResumeAttempt] : plan)).digest('hex');
+  const attempt = cp.screenResumeAttempt && scenario==='nearby_restaurants'
+    ? [plan, 'screen_unlock', cp.screenResumeAttempt, cp.humanResumeAttempt ?? 0]
+    : cp.humanResumeAttempt ? [plan,cp.humanResumeAttempt] : plan;
+  const key = createHash('sha256').update(JSON.stringify(attempt)).digest('hex');
   const action = tools.actions.prepare('mobile_task', key, plan);
   if (action.state === 'committed') return { status: 'done', summary: action.result ?? '已执行，请查看先前记录' };
   if (action.state === 'unknown' || action.state === 'failed') return { status: 'waiting_user', reason: 'question', prompt: '上次手机任务结果不明或失败，请先核对手机页面；不会自动重跑。', checkpoint: cp };
   tools.actions.markUnknown(action.id);
   try {
-    const result = await (opts.run ?? ((r) => runMobile(r, tools.log)))({ ...opts, ...plan, traceId: cp.traceId });
+    // Unlock waits only come from the main-screen path; after the person unlocks, stay on it.
+    const screen = cp.screenResumeAttempt && scenario==='nearby_restaurants' ? {virtualDisplay:false} : {};
+    const result = await (opts.run ?? ((r) => runMobile(r, tools.log)))({ ...opts, ...plan, ...privateRun, ...screen, traceId: cp.traceId });
     if (result.status==='device_busy') {
       tools.actions.retryUnstarted(action.id);
       return {status:'waiting_device',checkpoint:cp};
     }
     if (queueTarget && result.status === 'preview_ready' && !validQueueSnapshot(result.queue,queueTarget)) throw new Error('等位结果缺少对应门店及桌型证据');
+    if (scenario === 'nearby_restaurants' && result.status === 'preview_ready' && !validNearbyCandidates(result.candidates)) throw new Error('尚未从手机页面核对到门店候选');
     result.scenario=scenario;
     if(result.status==='waiting_user') {
-      tools.actions.fail(action.id,'human_verification');
-      cp.humanVerification=true;
+      if (scenario==='nearby_restaurants' && result.waitReason==='screen_unlock' && !result.submitted) {
+        tools.actions.fail(action.id, 'screen_unlock');
+        return {status:'waiting_user', reason:'question', prompt:result.summary, checkpoint:{
+          ...cp, humanVerification:false, waitReason:'screen_unlock', unlockBeforeLaunch:result.unlockBeforeLaunch===true,
+          screenWaitDevice:opts.device, waitPrompt:result.summary,
+        }};
+      }
+      if(result.waitReason==='private_input'||result.waitReason==='private_review'){
+        tools.actions.fail(action.id,result.waitReason);
+        cp.humanVerification=false;
+        cp.waitReason=result.waitReason;
+        cp.waitPrompt=PRIVATE_MOBILE_WAIT;
+        return {status:'waiting_user',reason:'question',prompt:PRIVATE_MOBILE_WAIT,checkpoint:cp};
+      }
+      tools.actions.fail(action.id,result.waitReason ?? 'human_verification');
+      cp.humanVerification=result.waitReason!=='manual_takeover';
       cp.waitReason=result.waitReason ?? 'human_verification';cp.waitPrompt=result.summary;
       return {status:'waiting_user',reason:'question',prompt:result.summary,checkpoint:cp};
     }
@@ -100,7 +140,7 @@ async function ticketPhase(cp: any, tools: WorkerTools, opts: MobileOptions, goa
   if (action.state === 'unknown' || action.state === 'failed') return { status: 'waiting_user', reason: 'question', prompt: '上次取号结果不明或失败。请先在美团或短信里核对是否已有排队号；不会自动再取。', checkpoint: cp };
   tools.actions.markUnknown(action.id);
   try {
-    const result = await (opts.run ?? ((r) => runMobile(r, tools.log)))({ ...opts, ...plan, traceId: cp.traceId });
+    const result = await (opts.run ?? ((r) => runMobile(r, tools.log)))({ ...opts, ...plan, privateContext:tools.mobilePrivateContext, signal:tools.mobileSignal, traceId: cp.traceId });
     if (result.status==='device_busy') {
       tools.actions.retryUnstarted(action.id);
       return {status:'waiting_device',checkpoint:cp};

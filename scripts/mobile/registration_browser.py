@@ -45,7 +45,7 @@ def ticket_entry(root, ticket, choices):
     return next(iter(matches.values())) if len(matches) == 1 else None
 
 
-async def inspect_registration(driver, target, trace, latch, artifact_dir):
+async def inspect_registration(driver, target, trace, latch, artifact_dir, private_input=None):
     url = target['url']
     parsed = urlsplit(url)
     if parsed.scheme != 'https' or not parsed.hostname or parsed.username or parsed.password:
@@ -81,7 +81,7 @@ async def inspect_registration(driver, target, trace, latch, artifact_dir):
     for turn in range(8):
         latch.ensure()
         with trace.span('observe','get_state'):
-            page = await driver.get_ui_tree()
+            page = await driver.get_ui_tree(filter=False) if private_input else await driver.get_ui_tree()
         foreground = page.get('phone_state', {}).get('packageName')
         nodes = list(labels(page.get('a11y_tree', {})))
         words = [node_text(n) for n in nodes if node_text(n)]
@@ -91,6 +91,13 @@ async def inspect_registration(driver, target, trace, latch, artifact_dir):
         # Android browsers may display host names without their leading www.
         if foreground == package and parsed.hostname.startswith('www.') and parsed.hostname[4:] in hosts:
             on_site = True
+        if private_input and foreground:
+            private_fields = private_input.fields(page)
+            on_form = bool(set(words).intersection(FIELDS))
+            login = any(re.search('验证码|立即登录|请登录|登录后报名', s) for s in words)
+            if private_fields or on_form or login:
+                locations = [s if '://' in s else 'https://' + s for s in address]
+                await private_input.registration(page['phone_state'], target, locations, on_site and on_form and not login)
         observed = [s for s in words if s in FIELDS or s in NAV or s in ('立即报名','立即购票','立即登录','短信验证码','确认支付','提交订单') or
                     (TICKET.fullmatch(s) and s not in ('门票','购票','买票','报名门票','立即购票'))]
         journal.append({'package':foreground,'verified_host':on_site,'labels':list(dict.fromkeys(observed))})

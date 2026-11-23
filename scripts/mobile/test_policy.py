@@ -1,4 +1,5 @@
 import unittest
+from types import SimpleNamespace
 import policy
 
 
@@ -7,6 +8,29 @@ def control(text, index, **kwargs):
 
 
 class PreviewPolicyTests(unittest.TestCase):
+    def test_app_privacy_agreement_controls(self):
+        package = 'com.example.video'
+        parent = control('android.view.View', 2, guardLabel='  同意并继续  ')
+        child = dict(control('同意并继续', 3), clickable=False)
+        notice = control('如您同意《用户服务协议》和《隐私保护指引》，请点击同意。', 1)
+        def allows(button, elements, *, foreground=package):
+            ui = SimpleNamespace(phone_state={'packageName': foreground}, elements=elements + [button])
+            return policy.is_app_privacy_consent(button, ui, package)
+
+        for target in [parent, child, dict(child, guardLabel='同意并继续   同意并继续')]:
+            self.assertTrue(allows(target, [notice]))
+        self.assertTrue(allows(control('进入全功能模式', 5), [control('进入前请阅读并同意《用户服务协议》和《隐私保护指引》', 6)]))
+        self.assertTrue(allows(control('Agree and continue', 9), [control('Please review our privacy policy.', 1)]))
+        for button in [control('不同意', 3), dict(parent, guardLabel='同意并继续  不同意'),
+                       dict(child, enabled=False), dict(child, visible=False), dict(child, tapBlockers=['0,0,80,80'])]:
+            self.assertFalse(allows(button, [notice]))
+        self.assertFalse(allows(child, [notice], foreground='com.android.permissioncontroller'))
+        self.assertFalse(allows(child, [control('欢迎使用', 1)]))
+        for other in ['授权登录第三方应用', '是否允许访问相册？', '开通自动续费', '同意接收营销信息',
+                      '本机号码一键登录','手机号登录','获取验证码']:
+            self.assertFalse(allows(child, [notice, control(other, 4)]))
+        self.assertTrue(allows(child, [notice, control('本应用的基本功能包括登录注册、搜索、浏览、下载', 2)]))
+
     def test_navigation_allowed_but_final_action_blocked(self):
         policy.check_target({'text': '在线订座'}, '餐厅详情 在线订座')
         for label in ['立即支付', '确认付款', '买单', '买券', '抢购', '结算', '提交订单并下单', '立即购买']:
