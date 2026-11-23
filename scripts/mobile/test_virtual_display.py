@@ -1,0 +1,180 @@
+import asyncio
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+import virtual_display as vd
+
+
+class ParseTests(unittest.TestCase):
+    def test_parsers(self):
+        self.assertEqual(vd.parse_new_display('[server] INFO: New display: 1220x2712/440 (id=3)'),3)
+        self.assertIsNone(vd.parse_new_display('ERROR: --new-display is incompatible'))
+        self.assertEqual(vd.parse_focused_display('  mTopFocusedDisplayId=3\n'),3)
+        ids='Display 4630947033390710914 (HWC display 0): port=130\nDisplay 11529215048358343145 (Virtual display): displayName="scrcpy"'
+        self.assertEqual(vd.parse_scrcpy_surface(ids),11529215048358343145)
+        self.assertIsNone(vd.parse_scrcpy_surface(ids+'\nDisplay 7 (Virtual display): displayName="scrcpy"'))
+
+
+class Base:
+    def __init__(self, **kw): pass
+    async def ensure_connected(self): pass
+    async def get_ui_tree(self, filter=True): return {'phone_state':{'packageName':'com.sankuai.meituan','activityName':self.activity}}
+
+
+class Device:
+    def __init__(self, portal='0.7.28-pa1'): self.portal, self.cmds = portal, []
+    async def shell(self, cmd, encoding='utf-8'):
+        self.cmds.append(cmd)
+        if cmd.startswith('dumpsys package com.mobilerun.portal'): return f'    versionName={self.portal}\n'
+        if cmd.startswith('cmd package resolve-activity'): return 'priority=0\ncom.sankuai.meituan/com.meituan.MainActivity'
+        if cmd.startswith('dumpsys SurfaceFlinger'): return 'Display 99 (Virtual display): displayName="scrcpy"'
+        if cmd.startswith('screencap'): return b'\x89PNGdata'
+        return 'ok'
+
+
+class DriverTests(unittest.IsolatedAsyncioTestCase):
+    def driver(self, portal='0.7.28-pa1', activity=None):
+        d=vd.display_driver_class(Base)(); d.display_id=3; d.device=Device(portal); d.activity=activity; return d
+
+    async def test_every_gesture_names_the_display(self):
+        d=self.driver()
+        await d.tap(10,20); await d.swipe(1,2,3,4,0); await d.press_key_code(4); await d.start_app('com.sankuai.meituan')
+        sent=[c for c in d.device.cmds if c.startswith(('input','am start'))]
+        self.assertEqual(sent,['input -d 3 tap 10 20','input -d 3 swipe 1 2 3 4 0','input -d 3 keyevent 4','am start --display 3 -n com.sankuai.meituan/com.meituan.MainActivity'])
+        self.assertEqual(await d.screenshot(),b'\x89PNGdata')
+        self.assertIn('screencap -p -d 99',d.device.cmds)
+
+    async def test_target_display_needs_patched_portal_and_is_cleared(self):
+        d=self.driver()
+        await d.set_target_display(3); await d.set_target_display(None)
+        inserts=[c for c in d.device.cmds if c.startswith('content insert')]
+        self.assertTrue(inserts[0].endswith('display_id:i:3')); self.assertTrue(inserts[1].endswith('display_id:i:0'))
+        official=self.driver(portal='0.7.28')
+        with self.assertRaisesRegex(Exception,'改版'): await official.set_target_display(3)
+        self.assertFalse(any(c.startswith('content insert') for c in official.device.cmds))
+
+    async def test_tree_from_focused_screen_is_refused(self):
+        self.assertEqual((await self.driver().get_ui_tree())['phone_state']['packageName'],'com.sankuai.meituan')
+        self.assertEqual((await self.driver(activity='').get_ui_tree())['phone_state']['packageName'],'com.sankuai.meituan')
+        self.assertEqual((await self.driver(activity='com.miui.home.Launcher').get_ui_tree())['phone_state']['activityName'],'com.miui.home.Launcher')
+
+    async def test_empty_tree_right_after_launch_is_retried(self):
+        d=self.driver(); calls=[]
+        async def flaky(filter=True):
+            calls.append(1)
+            return {'a11y_tree':None,'phone_state':{}} if len(calls)<3 else {'a11y_tree':{},'phone_state':{'packageName':'com.sankuai.meituan','activityName':''}}
+        Base.get_ui_tree, original = (lambda self, filter=True: flaky(filter)), Base.get_ui_tree
+        try: self.assertEqual((await d.get_ui_tree())['phone_state']['packageName'],'com.sankuai.meituan')
+        finally: Base.get_ui_tree=original
+        self.assertEqual(len(calls),3)
+
+    async def test_keyboard_is_never_switched(self):
+        d=self.driver(); await d._setup_portal_keyboard()
+        self.assertTrue(d._portal_keyboard_available); self.assertEqual(d.device.cmds,[])
+
+
+
+STACKS = """RootTask id=9 bounds=[0,0][1220,2712] displayId=0 userId=0
+  taskId=9: com.miui.home/com.miui.home.launcher.Launcher bounds=[0,0][1220,2712] userId=0 visible=true
+RootTask id=12 bounds=[0,0][1220,2712] displayId=5 userId=0
+  taskId=12: com.miui.home/com.miui.home.launcher.SecondaryDisplayLauncher bounds=[0,0][1220,2712] userId=0 visible=false
+RootTask id=14 bounds=[0,0][1220,2712] displayId=5 userId=0
+  taskId=14: com.sankuai.meituan/com.meituan.MainActivity bounds=[0,0][1220,2712] userId=0 visible=true
+"""
+
+
+class FakeServer:
+    """Stands in for the scrcpy server behind `adb forward`: a dummy byte, then video."""
+    async def start(self):
+        async def video(reader, writer):
+            writer.write(b'\x00' + b'v' * 4096); await writer.drain()
+            await reader.read()
+            writer.close()
+        self.server = await asyncio.start_server(video, '127.0.0.1', 0)
+        return self.server.sockets[0].getsockname()[1]
+
+
+class FakeProc:
+    returncode = None
+    def __init__(self): self.terminated = False
+    def terminate(self): self.terminated = True; self.returncode = 0
+    def kill(self): self.returncode = -9
+    async def wait(self): return self.returncode
+
+
+class Fake(vd.VirtualDisplay):
+    def __init__(self, log, port, installed=True, after=STACKS):
+        super().__init__('100.86.1.119:5555', log)
+        self.fake_port, self.installed, self.after, self.calls, self.spawned = port, installed, after, [], []
+    async def _adb(self, *args, timeout=30):
+        self.calls.append(args)
+        if args[:2] == ('shell', 'am stack list'):
+            return 0, STACKS if not any(a[1].startswith('am display move-stack') for a in self.calls if a[0] == 'shell') else self.after
+        if args[0] == 'shell' and args[1].startswith('sha256sum'):
+            return 0, (self.digest if self.installed else '') + '  /data/local/tmp/pa-scrcpy-5.0.1.keep'
+        if args[0] == 'forward' and args[1] == 'tcp:0':
+            return 0, f'{self.fake_port}\n'
+        return 0, ''
+    async def _spawn(self, command):
+        self.spawned.append(command)
+        self.log_path.write_text('[server] INFO: New display: 1220x2712/440 (id=5)\n')
+        self.proc = FakeProc(); return self.proc
+
+
+class HiddenDisplayTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        import tempfile, hashlib
+        self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
+        self.jar = Path(self.tmp.name) / 'scrcpy-server'; self.jar.write_bytes(b'jar')
+        self.digest = hashlib.sha256(b'jar').hexdigest()
+        self.server = FakeServer(); self.port = await self.server.start()
+        self.addAsyncCleanup(self.server.server.wait_closed); self.addCleanup(self.server.server.close)
+        patcher = patch.object(vd, 'scrcpy_server', return_value=('5.0.1', self.jar)); patcher.start(); self.addCleanup(patcher.stop)
+
+    def fake(self, **kw):
+        f = Fake(Path(self.tmp.name) / 'vd.log', self.port, **kw); f.digest = self.digest; return f
+
+    async def test_opens_without_pushing_and_closes_its_forward(self):
+        f = self.fake()
+        self.assertEqual(await f.open(timeout=5), 5)
+        self.assertFalse(any(a[0] == 'push' for a in f.calls))
+        command = f.spawned[0]
+        self.assertTrue(command.startswith('cp /data/local/tmp/pa-scrcpy-5.0.1.keep /data/local/tmp/pa-scrcpy-'))
+        for option in ('new_display=1220x2712/440', 'power_on=false', 'control=false', 'max_fps=1', 'cleanup=true'):
+            self.assertIn(option, command)
+        await f.close()
+        self.assertTrue(f.proc.terminated)
+        self.assertIn(('forward', '--remove', f'tcp:{self.port}'), f.calls)
+
+    async def test_pushes_the_server_once_when_missing(self):
+        f = self.fake(installed=False)
+        await f.open(timeout=5); await f.close()
+        self.assertIn(('push', str(self.jar), '/data/local/tmp/pa-scrcpy-5.0.1.keep'), f.calls)
+
+    async def test_hand_over_moves_only_the_app_to_the_main_screen(self):
+        moved = STACKS.replace('RootTask id=14 bounds=[0,0][1220,2712] displayId=5', 'RootTask id=14 bounds=[0,0][1220,2712] displayId=0')
+        f = self.fake(after=moved); f.display_id = 5
+        self.assertTrue(await f.hand_over('com.sankuai.meituan'))
+        self.assertEqual([a[1] for a in f.calls if a[1].startswith('am display')], ['am display move-stack 14 0'])
+        stuck = self.fake(); stuck.display_id = 5
+        self.assertFalse(await stuck.hand_over('com.sankuai.meituan'))
+        none = self.fake(); none.display_id = 5
+        self.assertFalse(await none.hand_over('com.example.absent'))
+
+    def test_root_tasks_parser(self):
+        self.assertEqual(vd.root_tasks(STACKS, 5, 'com.sankuai.meituan'), [14])
+        self.assertEqual(vd.root_tasks(STACKS, 0, 'com.sankuai.meituan'), [])
+        self.assertEqual(vd.root_tasks(STACKS, 5, 'com.sankuai'), [])
+        self.assertEqual(vd.root_tasks(STACKS, 0, 'com.miui.home'), [9])
+
+    async def test_probe_only_needs_a_portal_version(self):
+        class Portal:
+            def __init__(self, version): self.version = version
+            async def connect(self): pass
+            async def get_version(self): return self.version
+        d = vd.display_driver_class(Base)()
+        self.assertTrue(await d._probe_portal(Portal('0.7.28-pa3')))
+        self.assertFalse(await d._probe_portal(Portal('unknown')))
+
+if __name__=='__main__': unittest.main()

@@ -8,6 +8,7 @@ import {Store} from '../src/control/store.ts';
 import {setup} from './helpers.ts';
 import {startWeb} from '../src/web/server.ts';
 import {ExecutionTrace} from '../src/control/trace.ts';
+import {PRIVATE_MOBILE_EVIDENCE} from '../src/mobile/runtime.ts';
 
 const RUN_A='2026-11-17T07-41-08-876Z-4b46859a';
 const RUN_B='2026-11-17T07-42-08-876Z-4b46859b';
@@ -86,6 +87,22 @@ test('evidence belongs to exact task; rejects request/log paths, symlinks and tr
     assert.equal((await fetch(f.server.url+base+RUN_A+'/002-other.png')).status,404);
     symlinkSync(join(f.app.config.mobile.artifactsDir,RUN_A),join(f.app.config.mobile.artifactsDir,'2026-11-17T07-43-08-876Z-4b46859c'));
     assert.equal((await fetch(f.server.url+base+'2026-11-17T07-43-08-876Z-4b46859c/final.png')).status,404);
+  }finally{await f.close();}
+});
+
+test('a completed protected run cannot reveal its historical captures or internal summary after the hold clears',async()=>{
+  const f=await fixture();
+  try{
+    const dir=join(f.app.config.mobile.artifactsDir,RUN_A);
+    writeFileSync(join(dir,PRIVATE_MOBILE_EVIDENCE),'',{mode:0o600});
+    writeFileSync(join(dir,'result.json'),JSON.stringify({status:'preview_ready',privateOutcome:'filled',summary:'synthetic-unsafe-summary'}));
+    const view=(await f.get(`/api/tasks/${f.a.id}`)).body;
+    assert.doesNotMatch(JSON.stringify(view),/synthetic-unsafe-summary/);
+    assert.deepEqual(view.runs[0].evidence,[]);
+    assert.deepEqual(view.runs[0].steps[0].artifacts,[]);
+    assert.equal((await fetch(f.server.url+`/api/tasks/${f.a.id}/evidence/${RUN_A}/final.png`)).status,404);
+    assert.equal((await fetch(f.server.url+`/api/lab/evidence/${RUN_A}/final.png`)).status,423);
+    assert.equal((await fetch(f.server.url+`/api/tasks/${f.b.id}/evidence/${RUN_B}/final.png`)).status,200);
   }finally{await f.close();}
 });
 

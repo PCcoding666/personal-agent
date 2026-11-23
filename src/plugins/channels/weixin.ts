@@ -84,6 +84,10 @@ export class WeixinApi {
     const text = JSON.stringify({ ...body, base_info: { channel_version: PROTOCOL_VERSION } });
     const res = await this.fetchFn(`${this.baseUrl}/ilink/bot/${endpoint}`, { method: 'POST', headers: this.headers(text), body: text, signal: AbortSignal.timeout(timeoutMs) });
     const raw = await res.text();
+    if (endpoint === 'getupdates') {
+      if (!res.ok) throw new Error(`getupdates HTTP ${res.status}`);
+      try { return JSON.parse(raw) as T; } catch { throw new Error('getupdates 返回格式错误'); }
+    }
     if (!res.ok) throw new Error(`${endpoint} HTTP ${res.status}: ${raw.slice(0, 200)}`);
     return JSON.parse(raw) as T;
   }
@@ -105,12 +109,12 @@ export class WeixinApi {
     }
   }
 
-  async sendText(to: string, text: string, contextToken?: string): Promise<void> {
+  async sendText(to: string, text: string, contextToken?: string, clientId?:string): Promise<void> {
     const receipt=await this.post<{ret?:number;errcode?:number}>('sendmessage', {
       msg: {
         from_user_id: '',
         to_user_id: to,
-        client_id: `pa-${randomUUID()}`,
+        client_id: clientId??`pa-${randomUUID()}`,
         message_type: 2,
         message_state: 2,
         item_list: [{ type: 1, text_item: { text } }],
@@ -388,6 +392,7 @@ export class WeixinChannel implements ChannelProvider, InboundSource {
   get bound(): boolean {
     return !!this.account;
   }
+  get botId(): string | undefined { return this.account?.botId; }
   get userId(): string | undefined {
     return this.account?.userId;
   }
@@ -407,7 +412,10 @@ export class WeixinChannel implements ChannelProvider, InboundSource {
       this.log(`微信：还没有会话令牌（请先在微信里给 ClawBot 发一条消息），消息暂存 ${this.pending.length} 条`);
       return {status:'deferred'};
     }
-    for (const part of splitText(text)) await this.api.sendText(to, part, token);
+    const parts=splitText(text);
+    const id=msg.data?.deliveryId;
+    const stableId=parts.length===1&&typeof id==='string'&&/^pa-review-task_[a-zA-Z0-9]+-(approved|rejected)$/.test(id)?id:undefined;
+    for (const part of parts) await this.api.sendText(to, part, token,stableId);
     return {status:'accepted'};
   }
 
@@ -465,7 +473,7 @@ export class WeixinChannel implements ChannelProvider, InboundSource {
           return;
         }
         failures++;
-        this.lastError = `${code} ${resp.errmsg ?? ''}`;
+        this.lastError = `getupdates error ${code}`;
         this.log(`微信 getupdates 返回错误：${this.lastError}`);
         await this.sleep(failures >= 3 ? 30_000 : 2_000);
         continue;
@@ -496,6 +504,10 @@ export class WeixinChannel implements ChannelProvider, InboundSource {
     if (m.context_token) {
       this.contextTokens[from] = m.context_token;
       this.state.saveContextToken(from, m.context_token);
+    }
+    // The paired sender has been authenticated. Consume private replies before constructing a conversation event.
+    if(await control.profiles.intercept(this.account?.botId ?? '',from,m)){
+      await this.flushPending();return;
     }
     const text = inboundText(m);
     if (!text) return;

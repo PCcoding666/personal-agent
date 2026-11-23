@@ -96,6 +96,50 @@ test('queue worker preserves target and never reports a number obtained', async 
   } finally {await app.close();}
 });
 
+const SHOP='海底捞(后海店)';
+const preview=(extra:any={})=>({status:'preview_ready',summary:'只读查询',artifactDir:'/fixture',steps:1,device:'fixture',model:'fixture',submitted:false,scenario:'meituan_queue',queue:{ready:true,status:'available',restaurant:SHOP,partySize:4,tableType:'小桌',peopleRange:[1,4],ahead:5,eta:'30分钟',submitted:false,...extra}});
+
+test('取号请求先只读核对，然后直接取号，不再单独确认', async () => {
+  const calls:any[]=[];
+  const app=await setup({approval:{auto:true}},[builtinWorkerPlugin({defaultCwd:'/tmp',handoffDir:'/tmp/pa-handoffs',mobile:{enabled:true,device:'fixture',run:async(req:any)=>{
+    calls.push(req);
+    if(req.mode==='preview') return preview();
+    return {status:'ticket_taken',summary:`已在美团为${SHOP}取号（4人），号码A23。`,artifactDir:'/fixture',steps:3,device:'fixture',model:'fixture',submitted:true,scenario:'meituan_queue',ticket:{taken:true,number:'A23',ahead:5,restaurant:SHOP,partySize:4}};
+  }}} as any)]);
+  try {
+    await app.control.ingest(dm(`美团帮我取个号，门店：${SHOP}，4个人`));
+    await app.control.idle();
+    assert.deepEqual(calls.map(c=>c.mode),['preview','take_ticket']);
+    assert.match(app.last()!.text,/美团已取号[\s\S]*A23/);
+  } finally {await app.close();}
+});
+
+test('只问排多久时绝不进入取号；距离太远时不发取号确认', async () => {
+  const calls:any[]=[];
+  const app=await setup({approval:{auto:true}},[builtinWorkerPlugin({defaultCwd:'/tmp',handoffDir:'/tmp/pa-handoffs',mobile:{enabled:true,device:'fixture',run:async(req:any)=>{calls.push(req);return preview(calls.length>1?{ticketAvailability:'distance_limited'}:{});}}} as any)]);
+  try {
+    await app.control.ingest(dm(`美团查等位，门店：${SHOP}，看看要排多久`)); await app.control.idle();
+    await app.control.ingest(dm(`美团帮我取个号，门店：${SHOP}`)); await app.control.idle();
+    assert.deepEqual(calls.map(c=>c.mode),['preview','preview']);
+    assert.match(app.last()!.text,/距离太远[\s\S]*未取号/);
+    assert.doesNotMatch(app.last()!.text,/确认在美团取号/);
+  } finally {await app.close();}
+});
+
+test('已点击取号但结果不明时如实报告', async () => {
+  const calls:any[]=[];
+  const app=await setup({approval:{auto:true}},[builtinWorkerPlugin({defaultCwd:'/tmp',handoffDir:'/tmp/pa-handoffs',mobile:{enabled:true,device:'fixture',run:async(req:any)=>{
+    calls.push(req);
+    if(req.mode==='preview') return preview();
+    return {status:'incomplete',summary:'已点击取号，但页面上没有读到号码，取号结果不明。',artifactDir:'/fixture',steps:3,device:'fixture',model:'fixture',submitted:true,scenario:'meituan_queue',ticket:{taken:false,number:null,ahead:null,restaurant:SHOP,partySize:4}};
+  }}} as any)]);
+  try {
+    await app.control.ingest(dm(`美团帮我取个号，门店：${SHOP}`)); await app.control.idle();
+    assert.deepEqual(calls.map(c=>c.mode),['preview','take_ticket']);
+    assert.match(app.last()!.text,/结果不明/);
+  } finally {await app.close();}
+});
+
 test('queue worker rejects a fabricated success with no matched shop snapshot', async () => {
   const app=await setup({approval:{auto:true}},[builtinWorkerPlugin({defaultCwd:'/tmp',handoffDir:'/tmp/pa-handoffs',mobile:{enabled:true,device:'fixture',run:async()=>({status:'preview_ready',summary:'已排队',artifactDir:'/fixture',steps:1,submitted:false})}} as any)]);
   try {

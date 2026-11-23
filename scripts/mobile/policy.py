@@ -1,7 +1,61 @@
 """Conservative policy for booking previews; completion requires visible controls."""
 import re
 
-PROTECTED = re.compile(r'取号|排号|取消(?:排队|号码|订单|预订|预约|订座|订位)|买单|买券|抢购|电话|购物车|结算|提交|支付|付款|下单|购买|立即抢|确认|确定|完成|下一步|立即(?:预订|订座|订位|预约)|联系商家|拨打|呼叫|打电话|领取|登录|验证码|退出登录|删除|注销|授权|允许|开通|去开启|同意|发送')
+PROTECTED = re.compile(r'买单|买券|抢购|结算|支付|付款|下单|购买|立即抢')
+
+APP_PRIVACY_CONSENT_INSTRUCTION = (
+    '用户已授权接受目标应用自身的隐私政策或用户服务协议。遇到这类提示，请直接点击“同意并继续”'
+    '或对应的同意按钮，然后继续原任务。如果已进入基本功能模式，且页面说明接受协议才能搜索，'
+    '请点击“进入全功能模式”并继续。'
+    '此授权仅覆盖应用自身使用条款，系统权限、第三方授权登录及付费订阅另行处理。'
+)
+_CONSENT_BUTTON = re.compile(
+    r'(?:我(?:已阅读并)?|已阅读并)?同意(?:并(?:继续(?:使用)?|开始使用|使用|进入))?|'
+    r'接受(?:并继续)?|进入全功能模式|(?:i )?(?:agree|accept)(?: (?:and|&) continue)?', re.I
+)
+_APP_TERMS = re.compile(r'隐私(?:权|保护)?(?:政策|协议|指引|条款|说明)|个人信息保护(?:政策|指引)|用户(?:服务)?协议|服务条款|privacy (?:policy|notice)|terms of (?:service|use)', re.I)
+_CONSENT_PROMPT = re.compile(r'欢迎使用|在使用.{0,35}前|请.{0,12}(?:阅读|了解|理解)|阅读并同意|同意[《“]|如您同意|welcome to|please (?:read|review)|by (?:tapping|continuing)', re.I)
+_SEPARATE_AUTHORIZATION = re.compile(
+    r'授权登录|授权给|同意(?:并)?(?:登录|注册|订阅|支付|开通)|自动续费|接收营销|请授权|请求.{0,10}(?:授权|允许|权限|访问)|'
+    r'(?:是否允许|允许.{0,12}(?:访问|读取|获取|使用)(?:您|你|设备|手机|相机|位置|照片|通讯录))|'
+    r'permissioncontroller|grantpermissionsactivity|permissions\.GrantPermissions|sign in with|subscribe and|allow .{0,30} to access', re.I
+)
+_LOGIN_CONTROL = re.compile(
+    r'(?:本机(?:号码)?|手机号(?:码)?|短信(?:验证码)?|验证码|账号密码|微信|第三方)?(?:一键|快捷)?登[录陆]|'
+    r'(?:获取|发送|重新发送)(?:短信)?验证码|sign\s?in|log\s?in|continue with (?:google|apple|facebook)', re.I
+)
+
+
+def app_consent_action(node):
+    if not node:
+        return False
+    # guardLabel includes descendants; a clickable wrapper must represent only its consent label.
+    label = str(node.get('guardLabel') or node.get('contentDescription') or node.get('text') or '').strip()
+    if _CONSENT_BUTTON.fullmatch(label):
+        return True
+    own = str(node.get('contentDescription') or node.get('text') or '').strip()
+    return bool(_CONSENT_BUTTON.fullmatch(own) and label and not label.replace(own, '').strip())
+
+
+def is_app_privacy_consent(node, ui, expected_package):
+    if not app_consent_action(node) or not visible(node) or node.get('labelKnown') is False or node.get('enabled') is False or node.get('tapBlockers'):
+        return False
+    if not ui or not expected_package or ui.phone_state.get('packageName') != expected_package:
+        return False
+    if expected_package in {'android','com.android.settings','com.miui.securitycenter'}:
+        return False
+    if _SEPARATE_AUTHORIZATION.search(' '.join(str(v) for v in (expected_package, ui.phone_state.get('activityName'), node.get('resourceId')))):
+        return False
+    texts = []
+    for n in flatten(ui.elements):
+        captions = [str(n.get(key) or '').strip() for key in ('text','contentDescription','guardLabel')]
+        if not n.get('tapBlockers') and n.get('enabled') is not False and any(_LOGIN_CONTROL.fullmatch(t) for t in captions):
+            return False
+        texts.extend(captions[:2])
+    page = '\n'.join(texts)
+    if not _APP_TERMS.search(page) or _SEPARATE_AUTHORIZATION.search(page):
+        return False
+    return bool(_CONSENT_PROMPT.search(page) or any(re.fullmatch(r'不同意(?:并退出)?|拒绝|disagree|decline', t.strip(), re.I) for t in texts))
 
 
 def labels(node):
@@ -89,6 +143,11 @@ def check_search_target(node, require_focus=False, elements=()):
         raise ValueError('搜索框没有明确焦点，停止输入')
 
 
+ROTATING_HINT_IDS={'com.sankuai.meituan:id/search_layout_area'}
+
+
 def assert_same_target(before, after):
+    # Meituan's home search bar rotates its placeholder; identity is its id and position.
+    if before and after and before.get('resourceId') in ROTATING_HINT_IDS and before.get('resourceId')==after.get('resourceId') and before.get('bounds')==after.get('bounds'): return
     if not before or not after or labels(before)!=labels(after) or before.get('bounds')!=after.get('bounds'):
         raise ValueError('页面已变化，旧目标失效；请重新观察')

@@ -178,7 +178,7 @@ export class Store {
 
   activeTasks(ownerId?: string): Task[] {
     const states = ACTIVE_STATES.map((s) => `'${s}'`).join(',');
-    const sql = `SELECT * FROM tasks WHERE state IN (${states})${ownerId ? ' AND owner_id = ?' : ''} ORDER BY created_at`;
+    const sql = `SELECT * FROM tasks WHERE state IN (${states})${ownerId ? ' AND owner_id = ?' : ''} ORDER BY created_at,rowid`;
     const rows = (ownerId ? this.db.prepare(sql).all(ownerId) : this.db.prepare(sql).all()) as Row[];
     return rows.map((r) => this.toTask(r));
   }
@@ -323,6 +323,10 @@ export class Store {
 
   setActionState(id: string, state: 'committed' | 'unknown' | 'failed', result?: string): void {
     this.db.prepare('UPDATE actions SET state = ?, result = COALESCE(?, result), updated_at = ? WHERE id = ?').run(state, result ?? null, this.ts(), id);
+  }
+
+  retryUnstartedAction(id: string, taskId: string): void {
+    this.db.prepare("UPDATE actions SET state='prepared', updated_at=? WHERE id=? AND task_id=? AND state='unknown'").run(this.ts(),id,taskId);
   }
 
   // ---------- 操作权互斥 ----------

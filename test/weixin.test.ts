@@ -273,3 +273,11 @@ test('微信新消息正在路由时，定时刷新不会抢先补发旧提醒',
     await app.close();
   }
 });
+
+test('微信私密收件的协议错误不带响应原文',async()=>{
+ const secret='fake-private-payload';
+ for(const status of [200,502]){
+  const api=new WeixinApi({fetch:async()=>new Response(secret,{status})});
+  await assert.rejects(api.getUpdates(''),error=>error instanceof Error && !error.message.includes(secret));
+ }
+});

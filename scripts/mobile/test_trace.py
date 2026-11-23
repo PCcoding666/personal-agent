@@ -71,7 +71,8 @@ class TraceTests(unittest.IsolatedAsyncioTestCase):
             trace=self.trace(root)
             guard=run.SafetyLatch(trace)
             async def operation(): return SimpleNamespace(success=False,summary='private data')
-            with self.assertRaises(RuntimeError): await guard.action(operation, 'click')
+            await guard.action(operation, 'click')
+            self.assertIsNone(guard.failure)
             summary=trace.summary()
             self.assertEqual(summary['failed'][0]['reasonCode'],'action_unsuccessful')
             self.assertEqual(summary['policyBlocked'],[])
@@ -119,7 +120,7 @@ class TraceTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as root:
             trace=self.trace(root); guard=run.SafetyLatch(trace)
             async def operation(): raise TimeoutError('private endpoint')
-            with self.assertRaises(RuntimeError): await guard.action(operation,'click')
+            self.assertFalse((await guard.action(operation,'click'))[0])
             self.assertEqual(trace.summary()['failed'][0]['reasonCode'],'timeout')
 
     async def test_attempts_explicit_times_and_rule_codes(self):
@@ -154,7 +155,8 @@ class TraceTests(unittest.IsolatedAsyncioTestCase):
             trace=self.trace(root);guard=run.SafetyLatch(trace)
             async def tool():
                 run.traced_policy(trace,run.check_search_target,{'text':'搜索栏','editable':False})
-            for _ in range(2):
+            # Long flows (address forms, carts) allow four recoveries; the fifth stops the run.
+            for _ in range(4):
                 with self.assertRaises(ValueError):await guard.wrap(tool)()
                 self.assertIsNone(guard.failure)
             with self.assertRaises(ValueError):await guard.wrap(tool)()

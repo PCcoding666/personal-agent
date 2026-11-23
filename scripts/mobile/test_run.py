@@ -1,28 +1,39 @@
+from tempfile import TemporaryDirectory
 import unittest
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
 import run
 
 
 class RuntimeSafetyTests(unittest.IsolatedAsyncioTestCase):
-    async def test_uncertain_action_latches_and_never_replays(self):
-        Guard=getattr(run,'SafetyLatch',None)
-        self.assertIsNotNone(Guard)
-        guard=Guard(); gestures=[]
+    async def test_final_reply_uses_public_success_message_with_reason_fallback(self):
+        from mobilerun.agent.droid.state import MobileAgentState
+
+        for prefer_message, success, reason, message, expected in [
+            (True, True, '已核对', ' 《天下藏局》 ', '《天下藏局》'),
+            (True, True, '旧格式答案', '  ', '旧格式答案'),
+            (True, True, '', '仅有答复', '仅有答复'),
+            (True, False, '失败原因', '另有说明', '失败原因'),
+            (False, True, '原场景摘要', '另有说明', '原场景摘要'),
+        ]:
+            with self.subTest(success=success, prefer_message=prefer_message, message=message):
+                ctx = SimpleNamespace(shared_state=MobileAgentState())
+                result = await run.complete_preview(success, reason, message, prefer_message=prefer_message, ctx=ctx)
+                self.assertEqual(result.summary, expected)
+                self.assertEqual(ctx.shared_state.answer, expected)
+                self.assertEqual(ctx.shared_state.success, success)
+
+    async def test_failed_or_uncertain_action_returns_to_model_and_can_retry(self):
+        guard=run.SafetyLatch(); gestures=[]
         async def action():
             gestures.append('tap')
             return SimpleNamespace(success=False,summary='transport timeout')
-        with self.assertRaises(RuntimeError): await guard.action(action)
-        with self.assertRaises(RuntimeError): await guard.action(action)
-        self.assertEqual(gestures,['tap'])
-        with self.assertRaises(RuntimeError): guard.ensure()
-
-    async def test_driver_exception_latches(self):
-        Guard=getattr(run,'SafetyLatch',None)
-        self.assertIsNotNone(Guard)
-        guard=Guard()
-        async def action(): raise TimeoutError('unknown outcome')
-        with self.assertRaises(RuntimeError): await guard.action(action)
-        with self.assertRaises(RuntimeError): guard.ensure()
+        await guard.action(action); await guard.action(action)
+        self.assertEqual(gestures,['tap','tap'])
+        guard.ensure()
+        async def boom(): raise TimeoutError('unknown outcome')
+        self.assertFalse((await guard.action(boom))[0])
+        guard.ensure()
 
     async def test_foreign_app_never_reaches_formatter_or_model(self):
         Provider=getattr(run,'RestrictedProvider',None)
@@ -129,6 +140,19 @@ class RuntimeSafetyTests(unittest.IsolatedAsyncioTestCase):
         await session.restore()
         self.assertEqual(device.current,'com.userchoice/.IME')
 
+    async def test_keyboard_left_selected_by_an_earlier_run_restores_users_recent_one(self):
+        class Device:
+            current='com.portal/.IME'
+            async def shell(self,cmd):
+                if cmd=='settings get secure default_input_method': return self.current
+                if cmd=='settings get secure input_methods_subtype_history': return 'com.portal/.IME;-1:com.sogou/.IME;1:com.old/.IME;-1'
+                if cmd=='ime list -s': return 'com.sogou/.IME\ncom.portal/.IME'
+                if cmd.startswith('ime set '): self.current=cmd[8:]; return 'selected'
+                raise AssertionError(cmd)
+        device=Device(); session=run.KeyboardRestore(device,'com.portal/.IME'); await session.capture()
+        await session.restore()
+        self.assertEqual(device.current,'com.sogou/.IME')
+
     def test_formatter_does_not_invent_meaningful_label_from_classname(self):
         formatter=run.make_formatter()
         node=formatter._format_node({'className':'android.widget.TextView','text':'','isVisibleToUser':True},0)
@@ -208,3 +232,108 @@ class ScreenLockTests(unittest.IsolatedAsyncioTestCase):
         err=run.DeviceConnectionError('screen_locked',run.SCREEN_LOCKED_MESSAGE)
         self.assertEqual(run.reason_code(err),'screen_locked')
         self.assertIn('未执行任何操作',str(err))
+
+
+class WirelessConnectTests(unittest.IsolatedAsyncioTestCase):
+    async def test_retry_only_before_actions_and_only_on_timeout(self):
+        from tempfile import TemporaryDirectory
+        from unittest.mock import AsyncMock, patch
+        with TemporaryDirectory() as root, patch('run.asyncio.sleep', new_callable=AsyncMock):
+            trace = run.Trajectory(root)
+            driver = SimpleNamespace(connect=AsyncMock(side_effect=[TimeoutError(), None]))
+            await run.connect_wirelessly(driver, trace, run.SafetyLatch())
+            ends = [r for r in trace.rows if r['event'] == 'end' and r['name'] == 'connect']
+            self.assertEqual([(r['attempt'], r['reasonCode']) for r in ends], [(1, 'portal_timeout'), (2, 'ok')])
+            driver.connect = AsyncMock(side_effect=PermissionError())
+            with self.assertRaises(run.DeviceConnectionError) as caught:
+                await run.connect_wirelessly(driver, trace, run.SafetyLatch())
+            self.assertEqual(caught.exception.code, 'portal_auth')
+            driver.connect.assert_awaited_once()
+
+
+class HiddenDisplayRunTests(unittest.IsolatedAsyncioTestCase):
+    """Wireless hidden display: adb over the network beside the HTTP Portal."""
+    def request(self, root, **extra):
+        req = {'artifactDir': root, 'scenario': 'nearby_restaurants', 'nearbyQuery': '粤菜', 'mode': 'preview',
+               'apiKeyEnv': 'FIXTURE_MODEL_KEY', 'device': 'http://fixture.invalid:8080', 'virtualDisplay': True,
+               'adbSerial': '100.86.1.119:5555'}
+        req.update(extra); return req
+
+    async def test_unreachable_network_adb_falls_back_to_the_portal(self):
+        from pathlib import Path
+        with TemporaryDirectory() as root, patch.object(Path, 'home', return_value=Path(root)), \
+                patch('run.adb_reachable', AsyncMock(return_value=False)), patch('run.VirtualDisplay') as hidden, \
+                patch('portal_connection.portal_driver', side_effect=RuntimeError('portal used')) as portal:
+            with self.assertRaisesRegex(RuntimeError, 'portal used'):
+                await run.execute(self.request(root), run.Trajectory(root))
+        hidden.assert_not_called()
+        self.assertEqual(portal.call_args[0][0], 'http://fixture.invalid:8080')
+
+    async def run_until(self, root, interrupt, **extra):
+        from pathlib import Path
+        from mobile_trace import ManualTakeover
+        screen = Mock(open=AsyncMock(return_value=5), close=AsyncMock(), hand_over=AsyncMock(return_value=True))
+        class Driver:
+            def __init__(self, **kw): self.device = object()
+            async def connect(self): pass
+            async def set_target_display(self, display_id): pass
+        keyboard = Mock(capture=AsyncMock(), restore=AsyncMock())
+        req = self.request(root, **extra)
+        with patch.object(Path, 'home', return_value=Path(root)), patch('run.adb_reachable', AsyncMock(return_value=True)), \
+                patch('run.clear_target_display', AsyncMock()) as cleared, patch('run.VirtualDisplay', return_value=screen), \
+                patch('run.display_driver_class', return_value=Driver), patch('run.KeyboardRestore', return_value=keyboard), \
+                patch('async_adbutils.adb.device', AsyncMock()), patch('nearby_restaurants.search_nearby', AsyncMock(side_effect=interrupt)):
+            with self.assertRaises(ManualTakeover):
+                await run.execute(req, run.Trajectory(root))
+        cleared.assert_awaited_once_with('100.86.1.119:5555')
+        screen.close.assert_awaited_once()
+        return req, screen
+
+    async def test_pause_hands_the_page_to_the_main_screen(self):
+        from mobile_trace import ManualTakeover
+        with TemporaryDirectory() as root:
+            req, screen = await self.run_until(root, ManualTakeover('手机操作已暂停'))
+        screen.hand_over.assert_awaited_once_with('com.sankuai.meituan')
+        self.assertTrue(req['_handedOver'])
+
+    async def test_cancel_closes_the_hidden_display_without_hand_over(self):
+        from pathlib import Path
+        from mobile_trace import ManualTakeover
+        with TemporaryDirectory() as root:
+            cancel = Path(root) / 'cancel.json'
+            def cancelled(*args):
+                cancel.write_text('{}'); raise ManualTakeover('手机任务已取消。')
+            req, screen = await self.run_until(root, cancelled, privateContext={'cancelFile': str(cancel)})
+        screen.hand_over.assert_not_awaited()
+        self.assertNotIn('_handedOver', req)
+
+
+class HiddenDisplayFallbackTests(unittest.IsolatedAsyncioTestCase):
+    async def test_unresponsive_app_on_hidden_display_reruns_on_the_main_screen(self):
+        from portal_availability import PortalReadFailure
+        calls = []
+        async def execute(req, trace):
+            calls.append(dict(req))
+            if req.get('virtualDisplay'):
+                req['_hiddenDisplay'] = True
+                raise PortalReadFailure('/state_full', 'stale')
+            return {'status': 'preview_ready'}
+        req = {'scenario': 'nearby_restaurants', 'virtualDisplay': True}
+        with patch('run.execute', execute):
+            self.assertEqual((await run.run_with_fallback(req, None))['status'], 'preview_ready')
+        self.assertEqual([c.get('virtualDisplay') for c in calls], [True, False])
+        self.assertNotIn('_hiddenDisplay', calls[1])
+
+    async def test_other_failures_and_main_screen_runs_are_not_repeated(self):
+        from portal_availability import PortalReadFailure
+        for req, error in (({'scenario': 'nearby_restaurants', 'virtualDisplay': True}, PortalReadFailure('/state_full', 'validate')),
+                           ({'scenario': 'nearby_restaurants'}, PortalReadFailure('/state_full', 'stale')),
+                           ({'scenario': 'meituan_booking', 'virtualDisplay': True}, PortalReadFailure('/state_full', 'stale'))):
+            calls = []
+            async def execute(r, trace, error=error):
+                calls.append(r)
+                if r.get('virtualDisplay'): r['_hiddenDisplay'] = True
+                raise error
+            with patch('run.execute', execute), self.assertRaises(PortalReadFailure):
+                await run.run_with_fallback(dict(req), None)
+            self.assertEqual(len(calls), 1)

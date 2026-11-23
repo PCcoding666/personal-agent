@@ -1,4 +1,5 @@
 import unittest
+from types import SimpleNamespace
 import policy
 
 
@@ -7,9 +8,32 @@ def control(text, index, **kwargs):
 
 
 class PreviewPolicyTests(unittest.TestCase):
+    def test_app_privacy_agreement_controls(self):
+        package = 'com.example.video'
+        parent = control('android.view.View', 2, guardLabel='  同意并继续  ')
+        child = dict(control('同意并继续', 3), clickable=False)
+        notice = control('如您同意《用户服务协议》和《隐私保护指引》，请点击同意。', 1)
+        def allows(button, elements, *, foreground=package):
+            ui = SimpleNamespace(phone_state={'packageName': foreground}, elements=elements + [button])
+            return policy.is_app_privacy_consent(button, ui, package)
+
+        for target in [parent, child, dict(child, guardLabel='同意并继续   同意并继续')]:
+            self.assertTrue(allows(target, [notice]))
+        self.assertTrue(allows(control('进入全功能模式', 5), [control('进入前请阅读并同意《用户服务协议》和《隐私保护指引》', 6)]))
+        self.assertTrue(allows(control('Agree and continue', 9), [control('Please review our privacy policy.', 1)]))
+        for button in [control('不同意', 3), dict(parent, guardLabel='同意并继续  不同意'),
+                       dict(child, enabled=False), dict(child, visible=False), dict(child, tapBlockers=['0,0,80,80'])]:
+            self.assertFalse(allows(button, [notice]))
+        self.assertFalse(allows(child, [notice], foreground='com.android.permissioncontroller'))
+        self.assertFalse(allows(child, [control('欢迎使用', 1)]))
+        for other in ['授权登录第三方应用', '是否允许访问相册？', '开通自动续费', '同意接收营销信息',
+                      '本机号码一键登录','手机号登录','获取验证码']:
+            self.assertFalse(allows(child, [notice, control(other, 4)]))
+        self.assertTrue(allows(child, [notice, control('本应用的基本功能包括登录注册、搜索、浏览、下载', 2)]))
+
     def test_navigation_allowed_but_final_action_blocked(self):
         policy.check_target({'text': '在线订座'}, '餐厅详情 在线订座')
-        for label in ['提交预订', '立即支付', '联系商家', '拨打电话', '确认订座', '立即订座', '立即订位', '立即预约', '买单', '买券', '抢购', '电话', '加入购物车', '结算', '确定', '确认', '完成', '下一步']:
+        for label in ['立即支付', '确认付款', '买单', '买券', '抢购', '结算', '提交订单并下单', '立即购买']:
             with self.subTest(label=label), self.assertRaises(ValueError):
                 policy.check_target({'text': label}, '订位 人数 2人')
 
@@ -19,7 +43,7 @@ class PreviewPolicyTests(unittest.TestCase):
 
     def test_parent_cannot_hide_submit_child(self):
         with self.assertRaises(ValueError):
-            policy.check_target({'text':'操作','children':[{'text':'提交预订'}]}, '详情')
+            policy.check_target({'text':'操作','children':[{'text':'去支付'}]}, '详情')
 
     def test_form_requires_three_distinct_visible_controls(self):
         text='用餐日期 11月18日 用餐时间 18:00 就餐人数 2人 订位 联系人 提交预订'
@@ -65,7 +89,7 @@ class PreviewPolicyTests(unittest.TestCase):
         self.assertFalse(policy.preview_form(text,fields))
 
 class ReadOnlyTransactionTests(unittest.TestCase):
-    def test_every_booking_app_blocks_queue_writes_and_cancellations(self):
+    def test_only_order_and_payment_words_are_globally_blocked(self):
         from policy import check_target
-        for label in ['取号','排队取号','立即排号','取消排队','取消预订','取消订单']:
-            with self.subTest(label=label),self.assertRaises(ValueError):check_target({'text':label,'visible':True},'大众点评')
+        for label in ['确认','下一步','联系商家','取消订单']:
+            check_target({'text':label,'visible':True},'大众点评')

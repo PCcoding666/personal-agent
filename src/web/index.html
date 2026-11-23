@@ -91,7 +91,11 @@ $('f').onsubmit = async (e) => {
   const text = $('t').value.trim();
   if (!text) return;
   $('t').value = '';
-  await fetch('/api/chat', { method: 'POST', body: JSON.stringify({ text }) });
+  const response = await fetch('/api/chat', { method: 'POST', body: JSON.stringify({ text }) });
+  if (!response.ok) {
+    const result = await response.json();
+    addMsg({ from: 'agent', msg: { type: 'text', text: result.error || '发送失败' } });
+  }
 };
 $('t').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('f').requestSubmit(); } });
 

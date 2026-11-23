@@ -49,6 +49,7 @@ test('工作台接管区分暂停中/已停止，限制跨会话审批与非法�
  const f=await fixture();try{
   const id=(await f.request('sessions',{})).body.id;
   const task=f.app.store.createTask(f.app.config.owner.id,'真实执行中','mobile_task','dm');
+  f.app.store.updateTask(task.id,{state:'running'});
   assert.equal((await f.request(`sessions/${id}/pause`,{})).body.state,'pausing');
   assert.equal((await f.request(`sessions/${id}/resume`,{})).status,400);
   f.app.store.updateTask(task.id,{state:'failed'});
@@ -152,4 +153,24 @@ test('等待用户独立显示等待起点，不被当作执行；终态保留�
   v=(await f.request(`sessions/${id}`)).body;
   assert.equal(v.activity.length,0);assert.equal(v.latestTask.state,'blocked');assert.equal(v.latestTask.reason,'policy_rejected');
  }finally{await f.close();}
+});
+
+test('私密收件立即屏蔽已缓存的画面与迟到的手机截图',async()=>{
+ const app=await setup();
+ app.config.mobile.artifactsDir=join(app.fx.root,'mobile','runs');
+ let ready!:()=>void,release!:()=>void;
+ const started=new Promise<void>(r=>{ready=r;});
+ const gate=new Promise<void>(r=>{release=r;});
+ const server=await startWeb(app,0,{captureScreen:async()=>{ready();await gate;return Buffer.from('fixture-screen');},deviceBusy:()=>false});
+ try{
+  const first=fetch(server.url+'/api/lab/screen');
+  await started;
+  mkdirSync(join(app.fx.root,'mobile'),{recursive:true});
+  writeFileSync(join(app.fx.root,'mobile','private-fill.json'),'{}');
+  release();
+  const result=await first;
+  assert.equal(result.status,423);
+  assert.ok(!(await result.text()).includes('fixture-screen'));
+  assert.equal((await fetch(server.url+'/api/lab/screen')).status,423);
+ }finally{release();server.close();await app.close();}
 });

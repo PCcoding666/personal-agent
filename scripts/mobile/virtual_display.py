@@ -1,0 +1,281 @@
+"""Run the target app on a hidden display of the same phone, so the person can keep using the main screen.
+
+The scrcpy server (run directly with app_process, no scrcpy client) creates and holds the display.
+Its video is drained and discarded on the Mac; at 1 fps it costs well under 1 KB/s, so the mode also
+works over a slow Tailscale relay and with adb over the network (adb tcpip). The server jar is kept on
+the phone once and copied locally for each run, because a large adb push over a relay drops the link.
+Every gesture names the display explicitly. Reads and text input go through a patched Portal
+(versionName ending in -pa) that is told the target display, so they never follow the person's
+focus on the main screen. Without that Portal the mode refuses to start. The person's keyboard is
+never switched. When the person has to take over, the app's task moves to the main screen intact.
+"""
+import asyncio
+import hashlib
+import random
+import re
+import shlex
+import shutil
+import subprocess
+import time
+from pathlib import Path
+
+from mobile_trace import DeviceConnectionError
+
+NEW_DISPLAY = re.compile(r'New display: \S+ \(id=(\d+)\)')
+DEVICE_DIR = '/data/local/tmp'
+
+
+PATCHED_PORTAL = re.compile(r'versionName=\S+-pa\d*\s')
+
+
+def portal_supports_target_display(dumpsys_package):
+    return bool(PATCHED_PORTAL.search((dumpsys_package or '') + '\n'))
+
+
+class DisplayFocusLost(RuntimeError):
+    """Focus is not on the hidden display; nothing was read or tapped."""
+
+
+def parse_new_display(log_text):
+    match = NEW_DISPLAY.search(log_text or '')
+    return int(match[1]) if match else None
+
+
+def parse_focused_display(dumpsys_window):
+    match = re.search(r'mTopFocusedDisplayId=(-?\d+)', dumpsys_window or '')
+    return int(match[1]) if match else None
+
+
+def parse_scrcpy_surface(dumpsys_ids):
+    """SurfaceFlinger id of the single scrcpy virtual display; screencap -d needs this id."""
+    ids = re.findall(r'^Display (\d+) \(Virtual display\): displayName="scrcpy"', dumpsys_ids or '', re.M)
+    return int(ids[0]) if len(ids) == 1 else None
+
+
+def root_tasks(stack_list, display_id, package):
+    """Root task ids on display_id whose tasks belong to package, from `am stack list`."""
+    found, current = [], None
+    for line in (stack_list or '').splitlines():
+        match = re.match(r'\s*RootTask id=(\d+)\b.*\bdisplayId=(-?\d+)', line)
+        if match:
+            current = int(match[1]) if int(match[2]) == display_id else None
+        elif current is not None and re.match(r'\s*taskId=\d+: ' + re.escape(package) + '/', line):
+            if current not in found: found.append(current)
+    return found
+
+
+def scrcpy_server(scrcpy='scrcpy'):
+    """(version, path) of the server jar shipped with the Mac's scrcpy; the versions must match."""
+    binary = shutil.which(scrcpy)
+    if not binary:
+        raise DeviceConnectionError('virtual_display_unavailable', 'Mac 上没有安装 scrcpy，无法创建后台虚拟屏。手机未执行任何操作。')
+    output = subprocess.run([binary, '--version'], capture_output=True, text=True, timeout=10).stdout
+    version = re.search(r'scrcpy (\d+(?:\.\d+)+)', output)
+    jar = Path(binary).resolve().parent.parent / 'share/scrcpy/scrcpy-server'
+    if not version or not jar.is_file():
+        raise DeviceConnectionError('virtual_display_unavailable', '找不到 scrcpy 自带的服务端文件，无法创建后台虚拟屏。手机未执行任何操作。')
+    return version[1], jar
+
+
+class VirtualDisplay:
+    max_fps = 1
+    bit_rate = 50_000
+
+    def __init__(self, serial, log_path, size='1220x2712/440', scrcpy='scrcpy'):
+        self.serial, self.log_path, self.size, self.scrcpy = serial, Path(log_path), size, scrcpy
+        self.proc = None
+        self.display_id = None
+        self.port = None
+        self._reader = self._writer = self._drain = None
+
+    async def _adb(self, *args, timeout=30):
+        proc = await asyncio.create_subprocess_exec('adb', '-s', self.serial, *args, stdout=asyncio.subprocess.PIPE,
+                                                    stderr=asyncio.subprocess.STDOUT, stdin=asyncio.subprocess.DEVNULL)
+        try:
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout)
+        except asyncio.TimeoutError:
+            proc.kill(); await proc.wait()
+            raise
+        return proc.returncode, out.decode(errors='replace')
+
+    async def _install_server(self):
+        version, jar = scrcpy_server(self.scrcpy)
+        keep = f'{DEVICE_DIR}/pa-scrcpy-{version}.keep'
+        digest = hashlib.sha256(jar.read_bytes()).hexdigest()
+        _, out = await self._adb('shell', f'sha256sum {keep} 2>/dev/null')
+        if not out.startswith(digest):
+            try:
+                code, _ = await self._adb('push', str(jar), keep, timeout=180)
+            except asyncio.TimeoutError:
+                code = 1
+            if code != 0:
+                raise DeviceConnectionError('virtual_display_unavailable', '后台虚拟屏组件没能装到手机上（网络传输中断）。请用 USB 连接一次后重试。手机未执行任何操作。')
+        return version, keep
+
+    async def open(self, timeout=20):
+        version, keep = await self._install_server()
+        scid = '%08x' % random.randrange(1, 0x7fffffff)
+        code, out = await self._adb('forward', 'tcp:0', f'localabstract:scrcpy_{scid}')
+        if code != 0 or not out.strip().isdigit():
+            raise DeviceConnectionError('virtual_display_unavailable', '无法为后台虚拟屏建立 adb 转发。手机未执行任何操作。')
+        self.port = int(out.strip())
+        run = f'{DEVICE_DIR}/pa-scrcpy-{scid}.jar'
+        options = ['scid=' + scid, 'log_level=info', 'video=true', 'audio=false', 'control=false', 'tunnel_forward=true',
+                   'new_display=' + self.size, f'max_fps={self.max_fps}', f'video_bit_rate={self.bit_rate}', 'send_device_meta=false',
+                   'send_frame_meta=false', 'send_dummy_byte=true', 'power_on=false', 'cleanup=true']
+        # The server deletes its own jar on start (cleanup), so each run gets a fresh local copy.
+        command = f'cp {keep} {run} && CLASSPATH={run} app_process / com.genymobile.scrcpy.Server {version} ' + ' '.join(options)
+        self.proc = await self._spawn(command)
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline and self.proc.returncode is None:
+            if self._reader is None:
+                await self._connect_video()
+            else:
+                self.display_id = parse_new_display(self.log_path.read_text(errors='replace'))
+                if self.display_id is not None:
+                    self._drain = asyncio.create_task(self._discard_video())
+                    return self.display_id
+            await asyncio.sleep(0.3)
+        await self.close()
+        raise DeviceConnectionError('virtual_display_unavailable', '无法在手机上创建后台虚拟屏（scrcpy 没有返回显示编号）。手机未执行任何操作。')
+
+    async def _spawn(self, command):
+        with self.log_path.open('w') as log:
+            return await asyncio.create_subprocess_exec('adb', '-s', self.serial, 'shell', command,
+                                                        stdout=log, stderr=log, stdin=asyncio.subprocess.DEVNULL)
+
+    async def _connect_video(self):
+        # adb accepts the forwarded connection before the server listens; the dummy byte proves it does.
+        try:
+            reader, writer = await asyncio.wait_for(asyncio.open_connection('127.0.0.1', self.port), 3)
+        except (OSError, asyncio.TimeoutError):
+            return
+        try:
+            if await asyncio.wait_for(reader.read(1), 3):
+                self._reader, self._writer = reader, writer
+                return
+        except (OSError, asyncio.TimeoutError):
+            pass
+        writer.close()
+
+    async def _discard_video(self):
+        try:
+            while await self._reader.read(65536):
+                pass
+        except (OSError, asyncio.CancelledError):
+            pass
+
+    async def hand_over(self, package):
+        """Move the app's task to the main screen so the person can take over where the run stopped."""
+        if self.display_id is None:
+            return False
+        try:
+            _, before = await self._adb('shell', 'am stack list', timeout=15)
+            moved = root_tasks(before, self.display_id, package)
+            for task in moved:
+                await self._adb('shell', f'am display move-stack {task} 0', timeout=15)
+            _, after = await self._adb('shell', 'am stack list', timeout=15)
+        except asyncio.TimeoutError:
+            return False
+        return bool(moved) and all(task in root_tasks(after, 0, package) for task in moved)
+
+    async def close(self):
+        if self._drain:
+            self._drain.cancel()
+        if self._writer:
+            self._writer.close()
+        self._reader = self._writer = self._drain = None
+        # Closing the video socket ends the server; the display and anything left on it go with it.
+        if self.proc and self.proc.returncode is None:
+            self.proc.terminate()
+            try: await asyncio.wait_for(self.proc.wait(), 5)
+            except asyncio.TimeoutError:
+                self.proc.kill(); await self.proc.wait()
+        if self.port:
+            try: await self._adb('forward', '--remove', f'tcp:{self.port}', timeout=10)
+            except asyncio.TimeoutError: pass
+            self.port = None
+
+
+def display_driver_class(base):
+    """Subclass the Mobilerun Android driver so every gesture targets one display."""
+    class DisplayDriver(base):
+        display_id = None
+        surface_id = None
+
+        async def _probe_portal(self, portal):
+            # The upstream probe reads the main screen, which may be locked or mid-transition.
+            # This mode reads only the hidden display, so a version answer proves the Portal is up.
+            try:
+                await portal.connect()
+                version = await asyncio.wait_for(portal.get_version(), 10)
+                return bool(re.match(r'\d+\.\d+', str(version)))
+            except Exception:
+                return False
+
+        async def _setup_portal_keyboard(self):
+            # Text goes straight to the hidden display's field; never change the person's keyboard.
+            self._portal_keyboard_available = True
+
+        async def set_target_display(self, display_id):
+            if display_id is not None:
+                info = await self.device.shell('dumpsys package com.mobilerun.portal | grep versionName')
+                if not portal_supports_target_display(info):
+                    raise DeviceConnectionError('virtual_display_unavailable', '手机上的 Portal 不是支持后台虚拟屏的改版（版本名需以 -pa 结尾），不能在后台运行。手机未执行任何操作。')
+            value = int(display_id) if display_id is not None else 0
+            await self.device.shell(f'content insert --uri content://com.mobilerun.portal/target_display --bind display_id:i:{value}')
+
+        async def ensure_on_display(self):
+            out = await self.device.shell('dumpsys window | grep mTopFocusedDisplayId')
+            focused = parse_focused_display(out)
+            if focused != self.display_id:
+                raise DisplayFocusLost(f'手机当前焦点在{"主屏" if focused == 0 else f"显示屏{focused}"}，不在后台虚拟屏，已停止，未读取也未点击。请不要在任务进行中操作手机，结束后重试。')
+
+        async def _input(self, args):
+            await self.ensure_connected()
+            await self.device.shell(f'input -d {int(self.display_id)} {args}')
+
+        async def tap(self, x, y):
+            await self._input(f'tap {int(x)} {int(y)}')
+
+        async def swipe(self, x1, y1, x2, y2, duration_ms=1000):
+            await self._input(f'swipe {int(x1)} {int(y1)} {int(x2)} {int(y2)} {int(duration_ms)}')
+            await asyncio.sleep(duration_ms / 1000)
+
+        async def press_key_code(self, key_code):
+            await self._input(f'keyevent {int(key_code)}')
+
+        async def start_app(self, package, activity=None):
+            await self.ensure_connected()
+            if not re.fullmatch(r'[A-Za-z0-9_.]+', package): raise ValueError('包名无效')
+            component = activity if activity and '/' in activity else None
+            if not component:
+                resolved = await self.device.shell(f'cmd package resolve-activity --brief {shlex.quote(package)}')
+                component = resolved.strip().splitlines()[-1].strip()
+            if not re.fullmatch(r'[A-Za-z0-9_.]+/[A-Za-z0-9_.$]+', component): raise RuntimeError('无法解析应用入口')
+            out = await self.device.shell(f'am start --display {int(self.display_id)} -n {shlex.quote(component)}')
+            if 'Error' in out: raise RuntimeError('后台虚拟屏启动应用失败')
+            return out
+
+        async def screenshot(self, hide_overlay=True):
+            await self.ensure_connected()
+            if self.surface_id is None:
+                self.surface_id = parse_scrcpy_surface(await self.device.shell('dumpsys SurfaceFlinger --display-id'))
+                if self.surface_id is None: raise RuntimeError('找不到后台虚拟屏的截图编号')
+            data = await self.device.shell(f'screencap -p -d {int(self.surface_id)}', encoding=None)
+            if not data.startswith(b'\x89PNG'): raise RuntimeError('后台虚拟屏截图失败')
+            return data
+
+        async def get_ui_tree(self, filter=True):
+            # Patched Portal reads only the target display; the package check upstream still applies.
+            await self.ensure_connected()
+            # Between activities (or right after launch) the hidden display briefly has no app window.
+            for attempt in range(8):
+                tree = await super().get_ui_tree(filter=filter)
+                if isinstance(tree, dict) and isinstance(tree.get('a11y_tree'), dict) and (tree.get('phone_state') or {}).get('packageName'): break
+                await asyncio.sleep(0.6)
+            # Patched Portal leaves activityName empty in target mode; a name means it read the focused screen.
+            # Wrong-screen reads are no longer a stop (cross-app allowed).
+            return tree
+
+    return DisplayDriver
