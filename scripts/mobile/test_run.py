@@ -308,6 +308,68 @@ class HiddenDisplayRunTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('_handedOver', req)
 
 
+class LinkLostRetryTests(unittest.IsolatedAsyncioTestCase):
+    async def run_lost(self, req, lose=1):
+        from mobile_trace import DeviceLinkLost
+        calls = []
+        async def execute(r, trace):
+            calls.append(dict(r))
+            if r.get('virtualDisplay'): r['_hiddenDisplay'] = True
+            if len(calls) <= lose: raise DeviceLinkLost()
+            return {'status': 'preview_ready'}
+        with patch('run.execute', execute):
+            try: return await run.run_with_fallback(req, None), calls
+            except DeviceLinkLost as exc: return exc, calls
+
+    async def test_read_only_lookup_reconnects_and_retries_once(self):
+        for req in ({'scenario': 'nearby_restaurants', 'virtualDisplay': True},
+                    {'scenario': 'meituan_queue', 'mode': 'preview', 'virtualDisplay': True}):
+            with self.subTest(scenario=req['scenario']):
+                result, calls = await self.run_lost(dict(req))
+                self.assertEqual(result['status'], 'preview_ready')
+                self.assertEqual([c.get('_reconnectAdb') for c in calls], [None, True])
+                self.assertTrue(calls[1]['virtualDisplay'])  # back on the hidden display if adb reconnects
+                self.assertNotIn('_hiddenDisplay', calls[1])
+        from mobile_trace import DeviceLinkLost
+        result, calls = await self.run_lost({'scenario': 'meituan_queue', 'virtualDisplay': True}, lose=2)
+        self.assertIsInstance(result, DeviceLinkLost)
+        self.assertEqual(len(calls), 2)
+
+    async def test_ticket_runs_and_other_apps_are_never_repeated(self):
+        from mobile_trace import DeviceLinkLost
+        for req in ({'scenario': 'meituan_queue', 'mode': 'take_ticket', 'virtualDisplay': True},
+                    {'scenario': 'generic_mobile', 'virtualDisplay': True},
+                    {'scenario': 'nearby_restaurants'}):
+            with self.subTest(req=req):
+                result, calls = await self.run_lost(dict(req))
+                self.assertIsInstance(result, DeviceLinkLost)
+                self.assertEqual(len(calls), 1)
+
+    async def test_link_check_is_a_round_trip_and_redials_a_dead_link(self):
+        seen = []
+        def fake(answer):
+            class Proc:
+                def __init__(self, args): self.args = args
+                async def communicate(self):
+                    seen.append(self.args)
+                    return (answer(self.args).encode(), None)
+            async def spawn(*args, **kw): return Proc(args[1:])
+            return spawn
+        serial = '100.86.1.119:5555'
+        with patch('run.asyncio.create_subprocess_exec', fake(lambda a: 'pa-ok' if 'echo' in a else '')):
+            self.assertTrue(await run.adb_reachable(serial))
+            self.assertEqual(seen, [('-s', serial, 'shell', 'echo', 'pa-ok')])
+            seen.clear()
+            self.assertTrue(await run.adb_reachable(serial, reconnect=True))
+            self.assertEqual([a[2] if a[0] == '-s' else a[0] for a in seen], ['disconnect', 'connect', 'shell'])
+        # Half-open after a Mac sleep: the echo gets nothing back, so the link is dropped and redialed.
+        seen.clear()
+        answers = iter(['', '', '', 'pa-ok'])
+        with patch('run.asyncio.create_subprocess_exec', fake(lambda a: next(answers))):
+            self.assertTrue(await run.adb_reachable(serial))
+        self.assertEqual([a[2] if a[0] == '-s' else a[0] for a in seen], ['shell', 'disconnect', 'connect', 'shell'])
+
+
 class HiddenDisplayFallbackTests(unittest.IsolatedAsyncioTestCase):
     async def test_unresponsive_app_on_hidden_display_reruns_on_the_main_screen(self):
         from portal_availability import PortalReadFailure

@@ -262,6 +262,29 @@ def check_queue_target(node, ui, target=None):
     raise ValueError('未识别为只读导航或搜索控件，停止操作')
 
 
+# A merchant page header reads "休息中 11:30-23:30": the shop is not open right now.
+CLOSED_STATES = {'休息中', '已打烊', '暂停营业', '歇业中'}
+OPENING_HOURS = re.compile(r'\d{1,2}:\d{2}\s*[-~～至]\s*(?:次日)?\d{1,2}:\d{2}(?:[\s,，、]+\d{1,2}:\d{2}\s*[-~～至]\s*(?:次日)?\d{1,2}:\d{2})*')
+
+
+def shop_closed(nodes, restaurant, normalize, height):
+    """One closed-state label in the target shop's own header row, with opening hours beside it."""
+    box = lambda n: tuple(map(int, n['bounds'].split(',')))
+    heading = [n for n in nodes if normalize(own_label(n)) == normalize(restaurant)]
+    states = [n for n in nodes if own_label(n) in CLOSED_STATES]
+    if len(heading) != 1 or len(states) != 1:
+        return None
+    left, top, right, bottom = box(states[0])
+    if not box(heading[0])[3] < top < box(heading[0])[3] + height*.15:
+        return None
+    # Same row only: voucher validity times further down the page are not opening hours.
+    hours = [own_label(n) for n in nodes if OPENING_HOURS.fullmatch(own_label(n))
+             and box(n)[0] >= right and max(top, box(n)[1]) < min(bottom, box(n)[3])]
+    if len(hours) != 1:
+        return None
+    return own_label(states[0]), hours[0]
+
+
 def queue_evidence(ui, target=None):
     """Only visible static labels on one queue detail page count as proof.
 
@@ -290,6 +313,12 @@ def queue_evidence(ui, target=None):
     normalize=lambda s: re.sub(r'\s+', '', s).replace('（','(').replace('）',')')
     if sum(normalize(s)==normalize(restaurant) for s in labels)!=1: return result
     if re.search(r'搜索历史|搜索建议|搜索发现|综合排序|销量优先|大家都在搜', text): return result
+    if '近期排队趋势' not in labels:
+        closed=shop_closed(nodes,restaurant,normalize,getattr(ui,'screen_height',2712))
+        if closed:
+            result.update(status='closed',reasonCode='shop_closed',businessStatus=closed[0],hours=closed[1],
+                          queueEntry=any(re.search(r'排队|取号',label) for label in labels))
+            return result
     # Real native queue page: title, compact table cards, then historical chart.
     # Read only visible cells contained in one short card, never graph values.
     if '近期排队趋势' in labels and any(re.fullmatch(r'餐厅当前暂未排队[，,]?可设置取号提醒',l) for l in labels):

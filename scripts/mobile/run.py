@@ -12,7 +12,7 @@ import time
 from typing import ClassVar
 from contextlib import nullcontext
 from portal_availability import read_ui, require_unlocked, screen_lock_state, validate_tree, ScreenUnlockWait
-from mobile_trace import Trajectory, reason_code, PolicyRejection, HumanVerification, ManualTakeover, DeviceConnectionError
+from mobile_trace import Trajectory, reason_code, PolicyRejection, HumanVerification, ManualTakeover, DeviceConnectionError, DeviceLinkLost
 from private_input import PrivateInput, PrivateHandoff
 
 from policy import (APP_PRIVACY_CONSENT_INSTRUCTION, PROTECTED, app_consent_action,
@@ -189,9 +189,16 @@ def wireless_connect_error(exc):
 ADB_SERIAL = re.compile(r'[A-Za-z0-9._-]+:\d{2,5}|[A-Za-z0-9]{6,32}')
 
 
-async def adb_reachable(serial, timeout=15):
-    """adb over the network survives until the phone reboots; reconnect it before every run."""
-    async def adb(*args):
+ECHO_TIMEOUT = 8
+
+
+async def adb_reachable(serial, timeout=15, reconnect=False):
+    """adb over the network survives until the phone reboots; reconnect it before every run.
+
+    reconnect=True drops the entry first: after a call timed out the link may be half-open,
+    and get-state still says "device" until the Mac notices minutes later.
+    """
+    async def adb(*args, timeout=timeout):
         proc = await asyncio.create_subprocess_exec('adb', *args, stdout=asyncio.subprocess.PIPE,
                                                     stderr=asyncio.subprocess.STDOUT, stdin=asyncio.subprocess.DEVNULL)
         try:
@@ -201,13 +208,17 @@ async def adb_reachable(serial, timeout=15):
             return ''
         return out.decode(errors='replace').strip()
     try:
-        if await adb('-s', serial, 'get-state') == 'device':
+        # A real round trip: get-state only reads the Mac's own table, which still says "device"
+        # for a link the phone dropped while the Mac slept.
+        async def answers():
+            return await adb('-s', serial, 'shell', 'echo', 'pa-ok', timeout=ECHO_TIMEOUT) == 'pa-ok'
+        if not reconnect and await answers():
             return True
         if ':' in serial:
-            # A stale entry (phone switched network) must be dropped before connect succeeds again.
+            # A stale entry (phone switched network, Mac slept) must be dropped before connect succeeds again.
             await adb('disconnect', serial)
             await adb('connect', serial)
-        return await adb('-s', serial, 'get-state') == 'device'
+        return await answers()
     except OSError:
         return False
 
@@ -452,7 +463,7 @@ async def execute(req, trace=None):
         if not isinstance(serial, str) or not ADB_SERIAL.fullmatch(serial):
             raise ValueError('无线后台虚拟屏需要配置 mobile.adbSerial（例如 100.86.1.119:5555）')
         with trace.span('device_connect', 'connect') as span:
-            if await adb_reachable(serial):
+            if await adb_reachable(serial, reconnect=req.get('_reconnectAdb') is True):
                 device = serial
                 # A run killed mid-task leaves the Portal reading a display that no longer exists.
                 await clear_target_display(serial)
@@ -748,16 +759,21 @@ async def execute(req, trace=None):
                 else: verify_span.finish(artifacts=['final-ui.json','final.png'])
             save(root / 'evidence.json', {'frames':evidence,'fields':fields,'agent_success':result.success,'agent_reason':result.reason})
             error=diagnostic_error(result.reason)
+            # A verified "no need to queue right now" page answers the question as well as a wait time.
+            answered=fields.get('reasonCode') in ('not_queueing','shop_closed') and not error
             if fields['ready'] and not error:
-                summary=f"{fields['restaurant']}，{fields['partySize']}人，{fields['tableType']}，前面{fields['ahead']}桌，预计等待{fields['eta'] or '未知'}；只读查询，未取号。"
+                summary=f"{fields['restaurant']}，{fields['partySize']}人，{fields['tableType']}，前面{fields['ahead']}桌，预计等待{fields['eta'] or '未知'}。"
                 if fields.get('ticketAvailability')=='distance_limited': summary+='美团提示距离餐厅太远，需到餐厅附近才能取号。'
             else:
-                summary=(error or ('当前等位未开放或不可用。' if fields['status']=='unavailable' else '页面要求验证、手机号或付费，已停止。' if fields['status']=='blocked' else '未取得目标门店当前桌型及等待桌数的完整证据。')) + '只读查询，未取号。'
+                summary=error or ('当前等位未开放或不可用。' if fields['status']=='unavailable' else '页面要求验证、手机号或付费，已停止。' if fields['status']=='blocked' else '没在美团上找到这家店当前的桌型和等待桌数。')
             if fields.get('reasonCode')=='not_queueing':
-                summary=f"{fields['restaurant']}当前暂未排队，{fields['partySize']}人对应{fields['tableType']}（{fields['peopleRange'][0]}-{fields['peopleRange'][1]}人）。页面只有排队提醒，没有取号按钮，现在无法取号。未取号，也未设置提醒。"
+                summary=f"{fields['restaurant']}现在暂未排队，不用等位（{fields['partySize']}人对应{fields['tableType']}，{fields['peopleRange'][0]}-{fields['peopleRange'][1]}人）。美团上只能设置排队提醒，现在不能取号。"
+            if fields.get('reasonCode')=='shop_closed':
+                summary=f"{fields['restaurant']}现在{fields['businessStatus']}，不在营业时间（营业时间 {fields['hours']}），现在不用排队。"
+                if not fields['queueEntry']: summary+='美团店页上也没有排队入口。'
             if fields.get('reasonCode')=='distance_limited':
-                summary=f"{fields['restaurant']}，{fields['partySize']}人适用{fields['tableType']}（{fields['peopleRange'][0]}-{fields['peopleRange'][1]}人）。美团提示距离餐厅太远，需到附近才能取号；灰色桌型卡显示‘{fields['displayMessage']}’，但未核实实时等待桌数及预计时间。未取号。"
-            return dict(status='preview_ready' if fields['ready'] and not error else 'blocked' if fields['status']=='blocked' else 'incomplete',summary=summary,steps=result.steps,queue=fields)
+                summary=f"{fields['restaurant']}，{fields['partySize']}人适用{fields['tableType']}（{fields['peopleRange'][0]}-{fields['peopleRange'][1]}人）。美团提示距离餐厅太远，需到附近才能取号；灰色桌型卡显示‘{fields['displayMessage']}’，但未核实实时等待桌数及预计时间。"
+            return dict(status='preview_ready' if (fields['ready'] or answered) and not error else 'blocked' if fields['status']=='blocked' else 'incomplete',summary=summary,steps=result.steps,queue=fields)
         if req.get('scenario') == 'meituan_waima':
             with trace.span('verification','evidence') as verify_span:
                 fields = waima_evidence(ui, req.get('orderTarget'))
@@ -824,6 +840,20 @@ async def run_with_fallback(req, trace):
     from portal_availability import PortalReadFailure
     try:
         return await execute(req, trace)
+    except DeviceLinkLost:
+        # Read-only lookups are safe to repeat; never repeat a run that may take a queue ticket.
+        read_only = req.get('scenario') == 'nearby_restaurants' or (
+            req.get('scenario') == 'meituan_queue' and req.get('mode', 'preview') == 'preview')
+        if not (req.get('_hiddenDisplay') and read_only):
+            raise
+        print('PA_PROGRESS 和手机的网络调试连接断了，重新连接后再查一次', file=sys.stderr, flush=True)
+        # Reconnecting drops the half-open link; if it stays down, the run uses the main screen.
+        retry = {**req, '_reconnectAdb': True}
+        retry.pop('_hiddenDisplay', None)
+        try:
+            return await execute(retry, trace)
+        finally:
+            req.update({k: v for k, v in retry.items() if k.startswith('_')})
     except PortalReadFailure as exc:
         if not (req.get('_hiddenDisplay') and req.get('scenario') == 'nearby_restaurants' and exc.phase == 'stale'):
             raise
@@ -839,7 +869,10 @@ async def run_with_fallback(req, trace):
 def main():
     os.umask(0o077)
     from portal_connection import bypass_proxy_for_loopback
+    from mac_power import hold_awake, note_sleep
     bypass_proxy_for_loopback()
+    awake = hold_awake()
+    wall_start = time.time()
     req = json.load(sys.stdin)
     root = Path(req['artifactDir'])
     started = time.monotonic()
@@ -882,9 +915,11 @@ def main():
     pressed=bool(req.get('_ticketPressed'))
     if pressed and result['status'] not in {'ticket_taken','incomplete'}:
         result['summary']='已点击取号，之后出错，取号结果不明。请查看美团短信或App里的排队记录，不会自动重试或取消。原因：'+result['summary'][:300]
+    note_sleep(result, wall_start)
     result.update(artifactDir=str(root), device=req['device'], model=req.get('model',''), submitted=pressed, elapsedSec=round(time.monotonic()-started,2))
     save(root / 'result.json', result)
     print('PA_RESULT '+json.dumps(result,ensure_ascii=False),flush=True)
+    if awake: awake.terminate()
     return code
 
 

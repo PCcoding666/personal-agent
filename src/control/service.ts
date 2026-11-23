@@ -537,6 +537,11 @@ export class ControlService {
     await this.applyOutcome(task, outcome);
   }
 
+  /** True while a phone task is running in this service. */
+  mobileTaskRunning(): boolean {
+    return [...this.running].some(id => this.store.getTask(id)?.kind==='mobile_task');
+  }
+
   async refreshScreenUnlock(probe: UnlockProbe = probeScreenUnlock): Promise<void> {
     const mobile=this.config.mobile;
     if (this.checkingUnlock || !mobile.enabled || !/^https?:\/\//.test(mobile.device)) return;

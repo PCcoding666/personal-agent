@@ -69,6 +69,28 @@ class DriverTests(unittest.IsolatedAsyncioTestCase):
         finally: Base.get_ui_tree=original
         self.assertEqual(len(calls),3)
 
+    async def test_half_open_link_ends_in_link_lost_not_a_hang(self):
+        from mobile_trace import DeviceLinkLost
+        d=self.driver()
+        async def hang(cmd, encoding='utf-8'): await asyncio.sleep(3600)
+        d.device.shell=hang
+        with patch.object(vd,'INPUT_DEADLINE',0.05), patch.object(vd,'SCREENSHOT_DEADLINE',0.05):
+            for call in (d.tap(1,2), d.start_app('com.sankuai.meituan'), d.screenshot(), d.ensure_on_display()):
+                with self.assertRaises(DeviceLinkLost) as caught: await call
+                self.assertEqual(caught.exception.code,'device_offline')
+        async def stalled(filter=True): await asyncio.sleep(3600)
+        async def wedged(filter=True): raise TimeoutError('portal content-provider state_full timed out after 15s')
+        original=Base.get_ui_tree
+        try:
+            with patch.object(vd,'READ_DEADLINE',0.05):
+                Base.get_ui_tree=lambda self, filter=True: stalled(filter)
+                with self.assertRaises(DeviceLinkLost): await d.get_ui_tree()
+                # The Portal's own read timeout (wedged accessibility) keeps its meaning.
+                Base.get_ui_tree=lambda self, filter=True: wedged(filter)
+                with self.assertRaises(TimeoutError) as caught: await d.get_ui_tree()
+                self.assertNotIsInstance(caught.exception,DeviceLinkLost)
+        finally: Base.get_ui_tree=original
+
     async def test_keyboard_is_never_switched(self):
         d=self.driver(); await d._setup_portal_keyboard()
         self.assertTrue(d._portal_keyboard_available); self.assertEqual(d.device.cmds,[])

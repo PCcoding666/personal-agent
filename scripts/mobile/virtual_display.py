@@ -19,7 +19,13 @@ import subprocess
 import time
 from pathlib import Path
 
-from mobile_trace import DeviceConnectionError
+from mobile_trace import DeviceConnectionError, DeviceLinkLost
+
+# A network adb link can die half-open: the phone has dropped it but the Mac keeps waiting, and
+# calls neither answer nor fail (2026-11-23: one read waited ~7 min). Bound every call on it.
+READ_DEADLINE = 60
+SCREENSHOT_DEADLINE = 90
+INPUT_DEADLINE = 30
 
 NEW_DISPLAY = re.compile(r'New display: \S+ \(id=(\d+)\)')
 DEVICE_DIR = '/data/local/tmp'
@@ -203,6 +209,17 @@ def display_driver_class(base):
         display_id = None
         surface_id = None
 
+        async def _bounded(self, coro, seconds):
+            deadline = asyncio.timeout(seconds)
+            try:
+                async with deadline:
+                    return await coro
+            except TimeoutError:
+                # Only our own deadline means a dead link; inner read timeouts keep their meaning.
+                if deadline.expired():
+                    raise DeviceLinkLost() from None
+                raise
+
         async def _probe_portal(self, portal):
             # The upstream probe reads the main screen, which may be locked or mid-transition.
             # This mode reads only the hidden display, so a version answer proves the Portal is up.
@@ -218,6 +235,9 @@ def display_driver_class(base):
             self._portal_keyboard_available = True
 
         async def set_target_display(self, display_id):
+            await self._bounded(self._set_target_display(display_id), INPUT_DEADLINE)
+
+        async def _set_target_display(self, display_id):
             if display_id is not None:
                 info = await self.device.shell('dumpsys package com.mobilerun.portal | grep versionName')
                 if not portal_supports_target_display(info):
@@ -226,14 +246,16 @@ def display_driver_class(base):
             await self.device.shell(f'content insert --uri content://com.mobilerun.portal/target_display --bind display_id:i:{value}')
 
         async def ensure_on_display(self):
-            out = await self.device.shell('dumpsys window | grep mTopFocusedDisplayId')
+            out = await self._bounded(self.device.shell('dumpsys window | grep mTopFocusedDisplayId'), INPUT_DEADLINE)
             focused = parse_focused_display(out)
             if focused != self.display_id:
                 raise DisplayFocusLost(f'手机当前焦点在{"主屏" if focused == 0 else f"显示屏{focused}"}，不在后台虚拟屏，已停止，未读取也未点击。请不要在任务进行中操作手机，结束后重试。')
 
         async def _input(self, args):
-            await self.ensure_connected()
-            await self.device.shell(f'input -d {int(self.display_id)} {args}')
+            async def send():
+                await self.ensure_connected()
+                await self.device.shell(f'input -d {int(self.display_id)} {args}')
+            await self._bounded(send(), INPUT_DEADLINE)
 
         async def tap(self, x, y):
             await self._input(f'tap {int(x)} {int(y)}')
@@ -246,6 +268,9 @@ def display_driver_class(base):
             await self._input(f'keyevent {int(key_code)}')
 
         async def start_app(self, package, activity=None):
+            return await self._bounded(self._start_app(package, activity), INPUT_DEADLINE)
+
+        async def _start_app(self, package, activity=None):
             await self.ensure_connected()
             if not re.fullmatch(r'[A-Za-z0-9_.]+', package): raise ValueError('包名无效')
             component = activity if activity and '/' in activity else None
@@ -258,6 +283,9 @@ def display_driver_class(base):
             return out
 
         async def screenshot(self, hide_overlay=True):
+            return await self._bounded(self._screenshot(), SCREENSHOT_DEADLINE)
+
+        async def _screenshot(self):
             await self.ensure_connected()
             if self.surface_id is None:
                 self.surface_id = parse_scrcpy_surface(await self.device.shell('dumpsys SurfaceFlinger --display-id'))
@@ -267,6 +295,9 @@ def display_driver_class(base):
             return data
 
         async def get_ui_tree(self, filter=True):
+            return await self._bounded(self._get_ui_tree(filter), READ_DEADLINE)
+
+        async def _get_ui_tree(self, filter):
             # Patched Portal reads only the target display; the package check upstream still applies.
             await self.ensure_connected()
             # Between activities (or right after launch) the hidden display briefly has no app window.

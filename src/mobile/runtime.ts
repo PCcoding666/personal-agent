@@ -1,4 +1,5 @@
 import { nearbySummary, validNearbyQuery, validNearbyCandidates, type NearbyCandidate } from './nearby.ts';
+import { lastMacWake, MAC_SLEPT } from './mac-power.ts';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import { resolve, join, dirname } from 'node:path';
@@ -83,13 +84,18 @@ export function normalizeBookingTarget(target:MobileRequest['bookingTarget'],goa
 }
 export interface QueueSnapshot extends QueueTarget {
   ready: boolean;
-  status: 'available' | 'unavailable' | 'incomplete' | 'blocked';
+  status: 'available' | 'unavailable' | 'closed' | 'incomplete' | 'blocked';
   tableType: string | null;
   peopleRange: [number, number] | null;
   ahead: number | null;
   eta: string | null;
   submitted: false;
   ticketAvailability?: 'distance_limited' | 'not_queueing' | 'unknown';
+  /** not_queueing: the queue page says no one is waiting; shop_closed: the shop page shows it is not open now. */
+  reasonCode?: string;
+  businessStatus?: string;
+  hours?: string;
+  queueEntry?: boolean;
 }
 export function normalizeQueueTarget(target: any): QueueTarget {
   if (typeof target?.restaurant !== 'string' || !target.restaurant.trim() || target.restaurant.length > 100 || /[\r\n]/.test(target.restaurant)) throw new Error('请提供要查询的具体门店名称');
@@ -176,6 +182,7 @@ export async function runMobile(request: MobileRequest, progress?: (text: string
       cancelTimer=setTimeout(()=>killRunner('SIGKILL'),8000);
     };
     signal?.addEventListener('abort',cancel,{once:true});
+    const startedAt = Date.now();
     const timer = setTimeout(() => { timedOut = true; killRunner('SIGKILL'); }, (request.timeoutSec + 20) * 1000);
     child.stdout.on('data', (b) => { out = (out + b).slice(-1_000_000); });
     child.stderr.on('data', (b) => {
@@ -210,7 +217,8 @@ export async function runMobile(request: MobileRequest, progress?: (text: string
       if(signal?.aborted)return reject(new Error('手机任务已取消'));
       const slowest=trajectory.slowest.find((s:any)=>!['run','orchestration'].includes(s.phase));
       if (slowest) progress?.(`轨迹最慢阶段：${slowest.phase}/${slowest.name} ${Math.round(slowest.durationMs)}毫秒；错误阶段${trajectory.failed.length}，规则拒绝${trajectory.policyBlocked.length}，未结束${trajectory.unfinished.length}`);
-      if (timedOut) return reject(new Error(`手机任务超时，执行结果不明，请先查看手机再决定下一步。证据：${artifactDir}`));
+      // The timer counts awake time only, so a sleep usually shows up here as a late timeout.
+      if (timedOut) return reject(new Error(`${(lastMacWake() ?? 0) > startedAt ? MAC_SLEPT : ''}手机任务超时，执行结果不明，请先查看手机再决定下一步。证据：${artifactDir}`));
       const onPrivateScreen=privateActive||existsSync(holdFile);
       try {
         const line = out.split('\n').findLast((s) => s.startsWith('PA_RESULT '));
@@ -239,7 +247,7 @@ export async function runMobile(request: MobileRequest, progress?: (text: string
         if (ticketRun) result.ticket = raw.ticket;
         else if (request.scenario === 'meituan_queue') {
           result.queue = raw.queue;
-          if (result.status === 'preview_ready' && !validQueueSnapshot(raw.queue, request.queueTarget!)) throw new Error('等位结果缺少对应门店及桌型证据');
+          if (result.status === 'preview_ready' && !validQueueSnapshot(raw.queue, request.queueTarget!) && !noWaitAnswer(raw.queue, request.queueTarget!)) throw new Error('等位结果缺少对应门店及桌型证据');
         }
         if (request.scenario === 'nearby_restaurants' && result.status === 'preview_ready') {
           if (!validNearbyCandidates(raw.candidates) || raw.submitted !== false) throw new Error('尚未从手机页面核对到门店候选');
@@ -264,8 +272,9 @@ export function formatMobileResult(result: MobileResult, detailed = true): strin
   }
   if (result.scenario === 'meituan_queue') {
     const q=result.queue;
+    if (result.status === 'preview_ready' && !q?.ready) return `${result.summary}${diagnostics}`;
     const details=q?.ready ? `${q.restaurant}｜${q.partySize}人｜${q.tableType}（${q.peopleRange?.join('-')}人）｜前面${q.ahead}桌｜预计等待${q.eta ?? '未知'}${q.ticketAvailability==='distance_limited'?'；美团提示距离门店太远，须到店附近才能取号':''}` : result.summary;
-    return `美团等位${result.status === 'preview_ready' ? '已核对' : '尚未完成'}（只读，未取号）：\n${details}${diagnostics}`;
+    return `${result.status === 'preview_ready' ? '美团排队情况' : '美团排队情况没查全'}：\n${details}${diagnostics}`;
   }
   const shopping = result.scenario === 'taobao_water';
   const app=result.scenario==='dianping_booking'?'大众点评':'美团';
@@ -276,6 +285,13 @@ export function formatMobileResult(result: MobileResult, detailed = true): strin
 export const MEITUAN_PREVIEW_GOAL = '在美团找到一家提供在线订座的附近餐厅，进入订位表单，查看可选日期、时间和人数。优先从首页美食或搜索“订座”找到支持在线订座的门店；不要进入外卖或团购购买流程。可以选择日期、时间和人数，按用户要求填写和提交；不要付款或下单。看到订位表单后停止并报告餐厅名称及页面上的字段；若只能电话订位或需要登录则如实报告，不要声称订位成功。';
 
 export const TAOBAO_WATER_GOAL = '在淘宝测试一箱矿泉水的商品界面。搜索矿泉水整箱，打开商品详情，查看整箱规格、价格和配送信息。目标配送地为用户公司阿里中心T2。可展开规格和配送面板，但不点击立即购买、提交订单或付款。遇验证码停下等用户处理。只允许矿泉水商品，不操作酒类商品。';
+
+/** A verified page that says there is no wait right now (shop closed, or not queueing). */
+export function noWaitAnswer(q: any, target: QueueTarget): q is QueueSnapshot {
+  if (!q || q.ready !== false || q.submitted !== false || q.restaurant !== target.restaurant) return false;
+  if (q.status === 'closed') return q.reasonCode === 'shop_closed' && typeof q.businessStatus === 'string' && typeof q.hours === 'string';
+  return q.status === 'unavailable' && q.reasonCode === 'not_queueing' && q.ticketAvailability === 'not_queueing';
+}
 
 export function validQueueSnapshot(q: any, target: QueueTarget): q is QueueSnapshot {
   return !!q && q.ready === true && q.status === 'available' && q.submitted === false && q.restaurant === target.restaurant && q.partySize === target.partySize && typeof q.tableType === 'string' && q.tableType.length > 0 && Array.isArray(q.peopleRange) && q.peopleRange.length === 2 && q.peopleRange.every(Number.isInteger) && q.peopleRange[0] >= 1 && q.peopleRange[0] <= target.partySize && q.peopleRange[1] >= target.partySize && Number.isInteger(q.ahead) && q.ahead >= 0 && (q.eta === null || typeof q.eta === 'string');

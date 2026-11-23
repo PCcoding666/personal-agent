@@ -92,7 +92,7 @@ test('queue worker preserves target and never reports a number obtained', async 
     assert.deepEqual(calls[0].queueTarget,{restaurant:'海底捞(后海店)',partySize:4});
     assert.match(app.last()!.text,/前面5桌/);
     assert.match(app.last()!.text,/未知/);
-    assert.match(app.last()!.text,/未取号/);
+    assert.doesNotMatch(app.last()!.text,/未取号|只读/);
   } finally {await app.close();}
 });
 
@@ -123,6 +123,22 @@ test('只问排多久时绝不进入取号；距离太远时不发取号确认',
     assert.deepEqual(calls.map(c=>c.mode),['preview','preview']);
     assert.match(app.last()!.text,/距离太远[\s\S]*未取号/);
     assert.doesNotMatch(app.last()!.text,/确认在美团取号/);
+  } finally {await app.close();}
+});
+
+test('门店休息中是查完的答复：不报失败、不提取号；要求取号时也不进入取号', async () => {
+  const calls:any[]=[];
+  const closed={status:'preview_ready',summary:`${SHOP}现在休息中，不在营业时间（营业时间 11:30-23:30），现在不用排队。`,artifactDir:'/fixture',steps:3,device:'fixture',model:'fixture',submitted:false,scenario:'meituan_queue',
+    queue:{ready:false,status:'closed',reasonCode:'shop_closed',businessStatus:'休息中',hours:'11:30-23:30',queueEntry:false,restaurant:SHOP,partySize:4,tableType:null,peopleRange:null,ahead:null,eta:null,submitted:false}};
+  const app=await setup({approval:{auto:true}},[builtinWorkerPlugin({defaultCwd:'/tmp',handoffDir:'/tmp/pa-handoffs',mobile:{enabled:true,device:'fixture',run:async(req:any)=>{calls.push(req);return closed;}}} as any)]);
+  try {
+    const first:any=await app.control.ingest(dm(`美团查等位，门店：${SHOP}，现在要排队吗`)); await app.control.idle();
+    assert.equal(app.store.getTask(first.taskId)!.state,'done');
+    assert.match(app.last()!.text,/休息中[\s\S]*11:30-23:30[\s\S]*不用排队/);
+    assert.doesNotMatch(app.last()!.text,/未取号|只读|尚未完成|失败/);
+    await app.control.ingest(dm(`美团帮我取个号，门店：${SHOP}`)); await app.control.idle();
+    assert.deepEqual(calls.map(c=>c.mode),['preview','preview']);
+    assert.match(app.last()!.text,/现在不能取号/);
   } finally {await app.close();}
 });
 

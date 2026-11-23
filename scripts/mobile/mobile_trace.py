@@ -18,6 +18,12 @@ class DeviceConnectionError(RuntimeError):
         self.code=code
 
 
+class DeviceLinkLost(DeviceConnectionError):
+    """A call over network adb got no answer before its deadline: the connection is half-open."""
+    def __init__(self):
+        super().__init__('device_offline', '和手机的网络调试连接中断了，后台虚拟屏没有响应，已停止操作。')
+
+
 class PolicyRejection(ValueError):
     """Guard refusal, distinct from a device or model execution failure."""
     @property

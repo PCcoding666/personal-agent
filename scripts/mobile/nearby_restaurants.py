@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import sys
 
-from mobile_trace import HumanVerification, ScreenUnlockWait
+from mobile_trace import DeviceLinkLost, HumanVerification, ScreenUnlockWait
 from portal_availability import PortalReadFailure, SystemCovered, TransitionalTree, WrongApp, read_ui, wireless_driver
 from scenarios import visible_nodes
 
@@ -418,10 +418,14 @@ async def search_nearby(driver, req, trace, latch):
                 try:
                     try:
                         screenshot = await driver.screenshot()
+                    except DeviceLinkLost:
+                        raise
                     except Exception:
                         # A relayed link can stall mid-transfer; the GET is safe to repeat once.
                         latch.ensure()
                         screenshot = await driver.screenshot()
+                except DeviceLinkLost:
+                    raise
                 except Exception:
                     await read()
                     span.finish('error','execution_error',frames[-1:])

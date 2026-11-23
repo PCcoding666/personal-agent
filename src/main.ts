@@ -21,6 +21,7 @@ import { WeixinState, loginWithQr } from './plugins/channels/weixin.ts';
 import { createStandaloneMobilePrivateContext, looksLikePrivateIdentity, privateInputNotice } from './private/inbox.ts';
 import { reconcileStandaloneGenericHold } from './private/broker.ts';
 import { watchPortal } from './mobile/portal-watch.ts';
+import { lastMacWake, reconnectAdb, watchMacWake } from './mobile/mac-power.ts';
 import { runMobile, formatMobileResult, parseQueueArgs, MEITUAN_PREVIEW_GOAL, TAOBAO_WATER_GOAL } from './mobile/runtime.ts';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -299,6 +300,12 @@ async function serve(): Promise<void> {
   const unlockTimer = setInterval(() => {
     void control.refreshScreenUnlock().catch(() => control.log('手机解锁检查暂时不可用'));
   }, 10_000);
+  // After the Mac wakes, redial network adb so the next phone task does not start on a dead link.
+  const adbSerial = config.mobile.adbSerial;
+  const wakeTick = config.mobile.enabled && adbSerial?.includes(':')
+    ? watchMacWake({ lastWake: lastMacWake, busy: () => control.mobileTaskRunning(), reconnect: () => reconnectAdb(adbSerial), log: m => control.log(m) })
+    : undefined;
+  const wakeTimer = wakeTick ? setInterval(() => void wakeTick().catch(() => {}), 20_000) : undefined;
   const wdTimer = setInterval(() => void watchdog.check().catch(() => {}), config.watchdog.intervalSec * 1000);
   const checkCases=()=>void control.cases.tick().catch(()=>control.log('跟踪事项检查暂时失败，将在下一轮重试'));
   checkCases();
@@ -388,6 +395,7 @@ async function serve(): Promise<void> {
     clearInterval(scanTimer);
     clearInterval(wdTimer);
     clearInterval(unlockTimer);
+    if (wakeTimer) clearInterval(wakeTimer);
     clearInterval(caseTimer);
     web?.close();
     await app.close();
