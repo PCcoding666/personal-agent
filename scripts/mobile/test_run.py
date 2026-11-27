@@ -244,6 +244,26 @@ class ScreenLockTests(unittest.IsolatedAsyncioTestCase):
         provider.private_input=None
         self.assertIs(await provider.get_state(), page)
 
+    async def test_leaving_the_task_apps_on_the_hidden_display_does_not_end_the_task(self):
+        # Back to the empty launcher (or into another app) while the main screen is locked: on the hidden display
+        # that is not a lock screen; the model reads the page and can switch_app back. Main-screen mode still stops.
+        class Dev:
+            async def shell(self, cmd): return 'mWakefulness=Asleep' if 'power' in cmd else 'isKeyguardShowing=true'
+        def driver(display_id):
+            class Driver:
+                device=Dev()
+                async def get_ui_tree(self):
+                    return {'a11y_tree':{},'phone_state':{'packageName':'com.miui.home'},'device_context':{'screen_bounds':{'width':100,'height':200}}}
+            d=Driver(); d.display_id=display_id; return d
+        page=SimpleNamespace(formatted_text='桌面',elements=[],phone_state={'packageName':'com.miui.home'})
+        hidden=run.RestrictedProvider(driver(80), SimpleNamespace(_state_from_data=lambda _:page), run.SafetyLatch(), 'com.sina.weibo')
+        hidden.private_input=None
+        self.assertIs(await hidden.get_state(), page)
+        main=run.RestrictedProvider(driver(None), SimpleNamespace(_state_from_data=lambda _:page), run.SafetyLatch(), 'com.sina.weibo')
+        main.private_input=None
+        with self.assertRaises(RuntimeError) as ctx: await main.get_state()
+        self.assertIn('锁屏',str(ctx.exception))
+
     def test_screen_locked_has_its_own_trace_reason(self):
         err=run.DeviceConnectionError('screen_locked',run.SCREEN_LOCKED_MESSAGE)
         self.assertEqual(run.reason_code(err),'screen_locked')

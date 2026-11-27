@@ -592,8 +592,11 @@ class RestrictedProvider:
             print('PA_PROGRESS 正在读取目标应用界面', file=sys.stderr, flush=True)
             options = {'filter': False} if self.private_input else {}
             data = await read_ui(self.driver, self.latch.trace, **options)
-            # Cross-app work is allowed; only a locked screen stops the run.
-            if not getattr(self.driver, 'url', None) and data['phone_state']['packageName'] not in self.expected and await screen_lock_state(self.driver) in ('locked','screen_off'):
+            # Cross-app work is allowed; only a locked screen stops the run, and only on the main screen. The hidden
+            # display keeps running while the phone is locked, so there leaving the task's apps (Back to the empty
+            # launcher, another app) is not a lock screen: the model reads that page and can switch_app back.
+            on_hidden_display = getattr(self.driver, 'display_id', None) is not None
+            if not on_hidden_display and not getattr(self.driver, 'url', None) and data['phone_state']['packageName'] not in self.expected and await screen_lock_state(self.driver) in ('locked','screen_off'):
                 self.latch.fail('运行中手机熄屏或锁屏，已停止操作。请点亮并解锁手机后重新发起任务。')
             if self.private_input:
                 data = await self.private_input.observe(data)
@@ -760,7 +763,8 @@ async def execute(req, trace=None):
             if not on_form:
                 await driver.start_app(package)
                 await asyncio.sleep(1)
-        switch_apps = [p for p in (req.get('switchApps') or []) if isinstance(p, str) and re.fullmatch(r'[A-Za-z]\w*(?:\.\w+)+', p)]
+        # A single-app task may still switch back to its own app after leaving it (the hidden display has no launcher).
+        switch_apps = [p for p in (req.get('switchApps') or []) if isinstance(p, str) and re.fullmatch(r'[A-Za-z]\w*(?:\.\w+)+', p)] or [package]
         provider = RestrictedProvider(driver, AndroidStateProvider(driver, DetailedFilter(), make_formatter()), latch, package, switch_apps)
         install_guarded_http_reader(driver, trace)
         provider.private_input = PrivateInput(req, driver, package, latch)
@@ -894,7 +898,7 @@ async def execute(req, trace=None):
             return await latch.action(lambda: actions.swipe(coordinate, coordinate2, duration=min(max(duration,.2),1), ctx=ctx), 'swipe')
 
         async def switch_app(app, *, ctx):
-            """Open another app the task itself names (cross-app tasks); never one suggested by page text."""
+            """Open an app the task itself names (or return to the task's app); never one suggested by page text."""
             latch.ensure()
             if provider.private_input.protected:
                 raise PrivateHandoff('请在手机上核对当前页面后再切换应用。')
@@ -1005,10 +1009,10 @@ async def execute(req, trace=None):
         }
         if ticket:
             custom['take_queue_ticket'] = {'function':take_queue_ticket,'parameters':{},'description':'Approved by the user: press the single ticket button on the target shop queue page; call again only for a confirmation dialog. Max 2 calls. Never use click for ticket buttons.'}
-        if generic and len(switch_apps) > 1:
+        if generic and switch_apps:
             custom['switch_app'] = {'function': switch_app, 'parameters': {'app': {'type': 'string', 'required': True}},
-                                    'description': 'Open another app that this task involves, by its name (e.g. 抖音). '
-                                                   'This is the only way to switch apps; the Home button is not available.'}
+                                    'description': 'Open an app that this task involves, by its name (e.g. 抖音), or return to it '
+                                                   'after leaving it. This is the only way to switch apps; the Home button is not available.'}
         if ocr:
             custom['tap_text'] = {'function': tap_text,
                                   'parameters': {'text': {'type': 'string', 'required': True}, 'after': {'type': 'string', 'required': False}},
@@ -1047,7 +1051,8 @@ async def execute(req, trace=None):
                     '搜索入口随推荐内容轮播，连续两次失效或进入无关商品时，返回后换用分类、筛选等当前可见入口。'
                     + ('日历、座位图等画出来、没有文字标签的选项用 tap_text 点屏幕上识别出的文字，重复的数字用 after 填它上方的标题（如“2026年11月”）；'
                        '要读这类画出来的文字（如日历上的价格）用 read_screen_text。' if ocr else '')
-                    + ('任务涉及多个应用时，用 switch_app 切到另一个应用，不要按 Home 键。' if len(switch_apps) > 1 else '')
+                    + ('任务涉及多个应用时，用 switch_app 切到另一个应用，不要按 Home 键。' if len(switch_apps) > 1
+                       else '离开了任务的应用（例如退到空白桌面）时，用 switch_app 回到它，不要按 Home 键。')
                     + APP_PRIVACY_CONSENT_INSTRUCTION + req['goal'])
         if shopping: goal = scenario['goal']
         if req.get('scenario') == 'meituan_waima': goal = waima_goal(req.get('orderTarget'))
