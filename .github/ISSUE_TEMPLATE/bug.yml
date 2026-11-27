@@ -1,0 +1,42 @@
+name: 缺陷
+description: 报告不正确的行为或故障
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提交前请从标题、正文、日志和截图中去除密钥、账号标识和私人聊天内容。
+
+  - type: textarea
+    id: symptom
+    attributes:
+      label: 实际结果
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 写出使用的入口、触发操作和出现问题的时间。
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望结果
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: 运行环境
+      placeholder: 例如微信 ClawBot、任务工作台、Redmi 或 CLI，附版本或提交号
+
+  - type: textarea
+    id: evidence
+    attributes:
+      label: 日志和截图
+      description: 可附脱敏后的任务编号、出错步骤、日志及截图。

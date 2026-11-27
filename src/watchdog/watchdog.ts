@@ -2,6 +2,7 @@
 // 卡住时尝试恢复（重新派发）或提醒用户。CRS 等跨天任务依赖它。
 import type { Store, Clock } from '../control/store.ts';
 import { quietFor, type ControlService } from '../control/service.ts';
+import type { OutboundMessage } from '../core/plugin.ts';
 import type { Task } from '../core/types.ts';
 
 export interface WatchdogFinding {
@@ -51,16 +52,15 @@ export class Watchdog {
 
       if (t.state === 'running' && idle > this.opts.stallMinutes) {
         // 运行中但长时间无进展：多半是 Worker 进程丢失，报告用户（不自动重放有副作用的操作）
-        await this.remindOnce(t, `任务「${t.title}」已 ${Math.round(idle)} 分钟没有进展，可能卡住了，我会继续盯着。`);
+        await this.remindOnce(t, { type: 'text', text: `任务「${t.title}」已 ${Math.round(idle)} 分钟没有进展，可能卡住了，我会继续盯着。` });
         findings.push({ taskId: t.id, issue: 'stalled_running', action: 'reported' });
       } else if (t.state === 'queued' && idle > this.opts.stallMinutes) {
         this.control.dispatch(t.id);
         findings.push({ taskId: t.id, issue: 'stuck_queued', action: 'redispatched' });
       } else if (t.state === 'waiting_user' && idle > this.opts.remindMinutes) {
-        // A previous app challenge is not the current blocker after another phone
-        // task has started in this conversation. Keep history, don't keep nagging.
-        if(t.kind==='mobile_task' && t.waitingFor==='question' && (t.checkpoint as any)?.humanVerification && this.control.hasNewerMobileTask(t))continue;
-        await this.remindOnce(t, `任务「${t.title}」还在等你处理（${t.waitingFor ?? '待确认'}）。`);
+        const reminder = this.control.waitingReminder(t);
+        if (!reminder) continue;
+        await this.remindOnce(t, reminder);
         findings.push({ taskId: t.id, issue: 'user_waiting_long', action: 'reminded' });
       } else if (t.state === 'waiting_event' && t.wakeAt && minutesSince(t.wakeAt) > this.opts.stallMinutes) {
         this.control.wakeDue();
@@ -69,16 +69,16 @@ export class Watchdog {
 
       if (this.reviewer && t.state !== 'queued') {
         const r = await this.reviewer.review(t);
-        if (r.drifting) await this.remindOnce(t, `任务「${t.title}」可能偏离目标：${r.note ?? ''}`);
+        if (r.drifting) await this.remindOnce(t, { type: 'text', text: `任务「${t.title}」可能偏离目标：${r.note ?? ''}` });
       }
     }
     return findings;
   }
 
-  private async remindOnce(t: Task, text: string): Promise<void> {
+  private async remindOnce(t: Task, message: OutboundMessage): Promise<void> {
     const last = this.reminded.get(t.id);
     if (last && (this.now().getTime() - new Date(last).getTime()) / 60_000 < this.opts.remindMinutes) return;
     this.reminded.set(t.id, this.now().toISOString());
-    await this.control.send(t.ownerId, { type: 'text', text, taskId: t.id, data: quietFor(t) });
+    await this.control.send(t.ownerId, { ...message, taskId: t.id, data: quietFor(t) });
   }
 }
