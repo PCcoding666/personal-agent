@@ -229,6 +229,21 @@ class ScreenLockTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError) as ctx: await provider.get_state()
         self.assertIn('锁屏',str(ctx.exception))
 
+    async def test_switched_app_on_hidden_display_is_not_a_lock_screen(self):
+        # The main screen is usually locked while a task runs on the hidden display; after switch_app the
+        # front app is the task's second app, which must not be mistaken for the lock screen.
+        class Dev:
+            async def shell(self, cmd): return 'mWakefulness=Asleep' if 'power' in cmd else 'isKeyguardShowing=true'
+        class Driver:
+            device=Dev()
+            async def get_ui_tree(self):
+                return {'a11y_tree':{},'phone_state':{'packageName':'com.ss.android.article.news'},'device_context':{'screen_bounds':{'width':100,'height':200}}}
+        page=SimpleNamespace(formatted_text='头条首页',elements=[],phone_state={'packageName':'com.ss.android.article.news'})
+        provider=run.RestrictedProvider(Driver(), SimpleNamespace(_state_from_data=lambda _:page), run.SafetyLatch(),
+                                        'com.sina.weibo', ['com.sina.weibo', 'com.ss.android.article.news'])
+        provider.private_input=None
+        self.assertIs(await provider.get_state(), page)
+
     def test_screen_locked_has_its_own_trace_reason(self):
         err=run.DeviceConnectionError('screen_locked',run.SCREEN_LOCKED_MESSAGE)
         self.assertEqual(run.reason_code(err),'screen_locked')

@@ -199,3 +199,86 @@ test('微信私密收件的协议错误不带响应原文',async()=>{
   await assert.rejects(api.getUpdates(''),error=>error instanceof Error && !error.message.includes(secret));
  }
 });
+
+/** 只模拟 sendmessage：可切换成「被拒绝」，并记录同时在途的请求数。 */
+function flakySend() {
+  const state = { reject: true, calls: 0, inflight: 0, maxInflight: 0, sent: [] as string[] };
+  const fetchFn: typeof fetch = async (url, init) => {
+    const u = String(url);
+    if (!u.includes('/sendmessage')) return new Response(JSON.stringify({ ret: 0, msgs: [] }), { status: 200 });
+    state.calls++; state.inflight++; state.maxInflight = Math.max(state.maxInflight, state.inflight);
+    await new Promise((r) => setTimeout(r, 5));
+    state.inflight--;
+    if (state.reject) return new Response(JSON.stringify({ ret: -2, errmsg: 'fixture quota' }), { status: 200 });
+    state.sent.push(JSON.parse(String(init?.body)).msg.item_list[0].text_item.text);
+    return new Response('{}', { status: 200 });
+  };
+  return { state, fetchFn };
+}
+
+async function flakyApp() {
+  const fake = flakySend();
+  const dir = mkdtempSync(join(tmpdir(), 'pa-wx-retry-'));
+  const st = new WeixinState(dir);
+  st.saveAccount({ token: 'tok-1', baseUrl: 'https://ilinkai.weixin.qq.com', userId: OWNER_WX, botId: 'bot-1', savedAt: 'now' });
+  st.saveContextToken(OWNER_WX, 'ctx-0');
+  const channel = new WeixinChannel({ stateDir: dir, fetch: fake.fetchFn });
+  const app = await setup({ channel: 'console+weixin' }, [weixinChannelPlugin(channel)]);
+  return { app, channel, fake };
+}
+
+test('微信回传被拒：原因落库并写日志，按退避重试，不再每次都重发', async () => {
+  const { app, fake } = await flakyApp();
+  try {
+    const id = app.control.trace.id('fixture-retry');
+    await app.control.send('me', { type: 'text', text: '失败通知 A' }, id);
+    let [row] = app.store.unsentMessages();
+    assert.equal(row.attempts, 1);
+    assert.match(row.lastError ?? '', /ret=-2.*fixture quota/);
+    assert.equal(row.nextAttemptAt, new Date(app.now().getTime() + 30_000).toISOString());
+    assert.ok(app.control.logLines.some((l) => l.includes(`消息 #${row.id} 发送失败`) && l.includes('ret=-2')));
+
+    const calls = fake.state.calls;
+    await app.control.flushMessages(); // 退避期内：不发
+    assert.equal(fake.state.calls, calls);
+
+    app.advance(1); // 过了 30 秒退避：定时器那一轮会重试，下次间隔翻倍
+    await app.control.flushMessages();
+    assert.equal(fake.state.calls, calls + 1);
+    [row] = app.store.unsentMessages();
+    assert.equal(row.attempts, 2);
+    assert.equal(row.nextAttemptAt, new Date(app.now().getTime() + 60_000).toISOString());
+
+    fake.state.reject = false;
+    app.advance(2);
+    await app.control.flushMessages();
+    assert.deepEqual(fake.state.sent, ['失败通知 A']);
+    assert.equal(app.store.unsentMessages().length, 0);
+    const rows: any[] = app.store.db.prepare("SELECT reason_code FROM execution_trace WHERE trace_id=? AND name='result_send' ORDER BY started_at").all(id);
+    assert.deepEqual(rows.map((r) => r.reason_code), ['channel_send_failed', 'channel_send_failed', 'channel_accepted']);
+  } finally { await app.close(); }
+});
+
+test('本人发来新消息后立即补发积压，不等退避；并发补发不重复', async () => {
+  const { app, channel, fake } = await flakyApp();
+  try {
+    await app.control.send('me', { type: 'text', text: '积压 1' }, app.control.trace.id('fixture-backlog-1'));
+    await app.control.send('me', { type: 'text', text: '积压 2' }, app.control.trace.id('fixture-backlog-2'));
+    assert.equal(app.store.unsentMessages().length, 2);
+
+    fake.state.reject = false; // 微信重新放行；退避时间都还没到
+    await channel.handle(app.control, wxMsg('你好'));
+    assert.equal(app.store.unsentMessages().length, 0);
+    assert.equal(fake.state.sent.filter((t) => t === '积压 1').length, 1);
+    assert.equal(fake.state.sent.filter((t) => t === '积压 2').length, 1);
+    assert.ok(fake.state.sent.indexOf('积压 1') < fake.state.sent.indexOf('积压 2'));
+
+    fake.state.reject = true;
+    await app.control.send('me', { type: 'text', text: '积压 3' }, app.control.trace.id('fixture-backlog-3'));
+    fake.state.reject = false;
+    fake.state.maxInflight = 0;
+    await Promise.all([app.control.flushMessages({ force: true }), app.control.flushMessages({ force: true }), app.control.resumeOutbox()]);
+    assert.equal(fake.state.sent.filter((t) => t === '积压 3').length, 1);
+    assert.equal(fake.state.maxInflight, 1);
+  } finally { await app.close(); }
+});

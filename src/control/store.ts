@@ -106,10 +106,17 @@ export class Store {
     this.db = new DatabaseSync(path);
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 3000;');
     this.db.exec(SCHEMA);
-    try {
-      this.db.exec('ALTER TABLE tasks ADD COLUMN origin TEXT');
-    } catch {
-      /* 列已存在 */
+    for (const sql of [
+      'ALTER TABLE tasks ADD COLUMN origin TEXT',
+      // 发件箱：最近一次失败原因，以及退避后的下次重试时间
+      'ALTER TABLE messages ADD COLUMN last_error TEXT',
+      'ALTER TABLE messages ADD COLUMN next_attempt_at TEXT',
+    ]) {
+      try {
+        this.db.exec(sql);
+      } catch {
+        /* 列已存在 */
+      }
     }
   }
 
@@ -354,18 +361,28 @@ export class Store {
     return Number(r.lastInsertRowid);
   }
 
-  unsentMessages(): { id: number; ownerId: string; body: any; attempts: number }[] {
+  unsentMessages(): { id: number; ownerId: string; body: any; attempts: number; lastError?: string; nextAttemptAt?: string; createdAt: string }[] {
     return (this.db.prepare('SELECT * FROM messages WHERE sent = 0 ORDER BY id').all() as Row[]).map((r) => ({
       id: r.id,
       ownerId: r.owner_id,
       body: JSON.parse(r.body),
       attempts: r.attempts,
+      lastError: r.last_error ?? undefined,
+      nextAttemptAt: r.next_attempt_at ?? undefined,
+      createdAt: r.created_at,
     }));
   }
 
-  markMessage(id: number, sent: boolean): void {
-    if (sent) this.db.prepare('UPDATE messages SET sent = 1 WHERE id = ?').run(id);
+  /** 未发出时记一次尝试；可带上失败原因和下次重试时间（ISO）。 */
+  markMessage(id: number, sent: boolean, failure?: { error: string; retryAt: string }): void {
+    if (sent) this.db.prepare('UPDATE messages SET sent = 1, next_attempt_at = NULL WHERE id = ?').run(id);
+    else if (failure) this.db.prepare('UPDATE messages SET attempts = attempts + 1, last_error = ?, next_attempt_at = ? WHERE id = ?').run(failure.error.slice(0, 500), failure.retryAt, id);
     else this.db.prepare('UPDATE messages SET attempts = attempts + 1 WHERE id = ?').run(id);
+  }
+
+  /** 渠道恢复（例如收到本人新消息、拿到新的会话令牌）时，让所有待发消息立即可重试。 */
+  resetMessageBackoff(): number {
+    return Number(this.db.prepare('UPDATE messages SET next_attempt_at = NULL WHERE sent = 0 AND next_attempt_at IS NOT NULL').run().changes);
   }
 
   close(): void {

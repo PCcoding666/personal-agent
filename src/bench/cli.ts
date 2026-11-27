@@ -1,0 +1,192 @@
+// `pa bench …`: run a suite on the phone, list and record grades, compare runs, import 2026-11 folders.
+import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join, relative, resolve } from 'node:path';
+import type { AppConfig } from '../core/config.ts';
+import { runMobile } from '../mobile/runtime.ts';
+import { importLegacy } from './legacy.ts';
+import { buildReport, loadRunView } from './report.ts';
+import { adbExec, gitHarness, pendingAttempts, runBench } from './runner.ts';
+import {
+  BLOCKERS, GRADER_KINDS, SCHEMA, appendGrades, attemptPath, latestGrades, locateRun, readAttempts, readGrades, readManifest, scoredAttempts,
+  type Blocker, type GradeRow, type GraderKind,
+} from './store.ts';
+import { loadSuite } from './suite.ts';
+
+export const BENCH_ROOT = 'data/bench';
+const DEFAULT_SUITE = 'benchmarks/mobile/redmi-40';
+
+export const BENCH_HELP = `用法：
+  pa bench run [--suite 目录] [--name 运行名] [--model 模型] [--variant 名称] [--cases OL-01,RM-*,MobiFlow]
+               [--repeat N] [--max-infra-retries N] [--device 地址] [--display virtual|main] [--worker 路径]
+               [--no-cold-start] [--dry-run]
+      在手机上跑题并记录每次尝试；用同一个 --name 再跑会接着跑没完成的题。
+  pa bench pending <运行> [--json]          列出待评分的尝试：题面、验收条件、实际回复、证据目录
+  pa bench grade <运行> --file 评分.json     批量写入评分（JSON 数组或 JSONL）
+  pa bench grade <运行> <题号> --operation passed --answer failed --reason 理由 --evidence final-ui.json,result.json
+               [--attempt 尝试] [--blocker ${BLOCKERS.join('|')}] [--grader manual:名字]
+  pa bench report <运行>... [--out 文件.md]   对照一个或多个运行
+  pa bench import <旧目录> [--name 运行名]     导入 data/mobile 下 2026-11 的手工评测目录
+  pa bench list                              列出已有运行
+<运行> 可以是 data/bench 下的运行名，或运行目录路径。等级：passed / partial / failed / unassessed。`;
+
+function takeOptions(words: string[], flags: string[], switches: string[] = []) {
+  const values: Record<string, string> = {};
+  const on = new Set<string>();
+  const rest: string[] = [];
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    if (switches.includes(w)) { on.add(w); continue; }
+    if (w.startsWith('--')) {
+      if (!flags.includes(w)) throw Error(`未知参数 ${w}\n${BENCH_HELP}`);
+      const v = words[i + 1];
+      if (v === undefined || v.startsWith('--')) throw Error(`${w} 缺少参数`);
+      values[w] = v; i++; continue;
+    }
+    rest.push(w);
+  }
+  return { values, on, rest };
+}
+
+const list = (v?: string) => v ? v.split(',').map(s => s.trim()).filter(Boolean) : [];
+const int = (v: string | undefined, fallback: number, flag: string) => {
+  if (v === undefined) return fallback;
+  if (!/^\d+$/.test(v)) throw Error(`${flag} 必须是整数`);
+  return Number(v);
+};
+
+function parseGrader(v: string | undefined): { kind: GraderKind; id: string } {
+  if (!v) return { kind: 'manual', id: process.env.USER || 'cli' };
+  const [kind, ...id] = v.split(':');
+  if (!GRADER_KINDS.includes(kind as GraderKind) || !id.join(':')) throw Error(`--grader 格式为 ${GRADER_KINDS.join('|')}:名字`);
+  return { kind: kind as GraderKind, id: id.join(':') };
+}
+
+/** Fills what a grader may leave out; the attempt defaults to the only scored attempt of that case. */
+export function completeGrade(dir: string, input: any, grader: { kind: GraderKind; id: string }, now = new Date()): GradeRow {
+  const caseId = String(input.caseId ?? input.id ?? '');
+  let attempt = input.attempt;
+  if (!attempt) {
+    const scored = scoredAttempts(readAttempts(dir)).get(caseId) ?? [];
+    if (scored.length !== 1) throw Error(`${caseId}：有 ${scored.length} 次计分尝试，请用 attempt 指明评哪一次`);
+    attempt = scored[0].attempt;
+  }
+  return {
+    schema: SCHEMA, caseId, attempt: String(attempt), operation: input.operation, answer: input.answer, reason: input.reason,
+    evidence: Array.isArray(input.evidence) ? input.evidence : list(input.evidence), grader: input.grader ?? grader,
+    gradedAt: input.gradedAt ?? now.toISOString(), ...(input.blocker ? { blocker: input.blocker as Blocker } : {}),
+  };
+}
+
+function readGradeFile(file: string): any[] {
+  const text = readFileSync(file, 'utf8').trim();
+  if (text.startsWith('[')) return JSON.parse(text);
+  return text.split('\n').filter(l => l.trim()).map(l => JSON.parse(l));
+}
+
+export async function benchCommand(args: string[], config: AppConfig): Promise<void> {
+  const [action, ...words] = args;
+  const root = resolve(BENCH_ROOT);
+  if (action === 'run') {
+    const { values: o, on } = takeOptions(words, ['--suite', '--name', '--model', '--variant', '--cases', '--repeat', '--max-infra-retries', '--device', '--display', '--worker'], ['--dry-run', '--no-cold-start']);
+    const display = o['--display'] ?? (config.mobile.virtualDisplay ? 'virtual' : 'main');
+    if (display !== 'virtual' && display !== 'main') throw Error('--display 只能是 virtual 或 main');
+    if (o['--worker'] && !existsSync(o['--worker'])) throw Error(`找不到 worker：${o['--worker']}`);
+    const model = o['--model'] ?? (config.mobile.model || config.worker.model);
+    if (!on.has('--dry-run') && !process.env[config.mobile.apiKeyEnv]) throw Error(`没有加载模型凭据 ${config.mobile.apiKeyEnv}`);
+    const cancel = new AbortController();
+    const stop = () => cancel.abort();
+    process.once('SIGINT', stop);
+    process.once('SIGTERM', stop);
+    try {
+      const summary = await runBench({
+        suiteDir: o['--suite'] ?? DEFAULT_SUITE, benchRoot: root, runId: o['--name'], model, variant: o['--variant'] ?? 'default',
+        cases: list(o['--cases']), repeat: int(o['--repeat'], 1, '--repeat'), maxInfraRetries: int(o['--max-infra-retries'], 2, '--max-infra-retries'),
+        device: o['--device'] ?? config.mobile.device, display, coldStart: !on.has('--no-cold-start'), worker: o['--worker'], dryRun: on.has('--dry-run'),
+      }, {
+        mobile: config.mobile, runMobile: request => runMobile(request, line => console.log(`  ${line}`)), harness: gitHarness, adb: adbExec,
+        log: line => console.log(line), sleep: ms => new Promise(r => setTimeout(r, ms)), now: () => new Date(),
+        controlFile: resolve(config.mobile.controlFile ?? join(config.mobile.artifactsDir, '..', 'control.json')), signal: cancel.signal,
+      });
+      if (!['done', 'dry_run'].includes(summary.stop)) process.exitCode = 1;
+    } finally {
+      process.off('SIGINT', stop);
+      process.off('SIGTERM', stop);
+    }
+    return;
+  }
+  if (action === 'pending') {
+    const { on, rest } = takeOptions(words, [], ['--json']);
+    if (rest.length !== 1) throw Error(BENCH_HELP);
+    const dir = locateRun(root, rest[0]);
+    const manifest = readManifest(dir);
+    const suite = loadSuite(manifest.suite.path);
+    const items = pendingAttempts(dir).map(a => {
+      const c = suite.cases.find(x => x.id === a.caseId);
+      const folder = attemptPath(dir, a);
+      const files = existsSync(folder) ? readdirSync(folder).filter(f => /^(?:final-ui\.json|final\.png|result\.json|completion-fields\.json|evidence\.json)$/.test(f)) : [];
+      return { caseId: a.caseId, repeat: a.repeat, attempt: a.attempt, status: a.status, steps: a.steps, query: c?.query, acceptance: c?.acceptance,
+        stopBefore: c?.stop_before ?? null, reply: a.reply, folder: relative(process.cwd(), folder), files };
+    });
+    if (on.has('--json')) { console.log(JSON.stringify(items, null, 2)); return; }
+    if (!items.length) { console.log('没有待评分的尝试。'); return; }
+    for (const it of items) {
+      console.log(`## ${it.caseId}${manifest.options.repeat > 1 ? `#${it.repeat + 1}` : ''}  ${it.status} · ${it.steps} 步  尝试 ${it.attempt}`);
+      console.log(`题面：${it.query}`);
+      for (const line of it.acceptance ?? []) console.log(`验收：${line}`);
+      if (it.stopBefore) console.log(`停手：${it.stopBefore}`);
+      console.log(`实际回复：${it.reply || '（空）'}`);
+      console.log(`证据：${it.folder}  ${it.files.join(' ')}\n`);
+    }
+    console.log(`共 ${items.length} 个待评分。`);
+    return;
+  }
+  if (action === 'grade') {
+    const { values: o, rest } = takeOptions(words, ['--file', '--operation', '--answer', '--reason', '--evidence', '--attempt', '--blocker', '--grader']);
+    if (!rest.length) throw Error(BENCH_HELP);
+    const dir = locateRun(root, rest[0]);
+    const grader = parseGrader(o['--grader']);
+    let inputs: any[];
+    if (o['--file']) {
+      if (rest.length !== 1) throw Error('--file 与题号不能同时使用');
+      inputs = readGradeFile(o['--file']);
+    } else {
+      if (rest.length !== 2) throw Error(BENCH_HELP);
+      inputs = [{ caseId: rest[1], attempt: o['--attempt'], operation: o['--operation'], answer: o['--answer'], reason: o['--reason'], evidence: o['--evidence'], blocker: o['--blocker'] }];
+    }
+    const rows = inputs.map(input => completeGrade(dir, input, grader));
+    appendGrades(dir, rows);
+    console.log(`已写入 ${rows.length} 条评分；还有 ${pendingAttempts(dir).length} 个待评分。`);
+    return;
+  }
+  if (action === 'report') {
+    const { values: o, rest } = takeOptions(words, ['--out']);
+    if (!rest.length) throw Error(BENCH_HELP);
+    const views = rest.map(ref => loadRunView(locateRun(root, ref)));
+    const markdown = buildReport(views);
+    if (o['--out']) { writeFileSync(o['--out'], markdown); console.log(`已写入 ${o['--out']}`); } else process.stdout.write(markdown);
+    return;
+  }
+  if (action === 'import') {
+    const { values: o, rest } = takeOptions(words, ['--name', '--suite']);
+    if (rest.length !== 1) throw Error(BENCH_HELP);
+    for (const r of importLegacy(rest[0], o['--suite'] ?? DEFAULT_SUITE, root, o['--name'])) {
+      console.log(`${r.runId}：${r.attempts} 次尝试，${r.grades} 条评分`);
+      for (const w of r.warnings) console.log(`  注意：${w}`);
+    }
+    return;
+  }
+  if (action === 'list') {
+    if (!existsSync(root)) { console.log('还没有评测运行。'); return; }
+    for (const name of readdirSync(root).sort()) {
+      const dir = join(root, name);
+      if (!existsSync(join(dir, 'manifest.json'))) continue;
+      const m = readManifest(dir);
+      const attempts = readAttempts(dir);
+      const graded = latestGrades(readGrades(dir)).size;
+      console.log(`${name}\t${m.model}${m.variant !== 'default' ? ` · ${m.variant}` : ''}\t${m.options.cases.length} 题\t${attempts.length} 次尝试\t${graded} 条评分\t待评 ${pendingAttempts(dir, attempts).length}\t${m.createdAt.slice(0, 10)}`);
+    }
+    return;
+  }
+  console.log(BENCH_HELP);
+  if (action && !['help', '-h', '--help'].includes(action)) process.exitCode = 2;
+}

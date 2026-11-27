@@ -567,8 +567,10 @@ class RestrictedProvider:
 
     Direct reads intentionally bypass upstream accessibility restart/retry logic.
     """
-    def __init__(self, driver, provider, latch, package):
+    def __init__(self, driver, provider, latch, package, switch_apps=()):
         self.driver, self.provider, self.latch, self.package = driver, provider, latch, package
+        # Packages a cross-app task may switch to: being in front of one of them is not a sign of a lock screen.
+        self.expected = {package, *switch_apps}
         self.recent = []  # the last few pages read in this run, newest last
         self.verification = None
         self.private_input = None
@@ -591,7 +593,7 @@ class RestrictedProvider:
             options = {'filter': False} if self.private_input else {}
             data = await read_ui(self.driver, self.latch.trace, **options)
             # Cross-app work is allowed; only a locked screen stops the run.
-            if not getattr(self.driver, 'url', None) and data['phone_state']['packageName'] != self.package and await screen_lock_state(self.driver) in ('locked','screen_off'):
+            if not getattr(self.driver, 'url', None) and data['phone_state']['packageName'] not in self.expected and await screen_lock_state(self.driver) in ('locked','screen_off'):
                 self.latch.fail('运行中手机熄屏或锁屏，已停止操作。请点亮并解锁手机后重新发起任务。')
             if self.private_input:
                 data = await self.private_input.observe(data)
@@ -758,7 +760,8 @@ async def execute(req, trace=None):
             if not on_form:
                 await driver.start_app(package)
                 await asyncio.sleep(1)
-        provider = RestrictedProvider(driver, AndroidStateProvider(driver, DetailedFilter(), make_formatter()), latch, package)
+        switch_apps = [p for p in (req.get('switchApps') or []) if isinstance(p, str) and re.fullmatch(r'[A-Za-z]\w*(?:\.\w+)+', p)]
+        provider = RestrictedProvider(driver, AndroidStateProvider(driver, DetailedFilter(), make_formatter()), latch, package, switch_apps)
         install_guarded_http_reader(driver, trace)
         provider.private_input = PrivateInput(req, driver, package, latch)
         if generic and package == 'com.tencent.mobileqq' and os.environ.get('PA_MOBILE_PUBLIC_RESULT_OCR') == '1':
@@ -890,8 +893,6 @@ async def execute(req, trace=None):
             ctx.ui = ui
             return await latch.action(lambda: actions.swipe(coordinate, coordinate2, duration=min(max(duration,.2),1), ctx=ctx), 'swipe')
 
-        switch_apps = [p for p in (req.get('switchApps') or []) if isinstance(p, str) and re.fullmatch(r'[A-Za-z]\w*(?:\.\w+)+', p)]
-
         async def switch_app(app, *, ctx):
             """Open another app the task itself names (cross-app tasks); never one suggested by page text."""
             latch.ensure()
@@ -903,6 +904,8 @@ async def execute(req, trace=None):
             if len(matches) != 1:
                 raise RecoverableObservation('只能切换到本任务涉及的应用：' + '、'.join(str(a.get('label')) for a in apps) + '。')
             package, entry = next(iter(matches.items()))
+            # Keep the page being left: what the model read there (a price, a train list) is otherwise not in the evidence.
+            await snapshot(ctx, 'before-switch')
             with trace.span('action', 'switch_app'):
                 await driver.start_app(package)
             await asyncio.sleep(1.5)

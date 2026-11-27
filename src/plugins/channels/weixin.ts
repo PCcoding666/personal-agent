@@ -110,7 +110,7 @@ export class WeixinApi {
   }
 
   async sendText(to: string, text: string, contextToken?: string, clientId?:string): Promise<void> {
-    const receipt=await this.post<{ret?:number;errcode?:number}>('sendmessage', {
+    const receipt=await this.post<{ret?:number;errcode?:number;errmsg?:string}>('sendmessage', {
       msg: {
         from_user_id: '',
         to_user_id: to,
@@ -121,7 +121,11 @@ export class WeixinApi {
         context_token: contextToken,
       },
     });
-    if ((receipt.ret !== undefined && receipt.ret !== 0) || (receipt.errcode !== undefined && receipt.errcode !== 0)) throw new Error(`微信发送被拒绝：${receipt.errcode ?? receipt.ret}`);
+    if ((receipt.ret !== undefined && receipt.ret !== 0) || (receipt.errcode !== undefined && receipt.errcode !== 0)) {
+      // 带上 ret、errcode 和接口说明，排查时能分清配额、令牌过期还是内容问题。
+      const detail = [receipt.ret !== undefined ? `ret=${receipt.ret}` : '', receipt.errcode !== undefined ? `errcode=${receipt.errcode}` : '', typeof receipt.errmsg === 'string' ? receipt.errmsg.slice(0, 120) : ''].filter(Boolean).join(' ');
+      throw new Error(`微信发送被拒绝：${detail}`);
+    }
   }
 
   // ---------- 扫码登录 ----------
@@ -490,6 +494,17 @@ export class WeixinChannel implements ChannelProvider, InboundSource {
 
   /** 处理一条入站消息；测试也直接调用。 */
   async handle(control: ControlService, m: WeixinMessage): Promise<void> {
+    // 本人的每条新消息带来新的会话令牌，微信也重新放行回复（实测每条入站后约放行 10 条）。
+    // 先处理这条消息、回答它，再立即补发之前没送达的消息，不等退避时间。
+    const fresh = m.message_type === 1 && !!m.context_token && !!this.account?.userId && m.from_user_id === this.account.userId;
+    try {
+      await this.receive(control, m);
+    } finally {
+      if (fresh) await control.resumeOutbox();
+    }
+  }
+
+  private async receive(control: ControlService, m: WeixinMessage): Promise<void> {
     if (m.message_type !== 1) return; // 机器人自己的消息
     const from = m.from_user_id ?? '';
     if (!this.account?.userId || from !== this.account.userId) {

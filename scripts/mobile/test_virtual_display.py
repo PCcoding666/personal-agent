@@ -163,7 +163,8 @@ class HiddenDisplayTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(a[0] == 'push' for a in f.calls))
         command = f.spawned[0]
         self.assertTrue(command.startswith('cp /data/local/tmp/pa-scrcpy-5.0.1.keep /data/local/tmp/pa-scrcpy-'))
-        for option in ('new_display=1220x2712/440', 'power_on=false', 'control=false', 'max_fps=1', 'cleanup=true'):
+        for option in ('new_display=1220x2712/440', 'power_on=false', 'control=false', 'max_fps=1', 'cleanup=true',
+                       'display_ime_policy=hide'):
             self.assertIn(option, command)
         await f.close()
         self.assertTrue(f.proc.terminated)

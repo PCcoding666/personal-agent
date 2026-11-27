@@ -21,6 +21,9 @@ export interface MobileOptions {
   virtualDisplay?: boolean;
   /** adb address of the same phone over the network, e.g. 100.86.1.119:5555. Falls back to the Portal when unreachable. */
   adbSerial?: string;
+  /** Every 3 minutes the service checks the phone (Portal, network adb, accessibility, battery whitelist) and messages
+   * the owner when something breaks or recovers. On by default for a wireless Portal; false turns it off. */
+  healthCheck?: boolean;
   controlFile?: string;
   run?: (request: MobileRequest) => Promise<MobileResult>;
 }
@@ -31,6 +34,8 @@ export interface MobileRequest extends Omit<MobileOptions, 'run'> {
   nearbyQuery?: string;
   scenario?: 'nearby_restaurants' | 'meituan_booking' | 'dianping_booking' | 'taobao_water' | 'meituan_queue' | 'meituan_waima' | 'event_registration' | 'generic_mobile';
   expectedPackage?: string;
+  /** Packages a cross-app generic task may switch between (the worker exposes switch_app when there are two or more). */
+  switchApps?: string[];
   currentApp?: true;
   appName?: string;
   privateFormOnly?: true;
@@ -140,6 +145,7 @@ export async function runMobile(request: MobileRequest, progress?: (text: string
   if (request.scenario === 'nearby_restaurants' && !validNearbyQuery(request.nearbyQuery)) throw new Error('缺少有效的附近餐厅搜索关键词');
   if (request.scenario && !['nearby_restaurants', 'meituan_booking', 'dianping_booking', 'taobao_water', 'meituan_queue', 'meituan_waima', 'event_registration', 'generic_mobile'].includes(request.scenario)) throw new Error('不支持的手机测试场景');
   if(request.expectedPackage!==undefined&&!validAndroidPackage(request.expectedPackage))throw new Error('手机目标应用包名无效');
+  if(request.switchApps!==undefined&&(!Array.isArray(request.switchApps)||!request.switchApps.every(validAndroidPackage)))throw new Error('可切换的应用包名无效');
   if(request.appName!==undefined&&!validAppName(request.appName))throw new Error('目标应用名称无效');
   if(request.scenario==='generic_mobile'&&((!request.expectedPackage&&!request.appName&&request.currentApp!==true)||
     ((request.expectedPackage||request.appName)&&request.currentApp===true)))throw new Error('请指定目标应用，或明确使用手机当前应用。');

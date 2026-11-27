@@ -128,7 +128,10 @@ class VirtualDisplay:
         run = f'{DEVICE_DIR}/pa-scrcpy-{scid}.jar'
         options = ['scid=' + scid, 'log_level=info', 'video=true', 'audio=false', 'control=false', 'tunnel_forward=true',
                    'new_display=' + self.size, f'max_fps={self.max_fps}', f'video_bit_rate={self.bit_rate}', 'send_device_meta=false',
-                   'send_frame_meta=false', 'send_dummy_byte=true', 'power_on=false', 'cleanup=true']
+                   'send_frame_meta=false', 'send_dummy_byte=true', 'power_on=false', 'cleanup=true',
+                   # Without this HyperOS shows the keyboard of a field focused on the hidden display on the main
+                   # screen, in front of whoever is using the phone. Input still reaches the field (Android 12+).
+                   'display_ime_policy=hide']
         # The server deletes its own jar on start (cleanup), so each run gets a fresh local copy.
         command = f'cp {keep} {run} && CLASSPATH={run} app_process / com.genymobile.scrcpy.Server {version} ' + ' '.join(options)
         self.proc = await self._spawn(command)
