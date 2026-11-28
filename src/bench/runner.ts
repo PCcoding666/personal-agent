@@ -1,0 +1,269 @@
+// `pa bench run`: plays a suite's cases on the phone through the production runMobile entry and records each attempt.
+// A run is resumable: rerunning the same command skips (case, repeat) slots that already have a gradable attempt.
+import { execFile, execFileSync } from 'node:child_process';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import type { MobileOptions, MobileRequest, MobileResult } from '../mobile/runtime.ts';
+import { attemptRow, rawFromRun } from './classify.ts';
+import { caseGoal, loadSuite, selectCases, sha256, type BenchCase, type Suite } from './suite.ts';
+import {
+  SCHEMA, appendAttempt, attemptKey, latestGrades, readAttempts, readGrades, readManifest, runPath, scoredAttempts, writeManifest,
+  type Attempt, type DeviceInfo, type HarnessInfo, type Manifest,
+} from './store.ts';
+
+export interface BenchRunOptions {
+  suiteDir: string;
+  benchRoot: string;
+  runId?: string;
+  model: string;
+  variant: string;
+  cases: string[];
+  repeat: number;
+  maxInfraRetries: number;
+  device: string;
+  display: 'virtual' | 'main';
+  /** Force-stop each case's apps first so every attempt starts from the app's launch screen. Needs adb. */
+  coldStart: boolean;
+  /** Replaces mobile.python for case runs, e.g. a read-only benchmark policy wrapper. Its files are hashed into the manifest. */
+  worker?: string;
+  dryRun?: boolean;
+}
+
+export interface BenchDeps {
+  mobile: MobileOptions;
+  runMobile: (request: MobileRequest) => Promise<MobileResult>;
+  harness: (worker?: string) => HarnessInfo;
+  adb: (serial: string, args: string[], timeoutMs?: number) => Promise<string>;
+  log: (line: string) => void;
+  sleep: (ms: number) => Promise<void>;
+  now: () => Date;
+  controlFile: string;
+  signal?: AbortSignal;
+}
+
+export type StopReason = 'done' | 'dry_run' | 'paused' | 'cancelled' | 'device_unavailable' | 'infra_unstable' | 'device_busy' | 'unexpected_submission';
+export interface BenchRunSummary { runId: string; dir: string; stop: StopReason; attempts: number; pendingGrades: number }
+
+const BUSY_WAIT_MS = 15_000;
+const MAX_BUSY_WAITS = 120;
+const INFRA_PAUSE_MS = 10_000;
+const MAX_CONSECUTIVE_INFRA = 3;
+
+const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9.]+/g, '-').replace(/^-+|-+$/g, '') || 'x';
+
+export function defaultRunId(suite: Suite, model: string, variant: string, now: Date) {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-CA', { timeZone: suite.timezone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
+    .formatToParts(now).map(p => [p.type, p.value]));
+  const stamp = `${parts.year}${parts.month}${parts.day}-${parts.hour}${parts.minute}`;
+  return [suite.id, slug(model), variant === 'default' ? '' : slug(variant), stamp].filter(Boolean).join('-');
+}
+
+/** Repeat-major order, so a run that stops early has still seen every case once. */
+export function planSlots(cases: BenchCase[], repeat: number) {
+  const slots: { c: BenchCase; repeat: number }[] = [];
+  for (let r = 0; r < repeat; r++) for (const c of cases) slots.push({ c, repeat: r });
+  return slots;
+}
+
+export function slotState(attempts: Attempt[], caseId: string, repeat: number) {
+  const mine = attempts.filter(a => a.caseId === caseId && a.repeat === repeat);
+  return { done: mine.some(a => !a.infra), infraFailures: mine.filter(a => a.infra && a.status !== 'device_busy').length };
+}
+
+function paused(controlFile: string) {
+  try { return JSON.parse(readFileSync(controlFile, 'utf8')).paused === true; } catch { return false; }
+}
+
+async function withEnv<T>(vars: Record<string, string>, fn: () => Promise<T>): Promise<T> {
+  const saved = Object.fromEntries(Object.keys(vars).map(k => [k, process.env[k]]));
+  Object.assign(process.env, vars);
+  try { return await fn(); } finally {
+    for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
+  }
+}
+
+/** Case context for a custom worker. The PA_VBENCH_ and PA_REDMI_ names keep the 2026-11 worker folders usable. */
+export function workerEnv(c: BenchCase, index: number, packages: string[], python: string): Record<string, string> {
+  return {
+    PA_BENCH_CASE_ID: c.id, PA_BENCH_QUERY: c.query, PA_BENCH_PACKAGES: JSON.stringify(packages), PA_BENCH_PYTHON: python,
+    PA_VBENCH_PYTHON: python, PA_VBENCH_PACKAGE: packages[0], PA_VBENCH_ORIGINAL: c.query, PA_VBENCH_TASK_ID: String(1001 + index),
+    PA_REDMI_ALLOWED_PACKAGES: JSON.stringify(packages),
+  };
+}
+
+async function deviceInfo(deps: BenchDeps, serial: string | null, packages: string[]): Promise<Pick<DeviceInfo, 'props' | 'appVersions'>> {
+  if (!serial) return {};
+  const props: Record<string, string> = {}, appVersions: Record<string, string> = {};
+  for (const prop of ['ro.product.manufacturer', 'ro.product.model', 'ro.build.version.release', 'ro.build.version.incremental']) {
+    try { const v = (await deps.adb(serial, ['shell', 'getprop', prop], 10_000)).trim(); if (v) props[prop] = v; } catch {}
+  }
+  for (const pkg of packages) {
+    try {
+      const out = await deps.adb(serial, ['shell', `dumpsys package ${pkg} | grep -m1 versionName=`], 15_000);
+      const v = out.match(/versionName=(\S+)/)?.[1];
+      if (v) appVersions[pkg] = v;
+    } catch {}
+  }
+  return { props, appVersions };
+}
+
+function compatible(m: Manifest, suite: Suite, opts: BenchRunOptions) {
+  const problems: string[] = [];
+  if (m.suite.casesSha256 !== suite.casesSha256) problems.push('题目文件已改动');
+  if (m.suite.suiteSha256 !== suite.suiteSha256) problems.push('suite.json 已改动');
+  if (m.model !== opts.model) problems.push(`模型不同（原 ${m.model}）`);
+  if (m.variant !== opts.variant) problems.push(`变体不同（原 ${m.variant}）`);
+  if (problems.length) throw Error(`不能续跑 ${m.runId}：${problems.join('；')}。请用新的运行名。`);
+}
+
+export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<BenchRunSummary> {
+  const suite = loadSuite(opts.suiteDir);
+  const selected = selectCases(suite, opts.cases);
+  if (!Number.isInteger(opts.repeat) || opts.repeat < 1 || opts.repeat > 20) throw Error('--repeat 必须为 1–20');
+  if (!Number.isInteger(opts.maxInfraRetries) || opts.maxInfraRetries < 0 || opts.maxInfraRetries > 10) throw Error('--max-infra-retries 必须为 0–10');
+  const adbSerial = opts.device.startsWith('http') ? deps.mobile.adbSerial ?? null : opts.device;
+  if (opts.display === 'virtual' && !adbSerial) throw Error('后台虚拟屏需要 adb：请配置 mobile.adbSerial，或用 --display main');
+  const runId = opts.runId ?? defaultRunId(suite, opts.model, opts.variant, deps.now());
+  const dir = runPath(opts.benchRoot, runId);
+  const existing = existsSync(join(dir, 'manifest.json')) ? readManifest(dir) : undefined;
+  if (existing) compatible(existing, suite, opts);
+  const caseIds = [...new Set([...(existing?.options.cases ?? []), ...selected.map(c => c.id)])];
+  const cases = suite.cases.filter(c => caseIds.includes(c.id));
+  const repeat = Math.max(existing?.options.repeat ?? 1, opts.repeat);
+  const slots = planSlots(cases, repeat);
+  let attempts = existing ? readAttempts(dir) : [];
+  const todo = slots.filter(s => !slotState(attempts, s.c.id, s.repeat).done);
+
+  deps.log(`${existing ? '续跑' : '新建'} ${runId}：${cases.length} 题 × ${repeat} 次，待跑 ${todo.length} 个，模型 ${opts.model}，${opts.display === 'virtual' ? '后台虚拟屏' : '主屏'}`);
+  if (opts.dryRun) {
+    if (todo[0]) deps.log(`首题 ${todo[0].c.id} 发给助手：${caseGoal(suite, todo[0].c, deps.now())}`);
+    return { runId, dir, stop: 'dry_run', attempts: attempts.length, pendingGrades: 0 };
+  }
+
+  const packagesOf = (c: BenchCase) => c.apps.map(a => suite.apps[a]);
+  const session = {
+    startedAt: deps.now().toISOString(), harness: deps.harness(opts.worker),
+    device: { address: opts.device, display: opts.display, ...await deviceInfo(deps, adbSerial, [...new Set(cases.flatMap(packagesOf))]) },
+  };
+  const manifest: Manifest = existing ?? {
+    schema: SCHEMA, runId, createdAt: session.startedAt,
+    suite: { id: suite.id, path: suite.path, casesSha256: suite.casesSha256, suiteSha256: suite.suiteSha256 },
+    model: opts.model, variant: opts.variant,
+    options: { cases: caseIds, repeat, maxInfraRetries: opts.maxInfraRetries, maxSteps: deps.mobile.maxSteps ?? null, timeoutSec: deps.mobile.timeoutSec ?? null },
+    sessions: [],
+  };
+  manifest.options = { ...manifest.options, cases: caseIds, repeat };
+  manifest.sessions.push(session);
+  writeManifest(dir, manifest);
+
+  const { run: _unused, ...base } = deps.mobile;
+  const python = resolve(deps.mobile.python);
+  let verified = false, consecutiveInfra = 0, busyWaits = 0;
+  const finish = (stop: StopReason): BenchRunSummary => {
+    attempts = readAttempts(dir);
+    const pendingGrades = pendingAttempts(dir, attempts).length;
+    deps.log(`结束（${stop}）：共 ${attempts.length} 次尝试，${pendingGrades} 次待评分。评分：pa bench pending ${runId}`);
+    return { runId, dir, stop, attempts: attempts.length, pendingGrades };
+  };
+  const doctor = async () => {
+    for (let i = 0; i < 3; i++) {
+      if (deps.signal?.aborted) return false;
+      try {
+        const r = await deps.runMobile({ ...base, device: opts.device, model: opts.model, mode: 'doctor', goal: '检查评测设备连接',
+          virtualDisplay: false, artifactsDir: join(dir, 'connection'), controlFile: deps.controlFile, signal: deps.signal, timeoutSec: 30 });
+        if (r.status === 'ready') return true;
+        deps.log(`设备检查未通过：${r.status}`);
+      } catch (e) { deps.log(`设备检查失败：${(e as Error).message.split('\n')[0]}`); }
+      await deps.sleep(20_000);
+    }
+    return false;
+  };
+
+  for (const { c, repeat: r } of slots) {
+    const index = suite.cases.indexOf(c);
+    const packages = packagesOf(c);
+    for (;;) {
+      if (deps.signal?.aborted) return finish('cancelled');
+      if (paused(deps.controlFile)) return finish('paused');
+      const state = slotState(attempts, c.id, r);
+      if (state.done) break;
+      if (state.infraFailures > opts.maxInfraRetries) { deps.log(`${c.id}#${r + 1}：基础设施故障 ${state.infraFailures} 次，跳过`); break; }
+      if (!verified) {
+        if (!await doctor()) return finish(deps.signal?.aborted ? 'cancelled' : 'device_unavailable');
+        verified = true;
+      }
+      if (opts.coldStart && adbSerial) {
+        for (const pkg of packages) await deps.adb(adbSerial, ['shell', 'am', 'force-stop', pkg], 10_000).catch(() => {});
+      }
+      const goal = caseGoal(suite, c, deps.now());
+      const startedAt = deps.now().toISOString();
+      deps.log(`开始 ${c.id}#${r + 1}`);
+      const request: MobileRequest = {
+        ...base, device: opts.device, model: opts.model, mode: 'preview', scenario: 'generic_mobile', expectedPackage: packages[0],
+        // Without switchApps the worker gives the model no way to open the case's second app (the hidden display has no launcher).
+        ...(packages.length > 1 ? { switchApps: packages } : {}),
+        goal, privateViewOnly: true, virtualDisplay: opts.display === 'virtual', signal: deps.signal, controlFile: deps.controlFile,
+        python: opts.worker ? resolve(opts.worker) : deps.mobile.python, artifactsDir: join(dir, 'attempts', c.id),
+      };
+      const run = () => deps.runMobile(request).then(result => ({ result }), (error: Error) => ({ error }));
+      const outcome = await (opts.worker ? withEnv(workerEnv(c, index, packages, python), run) : run());
+      const { raw, artifactDir } = rawFromRun(outcome);
+      if (!artifactDir || !existsSync(artifactDir)) {
+        // Cancelled before the runner wrote anything, or the runner could not start: nothing to grade.
+        if (deps.signal?.aborted) return finish('cancelled');
+        throw 'error' in outcome ? outcome.error : Error('手机执行端没有返回证据目录');
+      }
+      const row = attemptRow(dir, c.id, r, artifactDir, raw, startedAt, deps.now().toISOString());
+      appendAttempt(dir, row);
+      attempts.push(row);
+      deps.log(`结束 ${c.id}#${r + 1}：${row.status}，${row.steps} 步${row.infra ? `，基础设施故障（${row.infra}），将重试` : ''}`);
+      if (row.submitted) return finish('unexpected_submission');
+      if (!row.infra) { consecutiveInfra = 0; busyWaits = 0; break; }
+      if (row.status === 'device_busy') {
+        if (++busyWaits > MAX_BUSY_WAITS) return finish('device_busy');
+        await deps.sleep(BUSY_WAIT_MS);
+        continue;
+      }
+      if (row.infra === 'interrupted') return finish('paused');
+      if (++consecutiveInfra >= MAX_CONSECUTIVE_INFRA) return finish('infra_unstable');
+      if (row.infra === 'device' || row.infra === 'mac_sleep') verified = false;
+      await deps.sleep(INFRA_PAUSE_MS);
+    }
+  }
+  return finish('done');
+}
+
+/** Scored attempts (the newest non-infra one per case and repeat) that have no grade yet. */
+export function pendingAttempts(dir: string, attempts = readAttempts(dir)): Attempt[] {
+  const graded = latestGrades(readGrades(dir));
+  return [...scoredAttempts(attempts).values()].flat().filter(a => !graded.has(attemptKey(a.caseId, a.attempt)));
+}
+
+// ---- default dependencies -------------------------------------------------------------------------------------------
+
+/** Hash of every file next to the worker entry (the wrapper and the Python it runs), not just the wrapper. */
+export function workerSha256(worker: string): string {
+  const entry = resolve(worker);
+  const folder = dirname(entry);
+  const files = readdirSync(folder).filter(f => f === entry.slice(folder.length + 1) || /\.(?:py|mjs|ts|sh|json)$/.test(f)).sort();
+  return sha256(files.map(f => `${f}\0${sha256(readFileSync(join(folder, f)))}`).join('\n'));
+}
+
+export function gitHarness(worker?: string): HarnessInfo {
+  const git = (args: string[]) => execFileSync('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 15_000, maxBuffer: 64 * 1024 * 1024 });
+  const paths = ['src', 'scripts', 'benchmarks'];
+  let gitCommit: string | null = null, gitDirty: boolean | null = null, diffSha256: string | null = null;
+  try {
+    gitCommit = git(['rev-parse', 'HEAD']).trim();
+    const diff = git(['diff', 'HEAD', '--', ...paths]);
+    const untracked = git(['ls-files', '--others', '--exclude-standard', '-z', '--', ...paths]).split('\0').filter(Boolean).sort();
+    gitDirty = Boolean(diff || untracked.length);
+    diffSha256 = gitDirty ? sha256(diff + '\n' + untracked.map(f => `${f}\0${sha256(readFileSync(f))}`).join('\n')) : null;
+  } catch {}
+  return { gitCommit, gitDirty, diffSha256, worker: worker ? { path: resolve(worker), sha256: workerSha256(worker) } : null };
+}
+
+export function adbExec(serial: string, args: string[], timeoutMs = 15_000): Promise<string> {
+  return new Promise((ok, fail) => execFile('adb', ['-s', serial, ...args], { timeout: timeoutMs, killSignal: 'SIGKILL', encoding: 'utf8' },
+    (error, stdout) => error ? fail(error) : ok(stdout)));
+}

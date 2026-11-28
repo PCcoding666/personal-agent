@@ -2,7 +2,7 @@ import { validNearbyCandidates, validNearbyQuery } from '../../mobile/nearby.ts'
 import { createHash } from 'node:crypto';
 import type { WorkerTools } from '../../core/plugin.ts';
 import type { Task, WorkerOutcome } from '../../core/types.ts';
-import { runMobile, formatMobileResult, normalizeQueueTarget, normalizeBookingTarget, validAndroidPackage, validAppName, validQueueSnapshot, publicWaimaTarget, requestsPrivateViewOnly, PRIVATE_MOBILE_WAIT, type MobileOptions, type MobileRequest, type QueueSnapshot, type QueueTarget } from '../../mobile/runtime.ts';
+import { runMobile, formatMobileResult, normalizeQueueTarget, normalizeBookingTarget, validAndroidPackage, validAppName, validQueueSnapshot, noWaitAnswer, publicWaimaTarget, requestsPrivateViewOnly, PRIVATE_MOBILE_WAIT, type MobileOptions, type MobileRequest, type QueueSnapshot, type QueueTarget } from '../../mobile/runtime.ts';
 
 export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: MobileOptions): Promise<WorkerOutcome> {
   if (!opts.enabled) return { status: 'failed', error: '手机工具未启用，请先配置 mobile.enabled 和 mobile.device' };
@@ -84,7 +84,7 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
       tools.actions.retryUnstarted(action.id);
       return {status:'waiting_device',checkpoint:cp};
     }
-    if (queueTarget && result.status === 'preview_ready' && !validQueueSnapshot(result.queue,queueTarget)) throw new Error('等位结果缺少对应门店及桌型证据');
+    if (queueTarget && result.status === 'preview_ready' && !validQueueSnapshot(result.queue,queueTarget) && !noWaitAnswer(result.queue,queueTarget)) throw new Error('等位结果缺少对应门店及桌型证据');
     if (scenario === 'nearby_restaurants' && result.status === 'preview_ready' && !validNearbyCandidates(result.candidates)) throw new Error('尚未从手机页面核对到门店候选');
     result.scenario=scenario;
     if(result.status==='waiting_user') {
@@ -116,6 +116,7 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
     if (takeTicket) {
       const q=result.queue!;
       if (q.ticketAvailability==='distance_limited') return {status:'done',summary:summary+'\n美团提示距离太远，现在不能取号，未取号。'};
+      if (!q.ready) return {status:'done',summary:summary+'\n现在不能取号，未取号。'};
       cp.queuePreview=q;
       return ticketPhase(cp, tools, opts, goal, queueTarget!);
     }

@@ -7,7 +7,7 @@ import time
 from uuid import UUID, uuid4
 
 PHASES={'run','model','retry','retry_wait','device_connect','observe','action','verification','orchestration','cleanup'}
-NAMES={'wait','inference_attempt','backoff','execute','achat','chat','connect','virtual_display','check_lock','launch_app','get_state','screenshot','click','type','system_button','swipe','complete','take_ticket','queue_policy','tool_policy','completion_gate','evidence','agent_run','restore_keyboard','tool_report'}
+NAMES={'wait','inference_attempt','backoff','execute','achat','chat','connect','virtual_display','check_lock','launch_app','get_state','screenshot','click','type','system_button','swipe','tap_text','switch_app','complete','take_ticket','queue_policy','tool_policy','completion_gate','evidence','agent_run','restore_keyboard','tool_report'}
 REASONS={'user_input_required','portal_timeout','portal_auth','portal_refused','ok','policy_rejected','timeout','cancelled','execution_error','action_unsuccessful','evidence_incomplete','verification_blocked','tool_reported_false','provider_rate_limit','provider_bad_request','device_offline','portal_unavailable','screen_locked','virtual_display_unavailable'}
 
 
@@ -16,6 +16,12 @@ class DeviceConnectionError(RuntimeError):
     def __init__(self, code, message):
         super().__init__(message)
         self.code=code
+
+
+class DeviceLinkLost(DeviceConnectionError):
+    """A call over network adb got no answer before its deadline: the connection is half-open."""
+    def __init__(self):
+        super().__init__('device_offline', '和手机的网络调试连接中断了，后台虚拟屏没有响应，已停止操作。')
 
 
 class PolicyRejection(ValueError):

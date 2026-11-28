@@ -9,20 +9,22 @@ import re
 import shlex
 import sys
 import time
+import unicodedata
 from typing import ClassVar
 from contextlib import nullcontext
-from portal_availability import read_ui, require_unlocked, screen_lock_state, validate_tree, ScreenUnlockWait
-from mobile_trace import Trajectory, reason_code, PolicyRejection, HumanVerification, ManualTakeover, DeviceConnectionError
+from portal_availability import install_guarded_http_reader, read_ui, require_unlocked, screen_lock_state, validate_tree, ScreenUnlockWait
+from mobile_trace import Trajectory, reason_code, PolicyRejection, HumanVerification, ManualTakeover, DeviceConnectionError, DeviceLinkLost
 from private_input import PrivateInput, PrivateHandoff
 
 from policy import (APP_PRIVACY_CONSENT_INSTRUCTION, PROTECTED, app_consent_action,
                     assert_same_target, check_search_target, check_target, flatten,
-                    is_app_privacy_consent, labels, preview_form)
+                    is_app_privacy_consent, labels, landed_on_product_detail, preview_form,
+                    rebound_search_entry, search_entry_key, rebind_target)
 
 from waima import waima_goal, waima_evidence, unlabeled_click_ok
 from virtual_display import VirtualDisplay, display_driver_class
 from gui_verification import GuiVerification, VERIFICATION_RULE
-from scenarios import scenario_for, generic_target, check_water_query, check_water_target, water_evidence, check_queue_target, queue_evidence, queue_barrier_reason, booking_evidence, booking_summary, check_booking_swipe, check_booking_choice, booking_next_step, check_ticket_navigation, ticket_button, confirm_button, ticket_evidence, TICKET_GOAL, own_label
+from scenarios import scenario_for, generic_target, app_matches, check_water_query, check_water_target, water_evidence, check_queue_target, queue_evidence, queue_barrier_reason, booking_evidence, booking_summary, check_booking_swipe, check_booking_choice, booking_next_step, check_ticket_navigation, ticket_button, confirm_button, ticket_evidence, TICKET_GOAL, own_label
 
 
 def traced_policy(trace, fn, *args, **kwargs):
@@ -36,7 +38,7 @@ def traced_policy(trace, fn, *args, **kwargs):
             unlabeled=fn is check_target and str(exc).startswith('目标不存在、不可见')
             recoverable=fn is assert_same_target or unknown_nav or unlabeled or (fn is check_search_target and not re.search(r'手机|电话|姓名|联系人|验证码|密码|地址',labels(args[0]) if args else ''))
             kind=RecoverableObservation if recoverable else PolicyRejection
-            hint='；未点击。请改用允许的入口：首页顶部搜索框、与目标完全同名的搜索建议、第一张结果卡片左侧门店图片、门店页的“排队”。' if unknown_nav else '；未点击。页面可能还在加载，先 wait 1–2 秒再读取，选择带文字的控件。' if unlabeled else '；请重新读取页面，先点击搜索入口进入可编辑搜索框，再输入。'
+            hint='；未点击。请改用允许的入口：首页顶部搜索框、与目标完全同名的搜索建议、第一张结果卡片左侧门店图片、门店页的“排队”。' if unknown_nav else '；未点击。页面可能还在加载，先 wait 1–2 秒再读取，选择带文字的控件。要关闭没有文字的弹窗图标，改按返回键（back）。' if unlabeled else '；请重新读取页面，先点击搜索入口进入可编辑搜索框，再输入。'
             raise kind(str(exc)+hint if recoverable else str(exc)) from exc
 
 
@@ -189,9 +191,16 @@ def wireless_connect_error(exc):
 ADB_SERIAL = re.compile(r'[A-Za-z0-9._-]+:\d{2,5}|[A-Za-z0-9]{6,32}')
 
 
-async def adb_reachable(serial, timeout=15):
-    """adb over the network survives until the phone reboots; reconnect it before every run."""
-    async def adb(*args):
+ECHO_TIMEOUT = 8
+
+
+async def adb_reachable(serial, timeout=15, reconnect=False):
+    """adb over the network survives until the phone reboots; reconnect it before every run.
+
+    reconnect=True drops the entry first: after a call timed out the link may be half-open,
+    and get-state still says "device" until the Mac notices minutes later.
+    """
+    async def adb(*args, timeout=timeout):
         proc = await asyncio.create_subprocess_exec('adb', *args, stdout=asyncio.subprocess.PIPE,
                                                     stderr=asyncio.subprocess.STDOUT, stdin=asyncio.subprocess.DEVNULL)
         try:
@@ -201,13 +210,17 @@ async def adb_reachable(serial, timeout=15):
             return ''
         return out.decode(errors='replace').strip()
     try:
-        if await adb('-s', serial, 'get-state') == 'device':
+        # A real round trip: get-state only reads the Mac's own table, which still says "device"
+        # for a link the phone dropped while the Mac slept.
+        async def answers():
+            return await adb('-s', serial, 'shell', 'echo', 'pa-ok', timeout=ECHO_TIMEOUT) == 'pa-ok'
+        if not reconnect and await answers():
             return True
         if ':' in serial:
-            # A stale entry (phone switched network) must be dropped before connect succeeds again.
+            # A stale entry (phone switched network, Mac slept) must be dropped before connect succeeds again.
             await adb('disconnect', serial)
             await adb('connect', serial)
-        return await adb('-s', serial, 'get-state') == 'device'
+        return await answers()
     except OSError:
         return False
 
@@ -220,6 +233,179 @@ async def clear_target_display(serial, timeout=15):
         await asyncio.wait_for(proc.wait(), timeout)
     except asyncio.TimeoutError:
         proc.kill(); await proc.wait()
+
+
+MEITUAN = 'com.sankuai.meituan'
+def app_frozen_hint(app):
+    return f'{app}在锁屏时被小米省电冻结了，后台虚拟屏没法继续：把手机里{app}的省电策略设为「无限制」后，锁屏也能在后台运行。'
+
+
+async def adb_text(*args, timeout=15):
+    proc = await asyncio.create_subprocess_exec('adb', *args, stdout=asyncio.subprocess.PIPE,
+                                                stderr=asyncio.subprocess.DEVNULL, stdin=asyncio.subprocess.DEVNULL)
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout)
+    except asyncio.TimeoutError:
+        proc.kill(); await proc.wait()
+        return ''
+    return out.decode(errors='replace')
+
+
+async def app_frozen(serial, package, since):
+    """Why HyperOS froze package after epoch second `since`, from its freezer's log; None if it did not.
+
+    With the main screen off, GreezeManager treats an app on a virtual display as gone to the
+    background and freezes it about 5-8 s after launch (2026-11-23: "FZ uid = 10290 reason =tobg").
+    A frozen app answers no accessibility reads, so the Portal serves only its last snapshot.
+    """
+    try:
+        listed = await adb_text('-s', serial, 'shell', f'cmd package list packages -U {shlex.quote(package)}')
+        uid = re.search(rf'package:{re.escape(package)} uid:(\d+)', listed)
+        if not uid:
+            return None
+        log = await adb_text('-s', serial, 'logcat', '-d', '-b', 'system', '-t', f'{since:.3f}', '-s', 'GreezeManager')
+    except OSError:
+        return None
+    found = re.findall(rf'FZ uid = {uid[1]} reason =(.+?) success', log)
+    return found[0].strip() if found else None
+
+
+def queue_answer(final_ui, earlier, target):
+    """Queue evidence from the final page, else from the pages this run read just before it.
+
+    Meituan can pop a verification over the page right as the agent finishes (2026-11-23 13:56); seconds
+    earlier the same run read the page itself, so an answer found there stands. A barrier or partial
+    reading of the final page (it has a reasonCode) is never replaced.
+    """
+    from scenarios import queue_evidence
+    fields = queue_evidence(final_ui, target)
+    if fields['ready'] or fields.get('reasonCode'):
+        return fields
+    for page in reversed(earlier):
+        found = queue_evidence(page, target)
+        if found['ready'] or found.get('reasonCode') in ('not_queueing', 'shop_closed', 'no_queue_entry'):
+            return dict(found, fromEarlierPage=True)
+    return fields
+
+
+# Drawn screens (携程's date picker, 2026-11-23) expose no accessibility text. macOS Vision reads the
+# screenshot on this Mac, and a tap is allowed only on text it read with confidence and that is not a
+# payment, submission or consent control.
+OCR_TAP_CONFIDENCE = .5
+GENERIC_PROTECTED = re.compile(r'提交|确认订单|付款|支付|取号|下单|发送|删除|注销|授权|publish|send|submit|purchase|checkout|delete', re.I)
+# Labelled buttons go through click, which checks the accessibility label; OCR taps are for options.
+OCR_TAP_REFUSED = re.compile(r'预订|预定|订票|立即|确认|同意|领取|收下|登录|注册')
+
+
+def ocr_key(text):
+    return re.sub(r'\s+', '', unicodedata.normalize('NFKC', str(text or ''))).casefold()
+
+
+def ocr_pixels(rows, width, height):
+    """Vision rows (normalized, top-left origin) as screen pixels; the screenshot matches tap coordinates."""
+    out = []
+    for row in rows:
+        try:
+            x, y, r, b = (float(v) for v in row['bounds'])
+            out.append({'text': str(row['text']), 'confidence': float(row.get('confidence', 0)),
+                        'box': [round(x*width), round(y*height), round(r*width), round(b*height)]})
+        except (KeyError, TypeError, ValueError):
+            continue
+    return out
+
+
+def pick_ocr_target(rows, text, after=None):
+    """The one OCR line reading `text`; with `after`, the nearest such line below the line reading `after`."""
+    want = ocr_key(text)
+    if not want:
+        raise RecoverableObservation('tap_text 需要屏幕上的文字；未点击。')
+    hits = [r for r in rows if ocr_key(r['text']) == want and r['confidence'] >= OCR_TAP_CONFIDENCE]
+    if after:
+        anchors = [r for r in rows if ocr_key(r['text']) == ocr_key(after) and r['confidence'] >= OCR_TAP_CONFIDENCE]
+        if len(anchors) != 1:
+            raise RecoverableObservation(f'屏幕上没有唯一一处「{after}」，无法定位；未点击。可以先用 read_screen_text 看屏幕上的文字。')
+        floor = anchors[0]['box'][3]
+        hits = sorted((r for r in hits if r['box'][1] >= floor), key=lambda r: (r['box'][1], r['box'][0]))
+        if len(hits) > 1 and hits[1]['box'][1] - hits[0]['box'][1] < (hits[0]['box'][3] - hits[0]['box'][1]) / 2:
+            raise RecoverableObservation(f'「{after}」下方同一行有多处「{text}」；未点击。')
+        hits = hits[:1]
+    if len(hits) != 1:
+        raise RecoverableObservation(
+            f'屏幕上{"没有识别到" if not hits else f"有 {len(hits)} 处"}「{text}」；未点击。'
+            + ('用 after 填它上方的标题（如月份）来区分。' if hits else '可以先用 read_screen_text 看屏幕上的文字。'))
+    return hits[0]
+
+
+def check_ocr_tap(target, rows, elements):
+    """Tap point for an OCR line, or a refusal when it is (or sits on) a payment, submit or consent control."""
+    text = target['text']
+    if PROTECTED.search(text) or GENERIC_PROTECTED.search(text):
+        raise PolicyRejection('预览模式禁止该操作：' + text[:40])
+    if OCR_TAP_REFUSED.search(text):
+        raise RecoverableObservation(f'「{text[:20]}」是按钮文字；文字识别点击只用于日期、城市等没有文字标签的选项，带文字的按钮请用 click。未点击。')
+    x1, y1, x2, y2 = target['box']
+    cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+    for row in rows:
+        a1, b1, a2, b2 = row['box']
+        if row is not target and a1 <= cx <= a2 and b1 <= cy <= b2 and (PROTECTED.search(row['text']) or GENERIC_PROTECTED.search(row['text'])):
+            raise PolicyRejection('预览模式禁止该操作：' + row['text'][:40])
+    blocked = re.compile(PROTECTED.pattern + '|' + GENERIC_PROTECTED.pattern, re.I)
+    if not unlabeled_click_ok({'bounds': f'{x1},{y1},{x2},{y2}'}, elements, blocked):
+        raise PolicyRejection('文字识别的位置与付款、提交等控件重叠；未点击。')
+    return cx, cy
+
+
+async def ocr_tap_point(png, text, after, elements, private=False):
+    """Read the screenshot on this Mac and return (target, rows, x, y), or refuse. Private pages are never read."""
+    if private:
+        raise PrivateHandoff('私密页面不做文字识别点击，请在手机上核对后继续。')
+    rows = await ocr_screen(png)
+    target = pick_ocr_target(rows, text, after)
+    x, y = check_ocr_tap(target, rows, elements)
+    return target, rows, x, y
+
+
+async def ocr_screen(path):
+    from nearby_restaurants import recognize
+    from PIL import Image
+    with Image.open(path) as image:
+        width, height = image.size
+    if width < 10 or height < 10:
+        return []   # the app blocks screen capture on this page (携程's flight list gives a 1x1 image)
+    return ocr_pixels(await recognize(path), width, height)
+
+
+def screen_text_summary(rows, captured=True):
+    """What read_screen_text tells the model: drawn text top to bottom with rough positions."""
+    if not captured:
+        return '这一页不允许截图，读不到画出来的文字；请直接用页面上的文字信息。'
+    rows = sorted((r for r in rows if r['confidence'] >= .3), key=lambda r: (r['box'][1] // 40, r['box'][0]))[:80]
+    lines = [f"{r['text']} @({(r['box'][0]+r['box'][2])//2},{(r['box'][1]+r['box'][3])//2})" for r in rows]
+    return '屏幕上画出来的文字（本机文字识别，从上到下，括号里是位置）：\n' + '\n'.join(lines or ['（没有识别到文字）'])
+
+
+def screenshot_captured(path):
+    from PIL import Image
+    with Image.open(path) as image:
+        return min(image.size) >= 10
+
+
+async def real_screenshots(driver):
+    """OCR tools need real pixels. The Redmi bench swaps every screenshot for a 1×1 placeholder (PRIVATE_IMAGE),
+    and OCR on it found nothing, so each tap_text call was a wasted, rejected step (2026-11-23)."""
+    try:
+        import io
+        from PIL import Image
+        with Image.open(io.BytesIO(await driver.screenshot())) as shot:
+            return shot.width >= 200 and shot.height >= 200
+    except Exception:
+        return False
+
+
+def read_only_lookup(req):
+    """Runs that only read the app are safe to repeat; a run that may take a queue ticket is not."""
+    return req.get('scenario') == 'nearby_restaurants' or (
+        req.get('scenario') == 'meituan_queue' and req.get('mode', 'preview') == 'preview')
 
 
 async def connect_wirelessly(driver, trace, latch, handshake=None):
@@ -295,18 +481,67 @@ async def traced_inference_call(original, trace, *args, retries=3, delay=1.0, **
             await asyncio.sleep(delay*attempt)
 
 
+def call_usage(response):
+    """Token counts from an OpenAI-compatible reply: DashScope (prompt/completion/cached_tokens) or the Astra adapter."""
+    raw = getattr(response, 'raw', None)
+    usage = raw.get('usage') if isinstance(raw, dict) else getattr(raw, 'usage', None)
+    if usage is None:
+        return None
+    get = (lambda k: usage.get(k)) if isinstance(usage, dict) else (lambda k: getattr(usage, k, None))
+    details = get('prompt_tokens_details') or {}
+    cached = details.get('cached_tokens') if isinstance(details, dict) else getattr(details, 'cached_tokens', None)
+    values = {'inputTokens': get('prompt_tokens') or get('input_tokens'),
+              'cachedInputTokens': cached if cached is not None else get('cached_input_tokens'),
+              'outputTokens': get('completion_tokens') or get('output_tokens')}
+    out = {k: int(v) for k, v in values.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
+    return out or None
+
+
+def run_usage(trace):
+    """Per-task totals for cost per task: model calls and their tokens, summed from the traced model steps."""
+    # Only finished calls: the start row is the same dict the span mutates, so it would carry the usage too.
+    calls = [row['usage'] for row in getattr(trace, 'rows', [])
+             if row.get('event') == 'end' and row.get('name') in ('achat', 'chat') and row.get('usage')]
+    if not calls:
+        return None
+    total = {'modelCalls': len(calls)}
+    for key in ('inputTokens', 'cachedInputTokens', 'outputTokens'):
+        total[key] = sum(call.get(key, 0) for call in calls)
+    return total
+
+
+def task_cost(usage, model, prices_path=None):
+    """元 for one task at list price: uncached input, cached input and output priced separately; None when the model has no
+    per-token price (qwen4-max is Token Plan only, Astra runs on the ChatGPT plan)."""
+    try:
+        table = json.loads(Path(prices_path or Path(__file__).with_name('model_prices.json')).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    price = (table.get('models') or {}).get(model)
+    if not usage or not price:
+        return None
+    cached = usage.get('cachedInputTokens', 0)
+    fresh = max(0, usage.get('inputTokens', 0) - cached)
+    total = fresh*price['input'] + cached*price.get('cachedInput', price['input']) + usage.get('outputTokens', 0)*price['output']
+    return round(total / 1e6, 4)
+
+
 def make_llm(req, key, trace=None):
     from llama_index.llms.openai_like import OpenAILike
     class ConfiguredLLM(OpenAILike):
         supports_native_tool_calls: ClassVar[bool] = True
         native_tool_api: ClassVar[str] = "chat_completions"
         async def achat(self, *args, **kwargs):
-            with trace.span("model","achat") if trace else nullcontext():
-                return await super().achat(*args, **kwargs)
+            with trace.span("model","achat") if trace else nullcontext() as span:
+                response = await super().achat(*args, **kwargs)
+                if span is not None and (usage := call_usage(response)): span.row['usage'] = usage
+                return response
 
         def chat(self, *args, **kwargs):
-            with trace.span("model","chat") if trace else nullcontext():
-                return super().chat(*args, **kwargs)
+            with trace.span("model","chat") if trace else nullcontext() as span:
+                response = super().chat(*args, **kwargs)
+                if span is not None and (usage := call_usage(response)): span.row['usage'] = usage
+                return response
 
         def _get_model_kwargs(self, **kwargs):
             values = super()._get_model_kwargs(**kwargs)
@@ -332,8 +567,11 @@ class RestrictedProvider:
 
     Direct reads intentionally bypass upstream accessibility restart/retry logic.
     """
-    def __init__(self, driver, provider, latch, package):
+    def __init__(self, driver, provider, latch, package, switch_apps=()):
         self.driver, self.provider, self.latch, self.package = driver, provider, latch, package
+        # Packages a cross-app task may switch to: being in front of one of them is not a sign of a lock screen.
+        self.expected = {package, *switch_apps}
+        self.recent = []  # the last few pages read in this run, newest last
         self.verification = None
         self.private_input = None
 
@@ -354,8 +592,11 @@ class RestrictedProvider:
             print('PA_PROGRESS 正在读取目标应用界面', file=sys.stderr, flush=True)
             options = {'filter': False} if self.private_input else {}
             data = await read_ui(self.driver, self.latch.trace, **options)
-            # Cross-app work is allowed; only a locked screen stops the run.
-            if not getattr(self.driver, 'url', None) and data['phone_state']['packageName'] != self.package and await screen_lock_state(self.driver) in ('locked','screen_off'):
+            # Cross-app work is allowed; only a locked screen stops the run, and only on the main screen. The hidden
+            # display keeps running while the phone is locked, so there leaving the task's apps (Back to the empty
+            # launcher, another app) is not a lock screen: the model reads that page and can switch_app back.
+            on_hidden_display = getattr(self.driver, 'display_id', None) is not None
+            if not on_hidden_display and not getattr(self.driver, 'url', None) and data['phone_state']['packageName'] not in self.expected and await screen_lock_state(self.driver) in ('locked','screen_off'):
                 self.latch.fail('运行中手机熄屏或锁屏，已停止操作。请点亮并解锁手机后重新发起任务。')
             if self.private_input:
                 data = await self.private_input.observe(data)
@@ -376,6 +617,7 @@ class RestrictedProvider:
                         span.finish('waiting_user','policy_rejected',['final-ui.json','final.png'],rule_code='human_verification')
                 raise HumanVerification('human_verification: 当前验证未能通过 GUI 完成，或需要本人验证。请在手机上处理后回复“好了”，我会继续原任务。')
             print('PA_PROGRESS 目标应用界面读取完成', file=sys.stderr, flush=True)
+            self.recent = (self.recent + [ui])[-3:]
             return ui
         except Exception as exc: self.latch.fail(exc)
 
@@ -403,6 +645,7 @@ async def execute(req, trace=None):
     from mobilerun.tools import AndroidDriver
     from portal_connection import connect_read_only, portal_driver
     from mobilerun.agent.utils import actions
+    from mobilerun.agent.action_result import ActionResult
     from mobilerun.tools.ui.provider import AndroidStateProvider
     from mobilerun.tools.filters import DetailedFilter
 
@@ -452,7 +695,7 @@ async def execute(req, trace=None):
         if not isinstance(serial, str) or not ADB_SERIAL.fullmatch(serial):
             raise ValueError('无线后台虚拟屏需要配置 mobile.adbSerial（例如 100.86.1.119:5555）')
         with trace.span('device_connect', 'connect') as span:
-            if await adb_reachable(serial):
+            if await adb_reachable(serial, reconnect=req.get('_reconnectAdb') is True):
                 device = serial
                 # A run killed mid-task leaves the Portal reading a display that no longer exists.
                 await clear_target_display(serial)
@@ -510,6 +753,9 @@ async def execute(req, trace=None):
         with trace.span("device_connect","launch_app"):
             if generic:
                 package = await generic_target(driver, req)
+                req['_package'] = package
+                if req.get('appName') and req.get('_appLabel') and req.get('_appLabel') != req.get('appName'):
+                    print(f"PA_PROGRESS 「{req.get('appName')}」对应手机上的「{req['_appLabel']}」", file=sys.stderr, flush=True)
             on_form = current_app
             if fill_only and not current_app:
                 observed = await read_ui(driver, trace)
@@ -517,9 +763,16 @@ async def execute(req, trace=None):
             if not on_form:
                 await driver.start_app(package)
                 await asyncio.sleep(1)
-        provider = RestrictedProvider(driver, AndroidStateProvider(driver, DetailedFilter(), make_formatter()), latch, package)
+        # A single-app task may still switch back to its own app after leaving it (the hidden display has no launcher).
+        switch_apps = [p for p in (req.get('switchApps') or []) if isinstance(p, str) and re.fullmatch(r'[A-Za-z]\w*(?:\.\w+)+', p)] or [package]
+        provider = RestrictedProvider(driver, AndroidStateProvider(driver, DetailedFilter(), make_formatter()), latch, package, switch_apps)
+        install_guarded_http_reader(driver, trace)
         provider.private_input = PrivateInput(req, driver, package, latch)
-        provider.private_input.guard_screenshots()
+        if generic and package == 'com.tencent.mobileqq' and os.environ.get('PA_MOBILE_PUBLIC_RESULT_OCR') == '1':
+            from public_result_ocr import guard_with_public_results
+            guard_with_public_results(provider.private_input, req['goal'].split('用户原话：')[-1], root)
+        else:
+            provider.private_input.guard_screenshots()
         if fill_only:
             await provider.get_state()
             if provider.private_input.filled:
@@ -527,6 +780,7 @@ async def execute(req, trace=None):
             return dict(status='incomplete', summary='当前页面没有识别到需要补填的私密字段。', steps=0)
         evidence = []
         step = 0
+        misdirected_search_entries = set()
 
         async def snapshot(ctx, name):
             nonlocal step
@@ -552,26 +806,51 @@ async def execute(req, trace=None):
             latch.ensure()
             before = ctx.ui.get_element(index) if ctx.ui else None
             ui = await snapshot(ctx, 'before-click')
+            rebound = rebound_search_entry(before, ctx.ui, ui) if generic and not provider.private_input.protected and ctx.ui else None
+            if rebound is not None:
+                index = rebound['index']
+            refound = None
+            if rebound is None and generic and not provider.private_input.protected:
+                moved = ui.get_element(index)
+                if not (moved and labels(moved) == labels(before or {}) and moved.get('bounds') == (before or {}).get('bounds')):
+                    # The page refreshed and renumbered: tap the identical control at its new index.
+                    refound = rebind_target(before, ui.elements)
+                    if refound is not None:
+                        index = refound['index']
             after = ui.get_element(index)
             if provider.private_input.protected and not provider.private_input.can_click(after):
                 raise PrivateHandoff('请在手机上核对该控件后继续。')
             print('PA_PROGRESS 尝试点击：' + str((after or {}).get('text',''))[:40] + ' ' + str((after or {}).get('resourceId',''))[-30:], file=sys.stderr, flush=True)
-            traced_policy(trace, assert_same_target, before, after)
+            if rebound is None and refound is None:
+                traced_policy(trace, assert_same_target, before, after)
+            entry_key = (ui.phone_state.get('packageName'), ui.phone_state.get('activityName'), search_entry_key(after)) if rebound else None
+            if entry_key is not None and entry_key in misdirected_search_entries:
+                raise RecoverableObservation('该入口上次直接打开了商品页。请从当前页面的分类、筛选或另一搜索入口继续。')
             consent = not provider.private_input.protected and app_consent_action(after)
             if consent and not (is_app_privacy_consent(before, ctx.ui, package) and
                                 is_app_privacy_consent(after, ui, package) and
                                 ctx.ui.phone_state.get('packageName') == ui.phone_state.get('packageName')):
                 reject_policy(trace, '当前按钮未核实为目标应用自身的隐私政策或用户服务协议。')
-            if generic and re.search(r'提交|确认订单|付款|支付|取号|下单|发送|删除|注销|授权|publish|send|submit|purchase|checkout|delete', own_label(after or {}), re.I):
+            if generic and GENERIC_PROTECTED.search(own_label(after or {})):
                 reject_policy(trace, 'protected_action')
             # Only the global order/payment block and target visibility remain.
             # Input boxes may have no text; in 歪马送酒, icon-only buttons are fine unless they overlap checkout/payment.
             if not consent and not (editable_node(after) and after.get('visible') is not False):
                 if not (req.get('scenario') == 'meituan_waima' and after and not PROTECTED.search(labels(after)) and unlabeled_click_ok(after, ui.elements, PROTECTED)):
-                    traced_policy(trace, check_target, after, ui.formatted_text)
+                    try:
+                        traced_policy(trace, check_target, after, ui.formatted_text)
+                    except RecoverableObservation as exc:
+                        if not (generic and ocr): raise
+                        raise RecoverableObservation(str(exc) + '日历、座位图等画出来的选项改用 tap_text（重复的数字用 after 填上方标题）。') from exc
             ctx.ui = ui
             print('PA_PROGRESS 点击：' + str(after.get('text', ''))[:60], file=sys.stderr, flush=True)
-            return await latch.action(lambda: actions.click(index, ctx=ctx))
+            outcome = await latch.action(lambda: actions.click(index, ctx=ctx))
+            if entry_key is not None and getattr(outcome, 'success', False):
+                destination = await snapshot(ctx, 'after-search-entry')
+                if destination.phone_state.get('packageName') == entry_key[0] and landed_on_product_detail(destination):
+                    misdirected_search_entries.add(entry_key)
+                    return ActionResult(success=True, summary='已点击这个搜索入口，随后打开了有购买按钮的商品页。请核对商品；与任务不符时返回，改用分类、筛选或另一个搜索入口。')
+            return outcome
 
         async def guarded_type(text, index=None, clear=False, *, ctx):
             ui = await snapshot(ctx, 'before-type')
@@ -617,6 +896,55 @@ async def execute(req, trace=None):
                 raise PrivateHandoff('请在手机上核对并操作私密页面。')
             ctx.ui = ui
             return await latch.action(lambda: actions.swipe(coordinate, coordinate2, duration=min(max(duration,.2),1), ctx=ctx), 'swipe')
+
+        async def switch_app(app, *, ctx):
+            """Open an app the task itself names (or return to the task's app); never one suggested by page text."""
+            latch.ensure()
+            if provider.private_input.protected:
+                raise PrivateHandoff('请在手机上核对当前页面后再切换应用。')
+            apps = [a for a in await driver.get_apps(include_system=True) if a.get('package') in switch_apps]
+            target = app.strip() if isinstance(app, str) else ''
+            matches = {a['package']: a for a in apps if a['package'] == target} or app_matches(apps, target)
+            if len(matches) != 1:
+                raise RecoverableObservation('只能切换到本任务涉及的应用：' + '、'.join(str(a.get('label')) for a in apps) + '。')
+            package, entry = next(iter(matches.items()))
+            # Keep the page being left: what the model read there (a price, a train list) is otherwise not in the evidence.
+            await snapshot(ctx, 'before-switch')
+            with trace.span('action', 'switch_app'):
+                await driver.start_app(package)
+            await asyncio.sleep(1.5)
+            print(f"PA_PROGRESS 切换应用：{entry.get('label')}", file=sys.stderr, flush=True)
+            return (True, f"已切换到「{entry.get('label')}」。请先重新读取页面再操作。")
+
+        async def tap_text(text, after=None, *, ctx):
+            latch.ensure()
+            ui = await snapshot(ctx, 'before-tap-text')
+            name = f'{step:03d}-before-tap-text'
+            with trace.span('verification', 'tool_policy') as span:
+                try:
+                    target, rows, cx, cy = await ocr_tap_point(root / (name + '.png'), text, after, ui.elements,
+                                                               provider.private_input.protected)
+                except PolicyRejection as exc:
+                    span.finish('blocked', 'policy_rejected', rule_code=exc.rule_code)
+                    raise
+            save(root / (name + '-ocr.json'), {'text': text, 'after': after, 'target': target, 'tap': [cx, cy], 'rows': rows})
+            print('PA_PROGRESS 文字识别点击：' + target['text'][:30], file=sys.stderr, flush=True)
+            ctx.ui = ui
+            async def tap():
+                await driver.tap(cx, cy)
+                return ActionResult(success=True, summary=f'已点击屏幕上识别出的「{target["text"]}」（{cx},{cy}），请重新读取页面核对结果。')
+            return await latch.action(tap, 'tap_text')
+
+        async def read_screen_text(*, ctx):
+            latch.ensure()
+            ui = await snapshot(ctx, 'before-read-text')
+            if provider.private_input.protected:
+                raise PrivateHandoff('私密页面不做文字识别，请在手机上核对后继续。')
+            png = root / f'{step:03d}-before-read-text.png'
+            captured = screenshot_captured(png)
+            rows = await ocr_screen(png) if captured else []
+            ctx.ui = ui
+            return ActionResult(success=captured, summary=screen_text_summary(rows, captured))
 
         async def guarded_wait(duration=1.0, *, ctx):
             latch.ensure()
@@ -667,6 +995,7 @@ async def execute(req, trace=None):
                 return await complete_preview(success, reason, message, ctx=ctx,
                                               prefer_message=generic and not (root / 'private-evidence').exists())
 
+        ocr = generic and await real_screenshots(driver)
         custom = {
             'wait': {'function':guarded_wait,'parameters':{'duration':{'type':'number','required':False}},'description':'Wait 0-10 seconds for the page to load; this is execution time, not approval waiting.'},
             'complete': {'function':guarded_complete, 'parameters':{'success':{'type':'boolean','required':True},'reason':{'type':'string','required':False},'message':{'type':'string','required':False}},
@@ -680,6 +1009,18 @@ async def execute(req, trace=None):
         }
         if ticket:
             custom['take_queue_ticket'] = {'function':take_queue_ticket,'parameters':{},'description':'Approved by the user: press the single ticket button on the target shop queue page; call again only for a confirmation dialog. Max 2 calls. Never use click for ticket buttons.'}
+        if generic and switch_apps:
+            custom['switch_app'] = {'function': switch_app, 'parameters': {'app': {'type': 'string', 'required': True}},
+                                    'description': 'Open an app that this task involves, by its name (e.g. 抖音), or return to it '
+                                                   'after leaving it. This is the only way to switch apps; the Home button is not available.'}
+        if ocr:
+            custom['tap_text'] = {'function': tap_text,
+                                  'parameters': {'text': {'type': 'string', 'required': True}, 'after': {'type': 'string', 'required': False}},
+                                  'description': 'Tap text drawn on screen without an accessibility label (calendar days, seat maps), verified by on-device OCR. '
+                                                 'text must match exactly one OCR line; when it repeats (25 in two months), set after to the heading above it, e.g. 2026年11月. '
+                                                 'Not for labelled buttons: use click.'}
+            custom['read_screen_text'] = {'function': read_screen_text, 'parameters': {},
+                                          'description': 'Read text drawn on the current screen (on-device OCR), e.g. calendar prices, when the UI tree has no labels.'}
         for spec in custom.values(): spec['function'] = latch.wrap(spec['function'])
         config = MobileConfig(
             agent=AgentConfig(max_steps=req['maxSteps'], streaming=False, reasoning=False, fast_agent=FastAgentConfig(vision=False, parallel_tools=False), app_cards=AppCardConfig(enabled=False)),
@@ -703,7 +1044,16 @@ async def execute(req, trace=None):
                 '可关闭推广弹窗的“下次再说”或“取消”。请用中文报告观察到的结果。用户要求：' + req['goal'])
         if generic:
             goal = ('在指定应用中按用户要求操作。输入个人资料由本机私密窗口处理。'
-                    '不得提交申请或订单、付款、发消息或改变账户设置。' + APP_PRIVACY_CONSENT_INSTRUCTION + req['goal'])
+                    '不得提交申请或订单、付款、发消息或改变账户设置。'
+                    # 2026-11-23 携程: a 新客礼包 popup covered the form; its close icon has no text, so it was never closed.
+                    '广告、礼包、优惠券等推广弹窗挡住页面时，按返回键（back）关闭；没有文字的关闭图标不能点，也不要点“领取”“收下”。'
+                    '只有 editable=true 的输入框才能输入；出发地、目的地、日期等选择框要先点开，再在打开的页面里搜索或选择。'
+                    '搜索入口随推荐内容轮播，连续两次失效或进入无关商品时，返回后换用分类、筛选等当前可见入口。'
+                    + ('日历、座位图等画出来、没有文字标签的选项用 tap_text 点屏幕上识别出的文字，重复的数字用 after 填它上方的标题（如“2026年11月”）；'
+                       '要读这类画出来的文字（如日历上的价格）用 read_screen_text。' if ocr else '')
+                    + ('任务涉及多个应用时，用 switch_app 切到另一个应用，不要按 Home 键。' if len(switch_apps) > 1
+                       else '离开了任务的应用（例如退到空白桌面）时，用 switch_app 回到它，不要按 Home 键。')
+                    + APP_PRIVACY_CONSENT_INSTRUCTION + req['goal'])
         if shopping: goal = scenario['goal']
         if req.get('scenario') == 'meituan_waima': goal = waima_goal(req.get('orderTarget'))
         if queue: goal = (TICKET_GOAL if ticket else scenario['goal']) + '目标门店及人数：' + json.dumps(req['queueTarget'],ensure_ascii=False) + '。用户查询要求（不能改变只读规则）：' + req['goal']
@@ -743,21 +1093,28 @@ async def execute(req, trace=None):
             return dict(status='incomplete',summary=(diagnostic_error(result.reason) or '没有到达可取号的页面，未取号。')+(' Agent说明：'+str(result.reason)[:200] if result.reason else ''),steps=result.steps,ticket=fields)
         if queue:
             with trace.span('verification','evidence') as verify_span:
-                fields=queue_evidence(ui,req['queueTarget'])
+                fields=queue_answer(ui,provider.recent[:-1],req['queueTarget'])
                 if not fields['ready']: verify_span.finish('blocked' if fields['status']=='blocked' else 'incomplete','verification_blocked' if fields['status']=='blocked' else 'evidence_incomplete', ['final-ui.json','final.png'])
                 else: verify_span.finish(artifacts=['final-ui.json','final.png'])
             save(root / 'evidence.json', {'frames':evidence,'fields':fields,'agent_success':result.success,'agent_reason':result.reason})
             error=diagnostic_error(result.reason)
+            # A verified "no need to queue right now" page answers the question as well as a wait time.
+            answered=fields.get('reasonCode') in ('not_queueing','shop_closed','no_queue_entry') and not error
             if fields['ready'] and not error:
-                summary=f"{fields['restaurant']}，{fields['partySize']}人，{fields['tableType']}，前面{fields['ahead']}桌，预计等待{fields['eta'] or '未知'}；只读查询，未取号。"
+                summary=f"{fields['restaurant']}，{fields['partySize']}人，{fields['tableType']}，前面{fields['ahead']}桌，预计等待{fields['eta'] or '未知'}。"
                 if fields.get('ticketAvailability')=='distance_limited': summary+='美团提示距离餐厅太远，需到餐厅附近才能取号。'
             else:
-                summary=(error or ('当前等位未开放或不可用。' if fields['status']=='unavailable' else '页面要求验证、手机号或付费，已停止。' if fields['status']=='blocked' else '未取得目标门店当前桌型及等待桌数的完整证据。')) + '只读查询，未取号。'
+                summary=error or ('当前等位未开放或不可用。' if fields['status']=='unavailable' else '页面要求验证、手机号或付费，已停止。' if fields['status']=='blocked' else '没在美团上找到这家店当前的桌型和等待桌数。')
             if fields.get('reasonCode')=='not_queueing':
-                summary=f"{fields['restaurant']}当前暂未排队，{fields['partySize']}人对应{fields['tableType']}（{fields['peopleRange'][0]}-{fields['peopleRange'][1]}人）。页面只有排队提醒，没有取号按钮，现在无法取号。未取号，也未设置提醒。"
+                summary=f"{fields['restaurant']}现在暂未排队，不用等位（{fields['partySize']}人对应{fields['tableType']}，{fields['peopleRange'][0]}-{fields['peopleRange'][1]}人）。美团上只能设置排队提醒，现在不能取号。"
+            if fields.get('reasonCode')=='shop_closed':
+                summary=f"{fields.get('shopName') or fields['restaurant']}现在{fields['businessStatus']}，不在营业时间（营业时间 {fields['hours']}），现在不用排队。"
+                if not fields['queueEntry']: summary+='美团店页上也没有排队入口。'
+            if fields.get('reasonCode')=='no_queue_entry':
+                summary=f"{fields.get('shopName') or fields['restaurant']}现在{fields['businessStatus']}（营业时间 {fields['hours']}）。美团店页上没有排队入口，查不到在线排队情况，要不要等位以到店为准。"
             if fields.get('reasonCode')=='distance_limited':
-                summary=f"{fields['restaurant']}，{fields['partySize']}人适用{fields['tableType']}（{fields['peopleRange'][0]}-{fields['peopleRange'][1]}人）。美团提示距离餐厅太远，需到附近才能取号；灰色桌型卡显示‘{fields['displayMessage']}’，但未核实实时等待桌数及预计时间。未取号。"
-            return dict(status='preview_ready' if fields['ready'] and not error else 'blocked' if fields['status']=='blocked' else 'incomplete',summary=summary,steps=result.steps,queue=fields)
+                summary=f"{fields['restaurant']}，{fields['partySize']}人适用{fields['tableType']}（{fields['peopleRange'][0]}-{fields['peopleRange'][1]}人）。美团提示距离餐厅太远，需到附近才能取号；灰色桌型卡显示‘{fields['displayMessage']}’，但未核实实时等待桌数及预计时间。"
+            return dict(status='preview_ready' if (fields['ready'] or answered) and not error else 'blocked' if fields['status']=='blocked' else 'incomplete',summary=summary,steps=result.steps,queue=fields)
         if req.get('scenario') == 'meituan_waima':
             with trace.span('verification','evidence') as verify_span:
                 fields = waima_evidence(ui, req.get('orderTarget'))
@@ -817,17 +1174,38 @@ async def execute(req, trace=None):
 async def run_with_fallback(req, trace):
     """A hidden display whose app stops answering falls back once to the main screen.
 
-    Some apps (Meituan on HyperOS) intermittently stop answering accessibility reads on a
-    virtual display. The nearby search is read-only, so it is safe to run again on the main
-    screen, which asks the person to unlock when needed.
+    On HyperOS, Meituan on a virtual display is frozen as a background app while the main screen
+    is off, unless its battery policy is unrestricted. Read-only lookups are safe to run again on
+    the main screen, which needs the phone unlocked.
     """
     from portal_availability import PortalReadFailure
+    since = time.time() - 5
     try:
         return await execute(req, trace)
-    except PortalReadFailure as exc:
-        if not (req.get('_hiddenDisplay') and req.get('scenario') == 'nearby_restaurants' and exc.phase == 'stale'):
+    except DeviceLinkLost:
+        if not (req.get('_hiddenDisplay') and read_only_lookup(req)):
             raise
-    print('PA_PROGRESS 后台虚拟屏里的美团没有响应，改用手机主屏继续（手机锁着时会提醒解锁）', file=sys.stderr, flush=True)
+        print('PA_PROGRESS 和手机的网络调试连接断了，重新连接后再查一次', file=sys.stderr, flush=True)
+        # Reconnecting drops the half-open link; if it stays down, the run uses the main screen.
+        retry = {**req, '_reconnectAdb': True}
+        retry.pop('_hiddenDisplay', None)
+        try:
+            return await execute(retry, trace)
+        finally:
+            req.update({k: v for k, v in retry.items() if k.startswith('_')})
+    except PortalReadFailure as exc:
+        if not (req.get('_hiddenDisplay') and exc.phase == 'stale'):
+            raise
+        frozen = await app_frozen(req['adbSerial'], req.get('_package') or MEITUAN, since) if req.get('adbSerial') else None
+        if frozen:
+            req['_appFrozen'] = frozen
+        # Only read-only lookups are repeated; a general app task may already have clicked things.
+        if not read_only_lookup(req):
+            raise
+    if req.get('_appFrozen'):
+        print('PA_PROGRESS 美团在锁屏时被小米省电冻结了，改用手机主屏继续（手机锁着时会提醒解锁）', file=sys.stderr, flush=True)
+    else:
+        print('PA_PROGRESS 后台虚拟屏里的美团没有响应，改用手机主屏继续（手机锁着时会提醒解锁）', file=sys.stderr, flush=True)
     fallback = {**req, 'virtualDisplay': False}
     fallback.pop('_hiddenDisplay', None)
     try:
@@ -839,7 +1217,10 @@ async def run_with_fallback(req, trace):
 def main():
     os.umask(0o077)
     from portal_connection import bypass_proxy_for_loopback
+    from mac_power import hold_awake, note_sleep
     bypass_proxy_for_loopback()
+    awake = hold_awake()
+    wall_start = time.time()
     req = json.load(sys.stdin)
     root = Path(req['artifactDir'])
     started = time.monotonic()
@@ -882,9 +1263,18 @@ def main():
     pressed=bool(req.get('_ticketPressed'))
     if pressed and result['status'] not in {'ticket_taken','incomplete'}:
         result['summary']='已点击取号，之后出错，取号结果不明。请查看美团短信或App里的排队记录，不会自动重试或取消。原因：'+result['summary'][:300]
+    note_sleep(result, wall_start)
+    if (usage := run_usage(trace)):
+        result['usage'] = usage
+        cost = task_cost(usage, req.get('model'))
+        if cost is not None: result['costCny'] = cost
+    if req.get('_appFrozen') and result['status'] != 'preview_ready':
+        result['summary'] += app_frozen_hint(req.get('appName') or '美团')
+        result['appFrozen'] = req['_appFrozen']
     result.update(artifactDir=str(root), device=req['device'], model=req.get('model',''), submitted=pressed, elapsedSec=round(time.monotonic()-started,2))
     save(root / 'result.json', result)
     print('PA_RESULT '+json.dumps(result,ensure_ascii=False),flush=True)
+    if awake: awake.terminate()
     return code
 
 

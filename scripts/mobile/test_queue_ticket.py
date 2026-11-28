@@ -84,6 +84,50 @@ class OffPeakPageTests(unittest.TestCase):
         with self.assertRaises(ValueError): s.check_queue_target(page.elements[-1],page,{'restaurant':'八方来财自助重庆火锅(同顺街店)','partySize':4})
 
 
+class ClosedShopTests(unittest.TestCase):
+    SHOP='黑山牛肉汤火锅（维家思西门店）'
+    def page(self,*rows):
+        cells=[(self.SHOP,'33,603,1187,680'),('4.4','50,691,98,735'),*rows,('50 元代金券','55,1639,292,1700'),(' 10:30-21:30','55,1708,246,1752')]
+        return SimpleNamespace(elements=[dict(text=t,index=i,className='TextView',visible=True,bounds=b) for i,(t,b) in enumerate(cells)],
+                               formatted_text='',screen_width=1220,screen_height=2712)
+
+    def test_closed_header_answers_with_hours_and_no_queue_entry(self):
+        ev=s.queue_evidence(self.page(('休息中','33,890,132,934'),('11:30-23:30','149,890,328,934'),('可预订','578,890,684,934')),{'restaurant':self.SHOP,'partySize':4})
+        self.assertEqual((ev['status'],ev['reasonCode'],ev['businessStatus'],ev['hours'],ev['queueEntry']),('closed','shop_closed','休息中','11:30-23:30',False))
+        self.assertFalse(ev['ready'])
+        ev=s.queue_evidence(self.page(('休息中','33,890,132,934'),('11:30-14:00 17:00-22:00','149,890,500,934'),('排队','900,1200,1000,1250')),{'restaurant':self.SHOP,'partySize':4})
+        self.assertEqual((ev['hours'],ev['queueEntry']),('11:30-14:00 17:00-22:00',True))
+
+    def test_open_shop_without_queue_entry_is_an_answer(self):
+        target={'restaurant':self.SHOP,'partySize':4}
+        open_row=(('营业中','33,762,132,806'),('11:30-23:30','149,762,328,806'))
+        ev=s.queue_evidence(self.page(*open_row,('买单','531,1075,609,1127'),('满50减10','614,1082,740,1121')),target)
+        self.assertEqual((ev['status'],ev['reasonCode'],ev['businessStatus'],ev['hours']),('open','no_queue_entry','营业中','11:30-23:30'))
+        self.assertFalse(ev['ready'])
+        # A page that does offer a queue must be followed into the queue page, not answered here.
+        ev=s.queue_evidence(self.page(*open_row,('排队','531,1075,609,1127')),target)
+        self.assertNotIn(ev['status'],('open','closed'))
+        self.assertNotIn('reasonCode',ev)
+
+    def test_brand_only_target_answers_with_the_branch_on_the_page(self):
+        open_row=(('营业中','33,762,132,806'),('11:30-23:30','149,762,328,806'))
+        ev=s.queue_evidence(self.page(*open_row),{'restaurant':'黑山牛肉汤火锅','partySize':4})
+        self.assertEqual((ev['status'],ev['shopName'],ev['restaurant']),('open',self.SHOP,'黑山牛肉汤火锅'))
+        for other in ('黑山','牛肉汤火锅','黑山牛肉汤火锅（天河店）'):
+            with self.subTest(target=other):
+                self.assertNotIn(s.queue_evidence(self.page(*open_row),{'restaurant':other,'partySize':4})['status'],('open','closed'))
+
+    def test_closed_needs_target_header_row_with_hours(self):
+        target={'restaurant':self.SHOP,'partySize':4}
+        for rows in ((('休息中','33,890,132,934'),),                                      # voucher hours are on another row
+                     (('休息中','33,1500,132,1544'),('11:30-23:30','149,1500,328,1544')),  # too far below the name
+                     (('休息中','33,890,132,934'),('11:30-23:30','149,890,328,934'),('已打烊','33,1300,150,1344'))):
+            with self.subTest(rows=rows):
+                self.assertNotEqual(s.queue_evidence(self.page(*rows),target)['status'],'closed')
+        other={'restaurant':'黑山牛肉汤火锅（天河店）','partySize':4}
+        self.assertNotEqual(s.queue_evidence(self.page(('休息中','33,890,132,934'),('11:30-23:30','149,890,328,934')),other)['status'],'closed')
+
+
 if __name__=='__main__': unittest.main()
 
 

@@ -1,0 +1,230 @@
+import { spawn } from 'node:child_process';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { reconnectAdb } from './mac-power.ts';
+import type { MobileOptions } from './runtime.ts';
+
+// Phone health check: catch the failures that used to surface only as a failed task.
+// 2026-11-23 15:30 every accessibility service was switched off and phone tasks failed until
+// the user noticed; HyperOS also freezes task apps on the hidden display unless set to 无限制.
+// Read-only: it never changes a phone setting, it only tells the owner what to fix.
+
+export const PORTAL_PACKAGE = 'com.mobilerun.portal';
+const PORTAL_A11Y_CLASS = 'MobilerunAccessibilityService';
+
+/** Apps phone tasks open on the hidden display. Installed ones must be on the battery whitelist (省电策略「无限制」). */
+export const TASK_APPS: Record<string, string> = {
+  'com.sankuai.meituan': '美团',
+  'com.dianping.v1': '大众点评',
+  'com.taobao.taobao': '淘宝',
+  'ctrip.android.view': '携程旅行',
+  'com.autonavi.minimap': '高德地图',
+  [PORTAL_PACKAGE]: 'Mobilerun Portal',
+};
+
+export interface PhoneHealth {
+  portal: 'ok' | 'unreachable';
+  portalReason?: string;
+  adb: 'ok' | 'unreachable' | 'not_configured';
+  /** Read over adb; absent when adb is unavailable. */
+  accessibility?: 'on' | 'off' | 'crashed';
+  /** Installed task apps not on the battery whitelist; absent when adb is unavailable. */
+  restricted?: string[];
+}
+
+const MARK = '@@PA_HEALTH@@';
+const PHONE_SCRIPT = [
+  'settings get secure accessibility_enabled',
+  'settings get secure enabled_accessibility_services',
+  'dumpsys accessibility | grep "Crashed services"',
+  'dumpsys deviceidle whitelist',
+  'pm list packages',
+].join(`; echo ${MARK}; `);
+
+function portalService(entry: string): boolean {
+  const [pkg, cls = ''] = entry.trim().split('/');
+  return pkg === PORTAL_PACKAGE && cls.endsWith(PORTAL_A11Y_CLASS);
+}
+
+/** Reads the combined output of PHONE_SCRIPT. */
+export function parsePhoneState(out: string): { accessibility: 'on' | 'off' | 'crashed'; restricted: string[] } | undefined {
+  const parts = out.split(MARK);
+  if (parts.length !== 5) return undefined;
+  const [enabledFlag, services, crashed, whitelist, packages] = parts.map(p => p.trim());
+  const enabled = enabledFlag === '1' && services.split(':').some(portalService);
+  const crashedNow = (/Crashed services:\{(.*)\}/.exec(crashed)?.[1] ?? '').split(/[{},\s]+/).some(portalService);
+  const installed = new Set(packages.split('\n').map(l => l.trim().replace(/^package:/, '')).filter(Boolean));
+  if (!installed.has(PORTAL_PACKAGE)) return undefined;  // not the phone we expect, or the command was cut short
+  const unrestricted = new Set(whitelist.split('\n').map(l => l.trim().split(','))
+    .filter(f => f.length >= 2 && (f[0] === 'user' || f[0] === 'system')).map(f => f[1]));
+  const restricted = Object.entries(TASK_APPS).filter(([pkg]) => installed.has(pkg) && !unrestricted.has(pkg)).map(([, label]) => label);
+  return { accessibility: !enabled ? 'off' : crashedNow ? 'crashed' : 'on', restricted };
+}
+
+interface Run { ok: boolean; stdout: string; code?: string }
+
+function run(cmd: string, args: string[], timeoutMs: number, input?: string): Promise<Run> {
+  return new Promise(done => {
+    let stdout = '';
+    let settled = false;
+    const finish = (r: Run) => { if (!settled) { settled = true; clearTimeout(timer); done(r); } };
+    const child = spawn(cmd, args, { stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'ignore'] });
+    const timer = setTimeout(() => { child.kill('SIGKILL'); finish({ ok: false, stdout, code: 'TIMEOUT' }); }, timeoutMs);
+    child.stdout?.on('data', d => { stdout += d; });
+    child.on('error', err => finish({ ok: false, stdout, code: (err as NodeJS.ErrnoException).code }));
+    child.on('close', status => finish({ ok: status === 0, stdout }));
+    if (input !== undefined) child.stdin?.end(input);
+  });
+}
+
+export interface ProbeDeps {
+  run?: typeof run;
+  reconnect?: (serial: string) => Promise<void>;
+}
+
+export async function probePhone(config: MobileOptions, deps: ProbeDeps = {}): Promise<PhoneHealth> {
+  const exec = deps.run ?? run;
+  const portalRun = exec(resolve(config.python), ['scripts/mobile/portal_connection.py'], 25_000,
+    JSON.stringify({ device: config.device, tokenFile: config.tokenFile }));
+  const serial = config.adbSerial;
+  let phone: ReturnType<typeof parsePhoneState>;
+  if (serial) {
+    const read = async () => parsePhoneState((await exec('adb', ['-s', serial, 'shell', PHONE_SCRIPT], 15_000)).stdout);
+    phone = await read();
+    if (!phone) {
+      // A Mac sleep leaves a half-open link; redial once before calling adb down.
+      await (deps.reconnect ?? reconnectAdb)(serial);
+      phone = await read();
+    }
+  }
+  const portal = await portalRun;
+  const detail = portal.stdout.trim();
+  return {
+    portal: portal.ok ? 'ok' : 'unreachable',
+    ...(portal.ok ? {} : { portalReason: portal.code ?? (/^\w{1,50}$/.test(detail) ? detail : undefined) }),
+    adb: !serial ? 'not_configured' : phone ? 'ok' : 'unreachable',
+    ...(phone ?? {}),
+  };
+}
+
+export const A11Y_PATH = '设置 → 更多设置 → 无障碍 → 已下载的应用 → Mobilerun Portal（也可在设置里搜索“无障碍”）';
+
+/** One line per check, for `pa mobile health`. */
+export function describeHealth(h: PhoneHealth, serial?: string): string {
+  const lines = [
+    `Portal：${h.portal === 'ok' ? '连得上' : `连不上${h.portalReason ? `（${h.portalReason}）` : ''}`}`,
+    `网络调试：${h.adb === 'ok' ? `连得上（${serial}）` : h.adb === 'unreachable' ? `连不上（${serial}）` : '未配置 mobile.adbSerial'}`,
+  ];
+  if (h.accessibility) lines.push(`Portal 无障碍服务：${{ on: '已开启', off: '已关闭', crashed: '已崩溃' }[h.accessibility]}`);
+  if (h.restricted) lines.push(`省电策略不是「无限制」：${h.restricted.length ? h.restricted.join('、') : '无'}`);
+  return lines.join('\n');
+}
+
+interface Issue { signature: string; text: string }
+
+const UNREACHABLE_TICKS = 2;
+export const HEALTH_INTERVAL_MS = 3 * 60_000;
+
+const RECOVERED: Record<string, string> = {
+  portal: '手机上的 Portal 已重新连上。',
+  adb: '手机的网络调试已重新连上，任务恢复在后台虚拟屏运行。',
+  a11y: 'Mobilerun Portal 的无障碍服务已恢复。',
+  battery: '任务用到的 App 都已设为「无限制」。',
+};
+
+/** null = checked and healthy; a missing key = not observable this round, so its last state stands. */
+function issues(h: PhoneHealth, misses: { portal: number; adb: number }, serial?: string): Map<string, Issue | null> {
+  const out = new Map<string, Issue | null>();
+  if (misses.portal >= UNREACHABLE_TICKS) out.set('portal', {
+    signature: 'unreachable',
+    text: '连不上手机上的 Mobilerun Portal，手机任务暂时做不了。请看看手机是否联网、Tailscale 是否开着、Portal 是否还在运行。',
+  });
+  else if (h.portal === 'ok') out.set('portal', null);
+  // With the Portal down too the phone is simply offline; the Portal message covers it.
+  if (h.adb !== 'not_configured' && h.portal === 'ok') {
+    if (misses.adb >= UNREACHABLE_TICKS) out.set('adb', {
+      signature: 'unreachable',
+      text: `手机的网络调试（${serial}）连不上：后台虚拟屏和冻结检测暂时用不了，任务会改在主屏跑（需要解锁）。手机重启过的话，要插一次 USB 执行 adb tcpip 5555。`,
+    });
+    else if (h.adb === 'ok') out.set('adb', null);
+  }
+  if (h.accessibility) out.set('a11y', h.accessibility === 'on' ? null : {
+    signature: h.accessibility,
+    text: `Mobilerun Portal 的无障碍服务${h.accessibility === 'off' ? '被关掉了' : '崩溃了'}，所有手机任务都会失败。请在手机上重新打开：${A11Y_PATH}。`,
+  });
+  if (h.restricted) out.set('battery', h.restricted.length ? {
+    signature: h.restricted.join('、'),
+    text: `这些 App 的省电策略还不是「无限制」：${h.restricted.join('、')}。锁屏后在后台虚拟屏跑任务时，小米省电会冻结它们。请在手机的应用信息里把省电策略设为「无限制」。`,
+  } : null);
+  return out;
+}
+
+export interface HealthStateFile {
+  load(): Record<string, string>;
+  save(active: Record<string, string>): void;
+}
+
+export function healthStateFile(path: string): HealthStateFile {
+  return {
+    load() {
+      try { return existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')).active ?? {} : {}; } catch { return {}; }
+    },
+    save(active) {
+      try { writeFileSync(path, JSON.stringify({ active }, null, 2) + '\n'); } catch { /* best effort: worst case one repeat alert after a restart */ }
+    },
+  };
+}
+
+export interface HealthWatch {
+  probe: () => Promise<PhoneHealth>;
+  /** A running phone task reports its own failures; never probe under it. */
+  busy: () => boolean;
+  notify: (text: string) => Promise<void>;
+  log: (text: string) => void;
+  intervalMs: number;
+  serial?: string;
+  state?: HealthStateFile;
+  now?: () => number;
+}
+
+/**
+ * Returns a tick that probes the phone and messages the owner once per new problem and once when it clears.
+ * Unreachable links must fail twice in a row; readings over adb are definitive and alert at once.
+ */
+export function watchPhoneHealth(w: HealthWatch): () => Promise<void> {
+  const now = w.now ?? Date.now;
+  const active: Record<string, string> = w.state?.load() ?? {};
+  const misses = { portal: 0, adb: 0 };
+  let last: number | undefined;
+  let working = false;
+  return async () => {
+    if (working || w.busy()) return;
+    working = true;
+    try {
+      // A long gap means the Mac slept: failures from before it are not "in a row".
+      const t = now();
+      if (last !== undefined && t - last > 2 * w.intervalMs) misses.portal = misses.adb = 0;
+      last = t;
+      const h = await w.probe();
+      misses.portal = h.portal === 'ok' ? 0 : misses.portal + 1;
+      misses.adb = h.adb === 'unreachable' ? misses.adb + 1 : 0;
+      const lines: string[] = [];
+      for (const [key, issue] of issues(h, misses, w.serial)) {
+        if (issue && active[key] !== issue.signature) {
+          lines.push(issue.text);
+          active[key] = issue.signature;
+        } else if (!issue && active[key] !== undefined) {
+          lines.push(RECOVERED[key]);
+          delete active[key];
+        }
+      }
+      if (!lines.length) return;
+      w.state?.save(active);
+      const text = lines.length === 1 ? `手机巡检：${lines[0]}` : `手机巡检：\n${lines.map(l => `- ${l}`).join('\n')}`;
+      w.log(text);
+      await w.notify(text);
+    } finally {
+      working = false;
+    }
+  };
+}

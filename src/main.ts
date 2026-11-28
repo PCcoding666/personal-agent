@@ -21,7 +21,10 @@ import { WeixinState, loginWithQr } from './plugins/channels/weixin.ts';
 import { createStandaloneMobilePrivateContext, looksLikePrivateIdentity, privateInputNotice } from './private/inbox.ts';
 import { reconcileStandaloneGenericHold } from './private/broker.ts';
 import { watchPortal } from './mobile/portal-watch.ts';
+import { lastMacWake, reconnectAdb, watchMacWake } from './mobile/mac-power.ts';
+import { HEALTH_INTERVAL_MS, describeHealth, healthStateFile, probePhone, watchPhoneHealth } from './mobile/phone-health.ts';
 import { runMobile, formatMobileResult, parseQueueArgs, MEITUAN_PREVIEW_GOAL, TAOBAO_WATER_GOAL } from './mobile/runtime.ts';
+import { benchCommand } from './bench/cli.ts';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 process.chdir(ROOT);
@@ -47,7 +50,12 @@ else if (sub === 'events'){
   }finally{await app.close();}
 }
 else if (sub === 'mobile' && rest[0] === 'watch-portal') watchPortal(config.mobile);
+else if (sub === 'mobile' && rest[0] === 'health') await healthCommand();
 else if (sub === 'mobile') await mobileCommand(rest);
+else if (sub === 'bench') {
+  try { await benchCommand(rest, config); }
+  catch (e) { console.error((e as Error).message); process.exitCode ||= 1; }
+}
 else if (sub === 'help' || sub === '-h' || sub === '--help') console.log(HELP_CLI());
 else await serve();
 
@@ -64,12 +72,28 @@ function HELP_CLI(): string {
   pa events list|track|stop  查看跟踪事项，或按报名任务 ID 开始和停止跟踪
   pa mobile doctor        检查已配置的手机连接
   pa mobile watch-portal  每分钟检查无线 Portal，记录断线和恢复
+  pa mobile health        检查一次手机：Portal、网络调试、无障碍服务、省电策略（常驻服务每 3 分钟自动查，出问题发微信）
   pa mobile queue "<目标>" --restaurant "<门店>" [--party-size 4]  只读查等位
   pa mobile meituan       美团订位流程测试（不提交预订）
   pa mobile taobao-water  淘宝整箱矿泉水流程测试（不提交订单）
   pa mobile form           填写手机当前表单；可用 --app "<应用名称>" 指定 App
   pa mobile run "<目标>"   默认使用美团；加 --app "<应用名称>" 或 --current 可操作其他 App
+  pa bench run|pending|grade|report|import|list  手机评测：跑题、评分、对照（pa bench help 查看参数）
   --config <路径>           指定配置文件`;
+}
+
+function phoneHealthEnabled(): boolean {
+  return config.mobile.enabled && /^https?:\/\//.test(config.mobile.device) && config.mobile.healthCheck !== false;
+}
+
+async function healthCommand(): Promise<void> {
+  if (!config.mobile.enabled || !/^https?:\/\//.test(config.mobile.device)) {
+    console.error('请先启用手机任务并配置无线 Portal 地址'); process.exitCode = 2; return;
+  }
+  const h = await probePhone(config.mobile);
+  console.log(describeHealth(h, config.mobile.adbSerial));
+  const broken = h.portal !== 'ok' || h.adb === 'unreachable' || (h.accessibility && h.accessibility !== 'on');
+  if (broken) process.exitCode = 1;
 }
 
 async function mobileCommand(args: string[]): Promise<void> {
@@ -299,10 +323,31 @@ async function serve(): Promise<void> {
   const unlockTimer = setInterval(() => {
     void control.refreshScreenUnlock().catch(() => control.log('手机解锁检查暂时不可用'));
   }, 10_000);
+  // After the Mac wakes, redial network adb so the next phone task does not start on a dead link.
+  const adbSerial = config.mobile.adbSerial;
+  const wakeTick = config.mobile.enabled && adbSerial?.includes(':')
+    ? watchMacWake({ lastWake: lastMacWake, busy: () => control.mobileTaskRunning(), reconnect: () => reconnectAdb(adbSerial), log: m => control.log(m) })
+    : undefined;
+  const wakeTimer = wakeTick ? setInterval(() => void wakeTick().catch(() => {}), 20_000) : undefined;
+  // Phone health: tell the owner on WeChat when Portal, network adb, accessibility or a battery setting breaks.
+  const healthTick = phoneHealthEnabled() ? watchPhoneHealth({
+    probe: () => probePhone(config.mobile),
+    busy: () => control.mobileTaskRunning(),
+    notify: text => control.send(owner.id, { type: 'text', text }),
+    log: m => control.warn(m),
+    intervalMs: HEALTH_INTERVAL_MS,
+    serial: config.mobile.adbSerial,
+    state: healthStateFile(join(dirname(resolve(config.dbPath)), 'phone-health.json')),
+  }) : undefined;
+  const runHealth = () => void healthTick?.().catch(err => control.warn(`手机巡检出错：${(err as Error).message}`));
+  runHealth();
+  const healthTimer = healthTick ? setInterval(runHealth, HEALTH_INTERVAL_MS) : undefined;
   const wdTimer = setInterval(() => void watchdog.check().catch(() => {}), config.watchdog.intervalSec * 1000);
   const checkCases=()=>void control.cases.tick().catch(()=>control.log('跟踪事项检查暂时失败，将在下一轮重试'));
   checkCases();
   const caseTimer=setInterval(checkCases,REVIEW_INTERVAL_MS);
+  // 发件箱重试：没送达的消息按退避自行补发，不再依赖下一条新消息来触发。
+  const outboxTimer = setInterval(() => void control.flushMessages().catch((err) => control.warn(`发件箱重试失败：${(err as Error).message}`)), 30_000);
 
   let web: { url: string; close(): void } | undefined;
   const occupied: number[] = [];
@@ -388,7 +433,10 @@ async function serve(): Promise<void> {
     clearInterval(scanTimer);
     clearInterval(wdTimer);
     clearInterval(unlockTimer);
+    if (wakeTimer) clearInterval(wakeTimer);
+    if (healthTimer) clearInterval(healthTimer);
     clearInterval(caseTimer);
+    clearInterval(outboxTimer);
     web?.close();
     await app.close();
     process.exit(0);

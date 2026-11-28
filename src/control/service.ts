@@ -151,6 +151,13 @@ export class ControlService {
     if (process.env.PA_DEBUG) console.error(line);
   }
 
+  /** 事后要能查到的问题：除内存日志外也写 stderr（常驻服务里即 data/pa.log）。测试进程里只在 PA_DEBUG 时打印。 */
+  warn(msg: string): void {
+    const line = `[${this.now().toISOString()}] ${msg}`;
+    this.logs.push(line);
+    if (process.env.PA_DEBUG || !process.env.NODE_TEST_CONTEXT) console.error(line);
+  }
+
   get logLines(): readonly string[] {
     return this.logs;
   }
@@ -579,6 +586,11 @@ export class ControlService {
     await this.applyOutcome(task, outcome);
   }
 
+  /** True while a phone task is running in this service. */
+  mobileTaskRunning(): boolean {
+    return [...this.running].some(id => this.store.getTask(id)?.kind==='mobile_task');
+  }
+
   async refreshScreenUnlock(probe: UnlockProbe = probeScreenUnlock): Promise<void> {
     const mobile=this.config.mobile;
     if (this.checkingUnlock || !mobile.enabled || !/^https?:\/\//.test(mobile.device)) return;
@@ -865,12 +877,30 @@ export class ControlService {
     }
   }
 
-  async flushMessages({ remindersOnly = false } = {}): Promise<void> {
+  /**
+   * 发件箱：一轮接一轮串行发送，避免并发重复发送。失败的消息按退避重试（30 秒起翻倍，最长 30 分钟），
+   * 由常驻定时器、新消息和回复触发；force 时先清掉退避（渠道刚恢复）。
+   */
+  async flushMessages({ remindersOnly = false, force = false } = {}): Promise<void> {
     // A watchdog tick and a reply may race. Only one flush can send a row at a time.
     const request = ++this.flushRequest;
-    const flush = this.outboundFlush.then(() => this.deliverMessages(request, remindersOnly));
+    const flush = this.outboundFlush.then(() => {
+      if (force) this.store.resetMessageBackoff();
+      return this.deliverMessages(request, remindersOnly);
+    });
     this.outboundFlush = flush.catch(() => {});
     await flush;
+  }
+
+  /** 渠道恢复（收到本人新消息、拿到新会话令牌）后立即补发积压的消息。 */
+  resumeOutbox(): Promise<void> {
+    return this.flushMessages({ force: true });
+  }
+
+  /** 第 n 次失败后的下次重试时间：30 秒、1、2、4、8、16 分钟，之后每 30 分钟。 */
+  private outboxRetryAt(failures: number): string {
+    const delay = Math.min(30_000 * 2 ** Math.max(0, failures - 1), 30 * 60_000);
+    return new Date(this.now().getTime() + delay).toISOString();
   }
 
   private pendingDelivery() {
@@ -896,9 +926,15 @@ export class ControlService {
     const channel = this.ctx.require(this.ctx.channels, this.config.channel, '消息渠道');
     const { ordinary, reminders } = this.pendingDelivery();
     const blockedOwners = new Set(remindersOnly ? ordinary.map(message => message.ownerId) : []);
+    const nowMs = this.now().getTime();
 
     // Preserve the order of replies and other messages. Waiting reminders go last.
     for (const message of remindersOnly ? reminders : [...ordinary, ...reminders]) {
+      // Still backing off after a failed send: skip it, and keep this owner's reminders behind it.
+      if (message.nextAttemptAt && Date.parse(message.nextAttemptAt) > nowMs) {
+        if (!message.body.waitReminder) blockedOwners.add(message.ownerId);
+        continue;
+      }
       let body = message.body;
       if (body.waitReminder || legacyWaitReason(body)) {
         // Yield unsent reminders when another flush is waiting, such as a new reply.
@@ -929,14 +965,18 @@ export class ControlService {
         const outbound = durable ? { ...body, data: { ...body.data, durableDelivery: true } } : body;
         const receipt = outbound.data?.localOnly ? { status: 'accepted' as const } : await channel.send(message.ownerId, outbound);
         if (span) this.trace.end(span, receipt?.status === 'deferred' ? 'waiting_user' : 'success', receipt?.status === 'deferred' ? 'channel_buffered' : 'channel_accepted');
-        const sent = !durable || receipt?.status !== 'deferred';
-        this.store.markMessage(message.id, sent);
-        if (!sent && !body.waitReminder) blockedOwners.add(message.ownerId);
+        if (!durable || receipt?.status !== 'deferred') this.store.markMessage(message.id, true);
+        else {
+          this.store.markMessage(message.id, false, { error: '渠道暂存：还没有可用的会话令牌', retryAt: this.outboxRetryAt(message.attempts + 1) });
+          if (!body.waitReminder) blockedOwners.add(message.ownerId);
+        }
       } catch (err) {
         if (span) this.trace.end(span, 'error', 'channel_send_failed');
-        this.store.markMessage(message.id, false);
+        const error = (err as Error)?.message || String(err);
+        const retryAt = this.outboxRetryAt(message.attempts + 1);
+        this.store.markMessage(message.id, false, { error, retryAt });
         if (!body.waitReminder) blockedOwners.add(message.ownerId);
-        this.log(`消息发送失败（第 ${message.attempts + 1} 次）：${(err as Error).message}`);
+        this.warn(`消息 #${message.id} 发送失败（第 ${message.attempts + 1} 次，${retryAt} 后重试）：${error}`);
       } finally { if (noticeTask) this.sendingUnlockNotice.delete(message.id); }
     }
   }

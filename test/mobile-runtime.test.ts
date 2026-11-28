@@ -6,7 +6,7 @@ import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { setTimeout as wait } from 'node:timers/promises';
-import { runMobile, formatMobileResult, PRIVATE_MOBILE_EVIDENCE, PRIVATE_MOBILE_FILLED, type MobileRequest } from '../src/mobile/runtime.ts';
+import { runMobile, formatMobileResult, noWaitAnswer, PRIVATE_MOBILE_EVIDENCE, PRIVATE_MOBILE_FILLED, type MobileRequest } from '../src/mobile/runtime.ts';
 
 test('mobile runner redacts token-file credentials from split progress, logs and results', async () => {
   const root = mkdtempSync(join(tmpdir(), 'pa-mobile-redaction-'));
@@ -229,4 +229,19 @@ test('trace reconstruction preserves safe Portal timings, timeout correlation an
     assert.equal(wait.portalPath, undefined);
     assert.doesNotMatch(JSON.stringify(result), /ignored|secret/);
   } finally { rmSync(dir, {recursive:true, force:true}); }
+});
+
+test('只有核对过的“现在不用排队”页面才算查完', () => {
+  const target={restaurant:'黑山牛肉汤火锅（维家思西门店）',partySize:4};
+  const closed={ready:false,status:'closed',reasonCode:'shop_closed',businessStatus:'休息中',hours:'11:30-23:30',restaurant:target.restaurant,partySize:4,submitted:false};
+  assert.equal(noWaitAnswer(closed,target),true);
+  assert.equal(noWaitAnswer({...closed,restaurant:'黑山牛肉汤火锅（天河店）'},target),false);
+  assert.equal(noWaitAnswer({...closed,hours:undefined},target),false);
+  assert.equal(noWaitAnswer({...closed,status:'incomplete',reasonCode:undefined},target),false);
+  assert.equal(noWaitAnswer({ready:false,status:'unavailable',reasonCode:'not_queueing',ticketAvailability:'not_queueing',restaurant:target.restaurant,partySize:4,submitted:false},target),true);
+  assert.equal(noWaitAnswer({ready:false,status:'unavailable',reasonCode:'distance_limited',restaurant:target.restaurant,partySize:4,submitted:false},target),false);
+  assert.equal(noWaitAnswer({...closed,status:'open',reasonCode:'no_queue_entry',businessStatus:'营业中'},target),true);
+  assert.equal(noWaitAnswer({...closed,status:'open',reasonCode:'shop_closed',businessStatus:'营业中'},target),false);
+  const text=formatMobileResult({status:'preview_ready',summary:'现在休息中，现在不用排队。',steps:3,submitted:false,artifactDir:'/fixture',device:'fixture',model:'fixture',scenario:'meituan_queue',queue:closed} as any,false);
+  assert.equal(text,'现在休息中，现在不用排队。');
 });

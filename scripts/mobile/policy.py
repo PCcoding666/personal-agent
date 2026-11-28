@@ -118,19 +118,61 @@ def check_target(node, page):
         raise ValueError('已到订位信息页，停止在提交之前')
 
 
+_CART_COUNT = re.compile(r'(?:^|[｜|，,\s])\d+(?:\.\d+)?[百千万亿]?[+＋]?人加购')
+
+
+def transaction_action_text(node, text):
+    """Remove a cart-popularity statistic only from an isolated product description."""
+    if (node.get('className') != 'ViewGroup' or node.get('clickable') is not False
+            or not node.get('tapBlockers') or node.get('children')
+            or text.strip() != (node.get('guardLabel') or '').strip()
+            or not re.search(r'\d+(?:\.\d+)?元', text) or not re.search(r'\d+%好评', text)):
+        return text
+    return _CART_COUNT.sub('', text)
+
+
+SEARCH_BUTTONS = {'搜索', '搜尋', 'search'}
+SEARCH_PAGE_LABEL = re.compile(r'搜索(?:首页|历史|发现|记录|推荐)?')
+
+
+def _shown_label(node):
+    """The visible text or content description, never a class-name or resource-id fallback."""
+    for key in ('text', 'contentDescription'):
+        value = str(node.get(key) or '').strip()
+        if value and not value.startswith('android.') and not re.fullmatch(r'[\w.]+:id/\w+', value):
+            return value
+    return ''
+
+
+def _box(node):
+    try: return tuple(map(int, node['bounds'].split(',')))
+    except (KeyError, ValueError, TypeError, AttributeError): return None
+
+
 def search_toolbar(node, elements):
+    """The page's own search bar: the only input position in the header, beside a 搜索 control or on a search page.
+
+    Layouts seen on the Redmi (2026-11-21 bench): input with 搜索 to its right (美团); a suggestion editor
+    stacked over the real input with 搜索 in the row just below (高德); 返回 · input · 取消 above a page
+    labelled 搜索首页, searched from the keyboard (腾讯视频).
+    """
     nodes=list(flatten(elements))
-    editable=[n for n in nodes if n.get('editable') or n.get('isEditable') or 'EditText' in n.get('className','')]
-    if len(editable)!=1 or editable[0].get('bounds')!=node.get('bounds'): return False
-    try: left,top,right,bottom=map(int,node['bounds'].split(','))
-    except (KeyError,ValueError,TypeError): return False
+    spots={n.get('bounds') for n in nodes if n.get('editable') or n.get('isEditable') or 'EditText' in n.get('className','')}
+    box=_box(node)
+    if spots!={node.get('bounds')} or not box: return False
+    left,top,right,bottom=box
     if not (0 <= top < 500 and bottom > top): return False
-    for button in nodes:
-        if str(button.get('text','')).strip() not in ['搜索','搜尋']: continue
-        try: x1,y1,x2,y2=map(int,button['bounds'].split(','))
-        except (KeyError,ValueError,TypeError): continue
-        if x1 >= right and min(bottom,y2)>max(top,y1): return True
-    return False
+    same_row=lambda b: min(bottom,b[3])>max(top,b[1])
+    cancel=search_page=False
+    for other in nodes:
+        b,label=_box(other),_shown_label(other)
+        if other is node or not b or not label: continue
+        if label.casefold() in SEARCH_BUTTONS:
+            if b[0] >= right and same_row(b): return True
+            if bottom <= b[1] <= bottom+160 and b[0] < right and b[2] > left: return True
+        if label in ('取消','Cancel') and b[0] >= right and same_row(b): cancel=True
+        if SEARCH_PAGE_LABEL.fullmatch(label) and b[1] >= bottom: search_page=True
+    return cancel and search_page
 
 
 def check_search_target(node, require_focus=False, elements=()):
@@ -144,6 +186,114 @@ def check_search_target(node, require_focus=False, elements=()):
 
 
 ROTATING_HINT_IDS={'com.sankuai.meituan:id/search_layout_area'}
+
+
+def search_entry_key(node):
+    """Identify a named search button or a rotating search-entry wrapper, never its ad text."""
+    if (not visible(node) or not node.get('clickable') or node.get('enabled') is False
+            or node.get('editable') or node.get('paPrivate') or node.get('isPassword') or node.get('tapBlockers')):
+        return None
+    rid = node.get('resourceId') or ''
+    kind = node.get('className') or ''
+    label = (node.get('guardLabel') or node.get('text') or '').strip()
+    named = 'search' in rid.lower() and label in {'搜索', '搜尋', '查找', 'Search'}
+    rotates = kind.rsplit('.', 1)[-1] in {'ViewSwitcher', 'TextSwitcher'} and label.startswith(('搜索', '搜尋'))
+    if rid and node.get('bounds') and (named or rotates):
+        return rid, node['bounds'], kind
+    return None
+
+
+def rebound_search_entry(before, previous_ui, fresh_ui):
+    key = search_entry_key(before)
+    if not key or not previous_ui.phone_state.get('packageName'):
+        return None
+    if any(previous_ui.phone_state.get(k) != fresh_ui.phone_state.get(k) for k in ('packageName', 'activityName')):
+        return None
+    for ui in (previous_ui, fresh_ui):
+        matches = [node for node in flatten(ui.elements) if search_entry_key(node) == key]
+        if len(matches) != 1:
+            return None
+    return matches[0]
+
+
+def landed_on_product_detail(ui):
+    nodes = list(flatten(ui.elements))
+    if any(n.get('editable') or 'EditText' in (n.get('className') or '') for n in nodes):
+        return False
+    captions = {(n.get('text') or '').strip() for n in nodes if n.get('enabled') is not False}
+    return bool(captions & {'加入购物车', '加购物车', '加购'} and captions & {'立即购买', '立即下单', '马上购买'})
+
+
+_ENDPOINT_LABEL = re.compile(r'^(起点|终点|出发地|目的地)(?:$|[，,:：])')
+_PRIVATE_ROUTE_FIELD = re.compile(r'电话|手机号|验证码|密码|收件人|联系人|收货|住址|家庭地址|私信|评论|身份证')
+
+
+def route_label_role(text):
+    match = _ENDPOINT_LABEL.match((text or '').strip())
+    if match:
+        return '起点' if match[1] in ('起点', '出发地') else '终点'
+    return None
+
+
+def route_editor_role(node, ui):
+    """Bind one focused editor to a labelled row in a two-row route form."""
+    if not node or node.get('focused') is not True or node.get('editable') is not True:
+        return None
+    nodes = list(flatten(ui.elements))
+    editors = [n for n in nodes if n.get('editable') or (n.get('className') or '').endswith('EditText')]
+    if (any(n.get('paPrivate') or n.get('isPassword') for n in nodes)
+            or any(_PRIVATE_ROUTE_FIELD.search(labels(n) + ' ' + (n.get('resourceId') or '')) for n in editors)
+            or [n.get('index') for n in editors if n.get('focused')] != [node.get('index')]):
+        return None
+    fields = {}
+    for n in nodes:
+        if n.get('editable') or n.get('enabled') is False or n.get('className') not in {'ViewGroup','LinearLayout','FrameLayout','TextView'}:
+            continue
+        role = route_label_role(n.get('text')) or route_label_role(n.get('contentDescription'))
+        if role:
+            if role in fields or _PRIVATE_ROUTE_FIELD.search(labels(n)):
+                return None
+            fields[role] = n.get('bounds')
+    if set(fields) != {'起点', '终点'} or {e.get('bounds') for e in editors} != set(fields.values()):
+        return None
+    try:
+        a, b, c, d = map(int, fields['起点'].split(','))
+        e, f, g, h = map(int, fields['终点'].split(','))
+    except (AttributeError, TypeError, ValueError):
+        return None
+    if not (a == e and c == g and a < c and b < d <= f < h):
+        return None
+    return next((role for role, bounds in fields.items() if bounds == node.get('bounds')), None)
+
+
+def place_key(text):
+    """Compare place names loosely: 北京首都国际机场T3航站楼 and 北京首都机场 T3 name the same place."""
+    key = re.sub(r'\s+', '', str(text or ''))
+    key = re.sub(r'(?:第)?([1-9])号航站楼', r'T\1', key)   # 3号航站楼 → T3
+    return key.replace('国际机场', '机场').replace('航站楼', '').replace('航站', '')
+
+
+def requested_public_place(text, request, known_places):
+    """A route input must be a public place the person named in this request (spacing and 国际/航站楼 aside)."""
+    place = text.strip() if isinstance(text, str) else ''
+    key = place_key(place)
+    return bool(key and key in place_key(request) and not _PRIVATE_ROUTE_FIELD.search(place)
+                and (place in known_places or key in {place_key(k) for k in known_places}
+                     or re.fullmatch(r'[\u3400-\u9fffA-Za-z0-9·]{2,28}(?:站|机场|博物馆|公园|广场|体育馆|图书馆)(?:T\d)?',key)))
+
+
+def rebind_target(before, elements):
+    """The same labelled control after the page refreshed and renumbered its nodes (高德 maps redraw constantly).
+
+    Only an exact match on label, class, resource id and position counts, and it must be unique; a control that
+    moved or changed text is not the one the model chose.
+    """
+    label = labels(before).strip() if before else ''
+    if not label:
+        return None
+    same = [n for n in flatten(elements) if labels(n).strip() == label and n.get('bounds') == before.get('bounds')
+            and n.get('className') == before.get('className') and (n.get('resourceId') or '') == (before.get('resourceId') or '')]
+    return same[0] if len(same) == 1 else None
 
 
 def assert_same_target(before, after):
