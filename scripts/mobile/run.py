@@ -7,12 +7,13 @@ import os
 from pathlib import Path
 import re
 import shlex
+import tempfile
 import sys
 import time
 import unicodedata
 from typing import ClassVar
 from contextlib import nullcontext
-from portal_availability import install_guarded_http_reader, read_ui, require_unlocked, screen_lock_state, validate_tree, ScreenUnlockWait
+from portal_availability import install_guarded_http_reader, read_ui, require_unlocked, screen_lock_state, validate_tree, ScreenUnlockWait, PortalReadFailure
 from mobile_trace import Trajectory, reason_code, PolicyRejection, HumanVerification, ManualTakeover, DeviceConnectionError, DeviceLinkLost
 from private_input import PrivateInput, PrivateHandoff
 
@@ -438,6 +439,46 @@ async def ocr_screen(path):
     return ocr_pixels(await recognize(path), width, height)
 
 
+# A page whose accessibility read never returns (腾讯视频 after a fullscreen ad, 小米商城's home page; 2026-11-29) is
+# shown to a vision model as a screenshot only, for a few steps, so it can tap by position or go back. The screenshot
+# goes out only after OCR on this Mac finds no personal data on it, and a coordinate tap there is still refused on a
+# payment, order, submit or send label.
+BLIND_STEPS_MAX = 8
+BLIND_STALE_READS = 2
+BLIND_TAP_MARGIN = 48
+UNREADABLE_NOTE = ('界面元素读取超时：这一页暂时读不到元素（可能在播放视频、动画或内容太多），没有元素列表和编号。'
+                   '看截图判断位置，用 tap_point 点击、swipe 滑动，或按返回键离开这一页。')
+OCR_PRIVATE = re.compile(r'(?<!\d)1[3-9]\d{9}(?!\d)|(?<![0-9A-Za-z])\d{17}[0-9Xx](?![0-9A-Za-z])|[^@\s]+@[^@\s]+\.[A-Za-z]{2,}'
+                         r'|密码|验证码|动态码|身份证|护照|银行卡|信用卡|安全码|收货地址|收货人|助记词|私钥')
+
+
+def ocr_private(rows):
+    """True when the screen shows something personal: a phone, ID or email, or a password or verification prompt."""
+    return any(OCR_PRIVATE.search(unicodedata.normalize('NFKC', str(row.get('text') or ''))) for row in rows)
+
+
+def unreadable_data(snapshot, package):
+    """A tree without elements for a page the accessibility service cannot read: the screen size and app only."""
+    snapshot = snapshot if isinstance(snapshot, dict) else {}
+    bounds = (snapshot.get('device_context') or {}).get('screen_bounds') or {}
+    width, height = bounds.get('width'), bounds.get('height')
+    if not all(type(v) in (int, float) and v > 0 for v in (width, height)):
+        width, height = 1080, 2400
+    width, height = int(width), int(height)
+    app = (snapshot.get('phone_state') or {}).get('packageName')
+    return {'a11y_tree': {'className': 'android.widget.FrameLayout', 'isVisibleToUser': True, 'children': [],
+                          'boundsInScreen': {'left': 0, 'top': 0, 'right': width, 'bottom': height}},
+            'phone_state': {'packageName': app if isinstance(app, str) and app else package},
+            'device_context': {'screen_bounds': {'width': width, 'height': height}}}
+
+
+def blind_tap_label(rows, x, y):
+    """A payment, order, submit or send label OCR read at or near (x, y) on a page without elements, else ''."""
+    m = BLIND_TAP_MARGIN
+    near = [row['text'] for row in rows if row['box'][0] - m <= x <= row['box'][2] + m and row['box'][1] - m <= y <= row['box'][3] + m]
+    return next((label for label in map(protected_text, near) if label), '')
+
+
 def screen_text_summary(rows, captured=True):
     """What read_screen_text tells the model: drawn text top to bottom with rough positions."""
     if not captured:
@@ -685,6 +726,9 @@ class RestrictedProvider:
         self.recent = []  # the last few pages read in this run, newest last
         self.verification = None
         self.private_input = None
+        self.blind_ok = False   # generic vision runs: an unreadable page becomes a screenshot-only step
+        self.blind = 0          # consecutive screenshot-only steps
+        self.blind_rows = None  # OCR rows of the screenshot the model was given on such a step
 
     def __getattr__(self, name): return getattr(self.provider, name)
 
@@ -702,7 +746,17 @@ class RestrictedProvider:
         try:
             print('PA_PROGRESS 正在读取目标应用界面', file=sys.stderr, flush=True)
             options = {'filter': False} if self.private_input else {}
-            data = await read_ui(self.driver, self.latch.trace, **options)
+            try:
+                data = await read_ui(self.driver, self.latch.trace, stale_reads=BLIND_STALE_READS if self.blind else None, **options)
+            except PortalReadFailure as exc:
+                if not (self.blind_ok and exc.phase == 'stale' and self.blind < BLIND_STEPS_MAX):
+                    raise
+                self.blind += 1
+                print(f'PA_PROGRESS 界面元素一直读不到（第 {self.blind} 次），这一步只给模型截图', file=sys.stderr, flush=True)
+                ui = self.provider._state_from_data(unreadable_data(getattr(exc, 'snapshot', None), self.package))
+                ui.formatted_text = UNREADABLE_NOTE + '\n\n' + ui.formatted_text
+                return ui
+            self.blind = 0
             # Cross-app work is allowed; only a locked screen stops the run, and only on the main screen. The hidden
             # display keeps running while the phone is locked, so there leaving the task's apps (Back to the empty
             # launcher, another app) is not a lock screen: the model reads that page and can switch_app back.
@@ -879,6 +933,22 @@ async def execute(req, trace=None):
         provider = RestrictedProvider(driver, AndroidStateProvider(driver, DetailedFilter(), make_formatter()), latch, package, switch_apps)
         install_guarded_http_reader(driver, trace)
         provider.private_input = PrivateInput(req, driver, package, latch)
+        if generic and req.get('vision') is True:
+            provider.blind_ok = True
+
+            async def screen_check(image):
+                # Runs only when there is no fresh tree to check the page with (see UNREADABLE_NOTE).
+                provider.blind_rows = None
+                try:
+                    with tempfile.NamedTemporaryFile(suffix='.png', dir=root) as shot:
+                        shot.write(image)
+                        shot.flush()
+                        rows = await ocr_screen(shot.name)
+                except Exception:
+                    return False
+                provider.blind_rows = rows
+                return not ocr_private(rows)
+            provider.private_input.screen_check = screen_check
         if generic and package == 'com.tencent.mobileqq' and os.environ.get('PA_MOBILE_PUBLIC_RESULT_OCR') == '1':
             from public_result_ocr import guard_with_public_results
             guard_with_public_results(provider.private_input, req['goal'].split('用户原话：')[-1], root)
@@ -1042,6 +1112,12 @@ async def execute(req, trace=None):
             if x < 0 or y < 0 or (boxes and (x > max(b[2] for b in boxes) or y > max(b[3] for b in boxes))):
                 raise RecoverableObservation('坐标要用屏幕像素（与界面元素的 bounds 相同），并且在屏幕之内；未点击。')
             label = protected_under(ui.elements, x, y)
+            if provider.blind:
+                if provider.blind_rows is None:
+                    raise RecoverableObservation('这一页读不到元素，截图也没能核对；未点击。请按返回键离开这一页。')
+                if (ui.screen_width and x > ui.screen_width) or (ui.screen_height and y > ui.screen_height):
+                    raise RecoverableObservation('坐标在屏幕之外；未点击。')
+                label = label or blind_tap_label(provider.blind_rows, x, y)
             if label:
                 reject_policy(trace, f'禁止点击「{label[:20]}」：{PROTECTED_REFUSAL}')
             ctx.ui = ui
@@ -1196,6 +1272,8 @@ async def execute(req, trace=None):
                     # 2026-11-26 QQ: a 身份验证失效 reminder at launch ended OL-07 although 取消 led on to the search.
                     '启动时的安全提醒、更新提示、身份验证失效之类的提醒，能点“取消”“以后再说”或关闭的就关掉继续；只有不登录就无法继续时才结束。'
                     '没有编号的图标或画出来的内容，可以用 tap_point 按屏幕坐标（与界面元素的 bounds 相同）点击。'
+                    '不要打开视频播放、全屏或广告；要视频的信息就看详情页或选集列表。'
+                    + ('如果提示“界面元素读取超时”，这一步只有截图：看截图用 tap_point、swipe 或返回键离开这一页。' if vision else '') +
                     '只有 editable=true 的输入框才能输入；出发地、目的地、日期等选择框要先点开，再在打开的页面里搜索或选择。'
                     '搜索入口随推荐内容轮播，连续两次失效或进入无关商品时，返回后换用分类、筛选等当前可见入口。'
                     '工具返回“未点击”“禁止点击”之类的提示时，任务没有结束：换一步继续。'

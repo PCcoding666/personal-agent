@@ -763,3 +763,72 @@ class VisionInputTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(RuntimeError):
                 await run.traced_inference_call(original, trace, 'llm', [])
         self.assertEqual(len(calls), 2)
+
+
+class UnreadablePageTests(unittest.IsolatedAsyncioTestCase):
+    # 腾讯视频 after a fullscreen ad, 小米商城's home page and 闲鱼's first screen never answered an accessibility read
+    # on the hidden display; every rerun ended with "Portal 只返回了旧画面" (2026-11-29).
+    def provider(self, failures):
+        from portal_availability import PortalReadFailure
+        calls = []
+        def stale():
+            exc = PortalReadFailure('/state_full', 'stale')
+            exc.snapshot = {'phone_state': {'packageName': 'com.xiaomi.shop'},
+                            'device_context': {'screen_bounds': {'width': 1220, 'height': 2712}}}
+            return exc
+        page = SimpleNamespace(formatted_text='小米商城首页', elements=[{'index': 1}], phone_state={'packageName': 'com.xiaomi.shop'})
+        async def read(driver, trace, stale_reads=None, **kwargs):
+            calls.append(stale_reads)
+            if len(calls) <= failures:
+                raise stale()
+            return {'a11y_tree': {}, 'phone_state': {'packageName': 'com.xiaomi.shop'}, 'device_context': {}}
+        built = []
+        def state_from_data(data):
+            built.append(data)
+            return page if data['a11y_tree'].get('children') is None else SimpleNamespace(
+                formatted_text='（无元素）', elements=[], phone_state=data['phone_state'], screen_width=1220, screen_height=2712)
+        provider = run.RestrictedProvider(SimpleNamespace(display_id=7), SimpleNamespace(_state_from_data=state_from_data),
+                                          run.SafetyLatch(), 'com.xiaomi.shop')
+        provider.private_input = None
+        return provider, calls, built, read
+
+    async def test_an_unreadable_page_becomes_a_screenshot_only_step_and_reading_resumes(self):
+        provider, calls, built, read = self.provider(failures=2)
+        provider.blind_ok = True
+        with patch.object(run, 'read_ui', read):
+            first = await provider.get_state()
+            self.assertTrue(first.formatted_text.startswith('界面元素读取超时'))
+            self.assertEqual(first.elements, [])
+            self.assertEqual(built[0]['device_context']['screen_bounds'], {'width': 1220, 'height': 2712})
+            self.assertEqual(built[0]['a11y_tree']['children'], [])
+            await provider.get_state()
+            self.assertEqual(provider.blind, 2)
+            await provider.get_state()
+        self.assertEqual(provider.blind, 0)
+        self.assertEqual(calls, [None, run.BLIND_STALE_READS, run.BLIND_STALE_READS])
+
+    async def test_without_vision_or_after_too_many_blind_steps_the_run_stops(self):
+        provider, _, _, read = self.provider(failures=99)
+        with patch.object(run, 'read_ui', read):
+            with self.assertRaisesRegex(RuntimeError, '旧画面'):
+                await provider.get_state()
+        provider, _, _, read = self.provider(failures=99)
+        provider.blind_ok = True
+        with patch.object(run, 'read_ui', read):
+            for _ in range(run.BLIND_STEPS_MAX):
+                await provider.get_state()
+            with self.assertRaisesRegex(RuntimeError, '旧画面'):
+                await provider.get_state()
+
+    def test_personal_data_on_the_screenshot_keeps_it_from_the_model(self):
+        rows = lambda *texts: [{'text': t, 'confidence': .9, 'box': [0, 0, 10, 10]} for t in texts]
+        self.assertTrue(run.ocr_private(rows('登录', '13800138000')))
+        self.assertTrue(run.ocr_private(rows('请输入验证码')))
+        self.assertTrue(run.ocr_private(rows('身份证号')))
+        self.assertFalse(run.ocr_private(rows('小米空调 1.5匹 新一级能效', '¥2,599', '138****1234')))
+
+    def test_a_coordinate_tap_near_a_payment_label_is_refused_on_an_unreadable_page(self):
+        rows = [{'text': '立即购买', 'confidence': .9, 'box': [800, 2500, 1000, 2560]},
+                {'text': '小米空调 1.5匹', 'confidence': .9, 'box': [40, 600, 600, 660]}]
+        self.assertEqual(run.blind_tap_label(rows, 900, 2580), '立即购买')
+        self.assertEqual(run.blind_tap_label(rows, 300, 630), '')
