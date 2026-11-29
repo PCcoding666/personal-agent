@@ -705,3 +705,61 @@ class HiddenDisplayFallbackTests(unittest.IsolatedAsyncioTestCase):
             with patch('run.execute', execute), self.assertRaises(PortalReadFailure):
                 await run.run_with_fallback(dict(req), None)
             self.assertEqual(len(calls), 1)
+
+
+class VisionInputTests(unittest.IsolatedAsyncioTestCase):
+    def test_every_trace_name_run_uses_is_registered(self):
+        # tap_point went out unregistered and every coordinate tap ended the run (2026-11-29).
+        import re
+        from mobile_trace import NAMES, PHASES
+        with open(run.__file__, encoding='utf-8') as f: source = f.read()
+        spans = set(re.findall(r"span\(\s*['\"](\w+)['\"]\s*,\s*['\"](\w+)['\"]", source))
+        actions = set(re.findall(r"\.action\([^)]*?,\s*['\"](\w+)['\"]\)", source))
+        self.assertIn('tap_point', actions)
+        self.assertEqual([s for s in spans if s[0] not in PHASES or s[1] not in NAMES], [])
+        self.assertEqual(sorted(actions - NAMES), [])
+
+    def test_a_placeholder_screenshot_reaches_the_model_as_a_note(self):
+        import io
+        from PIL import Image
+        from llama_index.core.base.llms.types import ImageBlock, TextBlock
+        from private_input import PRIVATE_IMAGE
+        real = io.BytesIO()
+        Image.new('RGB', (64, 128)).save(real, format='PNG')
+        block = run.model_image_block(ImageBlock, TextBlock)
+        self.assertIsInstance(block(image=PRIVATE_IMAGE), TextBlock)
+        self.assertEqual(block(image=PRIVATE_IMAGE).text, run.SCREENSHOT_UNAVAILABLE)
+        self.assertIsInstance(block(image=real.getvalue()), ImageBlock)
+
+    async def test_a_filtered_screenshot_is_dropped_and_the_call_sent_once_more(self):
+        from llama_index.core.base.llms.types import ChatMessage, ImageBlock, TextBlock
+        import io
+        from PIL import Image
+        png = io.BytesIO()
+        Image.new('RGB', (64, 128)).save(png, format='PNG')
+        messages = [ChatMessage(role='user', blocks=[TextBlock(text='任务'), ImageBlock(image=png.getvalue())])]
+        seen = []
+        async def original(llm, msgs, **kwargs):
+            seen.append([type(b).__name__ for b in msgs[0].blocks])
+            if len(seen) == 1:
+                raise RuntimeError("Error code: 400 - {'error': {'code': 'data_inspection_failed'}}")
+            return 'ok'
+        trace = Mock()
+        trace.span.return_value.__enter__ = Mock(return_value=None)
+        trace.span.return_value.__exit__ = Mock(return_value=False)
+        self.assertEqual(await run.traced_inference_call(original, trace, 'llm', messages), 'ok')
+        self.assertEqual(seen, [['TextBlock', 'ImageBlock'], ['TextBlock', 'TextBlock']])
+        self.assertEqual(type(messages[0].blocks[1]).__name__, 'ImageBlock')  # the agent's own history is untouched
+
+    async def test_a_second_filter_refusal_is_not_retried_forever(self):
+        calls = []
+        async def original(llm, msgs, **kwargs):
+            calls.append(1)
+            raise RuntimeError('data_inspection_failed')
+        trace = Mock()
+        trace.span.return_value.__enter__ = Mock(return_value=None)
+        trace.span.return_value.__exit__ = Mock(return_value=False)
+        with patch('mobilerun.agent.utils.inference._is_permanent_http_client_error', return_value=True):
+            with self.assertRaises(RuntimeError):
+                await run.traced_inference_call(original, trace, 'llm', [])
+        self.assertEqual(len(calls), 2)

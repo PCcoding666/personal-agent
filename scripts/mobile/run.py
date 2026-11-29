@@ -531,14 +531,62 @@ def event_metadata(event):
     return row
 
 
+# The answer the user gets. 600 cut a two-leg itinerary mid-sentence (RM-04, 2026-11-29); the bench keeps 4000.
+GENERIC_ANSWER_MAX = 2000
+SCREENSHOT_UNAVAILABLE = '（这一步没有截图：私密或未加载完的页面不截图，以界面元素为准。）'
+SCREENSHOT_FILTERED = '（这一步的截图被模型服务的内容审核拒收，已去掉截图，以界面元素为准。）'
+
+
+def tiny_image(data):
+    """The privacy guard returns a 1×1 placeholder (PRIVATE_IMAGE); DashScope refuses images under 10 px."""
+    try:
+        import io
+        from PIL import Image
+        with Image.open(io.BytesIO(data if isinstance(data, bytes) else bytes(data))) as image:
+            return min(image.size) < 10
+    except Exception:
+        return False
+
+
+def model_image_block(image_block, text_block):
+    """FastAgent's ImageBlock, except a placeholder screenshot reaches the model as a short note."""
+    def block(*args, image=None, **kwargs):
+        if image is not None and tiny_image(image):
+            return text_block(text=SCREENSHOT_UNAVAILABLE)
+        return image_block(*args, image=image, **kwargs)
+    return block
+
+
+def without_images(messages, text_block):
+    """Copies of the chat messages with each image replaced by a note, for a resend after a content-filter refusal."""
+    out = []
+    for message in messages:
+        blocks = getattr(message, 'blocks', None)
+        if blocks and any(type(b).__name__ == 'ImageBlock' for b in blocks):
+            message = message.model_copy(update={'blocks': [text_block(text=SCREENSHOT_FILTERED) if type(b).__name__ == 'ImageBlock' else b for b in blocks]})
+        out.append(message)
+    return out
+
+
+def content_filtered(exc):
+    return 'data_inspection_failed' in str(exc)
+
+
 async def traced_inference_call(original, trace, *args, retries=3, delay=1.0, **kwargs):
-    """Preserve upstream response validation; expose each retry and backoff."""
+    """Preserve upstream response validation; expose each retry and backoff.
+    A screenshot the provider's content filter refuses is dropped and the call sent once more without images."""
     from mobilerun.agent.utils.inference import _is_permanent_http_client_error
+    filtered = False
     for attempt in range(1,retries+1):
         try:
             with trace.span('model' if attempt==1 else 'retry','inference_attempt'):
                 return await original(*args,retries=1,delay=delay,**kwargs)
         except Exception as exc:
+            if not filtered and content_filtered(exc) and len(args) >= 2:
+                from llama_index.core.base.llms.types import TextBlock
+                args = (args[0], without_images(args[1], TextBlock)) + tuple(args[2:])
+                filtered = True
+                continue
             if attempt==retries or _is_permanent_http_client_error(exc): raise
         with trace.span('retry_wait','backoff'):
             await asyncio.sleep(delay*attempt)
@@ -1126,6 +1174,8 @@ async def execute(req, trace=None):
         from mobilerun.agent.fast_agent import fast_agent as fast_module
         from functools import partial
         fast_module.acall_with_retries=partial(traced_inference_call,fast_module.acall_with_retries,trace)
+        if vision:
+            fast_module.ImageBlock = model_image_block(fast_module.ImageBlock, fast_module.TextBlock)
         llm = make_llm(req, key, trace)
         provider.verification = GuiVerification(driver, latch, llm)
         app_name='大众点评' if req.get('scenario')=='dianping_booking' else '美团'
@@ -1179,7 +1229,7 @@ async def execute(req, trace=None):
             shot_span.finish(artifacts=['final-ui.json','final.png'])
         if generic:
             return dict(status='preview_ready' if result.success else 'incomplete',
-                        summary=str(result.reason or '已结束本次手机任务')[:600], steps=result.steps)
+                        summary=str(result.reason or '已结束本次手机任务')[:GENERIC_ANSWER_MAX], steps=result.steps)
         if ticket:
             with trace.span('verification','evidence') as verify_span:
                 fields=ticket_evidence(ui,req['queueTarget'])
