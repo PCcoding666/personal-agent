@@ -168,6 +168,17 @@ test('runner records attempts, retries infra failures, resumes, and keeps worker
   assert.equal(m.sessions[0].harness.worker?.sha256, 'w');
   assert.equal(first.pendingGrades, 3);
   assert.ok(logs.some(l => l.includes('基础设施故障（provider）')));
+  assert.equal(m.options.vision, false);
+  assert.equal(caseCalls[0].vision, undefined);
+
+  // `pa bench run --vision --max-steps 80` reaches the worker and the manifest without touching the mobile config.
+  const root2 = tmp();
+  const phone2 = fakePhone({ 'A-01': [{ status: 'preview_ready', summary: '标题是《X》' }] });
+  const seen = deps(root2, phone2).d;
+  await runBench(opts(root2, { cases: ['A-01'] }), { ...seen, mobile: { ...seen.mobile, vision: true, maxSteps: 80 } });
+  const call = phone2.calls.find(c => c.mode === 'preview');
+  assert.deepEqual([call?.vision, call?.maxSteps], [true, 80]);
+  assert.deepEqual([readManifest(join(root2, 'bench', 'r1')).options.vision, readManifest(join(root2, 'bench', 'r1')).options.maxSteps], [true, 80]);
 
   const again = await runBench(o, deps(root, fakePhone({})).d);
   assert.equal(again.stop, 'done');

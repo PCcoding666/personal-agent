@@ -18,8 +18,9 @@ const DEFAULT_SUITE = 'benchmarks/mobile/redmi-40';
 export const BENCH_HELP = `用法：
   pa bench run [--suite 目录] [--name 运行名] [--model 模型] [--variant 名称] [--cases OL-01,RM-*,MobiFlow]
                [--repeat N] [--max-infra-retries N] [--device 地址] [--display virtual|main] [--worker 路径]
-               [--no-cold-start] [--dry-run]
+               [--max-steps N] [--vision] [--no-cold-start] [--dry-run]
       在手机上跑题并记录每次尝试；用同一个 --name 再跑会接着跑没完成的题。
+      --max-steps 和 --vision（每步把截图给模型）只用于这次评测，不改 mobile 配置。
   pa bench pending <运行> [--json]          列出待评分的尝试：题面、验收条件、实际回复、证据目录
   pa bench grade <运行> --file 评分.json     批量写入评分（JSON 数组或 JSONL）
   pa bench grade <运行> <题号> --operation passed --answer failed --reason 理由 --evidence final-ui.json,result.json
@@ -87,7 +88,7 @@ export async function benchCommand(args: string[], config: AppConfig): Promise<v
   const [action, ...words] = args;
   const root = resolve(BENCH_ROOT);
   if (action === 'run') {
-    const { values: o, on } = takeOptions(words, ['--suite', '--name', '--model', '--variant', '--cases', '--repeat', '--max-infra-retries', '--device', '--display', '--worker'], ['--dry-run', '--no-cold-start']);
+    const { values: o, on } = takeOptions(words, ['--suite', '--name', '--model', '--variant', '--cases', '--repeat', '--max-infra-retries', '--device', '--display', '--worker', '--max-steps'], ['--dry-run', '--no-cold-start', '--vision']);
     const display = o['--display'] ?? (config.mobile.virtualDisplay ? 'virtual' : 'main');
     if (display !== 'virtual' && display !== 'main') throw Error('--display 只能是 virtual 或 main');
     if (o['--worker'] && !existsSync(o['--worker'])) throw Error(`找不到 worker：${o['--worker']}`);
@@ -103,7 +104,7 @@ export async function benchCommand(args: string[], config: AppConfig): Promise<v
         cases: list(o['--cases']), repeat: int(o['--repeat'], 1, '--repeat'), maxInfraRetries: int(o['--max-infra-retries'], 2, '--max-infra-retries'),
         device: o['--device'] ?? config.mobile.device, display, coldStart: !on.has('--no-cold-start'), worker: o['--worker'], dryRun: on.has('--dry-run'),
       }, {
-        mobile: config.mobile, runMobile: request => runMobile(request, line => console.log(`  ${line}`)), harness: gitHarness, adb: adbExec,
+        mobile: { ...config.mobile, maxSteps: int(o['--max-steps'], config.mobile.maxSteps, '--max-steps'), ...(on.has('--vision') ? { vision: true } : {}) }, runMobile: request => runMobile(request, line => console.log(`  ${line}`)), harness: gitHarness, adb: adbExec,
         log: line => console.log(line), sleep: ms => new Promise(r => setTimeout(r, ms)), now: () => new Date(),
         controlFile: resolve(config.mobile.controlFile ?? join(config.mobile.artifactsDir, '..', 'control.json')), signal: cancel.signal,
       });

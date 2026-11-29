@@ -44,7 +44,7 @@ export interface Manifest {
   suite: { id: string; path: string; casesSha256: string; suiteSha256: string };
   model: string;
   variant: string;
-  options: { cases: string[]; repeat: number; maxInfraRetries: number; maxSteps: number | null; timeoutSec: number | null };
+  options: { cases: string[]; repeat: number; maxInfraRetries: number; maxSteps: number | null; timeoutSec: number | null; vision?: boolean };
   /** One entry each time `pa bench run` starts or resumes this run. */
   sessions: Session[];
   legacy?: { source: string; note: string };

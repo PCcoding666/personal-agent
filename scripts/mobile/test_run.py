@@ -76,6 +76,48 @@ class RuntimeSafetyTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError): await wrap(bad)()
         with self.assertRaises(RuntimeError): guard.ensure()
 
+    async def test_open_rules_return_refusals_to_the_model_and_keep_running(self):
+        def raising(exc):
+            async def tool(): raise exc
+            return tool
+        guard=run.SafetyLatch(open_rules=True)
+        for exc in [run.PolicyRejection('禁止点击「立即购买」'), *[run.RecoverableObservation('页面已变化，旧目标失效')]*6]:
+            with self.subTest(exc=str(exc)), self.assertRaises(run.PolicyRejection):
+                await guard.wrap(raising(exc))()
+            guard.ensure()   # the run goes on
+        with self.assertRaises(run.HumanVerification): await guard.wrap(raising(run.HumanVerification('需要本人验证')))()
+        with self.assertRaises(run.HumanVerification): guard.ensure()   # a person still has to step in
+        strict=run.SafetyLatch()   # other scenarios keep stopping
+        with self.assertRaises(run.PolicyRejection): await strict.wrap(raising(run.PolicyRejection('预览模式禁止该操作')))()
+        with self.assertRaises(run.PolicyRejection): strict.ensure()
+
+    def test_only_a_payment_order_submit_or_send_buttons_own_label_is_protected(self):
+        # Clicks the 2026-11-26 run refused (AD-03, MF-07, MF-08, AD-10, RM-10): content and a search box, not buttons.
+        cards = [
+            {'text': '罗技K848客制化机械键盘 晶石轴线性手感 PBT键帽 199.00元 38人付款', 'className': 'android.view.ViewGroup'},
+            {'text': 'A5方格活页本替芯 1本60张 双胶纸软面抄 2.21元 全网700+人付款'},
+            {'text': '得力S08按动中性笔 蓝黑水性墨 0.5mm 12支装 17.90元 10万+人付款'},
+            {'text': '', 'className': 'android.widget.FrameLayout', 'children': [
+                {'text': '顶配3060 12G 独显台式电脑组装机'}, {'text': '花呗付款，下单前先聊'}, {'text': '¥3888'}]},
+            {'text': 'apple授权专营店', 'className': 'android.widget.EditText', 'editable': True, 'resourceId': 'com.ss.android.ugc.aweme:id/et_search_kw'},
+            {'text': 'apple授权专营店', 'resourceId': 'com.ss.android.ugc.aweme:id/et_search_kw'},
+            {'text': '1万+人付款'}, {'text': '加入购物车'}, {'text': '查看详情'}, {'contentDescription': '关闭'},
+        ]
+        for node in cards:
+            with self.subTest(node=node):
+                self.assertEqual(run.protected_control(node), '')
+        buttons = [{'text': t} for t in ('立即购买', '领券购买', '提交订单', '去支付', '立即支付 ¥23.12', '确认付款', '发送', '删除',
+                                          '同意并授权', '去结算(3)', 'Submit order')]
+        buttons += [{'contentDescription': '立即下单'}, {'text': '', 'children': [{'text': '立即支付'}, {'text': '¥23.12'}]}]
+        for node in buttons:
+            with self.subTest(node=node):
+                self.assertTrue(run.protected_control(node))
+        page = [{'text': '', 'bounds': '0,0,1220,2712', 'children': [
+            {'text': 'A5方格活页本替芯 2.21元 全网700+人付款', 'bounds': '0,400,600,900', 'children': []},
+            {'text': '立即购买', 'bounds': '800,2550,1200,2700', 'children': []}]}]
+        self.assertEqual(run.protected_under(page, 1000, 2600), '立即购买')
+        self.assertEqual(run.protected_under(page, 300, 600), '')
+
     def test_kimi_request_omits_unsupported_temperature(self):
         factory=getattr(run,'make_llm',None)
         self.assertIsNotNone(factory)
@@ -540,13 +582,23 @@ class OcrTapTests(unittest.IsolatedAsyncioTestCase):
                 run.pick_ocr_target(rows, *args)
         self.assertEqual(run.check_ocr_tap(run.pick_ocr_target(rows, '25', '2026年11月'), rows, []), (610, 676))
 
-    def test_payment_submit_and_button_text_are_never_tapped(self):
-        for text, error in (('立即支付', run.PolicyRejection), ('提交订单', run.PolicyRejection), ('买单', run.PolicyRejection),
-                            ('预订', run.RecoverableObservation), ('同意', run.RecoverableObservation)):
-            with self.subTest(text=text), self.assertRaises(error) as caught:
+    def test_payment_submit_and_send_text_is_never_tapped_other_buttons_are(self):
+        for text in ('立即支付', '提交订单', '买单', '发送'):
+            with self.subTest(text=text), self.assertRaises(run.PolicyRejection) as caught:
                 run.check_ocr_tap(self.row(text, (100, 100, 300, 160)), [], [])
-            if error is run.PolicyRejection:
-                self.assertNotIsInstance(caught.exception, run.RecoverableObservation)   # ends the run, like click
+            self.assertNotIsInstance(caught.exception, run.RecoverableObservation)
+        for text in ('预订', '同意', '查看详情'):
+            with self.subTest(text=text):
+                self.assertEqual(run.check_ocr_tap(self.row(text, (100, 100, 300, 160)), [], []), (200, 130))
+
+    def test_a_title_cut_short_or_contained_in_one_line_is_found(self):
+        rows = [self.row('南京赏秋一日游保姆级攻略…', (40, 900, 600, 960)), self.row('《让子弹飞》10万字拆解 01', (40, 1200, 700, 1260)),
+                self.row('2026年11月', (39, 504, 307, 556)), self.row('2026年12月', (39, 1017, 315, 1073))]
+        self.assertEqual(run.pick_ocr_target(rows, '南京赏秋一日游保姆级攻略（附吃喝玩乐路线）')['box'], [40, 900, 600, 960])
+        self.assertEqual(run.pick_ocr_target(rows, '让子弹飞')['box'], [40, 1200, 700, 1260])
+        for text in ('26', '2026年', '西游记'):   # bare numbers never match loosely; two lines; nowhere
+            with self.subTest(text=text), self.assertRaises(run.RecoverableObservation):
+                run.pick_ocr_target(rows, text)
 
     def test_a_date_drawn_on_a_payment_control_is_refused(self):
         target = self.row('25', (579, 654, 641, 698))
@@ -653,3 +705,61 @@ class HiddenDisplayFallbackTests(unittest.IsolatedAsyncioTestCase):
             with patch('run.execute', execute), self.assertRaises(PortalReadFailure):
                 await run.run_with_fallback(dict(req), None)
             self.assertEqual(len(calls), 1)
+
+
+class VisionInputTests(unittest.IsolatedAsyncioTestCase):
+    def test_every_trace_name_run_uses_is_registered(self):
+        # tap_point went out unregistered and every coordinate tap ended the run (2026-11-29).
+        import re
+        from mobile_trace import NAMES, PHASES
+        with open(run.__file__, encoding='utf-8') as f: source = f.read()
+        spans = set(re.findall(r"span\(\s*['\"](\w+)['\"]\s*,\s*['\"](\w+)['\"]", source))
+        actions = set(re.findall(r"\.action\([^)]*?,\s*['\"](\w+)['\"]\)", source))
+        self.assertIn('tap_point', actions)
+        self.assertEqual([s for s in spans if s[0] not in PHASES or s[1] not in NAMES], [])
+        self.assertEqual(sorted(actions - NAMES), [])
+
+    def test_a_placeholder_screenshot_reaches_the_model_as_a_note(self):
+        import io
+        from PIL import Image
+        from llama_index.core.base.llms.types import ImageBlock, TextBlock
+        from private_input import PRIVATE_IMAGE
+        real = io.BytesIO()
+        Image.new('RGB', (64, 128)).save(real, format='PNG')
+        block = run.model_image_block(ImageBlock, TextBlock)
+        self.assertIsInstance(block(image=PRIVATE_IMAGE), TextBlock)
+        self.assertEqual(block(image=PRIVATE_IMAGE).text, run.SCREENSHOT_UNAVAILABLE)
+        self.assertIsInstance(block(image=real.getvalue()), ImageBlock)
+
+    async def test_a_filtered_screenshot_is_dropped_and_the_call_sent_once_more(self):
+        from llama_index.core.base.llms.types import ChatMessage, ImageBlock, TextBlock
+        import io
+        from PIL import Image
+        png = io.BytesIO()
+        Image.new('RGB', (64, 128)).save(png, format='PNG')
+        messages = [ChatMessage(role='user', blocks=[TextBlock(text='任务'), ImageBlock(image=png.getvalue())])]
+        seen = []
+        async def original(llm, msgs, **kwargs):
+            seen.append([type(b).__name__ for b in msgs[0].blocks])
+            if len(seen) == 1:
+                raise RuntimeError("Error code: 400 - {'error': {'code': 'data_inspection_failed'}}")
+            return 'ok'
+        trace = Mock()
+        trace.span.return_value.__enter__ = Mock(return_value=None)
+        trace.span.return_value.__exit__ = Mock(return_value=False)
+        self.assertEqual(await run.traced_inference_call(original, trace, 'llm', messages), 'ok')
+        self.assertEqual(seen, [['TextBlock', 'ImageBlock'], ['TextBlock', 'TextBlock']])
+        self.assertEqual(type(messages[0].blocks[1]).__name__, 'ImageBlock')  # the agent's own history is untouched
+
+    async def test_a_second_filter_refusal_is_not_retried_forever(self):
+        calls = []
+        async def original(llm, msgs, **kwargs):
+            calls.append(1)
+            raise RuntimeError('data_inspection_failed')
+        trace = Mock()
+        trace.span.return_value.__enter__ = Mock(return_value=None)
+        trace.span.return_value.__exit__ = Mock(return_value=False)
+        with patch('mobilerun.agent.utils.inference._is_permanent_http_client_error', return_value=True):
+            with self.assertRaises(RuntimeError):
+                await run.traced_inference_call(original, trace, 'llm', [])
+        self.assertEqual(len(calls), 2)

@@ -16,6 +16,8 @@ export interface MobileOptions {
   timeoutSec: number;
   artifactsDir: string;
   tokenFile?: string;
+  /** Generic phone tasks: send the model a screenshot with every step. The model must accept images (e.g. qwen4-max). */
+  vision?: boolean;
   /** Run the app on a hidden display so the main screen stays free and a locked phone still works.
    * Needs adb: a USB serial as `device`, or `adbSerial` (adb over the network, `adb tcpip`) next to an HTTP Portal. */
   virtualDisplay?: boolean;

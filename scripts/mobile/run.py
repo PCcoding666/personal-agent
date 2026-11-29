@@ -19,7 +19,7 @@ from private_input import PrivateInput, PrivateHandoff
 from policy import (APP_PRIVACY_CONSENT_INSTRUCTION, PROTECTED, app_consent_action,
                     assert_same_target, check_search_target, check_target, flatten,
                     is_app_privacy_consent, labels, landed_on_product_detail, preview_form,
-                    rebound_search_entry, search_entry_key, rebind_target)
+                    rebound_search_entry, search_entry_key, rebind_target, visible)
 
 from waima import waima_goal, waima_evidence, unlabeled_click_ok
 from virtual_display import VirtualDisplay, display_driver_class
@@ -61,12 +61,16 @@ class DeviceBusy(RuntimeError):
 
 
 class SafetyLatch:
-    """An uncertain action or invalid observation ends this run permanently."""
-    def __init__(self, trace=None, control_file=None, cancel_file=None):
+    """An uncertain action or invalid observation ends this run permanently.
+
+    With `open_rules` (generic phone tasks), a guard refusal only goes back to the model as a failed tool call: the run
+    goes on. A person still has to step in for verification, private pages, a locked screen or a manual pause."""
+    def __init__(self, trace=None, control_file=None, cancel_file=None, open_rules=False):
         self.failure = None
         self.trace = trace
         self.policy_failure = self.human_required = self.manual_takeover = self.private_handoff = False
         self.reobservations = 0
+        self.open_rules = open_rules
         self.control_file, self.cancel_file = control_file, cancel_file
         self.private_nonce = None
 
@@ -106,10 +110,14 @@ class SafetyLatch:
             try: return await fn(*args, **kwargs)
             except RecoverableObservation as exc:
                 self.reobservations+=1
-                if self.reobservations>4: self.fail(exc)
+                if self.reobservations>4 and not self.open_rules: self.fail(exc)
                 # Returning a tool failure causes the framework to observe again.
                 # Approval/transaction rules are never recoverable this way.
                 raise
+            except PolicyRejection as exc:
+                # The model reads the refusal and picks another step; only a person can clear the rest.
+                if self.open_rules and not isinstance(exc, HumanVerification): raise
+                self.fail(exc)
             except Exception as exc: self.fail(exc)
         return wrapped
 
@@ -290,15 +298,77 @@ def queue_answer(final_ui, earlier, target):
 
 # Drawn screens (携程's date picker, 2026-11-23) expose no accessibility text. macOS Vision reads the
 # screenshot on this Mac, and a tap is allowed only on text it read with confidence and that is not a
-# payment, submission or consent control.
+# payment, order, submit or send button.
 OCR_TAP_CONFIDENCE = .5
 GENERIC_PROTECTED = re.compile(r'提交|确认订单|付款|支付|取号|下单|发送|删除|注销|授权|publish|send|submit|purchase|checkout|delete', re.I)
-# Labelled buttons go through click, which checks the accessibility label; OCR taps are for options.
-OCR_TAP_REFUSED = re.compile(r'预订|预定|订票|立即|确认|同意|领取|收下|登录|注册')
+
+# Generic tasks never press a payment, order, submit or send button, and that is judged on the button's own short
+# label only. The 11-26 run stopped on product cards reading 「…700+人付款」, a whole 闲鱼 card whose text mentioned
+# 下单, and a search box still showing 「apple授权专营店」: none of them is such a button.
+SALES_COUNT = re.compile(r'\d[\d.,]*\s*[万千wW]?\s*\+?\s*人(?:已)?(?:付款|购买|下单|买过|加购|支付|付)')
+PRICE_OR_COUNT = re.compile(r'[¥$]?\s*\d[\d.,]*\s*[元万千件]?|[()]')
+BUTTON_LABEL_MAX = 8
+PROTECTED_REFUSAL = '付款、下单、提交、发送一类的按钮不点。只查询的任务停在这一步：用已经看到的信息作答，或者返回换一条路。'
+
+
+def protected_text(text):
+    """The label when `text` reads as a payment, order, submit or send button's own short label, else ''."""
+    text = SALES_COUNT.sub('', unicodedata.normalize('NFKC', str(text or '')))
+    short = re.sub(r'\s+', '', PRICE_OR_COUNT.sub('', text))
+    if not short or len(short) > (20 if short.isascii() else BUTTON_LABEL_MAX) or re.search(r'搜索|search', short, re.I):
+        return ''
+    return short if PROTECTED.search(short) or GENERIC_PROTECTED.search(short) else ''
+
+
+def _own_texts(node):
+    yield from (str(node.get(k) or '') for k in ('text', 'contentDescription'))
+    for child in node.get('children') or ():
+        if isinstance(child, dict):
+            yield from _own_texts(child)
+
+
+def protected_control(node):
+    """The label of a payment, order, submit or send button, or '' (input boxes and search bars never count)."""
+    if not node or node.get('editable') is True or node.get('isEditable') is True or 'EditText' in str(node.get('className', '')):
+        return ''
+    if re.search(r'search', str(node.get('resourceId') or ''), re.I):
+        return ''
+    found = [protected_text(node.get(k)) for k in ('text', 'contentDescription')]
+    # A button drawn as a container around one short text (「立即支付 ¥23.12」); long card text never matches.
+    found.append(protected_text(' '.join(t for t in _own_texts(node) if t.strip())))
+    return next((label for label in found if label), '')
+
+
+def node_box(node):
+    bounds = node.get('bounds') if isinstance(node, dict) else None
+    try:
+        box = [int(float(v)) for v in (bounds.split(',') if isinstance(bounds, str) else bounds)]
+    except (TypeError, ValueError):
+        return None
+    return box if len(box) == 4 else None
+
+
+def protected_under(elements, x, y):
+    """The label of a payment, order, submit or send button under screen point (x, y), or ''."""
+    for node in flatten(elements):
+        box = node_box(node)
+        if box and box[0] <= x <= box[2] and box[1] <= y <= box[3]:
+            label = protected_control(node)
+            if label:
+                return label
+    return ''
 
 
 def ocr_key(text):
     return re.sub(r'\s+', '', unicodedata.normalize('NFKC', str(text or ''))).casefold()
+
+
+def loose_ocr_match(want, key):
+    """A line holding the wanted text, or a title the screen cut short with an ellipsis. Never for bare numbers."""
+    if len(want) < 3 or want.isdigit():
+        return False
+    stem = re.sub(r'(?:…|\.{2,})+$', '', key)
+    return want in key or (stem != key and len(stem) >= 4 and want.startswith(stem))
 
 
 def ocr_pixels(rows, width, height):
@@ -319,7 +389,8 @@ def pick_ocr_target(rows, text, after=None):
     want = ocr_key(text)
     if not want:
         raise RecoverableObservation('tap_text 需要屏幕上的文字；未点击。')
-    hits = [r for r in rows if ocr_key(r['text']) == want and r['confidence'] >= OCR_TAP_CONFIDENCE]
+    sure = [r for r in rows if r['confidence'] >= OCR_TAP_CONFIDENCE]
+    hits = [r for r in sure if ocr_key(r['text']) == want] or [r for r in sure if loose_ocr_match(want, ocr_key(r['text']))]
     if after:
         anchors = [r for r in rows if ocr_key(r['text']) == ocr_key(after) and r['confidence'] >= OCR_TAP_CONFIDENCE]
         if len(anchors) != 1:
@@ -337,21 +408,13 @@ def pick_ocr_target(rows, text, after=None):
 
 
 def check_ocr_tap(target, rows, elements):
-    """Tap point for an OCR line, or a refusal when it is (or sits on) a payment, submit or consent control."""
-    text = target['text']
-    if PROTECTED.search(text) or GENERIC_PROTECTED.search(text):
-        raise PolicyRejection('预览模式禁止该操作：' + text[:40])
-    if OCR_TAP_REFUSED.search(text):
-        raise RecoverableObservation(f'「{text[:20]}」是按钮文字；文字识别点击只用于日期、城市等没有文字标签的选项，带文字的按钮请用 click。未点击。')
+    """Tap point for an OCR line, or a refusal when it is (or sits on) a payment, order, submit or send button."""
     x1, y1, x2, y2 = target['box']
     cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
-    for row in rows:
-        a1, b1, a2, b2 = row['box']
-        if row is not target and a1 <= cx <= a2 and b1 <= cy <= b2 and (PROTECTED.search(row['text']) or GENERIC_PROTECTED.search(row['text'])):
-            raise PolicyRejection('预览模式禁止该操作：' + row['text'][:40])
-    blocked = re.compile(PROTECTED.pattern + '|' + GENERIC_PROTECTED.pattern, re.I)
-    if not unlabeled_click_ok({'bounds': f'{x1},{y1},{x2},{y2}'}, elements, blocked):
-        raise PolicyRejection('文字识别的位置与付款、提交等控件重叠；未点击。')
+    drawn = [row['text'] for row in rows if row is not target and row['box'][0] <= cx <= row['box'][2] and row['box'][1] <= cy <= row['box'][3]]
+    label = next((found for found in map(protected_text, [target['text'], *drawn]) if found), '') or protected_under(elements, cx, cy)
+    if label:
+        raise PolicyRejection(f'禁止点击「{label[:20]}」：{PROTECTED_REFUSAL}')
     return cx, cy
 
 
@@ -468,14 +531,62 @@ def event_metadata(event):
     return row
 
 
+# The answer the user gets. 600 cut a two-leg itinerary mid-sentence (RM-04, 2026-11-29); the bench keeps 4000.
+GENERIC_ANSWER_MAX = 2000
+SCREENSHOT_UNAVAILABLE = '（这一步没有截图：私密或未加载完的页面不截图，以界面元素为准。）'
+SCREENSHOT_FILTERED = '（这一步的截图被模型服务的内容审核拒收，已去掉截图，以界面元素为准。）'
+
+
+def tiny_image(data):
+    """The privacy guard returns a 1×1 placeholder (PRIVATE_IMAGE); DashScope refuses images under 10 px."""
+    try:
+        import io
+        from PIL import Image
+        with Image.open(io.BytesIO(data if isinstance(data, bytes) else bytes(data))) as image:
+            return min(image.size) < 10
+    except Exception:
+        return False
+
+
+def model_image_block(image_block, text_block):
+    """FastAgent's ImageBlock, except a placeholder screenshot reaches the model as a short note."""
+    def block(*args, image=None, **kwargs):
+        if image is not None and tiny_image(image):
+            return text_block(text=SCREENSHOT_UNAVAILABLE)
+        return image_block(*args, image=image, **kwargs)
+    return block
+
+
+def without_images(messages, text_block):
+    """Copies of the chat messages with each image replaced by a note, for a resend after a content-filter refusal."""
+    out = []
+    for message in messages:
+        blocks = getattr(message, 'blocks', None)
+        if blocks and any(type(b).__name__ == 'ImageBlock' for b in blocks):
+            message = message.model_copy(update={'blocks': [text_block(text=SCREENSHOT_FILTERED) if type(b).__name__ == 'ImageBlock' else b for b in blocks]})
+        out.append(message)
+    return out
+
+
+def content_filtered(exc):
+    return 'data_inspection_failed' in str(exc)
+
+
 async def traced_inference_call(original, trace, *args, retries=3, delay=1.0, **kwargs):
-    """Preserve upstream response validation; expose each retry and backoff."""
+    """Preserve upstream response validation; expose each retry and backoff.
+    A screenshot the provider's content filter refuses is dropped and the call sent once more without images."""
     from mobilerun.agent.utils.inference import _is_permanent_http_client_error
+    filtered = False
     for attempt in range(1,retries+1):
         try:
             with trace.span('model' if attempt==1 else 'retry','inference_attempt'):
                 return await original(*args,retries=1,delay=delay,**kwargs)
         except Exception as exc:
+            if not filtered and content_filtered(exc) and len(args) >= 2:
+                from llama_index.core.base.llms.types import TextBlock
+                args = (args[0], without_images(args[1], TextBlock)) + tuple(args[2:])
+                filtered = True
+                continue
             if attempt==retries or _is_permanent_http_client_error(exc): raise
         with trace.span('retry_wait','backoff'):
             await asyncio.sleep(delay*attempt)
@@ -675,7 +786,7 @@ async def execute(req, trace=None):
     ticket = queue and req.get('mode') == 'take_ticket'
     if req.get('mode') == 'take_ticket' and not ticket: raise ValueError('只有美团排队场景可以取号')
     trace = trace or Trajectory(root,req.get("runId"))
-    latch = SafetyLatch(trace,req.get('controlFile'),(req.get('privateContext') or {}).get('cancelFile'))
+    latch = SafetyLatch(trace,req.get('controlFile'),(req.get('privateContext') or {}).get('cancelFile'),open_rules=generic)
     latch.ensure()
     if req.get('scenario') == 'event_registration' and not device.startswith(('http://', 'https://')):
         from chrome_registration import usb_registration
@@ -831,17 +942,18 @@ async def execute(req, trace=None):
                                 is_app_privacy_consent(after, ui, package) and
                                 ctx.ui.phone_state.get('packageName') == ui.phone_state.get('packageName')):
                 reject_policy(trace, '当前按钮未核实为目标应用自身的隐私政策或用户服务协议。')
-            if generic and GENERIC_PROTECTED.search(own_label(after or {})):
-                reject_policy(trace, 'protected_action')
+            if generic:
+                # Generic tasks: only payment, order, submit and send buttons are refused; icons and cards are fine.
+                label = protected_control(after)
+                if label:
+                    reject_policy(trace, f'禁止点击「{label[:20]}」：{PROTECTED_REFUSAL}')
+                if not visible(after):
+                    raise RecoverableObservation('目标不可见或已不在页面上；未点击。请重新读取页面再选。')
             # Only the global order/payment block and target visibility remain.
             # Input boxes may have no text; in 歪马送酒, icon-only buttons are fine unless they overlap checkout/payment.
-            if not consent and not (editable_node(after) and after.get('visible') is not False):
+            elif not consent and not (editable_node(after) and after.get('visible') is not False):
                 if not (req.get('scenario') == 'meituan_waima' and after and not PROTECTED.search(labels(after)) and unlabeled_click_ok(after, ui.elements, PROTECTED)):
-                    try:
-                        traced_policy(trace, check_target, after, ui.formatted_text)
-                    except RecoverableObservation as exc:
-                        if not (generic and ocr): raise
-                        raise RecoverableObservation(str(exc) + '日历、座位图等画出来的选项改用 tap_text（重复的数字用 after 填上方标题）。') from exc
+                    traced_policy(trace, check_target, after, ui.formatted_text)
             ctx.ui = ui
             print('PA_PROGRESS 点击：' + str(after.get('text', ''))[:60], file=sys.stderr, flush=True)
             outcome = await latch.action(lambda: actions.click(index, ctx=ctx))
@@ -915,6 +1027,29 @@ async def execute(req, trace=None):
             await asyncio.sleep(1.5)
             print(f"PA_PROGRESS 切换应用：{entry.get('label')}", file=sys.stderr, flush=True)
             return (True, f"已切换到「{entry.get('label')}」。请先重新读取页面再操作。")
+
+        async def tap_point(x, y, *, ctx):
+            """Tap a screen point (pixels, the frame of element bounds) for icons and drawn content without an index."""
+            latch.ensure()
+            ui = await snapshot(ctx, 'before-tap-point')
+            if provider.private_input.protected:
+                raise PrivateHandoff('请在手机上核对并操作私密页面。')
+            try:
+                x, y = int(float(x)), int(float(y))
+            except (TypeError, ValueError):
+                x = y = -1
+            boxes = [box for box in map(node_box, flatten(ui.elements)) if box]
+            if x < 0 or y < 0 or (boxes and (x > max(b[2] for b in boxes) or y > max(b[3] for b in boxes))):
+                raise RecoverableObservation('坐标要用屏幕像素（与界面元素的 bounds 相同），并且在屏幕之内；未点击。')
+            label = protected_under(ui.elements, x, y)
+            if label:
+                reject_policy(trace, f'禁止点击「{label[:20]}」：{PROTECTED_REFUSAL}')
+            ctx.ui = ui
+            print(f'PA_PROGRESS 坐标点击：({x},{y})', file=sys.stderr, flush=True)
+            async def tap():
+                await driver.tap(x, y)
+                return ActionResult(success=True, summary=f'已点击屏幕坐标（{x},{y}），请重新读取页面核对结果。')
+            return await latch.action(tap, 'tap_point')
 
         async def tap_text(text, after=None, *, ctx):
             latch.ensure()
@@ -1002,7 +1137,9 @@ async def execute(req, trace=None):
                          'description': 'Finish the preview and report observations.' + (
                              ' For a successful public task, put the concrete answer for the user in message. '
                              'If message is empty, reason is returned.' if generic else '')},
-            'click': {'function': guarded_click, 'parameters': {'index': {'type':'number','required':True}}, 'description':'Click a visible labelled UI element by index. Payment and order placement are blocked.'},
+            'click': {'function': guarded_click, 'parameters': {'index': {'type':'number','required':True}},
+                      'description': 'Click a visible UI element by index. Payment, order, submit and send buttons are refused.' if generic
+                                     else 'Click a visible labelled UI element by index. Payment and order placement are blocked.'},
             'type': {'function': guarded_type, 'parameters': {'text':{'type':'string','required':True},'index':{'type':'number','required':False},'clear':{'type':'boolean','required':False}}, 'description':'Type text into an editable field.'},
             'system_button': {'function':guarded_button,'parameters':{'button':{'type':'string','required':True}},'description':'Press a system button such as back, home or enter.'},
             'swipe': {'function':guarded_swipe,'parameters':{'coordinate':{'type':'list','required':True},'coordinate2':{'type':'list','required':True},'duration':{'type':'number','required':False}},'description':'Swipe from coordinate to coordinate2.'},
@@ -1013,17 +1150,23 @@ async def execute(req, trace=None):
             custom['switch_app'] = {'function': switch_app, 'parameters': {'app': {'type': 'string', 'required': True}},
                                     'description': 'Open an app that this task involves, by its name (e.g. 抖音), or return to it '
                                                    'after leaving it. This is the only way to switch apps; the Home button is not available.'}
+        if generic:
+            custom['tap_point'] = {'function': tap_point, 'parameters': {'x': {'type': 'number', 'required': True}, 'y': {'type': 'number', 'required': True}},
+                                   'description': 'Tap a screen point in pixels, the same coordinates as element bounds, for icons or drawn content '
+                                                  'that has no index. Payment, order, submit and send buttons are refused.'}
         if ocr:
             custom['tap_text'] = {'function': tap_text,
                                   'parameters': {'text': {'type': 'string', 'required': True}, 'after': {'type': 'string', 'required': False}},
-                                  'description': 'Tap text drawn on screen without an accessibility label (calendar days, seat maps), verified by on-device OCR. '
-                                                 'text must match exactly one OCR line; when it repeats (25 in two months), set after to the heading above it, e.g. 2026年11月. '
-                                                 'Not for labelled buttons: use click.'}
+                                  'description': 'Tap text drawn on screen (calendar days, seat maps, titles cut short with …), found by on-device OCR. '
+                                                 'text must match one OCR line, or be contained in exactly one; when it repeats (25 in two months), '
+                                                 'set after to the heading above it, e.g. 2026年11月.'}
             custom['read_screen_text'] = {'function': read_screen_text, 'parameters': {},
                                           'description': 'Read text drawn on the current screen (on-device OCR), e.g. calendar prices, when the UI tree has no labels.'}
         for spec in custom.values(): spec['function'] = latch.wrap(spec['function'])
+        vision = generic and req.get('vision') is True
         config = MobileConfig(
-            agent=AgentConfig(max_steps=req['maxSteps'], streaming=False, reasoning=False, fast_agent=FastAgentConfig(vision=False, parallel_tools=False), app_cards=AppCardConfig(enabled=False)),
+            # mobile.vision: the model gets the screenshot with every step (private pages are blanked before capture).
+            agent=AgentConfig(max_steps=req['maxSteps'], streaming=False, reasoning=False, fast_agent=FastAgentConfig(vision=vision, parallel_tools=False), app_cards=AppCardConfig(enabled=False)),
             device=DeviceConfig(serial=device, auto_setup=False, portal_mode='required'),
             tools=ToolsConfig(disabled_tools=['click_at','click_area','long_press','long_press_at','type_text','type_secret'] + (['open_app'] if generic else [])),
             logging=LoggingConfig(save_trajectory='none'), telemetry=TelemetryConfig(enabled=False),
@@ -1031,6 +1174,8 @@ async def execute(req, trace=None):
         from mobilerun.agent.fast_agent import fast_agent as fast_module
         from functools import partial
         fast_module.acall_with_retries=partial(traced_inference_call,fast_module.acall_with_retries,trace)
+        if vision:
+            fast_module.ImageBlock = model_image_block(fast_module.ImageBlock, fast_module.TextBlock)
         llm = make_llm(req, key, trace)
         provider.verification = GuiVerification(driver, latch, llm)
         app_name='大众点评' if req.get('scenario')=='dianping_booking' else '美团'
@@ -1045,10 +1190,16 @@ async def execute(req, trace=None):
         if generic:
             goal = ('在指定应用中按用户要求操作。输入个人资料由本机私密窗口处理。'
                     '不得提交申请或订单、付款、发消息或改变账户设置。'
+                    + ('每一步都附有当前屏幕截图：界面树里的文字、价格和数字与截图不一致时，以截图为准。' if vision else '')
                     # 2026-11-23 携程: a 新客礼包 popup covered the form; its close icon has no text, so it was never closed.
-                    '广告、礼包、优惠券等推广弹窗挡住页面时，按返回键（back）关闭；没有文字的关闭图标不能点，也不要点“领取”“收下”。'
+                    + '广告、礼包、优惠券等推广弹窗挡住页面时，按返回键（back）或点它的关闭图标关掉，不要点“领取”“收下”。'
+                    # 2026-11-26 QQ: a 身份验证失效 reminder at launch ended OL-07 although 取消 led on to the search.
+                    '启动时的安全提醒、更新提示、身份验证失效之类的提醒，能点“取消”“以后再说”或关闭的就关掉继续；只有不登录就无法继续时才结束。'
+                    '没有编号的图标或画出来的内容，可以用 tap_point 按屏幕坐标（与界面元素的 bounds 相同）点击。'
                     '只有 editable=true 的输入框才能输入；出发地、目的地、日期等选择框要先点开，再在打开的页面里搜索或选择。'
                     '搜索入口随推荐内容轮播，连续两次失效或进入无关商品时，返回后换用分类、筛选等当前可见入口。'
+                    '工具返回“未点击”“禁止点击”之类的提示时，任务没有结束：换一步继续。'
+                    '结束时，把题目要求的每一项（名称、数值、时间、价格、来源等）都写进 complete 的 message，不要只写在思考里。'
                     + ('日历、座位图等画出来、没有文字标签的选项用 tap_text 点屏幕上识别出的文字，重复的数字用 after 填它上方的标题（如“2026年11月”）；'
                        '要读这类画出来的文字（如日历上的价格）用 read_screen_text。' if ocr else '')
                     + ('任务涉及多个应用时，用 switch_app 切到另一个应用，不要按 Home 键。' if len(switch_apps) > 1
@@ -1078,7 +1229,7 @@ async def execute(req, trace=None):
             shot_span.finish(artifacts=['final-ui.json','final.png'])
         if generic:
             return dict(status='preview_ready' if result.success else 'incomplete',
-                        summary=str(result.reason or '已结束本次手机任务')[:600], steps=result.steps)
+                        summary=str(result.reason or '已结束本次手机任务')[:GENERIC_ANSWER_MAX], steps=result.steps)
         if ticket:
             with trace.span('verification','evidence') as verify_span:
                 fields=ticket_evidence(ui,req['queueTarget'])

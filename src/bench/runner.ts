@@ -149,7 +149,7 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
     schema: SCHEMA, runId, createdAt: session.startedAt,
     suite: { id: suite.id, path: suite.path, casesSha256: suite.casesSha256, suiteSha256: suite.suiteSha256 },
     model: opts.model, variant: opts.variant,
-    options: { cases: caseIds, repeat, maxInfraRetries: opts.maxInfraRetries, maxSteps: deps.mobile.maxSteps ?? null, timeoutSec: deps.mobile.timeoutSec ?? null },
+    options: { cases: caseIds, repeat, maxInfraRetries: opts.maxInfraRetries, maxSteps: deps.mobile.maxSteps ?? null, timeoutSec: deps.mobile.timeoutSec ?? null, vision: deps.mobile.vision === true },
     sessions: [],
   };
   manifest.options = { ...manifest.options, cases: caseIds, repeat };
