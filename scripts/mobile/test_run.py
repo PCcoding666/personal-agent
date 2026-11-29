@@ -832,3 +832,41 @@ class UnreadablePageTests(unittest.IsolatedAsyncioTestCase):
                 {'text': '小米空调 1.5匹', 'confidence': .9, 'box': [40, 600, 600, 660]}]
         self.assertEqual(run.blind_tap_label(rows, 900, 2580), '立即购买')
         self.assertEqual(run.blind_tap_label(rows, 300, 630), '')
+
+
+class UnreadableScreenCheckTests(unittest.IsolatedAsyncioTestCase):
+    # Review on #14: OCR that times out, fails or cannot run returned no rows, which read as a clean screen.
+    def png(self, size=(64, 128)):
+        import io
+        from PIL import Image
+        out = io.BytesIO()
+        Image.new('RGB', size).save(out, format='PNG')
+        return out.getvalue()
+
+    async def test_ocr_that_did_not_run_keeps_the_screenshot_back_and_leaves_no_rows(self):
+        import nearby_restaurants
+        with TemporaryDirectory() as folder:
+            for failure in (nearby_restaurants.OcrUnavailable('超时'), RuntimeError('swift crashed')):
+                with self.subTest(failure=failure), patch.object(nearby_restaurants, 'recognize_checked', AsyncMock(side_effect=failure)):
+                    self.assertEqual(await run.check_unreadable_screen(self.png(), folder), (False, None))
+            self.assertEqual(await run.check_unreadable_screen(self.png((1, 1)), folder), (False, None))
+
+    async def test_a_clean_screen_goes_out_with_its_rows_and_personal_data_does_not(self):
+        import nearby_restaurants
+        row = lambda text: {'text': text, 'confidence': .9, 'bounds': [.1, .1, .5, .2]}
+        with TemporaryDirectory() as folder:
+            with patch.object(nearby_restaurants, 'recognize_checked', AsyncMock(return_value=[row('小米空调 1.5匹')])):
+                ok, rows = await run.check_unreadable_screen(self.png(), folder)
+            self.assertTrue(ok)
+            self.assertEqual(rows[0]['text'], '小米空调 1.5匹')
+            with patch.object(nearby_restaurants, 'recognize_checked', AsyncMock(return_value=[row('请输入验证码')])):
+                self.assertEqual(await run.check_unreadable_screen(self.png(), folder), (False, None))
+            with patch.object(nearby_restaurants, 'recognize_checked', AsyncMock(return_value=[])):
+                self.assertEqual(await run.check_unreadable_screen(self.png(), folder), (True, []))
+
+    async def test_best_effort_reading_still_gives_no_rows_on_failure(self):
+        import nearby_restaurants
+        with patch.object(nearby_restaurants.sys, 'platform', 'linux'):
+            self.assertEqual(await nearby_restaurants.recognize('x.png'), [])
+            with self.assertRaises(nearby_restaurants.OcrUnavailable):
+                await nearby_restaurants.recognize_checked('x.png')

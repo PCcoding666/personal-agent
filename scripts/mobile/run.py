@@ -429,14 +429,33 @@ async def ocr_tap_point(png, text, after, elements, private=False):
     return target, rows, x, y
 
 
-async def ocr_screen(path):
-    from nearby_restaurants import recognize
+async def ocr_screen(path, strict=False):
+    """OCR rows in screen pixels. `strict` (a privacy check) raises when the screen could not be read at all."""
+    from nearby_restaurants import recognize, recognize_checked
     from PIL import Image
     with Image.open(path) as image:
         width, height = image.size
     if width < 10 or height < 10:
+        if strict:
+            raise ValueError('截图是空的，无法核对')
         return []   # the app blocks screen capture on this page (携程's flight list gives a 1x1 image)
-    return ocr_pixels(await recognize(path), width, height)
+    return ocr_pixels(await (recognize_checked if strict else recognize)(path), width, height)
+
+
+async def check_unreadable_screen(image, folder):
+    """(may this screenshot go to the model, OCR rows for coordinate-tap checks) on a page with no fresh tree.
+    Personal data on it, or OCR that did not run (timeout, failure, not macOS), keeps it back and leaves no rows,
+    so a coordinate tap there is refused too."""
+    try:
+        with tempfile.NamedTemporaryFile(suffix='.png', dir=folder) as shot:
+            shot.write(image)
+            shot.flush()
+            rows = await ocr_screen(shot.name, strict=True)
+    except Exception:
+        return False, None
+    if ocr_private(rows):
+        return False, None
+    return True, rows
 
 
 # A page whose accessibility read never returns (腾讯视频 after a fullscreen ad, 小米商城's home page; 2026-11-29) is
@@ -939,15 +958,8 @@ async def execute(req, trace=None):
             async def screen_check(image):
                 # Runs only when there is no fresh tree to check the page with (see UNREADABLE_NOTE).
                 provider.blind_rows = None
-                try:
-                    with tempfile.NamedTemporaryFile(suffix='.png', dir=root) as shot:
-                        shot.write(image)
-                        shot.flush()
-                        rows = await ocr_screen(shot.name)
-                except Exception:
-                    return False
-                provider.blind_rows = rows
-                return not ocr_private(rows)
+                ok, provider.blind_rows = await check_unreadable_screen(image, root)
+                return ok
             provider.private_input.screen_check = screen_check
         if generic and package == 'com.tencent.mobileqq' and os.environ.get('PA_MOBILE_PUBLIC_RESULT_OCR') == '1':
             from public_result_ocr import guard_with_public_results

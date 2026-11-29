@@ -43,6 +43,12 @@ class ViewOnlyBlankFieldTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(PrivateHandoff):
             await guard.observe(screen(prompt, edit(isPassword=True)))
 
+    async def test_an_empty_password_box_still_hands_off(self):
+        # Review on #14: an empty password editor with no payment wording around it was let through.
+        for box in (edit(isPassword=True), edit(inputType=0x81), edit(hint='请输入密码')):
+            with self.subTest(box=box), self.assertRaises(PrivateHandoff):
+                await view_only().observe(screen(box))
+
     async def test_the_screenshot_of_an_empty_sign_in_sheet_is_kept(self):
         image = b'\x89PNG real'
         driver = SimpleNamespace()

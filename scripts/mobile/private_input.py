@@ -209,6 +209,12 @@ def blank_field(node):
             or bool(HINT_TEXT.match(text)))
 
 
+def password_field(node, key):
+    input_type = node.get('inputType')
+    input_type = input_type if type(input_type) is int else 0
+    return key == 'app_password' or bool(node.get('isPassword')) or input_type & 0xfff in (0x81, 0x91, 0xe1, 0x12)
+
+
 def lock_blank_fields(fields):
     """Keep a read-only page readable while its empty sign-in or contact boxes cannot be typed into."""
     for node, key, _ in fields:
@@ -317,8 +323,9 @@ class PrivateInput:
 
     def blank_only(self, fields):
         # View-only tasks never type. An empty box (汽车之家's sign-in sheet, OL-10 2026-11-29) holds no data, so the
-        # page stays readable with the box locked; a filled box, a password prompt or a payment gate still hands off.
-        return bool(fields) and self.view_only and not self.protected and all(blank_field(node) for node, _, _ in fields)
+        # page stays readable with the box locked; a filled box, any password box or a payment gate still hands off.
+        return bool(fields) and self.view_only and not self.protected and all(
+            blank_field(node) and not password_field(node, key) for node, key, _ in fields)
 
     async def observe(self, data):
         self.latch.ensure()
