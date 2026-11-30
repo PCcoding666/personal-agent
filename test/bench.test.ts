@@ -77,11 +77,13 @@ const opts = (root: string, more: Partial<BenchRunOptions> = {}): BenchRunOption
   maxInfraRetries: 2, device: '74061835', display: 'virtual', coldStart: true, ...more,
 });
 
-test('the committed suite loads: 40 cases, every app mapped to a package', () => {
+test('the committed suite loads: 50 cases, every app mapped to a package', () => {
   const suite = loadSuite('benchmarks/mobile/redmi-40');
-  assert.equal(suite.cases.length, 40);
+  assert.equal(suite.cases.length, 50);
   assert.equal(Object.keys(suite.apps).length, 18);
   assert.equal(selectCases(suite, ['RM-*']).length, 10);
+  // The author's own requests to PA, read-only and on this phone's apps (#15).
+  assert.deepEqual(selectCases(suite, ['MyQueries']).map(c => c.id), Array.from({ length: 10 }, (_, i) => `MQ-${String(i + 1).padStart(2, '0')}`));
   assert.deepEqual(selectCases(suite, ['MobiFlow', 'OL-01']).map(c => c.id).slice(0, 2), ['OL-01', 'MF-01']);
   assert.throws(() => selectCases(suite, ['ZZ-*']), /没有题目匹配/);
 });

@@ -1,6 +1,6 @@
 {
   "id": "redmi-40",
-  "title": "红米真机 · 40 道手机助手评测题",
+  "title": "红米真机 · 50 道手机助手评测题",
   "cases": "cases.jsonl",
   "timezone": "Asia/Shanghai",
   "goalTemplate": "执行日为{date}。以中文回答。只进行查询，账号变更或交易停在提交前。遇到登录、会员墙或私密输入时结束本题。用户原话：{query}",
