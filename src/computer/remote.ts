@@ -123,15 +123,18 @@ export class ComputerClient {
   async screenshot(): Promise<Buffer> {
     return Buffer.from(await (await this.request('GET', '/screenshot')).arrayBuffer());
   }
+  desktop(): Promise<{ vncPort: number; password: string }> {
+    return this.json('GET', '/desktop');
+  }
 }
 
 /** Worker、命令行和工作台用到的客户端方法；测试里用假的实现替换。 */
-export type ComputerClientLike = Pick<ComputerClient, 'health' | 'submit' | 'run' | 'runs' | 'events' | 'stop' | 'answer' | 'control' | 'setControl' | 'shot' | 'screenshot'>;
+export type ComputerClientLike = Pick<ComputerClient, 'health' | 'submit' | 'run' | 'runs' | 'events' | 'stop' | 'answer' | 'control' | 'setControl' | 'shot' | 'screenshot' | 'desktop'>;
 
 export interface ComputerLike {
   readonly opts: ComputerOptions;
   client(): Promise<ComputerClientLike>;
-  viewerUrl(viewOnly: boolean): string;
+  viewerUrl(viewOnly: boolean): Promise<string>;
   close(): void;
 }
 
@@ -154,9 +157,15 @@ export class Computer implements ComputerLike {
     return `http://127.0.0.1:${this.opts.localApiPort}`;
   }
 
-  /** noVNC 观看地址。viewOnly 只影响网页端是否发送输入；能不能操作以云端的控制模式为准。 */
-  viewerUrl(viewOnly: boolean): string {
-    return `http://127.0.0.1:${this.opts.localVncPort}/vnc.html?autoconnect=true&resize=scale&reconnect=true&view_only=${viewOnly}`;
+  /**
+   * noVNC 观看地址。设置和 VNC 密码都放在 # 后面：不会发给任何服务器，也不进访问日志。
+   * viewOnly 只影响网页端是否发送输入；能不能操作以云端的控制模式为准。
+   * 查询串里的 mode 没有别的作用，只为让两种模式的地址不同：只改 # 后面的内容浏览器不会重新加载页面，
+   * noVNC 就会一直沿用加载时的只读设置。
+   */
+  async viewerUrl(viewOnly: boolean): Promise<string> {
+    const { password } = await (await this.client()).desktop();
+    return `http://127.0.0.1:${this.opts.localVncPort}/vnc.html?mode=${viewOnly ? 'view' : 'control'}#autoconnect=true&resize=scale&reconnect=true&view_only=${viewOnly}${password ? `&password=${encodeURIComponent(password)}` : ''}`;
   }
 
   private token(): string {

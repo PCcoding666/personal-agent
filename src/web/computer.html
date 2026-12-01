@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PA · 云电脑</title>
+<style>
+:root{--bg:#f4f5f1;--panel:#fff;--ink:#23312b;--muted:#6d7971;--line:#dfe5dc;--accent:#35614c;--soft:#eaf1e8;--warn:#8b5c17;--warn-soft:#fbf3e2;--bad:#ae4038;--bad-soft:#fbecea;--screen:#1f2937}
+*{box-sizing:border-box}
+body{margin:0;color:var(--ink);background:var(--bg);font:14px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif}
+button,textarea,input{font:inherit;color:inherit}
+button{border:1px solid var(--line);background:#fff;border-radius:8px;padding:7px 12px;cursor:pointer}
+button:hover:not(:disabled){color:var(--accent);background:var(--soft)}
+button:disabled{opacity:.45;cursor:default}
+a{color:var(--accent)}
+:focus-visible{outline:3px solid #8cae92;outline-offset:2px}
+header{min-height:72px;padding:14px 28px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:16px;background:#fff;flex-wrap:wrap}
+.eyebrow{font-size:10px;letter-spacing:1.6px;color:var(--muted)}
+.brand{font-size:20px;font-weight:650;letter-spacing:-.5px}
+.brand span{margin-left:14px;font-size:14px;font-weight:500}
+.links{display:flex;gap:16px;font-size:12px}
+.links a{text-decoration:none}
+.layout{display:grid;grid-template-columns:minmax(0,1fr) 380px;gap:0;min-height:calc(100dvh - 73px)}
+.stage{padding:20px 24px 24px;min-width:0}
+.bar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:10px}
+.who{display:flex;align-items:center;gap:9px;min-width:0}
+.who b{font-size:15px}
+.who span{font-size:12px;color:var(--muted)}
+.dot{width:9px;height:9px;border-radius:50%;background:#b9c2bb;flex:none}
+.dot.on{background:#3f9a6b}.dot.off{background:var(--bad)}
+.mode{display:inline-flex;border:1px solid var(--line);border-radius:10px;background:#fff;padding:3px;gap:3px}
+.mode button{border:0;border-radius:7px;padding:6px 13px;font-size:13px;background:transparent}
+.mode button[aria-pressed=true]{background:var(--accent);color:#fff;font-weight:600}
+.mode button[aria-pressed=true]:hover{background:var(--accent);color:#fff}
+.notice{font-size:12.5px;padding:8px 12px;border-radius:8px;background:var(--soft);margin-bottom:10px;overflow-wrap:anywhere}
+.notice.warn{background:var(--warn-soft);color:var(--warn)}
+.notice.bad{background:var(--bad-soft);color:var(--bad)}
+.screen{position:relative;background:var(--screen);border-radius:12px;overflow:hidden;aspect-ratio:16/10;max-height:calc(100dvh - 230px);width:100%;border:1px solid #111827}
+.screen iframe{position:absolute;inset:0;width:100%;height:100%;border:0;background:var(--screen)}
+.veil{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;text-align:center;color:#d5dbe3;padding:24px;font-size:13px;background:var(--screen)}
+.veil[hidden]{display:none}
+.veil code{background:#111827;padding:2px 6px;border-radius:5px;font:12px ui-monospace,monospace}
+.meta{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-top:9px;font-size:11.5px;color:var(--muted)}
+.meta button{font-size:11.5px;padding:3px 9px}
+.side{border-left:1px solid var(--line);background:#fafbf8;display:flex;flex-direction:column;min-width:0}
+.block{padding:18px 20px;border-bottom:1px solid var(--line)}
+.block h2{margin:0 0 10px;font-size:12px;font-weight:650;letter-spacing:.3px;color:var(--muted)}
+textarea,input[type=text]{width:100%;border:1px solid var(--line);border-radius:8px;padding:9px 11px;background:#fff;resize:vertical}
+.row{display:flex;gap:8px;align-items:center;justify-content:space-between;margin-top:8px}
+.hint{font-size:11px;color:var(--muted)}
+.primary{background:var(--accent);color:#fff;border-color:var(--accent)}
+.primary:hover:not(:disabled){background:#2c5241;color:#fff}
+.goal{font-weight:600;overflow-wrap:anywhere}
+.chip{display:inline-block;font-size:11px;padding:2px 9px;border-radius:30px;border:1px solid var(--line);background:#fff;white-space:nowrap}
+.chip.running,.chip.queued{border-color:#bed0bc;background:var(--soft);color:var(--accent)}
+.chip.waiting_user,.chip.paused,.chip.stopping{border-color:#e6d3a8;background:var(--warn-soft);color:var(--warn)}
+.chip.failed,.chip.interrupted{border-color:#eac5c0;background:var(--bad-soft);color:var(--bad)}
+.question{margin-top:10px;padding:10px 12px;border-radius:8px;background:var(--warn-soft);color:#5d4212;font-size:13px;overflow-wrap:anywhere}
+.result{margin-top:10px;padding:10px 12px;border-radius:8px;background:#fff;border:1px solid var(--line);white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px}
+.result.bad{border-color:#eac5c0;background:var(--bad-soft)}
+.sources{margin:6px 0 0;padding-left:18px;font-size:12px;overflow-wrap:anywhere}
+.steps{list-style:none;margin:12px 0 0;padding:0;max-height:44dvh;overflow:auto}
+.steps li{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;padding:7px 0;border-top:1px solid var(--line);font-size:12.5px}
+.steps li.note{color:var(--muted)}
+.steps li.bad .text{color:var(--bad)}
+.steps .text{overflow-wrap:anywhere}
+.steps .where{display:block;font-size:11px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.steps .detail{display:block;margin-top:3px;font:11px/1.5 ui-monospace,monospace;color:var(--muted);white-space:pre-wrap;max-height:6.2em;overflow:hidden}
+.steps img{width:74px;height:46px;object-fit:cover;border-radius:5px;border:1px solid var(--line);display:block;background:#eef1ec}
+.runs{list-style:none;margin:0;padding:0}
+.runs button{display:flex;width:100%;justify-content:space-between;gap:10px;text-align:left;border:1px solid transparent;background:transparent;padding:7px 8px;border-radius:8px;font-size:12.5px}
+.runs button[aria-current=true]{border-color:#bed0bc;background:var(--soft)}
+.runs .g{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.empty{color:var(--muted);font-size:12.5px}
+@media (max-width:980px){.layout{grid-template-columns:1fr}.side{border-left:0;border-top:1px solid var(--line)}.stage{padding:14px 16px}.screen{max-height:none}.steps{max-height:none}}
+</style></head><body>
+<header><div><div class="eyebrow">PERSONAL AGENT / COMPUTER</div><div class="brand">PA <span>云电脑</span></div></div><nav class="links"><a href="/lab">工作台 ↗</a><a href="/tasks">任务轨迹 ↗</a><a href="/console">审批与对话 ↗</a></nav></header>
+<main class="layout">
+  <section class="stage" aria-label="云桌面">
+    <div class="bar">
+      <div class="who"><span class="dot" id="dot"></span><b id="name">云电脑</b><span id="conn">连接中…</span></div>
+      <div class="mode" role="group" aria-label="控制模式"><button id="mode-agent" aria-pressed="false" disabled>云端接管（Agent）</button><button id="mode-human" aria-pressed="false" disabled>手动接管（我）</button></div>
+    </div>
+    <div class="notice" id="notice" role="status">正在连接云电脑…</div>
+    <div class="screen" id="screen"><iframe id="desk" title="云桌面实时画面" allow="clipboard-read; clipboard-write; fullscreen"></iframe><div class="veil" id="veil">正在连接…</div></div>
+    <div class="meta"><span id="meta"></span><span><button id="reload">重连画面</button> <button id="full">全屏</button></span></div>
+  </section>
+  <aside class="side">
+    <div class="block">
+      <h2>交给云电脑</h2>
+      <form id="new"><textarea id="goal" rows="3" aria-label="要在云电脑上完成的事" placeholder="例如：查一下阿里云 ECS 经济型实例现在的价格，给我来源链接"></textarea>
+      <div class="row"><span class="hint" id="new-hint">不会登录、付款或提交表单，遇到会先问你</span><button class="primary" id="send">交给云电脑</button></div></form>
+    </div>
+    <div class="block" id="run"><h2>当前任务</h2><div class="empty">还没有任务。</div></div>
+    <div class="block"><h2>最近的任务</h2><ul class="runs" id="runs"><li class="empty">—</li></ul></div>
+  </aside>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const STATUS = { queued: '排队中', running: '执行中', paused: '已暂停', waiting_user: '等你回答', stopping: '停止中', stopped: '已停止', done: '已完成', failed: '失败', interrupted: '中断' };
+const FINAL = ['stopped', 'done', 'failed', 'interrupted'];
+function h(tag, props, ...children) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k === 'class') el.className = v; else if (k.startsWith('on')) el.addEventListener(k.slice(2), v); else el.setAttribute(k, v === true ? '' : v);
+  }
+  for (const c of children.flat()) if (c !== undefined && c !== null && c !== false) el.append(c.nodeType ? c : String(c));
+  return el;
+}
+const api = async (path, body) => {
+  const res = await fetch('/api/computer/' + path, body === undefined ? {} : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || ('请求失败（' + res.status + '）'));
+  return data;
+};
+const clock = (iso) => new Date(iso).toLocaleTimeString('zh-CN', { hour12: false });
+const httpUrl = (u) => /^https?:\/\//i.test(u || '');
+
+let state = null, viewer = '', selected = null, pinned = false, events = [], run = null, switching = false, flash = null;
+
+function setNotice(text, kind) { const n = $('notice'); n.textContent = text; n.className = 'notice' + (kind ? ' ' + kind : ''); }
+
+function renderState() {
+  const s = state;
+  const agentBtn = $('mode-agent'), humanBtn = $('mode-human');
+  if (!s || s.enabled === false) {
+    $('dot').className = 'dot'; $('conn').textContent = '未启用'; agentBtn.disabled = humanBtn.disabled = true;
+    setNotice('云电脑还没有启用。按 docs/computer.md 部署一台，并在 config/config.json 里配置 computer.enabled 和 computer.ssh.target，然后重启 PA。', 'warn');
+    $('veil').hidden = false; $('veil').textContent = '云电脑未启用'; return;
+  }
+  $('name').textContent = s.name || '云电脑';
+  if (!s.reachable) {
+    $('dot').className = 'dot off'; $('conn').textContent = '连不上'; agentBtn.disabled = humanBtn.disabled = true;
+    setNotice((s.error || '连不上云电脑') + '　云端的任务不受影响，连上后可以继续查看。', 'bad');
+    $('veil').hidden = false; $('veil').textContent = '连不上云电脑，正在重试…'; return;
+  }
+  const c = s.health.control, human = c.mode === 'human';
+  $('dot').className = 'dot on'; $('conn').textContent = '在线';
+  agentBtn.setAttribute('aria-pressed', String(!human)); humanBtn.setAttribute('aria-pressed', String(human));
+  agentBtn.disabled = humanBtn.disabled = switching || c.switching;
+  if (flash && Date.now() < flash.until) setNotice(flash.text, flash.kind);
+  else if (switching || c.switching) setNotice('切换中…确认对方停手之后才会生效。', 'warn');
+  else if (c.lastError) setNotice('上次切换没有成功：' + c.lastError, 'bad');
+  else if (human) setNotice('现在由你手动接管：可以直接操作桌面。Agent 已暂停，不操作也不截图；做完后切回「云端接管」。', 'warn');
+  else setNotice(s.health.activeRun ? 'Agent 正在操作，你可以观看。要自己动手（登录、验证码）先切到「手动接管」。' : '云电脑空闲，由 Agent 接管。这时只能观看；要自己操作先切到「手动接管」。');
+  const m = s.health.memory, model = s.health.model;
+  $('meta').textContent = [model.ready ? '模型 ' + model.name : '模型未就绪：' + (model.error || ''), m ? '内存可用 ' + m.availableMb + 'M / ' + m.totalMb + 'M' : '', s.health.browser.ok ? '' : '浏览器异常：' + s.health.browser.error].filter(Boolean).join('　·　');
+  if (s.viewerUrl && s.viewerUrl !== viewer) { viewer = s.viewerUrl; $('desk').src = viewer; }
+  $('veil').hidden = !!viewer;
+  const list = $('runs'); list.replaceChildren(...(s.runs.length ? s.runs.map((r) => h('li', {}, h('button', { 'aria-current': String(selected === r.id), onclick: () => select(r.id, true) }, h('span', { class: 'g' }, r.goal), h('span', { class: 'chip ' + r.status }, STATUS[r.status] || r.status)))) : [h('li', { class: 'empty' }, '还没有任务。')]));
+  const active = s.health.activeRun;
+  if (active && !pinned && selected !== active.id) select(active.id, false);
+  else if (!selected && s.runs[0]) select(s.runs[0].id, false);
+}
+
+function renderRun() {
+  const box = $('run');
+  if (!run) { box.replaceChildren(h('h2', {}, '当前任务'), h('div', { class: 'empty' }, '还没有任务。')); return; }
+  const live = !FINAL.includes(run.status);
+  const parts = [h('h2', {}, live ? '当前任务' : '任务记录'), h('div', { class: 'row', style: 'margin-top:0;align-items:flex-start' }, h('div', { class: 'goal' }, run.goal), h('span', { class: 'chip ' + run.status }, STATUS[run.status] || run.status))];
+  if (run.status === 'waiting_user' && run.question) {
+    const input = h('input', { type: 'text', 'aria-label': '你的回答', placeholder: run.takeover ? '在桌面上处理完后，回复「好了」' : '你的回答' });
+    const send = async () => { if (!input.value.trim()) return; try { await api('runs/' + run.id + '/answer', { text: input.value }); input.value = ''; pollRun(); } catch (e) { setFlash(e.message, 'bad'); } };
+    parts.push(h('div', { class: 'question' }, 'Agent 问：' + run.question, run.takeover ? h('div', { class: 'hint', style: 'margin-top:4px;color:inherit' }, '需要你亲自操作：切到「手动接管」，在左边的桌面上完成，再切回「云端接管」。') : null,
+      h('form', { class: 'row', onsubmit: (e) => { e.preventDefault(); send(); } }, input, h('button', { class: 'primary' }, '回答'))));
+  }
+  if (run.error) parts.push(h('div', { class: 'result bad' }, run.error));
+  if (run.result) parts.push(h('div', { class: 'result' }, run.result, run.sources && run.sources.length ? h('ul', { class: 'sources' }, run.sources.map((u) => h('li', {}, httpUrl(u) ? h('a', { href: u, target: '_blank', rel: 'noreferrer noopener' }, u) : u))) : null));
+  if (live) parts.push(h('div', { class: 'row' }, h('span', { class: 'hint' }, run.steps + ' 步 · ' + run.id), h('button', { onclick: stopRun }, '停止任务')));
+  else parts.push(h('div', { class: 'hint', style: 'margin-top:8px' }, run.steps + ' 步 · 模型 ' + run.model + ' · ' + run.id));
+  parts.push(h('ol', { class: 'steps' }, events.filter((e) => e.type !== 'result').map((e) => h('li', { class: e.type !== 'step' ? 'note' : e.ok === false ? 'bad' : '' },
+    h('div', {}, h('span', { class: 'text' }, (e.type === 'step' ? e.step + '. ' : '') + e.text), e.title ? h('span', { class: 'where', title: e.url || '' }, clock(e.at) + ' · ' + e.title) : h('span', { class: 'where' }, clock(e.at)), e.detail ? h('span', { class: 'detail' }, e.detail) : null),
+    e.shot ? h('a', { href: '/api/computer/runs/' + run.id + '/shots/' + e.shot, target: '_blank', rel: 'noopener', title: '查看这一步之后的截图' }, h('img', { src: '/api/computer/runs/' + run.id + '/shots/' + e.shot, alt: '第 ' + (e.step || '') + ' 步之后的截图', loading: 'lazy' })) : h('span', {})))));
+  const steps = box.querySelector('.steps'), stick = !steps || steps.scrollTop + steps.clientHeight >= steps.scrollHeight - 30;
+  box.replaceChildren(...parts);
+  if (stick) { const now = box.querySelector('.steps'); now.scrollTop = now.scrollHeight; }
+}
+
+function setFlash(text, kind) { flash = { text, kind, until: Date.now() + 8000 }; setNotice(text, kind); }
+function select(id, byUser) { selected = id; pinned = byUser && !(state && state.health && state.health.activeRun && state.health.activeRun.id === id); events = []; run = null; pollRun(); }
+
+async function pollState() {
+  try { state = await api('state'); } catch (e) { state = { enabled: true, reachable: false, error: e.message, name: state && state.name }; }
+  renderState();
+}
+async function pollRun() {
+  if (!selected) return;
+  const id = selected;
+  try {
+    const page = await api('runs/' + id + '?after=' + (events.length ? events[events.length - 1].seq : 0));
+    if (id !== selected || page.reachable === false) return;
+    run = page.run; events = events.concat(page.events || []); renderRun();
+  } catch (e) { /* 下一轮再试 */ }
+}
+async function setMode(mode) {
+  if (!state || !state.reachable || state.health.control.mode === mode) return;
+  switching = true; flash = null; renderState();
+  try { await api('control', { mode }); setFlash(mode === 'human' ? '已切到手动接管，Agent 已暂停。' : '已交还，Agent 会先重新读取页面再继续。', mode === 'human' ? 'warn' : ''); }
+  catch (e) { setFlash('没有切换成功，控制权保持原样：' + e.message, 'bad'); }
+  switching = false; await pollState();
+}
+async function stopRun() {
+  if (!run) return;
+  try { const r = await api('runs/' + run.id + '/stop', {}); setFlash(r.confirmed ? '任务已停止（云端已确认）。' : '已请求停止，云端还没有确认停下。', r.confirmed ? '' : 'warn'); pollRun(); }
+  catch (e) { setFlash('停止失败：' + e.message, 'bad'); }
+}
+$('mode-agent').onclick = () => setMode('agent');
+$('mode-human').onclick = () => setMode('human');
+$('reload').onclick = () => { if (viewer) $('desk').src = viewer; };
+$('full').onclick = () => $('screen').requestFullscreen && $('screen').requestFullscreen();
+$('new').onsubmit = async (e) => {
+  e.preventDefault();
+  const goal = $('goal').value.trim(); if (!goal) return;
+  $('send').disabled = true;
+  try {
+    const res = await fetch('/api/chat', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text: '用云电脑 ' + goal }) });
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || '提交失败');
+    $('goal').value = ''; pinned = false; $('new-hint').textContent = '已交给 PA。需要审批时到「审批与对话」里确认。';
+  } catch (err) { $('new-hint').textContent = err.message; }
+  $('send').disabled = false; setTimeout(pollState, 1500);
+};
+pollState(); setInterval(pollState, 3000); setInterval(() => { if (run === null || !FINAL.includes(run.status)) pollRun(); }, 2000);
+</script>
+</body></html>

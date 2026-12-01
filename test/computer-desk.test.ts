@@ -83,6 +83,45 @@ test('桌面侧助手：经 Unix 套接字转发请求；调用方中止时结�
   assert.equal(await new SocketDesk(socket).ping(), false, '助手不在时如实报告');
 });
 
+test('桌面输入开关：鼠标走 VNC 参数、键盘走 X 设备，切换后回读确认，没切过去就报错', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pa-xinput-'));
+  const stub = (name: string, body: string) => {
+    const file = join(dir, name);
+    writeFileSync(file, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+    return file;
+  };
+  // 假命令把状态记在文件里。silent 版本模仿 TigerVNC：设置不生效，退出码照样是 0。
+  const xinputStub = (name: string, silent = false) => stub(name, `f="${dir}/${name}.state"
+case "$1" in
+  enable) ${silent ? ':' : 'echo 1 > "$f"'} ;;
+  disable) ${silent ? ':' : 'echo 0 > "$f"'} ;;
+  list-props) printf '\\tDevice Enabled (117):\\t%s\\n' "$(cat "$f" 2>/dev/null || echo 1)" ;;
+esac
+echo "$DISPLAY $*" >> "${dir}/${name}.log"`);
+  const vncStub = (name: string, silent = false) => stub(name, `f="${dir}/${name}.state"
+echo "$*" >> "${dir}/${name}.log"
+shift 2
+case "$1 $2" in
+  "-set AcceptPointerEvents=1") ${silent ? ':' : 'echo 1 > "$f"'} ;;
+  "-set AcceptPointerEvents=0") ${silent ? ':' : 'echo 0 > "$f"'} ;;
+  "-get AcceptPointerEvents") cat "$f" 2>/dev/null || echo 1 ;;
+esac`);
+  const xinput = xinputStub('xinput'), vncconfig = vncStub('vncconfig');
+  const read = (name: string) => readFileSync(join(dir, name), 'utf8').trim();
+  const desk = new LocalDesk({ workDir: dir, vncDisplay: ':7', xinput, vncconfig });
+
+  await desk.setVncInput(false);
+  assert.deepEqual([read('vncconfig.state'), read('xinput.state')], ['0', '0']);
+  await desk.setVncInput(true);
+  assert.deepEqual([read('vncconfig.state'), read('xinput.state')], ['1', '1']);
+  assert.deepEqual(read('xinput.log').split('\n').filter((l) => !l.includes('list-props')), [':7 disable TigerVNC keyboard', ':7 enable TigerVNC keyboard'], '只动键盘设备，不停用鼠标设备');
+  assert.ok(read('vncconfig.log').split('\n').includes('-display :7 -set AcceptCutText=1 -set SendCutText=1'));
+
+  await assert.rejects(new LocalDesk({ workDir: dir, vncDisplay: ':7', xinput: xinputStub('xinput-stuck', true), vncconfig }).setVncInput(false), /键盘输入没有切到关闭（当前 1）/);
+  await assert.rejects(new LocalDesk({ workDir: dir, vncDisplay: ':7', xinput, vncconfig: vncStub('vnc-stuck', true) }).setVncInput(false), /鼠标输入没有切到关闭（当前 1）/);
+  await assert.rejects(new LocalDesk({ workDir: dir, vncDisplay: ':7', xinput: join(dir, 'missing'), vncconfig }).setVncInput(true), /切换桌面输入失败/);
+});
+
 function fakeFetch(replies: { status: number; body: unknown }[]) {
   const requests: any[] = [];
   const fn = (async (_url: unknown, init?: { body?: unknown }) => {

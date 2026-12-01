@@ -229,6 +229,17 @@ test('云电脑服务：重启后未结束的任务标为中断，不自动重�
   }
 });
 
+test('云电脑服务：正常重启（收到退出信号）时运行中的任务也记为中断，不冒充用户停止', async () => {
+  const d = await start({ script: [{ tool: 'ask_user', args: { question: '等一下' } }] });
+  const id = (await d.api('POST', '/runs', { goal: '服务退出时还在跑的任务' })).body.run.id as string;
+  await until(() => d.store.get(id)!.status === 'waiting_user');
+  await d.close();
+  const run = d.store.get(id)!;
+  assert.equal(run.status, 'interrupted');
+  assert.match(run.error!, /服务重启，任务中断/);
+  assert.equal(d.store.eventsAfter(id).at(-1)!.type, 'error');
+});
+
 test('云电脑服务：没有模型密钥时任务明确失败；脚本模式默认关闭', async () => {
   const d = await start({ makeModel: () => { throw new Error('云端没有配置模型密钥（DASHSCOPE_API_KEY）。'); } });
   try {

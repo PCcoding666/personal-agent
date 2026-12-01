@@ -8,6 +8,7 @@ import { looksLikePrivateIdentity, privateInputNotice } from '../private/inbox.t
 import type { OutboundMessage } from '../core/plugin.ts';
 import { LocalLab } from './lab.ts';
 import { TaskTraces } from './tasks.ts';
+import { ComputerPage } from './computer.ts';
 
 const HTML = readFileSync(new URL('./index.html', import.meta.url), 'utf8');
 
@@ -24,6 +25,7 @@ export function startWeb(app: App, port: number, opts: {captureScreen?:()=>Promi
   const { control, store } = app;
   const lab=new LocalLab(app,opts.captureScreen,opts.deviceBusy);
   const taskTraces=new TaskTraces(app);
+  const computerPage = new ComputerPage(app.computer);
   const clients = new Set<ServerResponse>();
   const history: { at: string; from: 'me' | 'agent'; msg: OutboundMessage | { type: 'text'; text: string } }[] = [];
   const push = (from: 'me' | 'agent', msg: any) => {
@@ -56,6 +58,7 @@ export function startWeb(app: App, port: number, opts: {captureScreen?:()=>Promi
     try {
       if(await taskTraces.handle(req,res,url))return;
       if(await lab.handle(req,res,url))return;
+      if (await computerPage.handle(req, res, url)) return;
       if (req.method === 'GET' && url.pathname === '/') {
         res.writeHead(302,{location:'/lab'});res.end();return;
       }
@@ -143,6 +146,7 @@ export function startWeb(app: App, port: number, opts: {captureScreen?:()=>Promi
     server.once('error', reject);
     server.listen(port, '127.0.0.1', () => {
       const url = `http://127.0.0.1:${(server.address() as {port:number}).port}`;
+      app.workbench.url = url;
       // 把实际地址写下来，pa ask / pa status 据此找到运行中的服务
       try {
         if (app.config.dbPath !== ':memory:') {

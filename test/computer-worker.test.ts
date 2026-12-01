@@ -23,7 +23,7 @@ class FakeCloud implements ComputerLike {
     if (this.down) throw new ComputerUnreachable('连不上云电脑：connect ECONNREFUSED');
     return this.api as unknown as ComputerClientLike;
   }
-  viewerUrl() {
+  async viewerUrl() {
     return 'http://127.0.0.1:16080/vnc.html';
   }
   close() {}

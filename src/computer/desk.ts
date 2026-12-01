@@ -21,6 +21,9 @@ export interface LocalDeskOptions {
   workDir: string;
   /** VNC 所在的 X 显示，例如 ":1"；不设置时输入开关是空操作（本机开发用） */
   vncDisplay?: string;
+  /** 测试时替换成假的命令 */
+  xinput?: string;
+  vncconfig?: string;
 }
 
 /** 在当前进程的身份下直接执行。云端由桌面侧助手使用，本机开发和测试也用它。 */
@@ -88,13 +91,33 @@ export class LocalDesk implements Desk {
     return { path, bytes: Buffer.byteLength(content) };
   }
 
+  /**
+   * 开关观看者的鼠标键盘。都在服务端生效，不依赖网页端自觉；Agent 的操作走浏览器调试协议，不受影响。
+   * 鼠标：TigerVNC 的 AcceptPointerEvents，可以在运行时修改。
+   * 键盘：AcceptKeyEvents 运行时改不了，改为启停 X 里的「TigerVNC keyboard」设备。
+   * vncconfig 设置失败时退出码也是 0，所以两项都回读确认。
+   */
   async setVncInput(enabled: boolean): Promise<void> {
     const display = this.opts.vncDisplay;
     if (!display) return;
+    const xinput = `DISPLAY=${display} ${this.opts.xinput ?? 'xinput'}`;
+    const vncconfig = `DISPLAY=${display} ${this.opts.vncconfig ?? 'vncconfig'} -display ${display}`;
     const v = enabled ? 1 : 0;
-    const params = [`AcceptPointerEvents=${v}`, `AcceptKeyEvents=${v}`, `AcceptCutText=${v}`, `SendCutText=${v}`];
-    const r = await this.exec(params.map((p) => `vncconfig -display ${display} -set ${p}`).join(' && '), { timeoutMs: 10_000 });
-    if (r.code !== 0) throw new Error(`切换 VNC 输入失败：${(r.stderr || r.stdout).trim().slice(0, 200)}`);
+    const set = await this.exec(
+      [
+        `${vncconfig} -set AcceptPointerEvents=${v}`,
+        `${xinput} ${enabled ? 'enable' : 'disable'} "TigerVNC keyboard"`,
+        // 剪贴板跟着输入一起开关，失败不影响控制权。
+        `(${vncconfig} -set AcceptCutText=${v} -set SendCutText=${v} || true)`,
+      ].join(' && '),
+      { timeoutMs: 10_000 },
+    );
+    if (set.code !== 0) throw new Error(`切换桌面输入失败：${(set.stderr || set.stdout).trim().slice(0, 200)}`);
+    const pointer = (await this.exec(`${vncconfig} -get AcceptPointerEvents`, { timeoutMs: 10_000 })).stdout.trim();
+    if (pointer !== String(v)) throw new Error(`桌面的鼠标输入没有切到${enabled ? '打开' : '关闭'}（当前 ${pointer || '未知'}）`);
+    const props = await this.exec(`${xinput} list-props "TigerVNC keyboard"`, { timeoutMs: 10_000 });
+    const keyboard = props.stdout.match(/Device Enabled[^:]*:\s*(\d)/)?.[1];
+    if (keyboard !== String(v)) throw new Error(`桌面的键盘输入没有切到${enabled ? '打开' : '关闭'}（当前 ${keyboard ?? '未知'}）`);
   }
 }
 

@@ -9,6 +9,7 @@
 //   POST /runs/:id/answer {text}         回答 Agent 的提问
 //   GET  /control  ·  POST /control {mode}  查看 / 切换「云端接管（agent）」和「手动接管（human）」
 //   GET  /screenshot                     当前画面（手动接管期间不截图）
+//   GET  /desktop                        实时画面的连接信息（noVNC 端口和 VNC 密码）
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { createReadStream, readFileSync } from 'node:fs';
 import { timingSafeEqual } from 'node:crypto';
@@ -23,6 +24,8 @@ export interface DaemonDeps {
   service: ComputerService;
   store: RunStore;
   control: Control;
+  /** VNC 密码：只经这个带令牌的接口交给观看端 */
+  vncPassword?: string;
   /** 健康检查里附带的探测 */
   probes?: { desk?: () => Promise<boolean>; modelReady?: () => string | true };
   startedAt?: number;
@@ -141,6 +144,8 @@ export function createDaemon(deps: DaemonDeps): Server {
           return json(res, 200, { control: await service.setControl(mode) });
         }
       }
+
+      if (req.method === 'GET' && path === '/desktop') return json(res, 200, { vncPort: config.vnc.port, password: deps.vncPassword ?? '' });
 
       if (req.method === 'GET' && path === '/screenshot') {
         const c = control.get();

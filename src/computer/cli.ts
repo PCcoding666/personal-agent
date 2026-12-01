@@ -128,7 +128,7 @@ export async function computerCommand(args: string[], opts: ComputerOptions, ext
         out(`  浏览器：${h.browser.ok ? '正常' : `异常（${h.browser.error}）`}｜桌面助手：${h.desk.ok ? '正常' : '异常'}`);
         out(`  模型：${h.model.name}${h.model.vision ? '（看截图）' : ''}${h.model.ready ? '' : `｜未就绪：${h.model.error}`}`);
         if (h.memory) out(`  内存：可用 ${h.memory.availableMb}M / 共 ${h.memory.totalMb}M`);
-        out(`  实时画面：${computer.viewerUrl(h.control.mode === 'agent')}（需要隧道在线：pa computer open）`);
+        out('  实时画面：pa computer open');
         break;
       }
       case 'run': {
@@ -186,13 +186,15 @@ export async function computerCommand(args: string[], opts: ComputerOptions, ext
       case 'takeover':
       case 'handback': {
         const c = await client.setControl(action === 'takeover' ? 'human' : 'agent');
-        out(c.mode === 'human' ? `现在由你手动接管，Agent 已暂停。画面：${computer.viewerUrl(false)}\n做完后运行 pa computer handback 交还。` : '已交还，现在由 Agent 接管；观看画面时不能操作。');
+        out(c.mode === 'human' ? '现在由你手动接管，Agent 已暂停。用 pa computer open 打开画面操作，做完后运行 pa computer handback 交还。' : '已交还，现在由 Agent 接管；观看画面时不能操作。');
         break;
       }
       case 'open': {
         const mode = (await client.control()).mode;
-        const url = (await extra.workbenchUrl?.()) ?? computer.viewerUrl(mode === 'agent');
-        out(`云桌面：${url}\n当前${mode === 'agent' ? '由 Agent 接管，你只能观看；要操作先运行 pa computer takeover' : '由你手动接管'}。`);
+        const workbench = await extra.workbenchUrl?.();
+        const url = workbench ?? (await computer.viewerUrl(mode === 'agent'));
+        // 直连地址里带着 VNC 密码，不打印到终端。
+        out(`云桌面：${workbench ?? '已在浏览器里打开'}\n当前${mode === 'agent' ? '由 Agent 接管，你只能观看；要操作先运行 pa computer takeover' : '由你手动接管'}。`);
         if (process.platform === 'darwin') spawn('open', [url], { stdio: 'ignore' }).on('error', () => {});
         out('画面经 SSH 隧道传输，保持这个命令运行；按 Ctrl-C 结束。');
         await new Promise<void>((done) => process.once('SIGINT', done));

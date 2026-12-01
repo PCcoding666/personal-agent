@@ -45,7 +45,7 @@ async function daemon(args: string[]): Promise<void> {
       return new OpenAIToolModel({ baseUrl: config.model.baseUrl, apiKey: process.env[config.model.apiKeyEnv]!, model: config.model.model, vision: config.model.vision });
     },
   });
-  const server = createDaemon({ config, token, service, store, control, probes: { desk: socket ? () => (desk as SocketDesk).ping() : undefined, modelReady } });
+  const server = createDaemon({ config, token, service, store, control, vncPassword: process.env.PA_VNC_PASSWORD, probes: { desk: socket ? () => (desk as SocketDesk).ping() : undefined, modelReady } });
   server.listen(config.listen.port, config.listen.host, () => {
     console.log(`pa-computer 已启动：http://${config.listen.host}:${config.listen.port}｜控制权 ${control.get().mode}｜模型 ${config.model.model}${modelReady() === true ? '' : '（未配置密钥）'}`);
   });

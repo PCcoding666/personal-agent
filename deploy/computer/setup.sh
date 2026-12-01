@@ -35,7 +35,7 @@ export DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1
 apt-get update -qq
 apt-get install -y -qq --no-install-recommends \
   tigervnc-standalone-server tigervnc-common tigervnc-tools openbox novnc websockify \
-  xauth x11-xserver-utils x11-utils xterm dbus-x11 \
+  xauth xinput x11-xserver-utils x11-utils xterm dbus-x11 \
   fonts-noto-cjk fonts-liberation fonts-noto-color-emoji \
   ca-certificates curl xz-utils iptables >/dev/null
 
@@ -76,6 +76,14 @@ install -d -o root -g root -m 0755 /etc/pa-computer
 [ -f /etc/pa-computer/env ] || install -o root -g root -m 0600 /dev/null /etc/pa-computer/env
 [ -f /etc/pa-computer/config.json ] || install -o root -g root -m 0644 "$HERE/config.example.json" /etc/pa-computer/config.json
 chown -R root:root "$APP" && chmod -R go-w "$APP" && chmod 0755 "$HERE"/*.sh
+# VNC 密码：隧道在本机的端口没有别的鉴权，没有密码的话本机浏览器里任何网页都能连上去看桌面。
+# 明文只给常驻服务（经带令牌的接口下发给工作台），桌面这边只放 VNC 自己的密码文件。
+if ! grep -q '^PA_VNC_PASSWORD=.' /etc/pa-computer/env; then
+  echo "PA_VNC_PASSWORD=$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 8)" >> /etc/pa-computer/env
+fi
+install -d -o pa-desk -g pa-desk -m 0700 /home/pa-desk/.vnc
+grep -oP '^PA_VNC_PASSWORD=\K.*' /etc/pa-computer/env | tigervncpasswd -f > /home/pa-desk/.vnc/passwd
+chown pa-desk:pa-desk /home/pa-desk/.vnc/passwd && chmod 0600 /home/pa-desk/.vnc/passwd
 
 say "出站限制和 systemd 单元"
 install -m 0755 "$HERE/firewall.sh" /usr/local/sbin/pa-computer-firewall

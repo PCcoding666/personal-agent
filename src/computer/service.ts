@@ -38,6 +38,7 @@ export class ComputerService {
   private active?: Active;
   private scripts = new Map<string, ScriptStep[]>();
   private browser?: BrowserLike & { connected?: boolean };
+  private closing = false;
 
   constructor(deps: ServiceDeps) {
     this.deps = deps;
@@ -159,7 +160,11 @@ export class ComputerService {
     });
     const common = { steps: r.steps, usage: r.usage };
     if (r.status === 'done') finish({ ...common, status: 'done', result: r.result, sources: r.sources, success: r.success }, { type: 'result', text: r.result ?? '' });
-    else if (r.status === 'stopped') finish({ ...common, status: 'stopped' }, { type: 'status', text: '已停止。' });
+    else if (r.status === 'stopped' && this.closing) {
+      // 不是用户停的，是服务在退出：和被杀掉时一样记为中断，调用方据此知道结果不明。
+      const error = '云电脑服务重启，任务中断，已做的操作不会自动重做。';
+      finish({ ...common, status: 'interrupted', error }, { type: 'error', text: error });
+    } else if (r.status === 'stopped') finish({ ...common, status: 'stopped' }, { type: 'status', text: '已停止。' });
     else finish({ ...common, status: 'failed', error: r.error, result: r.result }, { type: 'error', text: r.error ?? '任务失败' });
   }
 
@@ -196,6 +201,7 @@ export class ComputerService {
 
   /** 关闭服务：停掉正在跑的任务并断开浏览器连接。 */
   async close(): Promise<void> {
+    this.closing = true;
     if (this.active) {
       this.active.abort.abort();
       await settled(this.active.done, 5_000);
