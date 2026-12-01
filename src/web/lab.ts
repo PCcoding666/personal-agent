@@ -101,8 +101,9 @@ export class LocalLab {
   private phoneState():any {
     const paused=this.manuallyPaused();
     const ids=new Set(this.app.control.activeWorkerTaskIds());
-    const busy=(this.app.store.db.prepare("SELECT id,title,state FROM tasks WHERE owner_id=? AND kind='mobile_task'").all(this.app.config.owner.id) as any[])
-      .filter(t=>t.state==='running'||ids.has(t.id)).map(t=>({...t,title:protectedText(t.title)}));
+    const busy=this.app.store.db.prepare(`SELECT id,title,state FROM tasks WHERE owner_id=? AND kind='mobile_task'
+      AND (state='running' OR id IN (SELECT value FROM json_each(?)))`)
+      .all(this.app.config.owner.id,JSON.stringify([...ids])).map(t=>({...t,id:String(t.id),title:protectedText(t.title)}));
     const locked=this.deviceBusy();
     const privateProfile=existsSync(holdPath(this.app.config.mobile));
     const screenBlocked=privateProfile?'private':paused?'manual':undefined;
