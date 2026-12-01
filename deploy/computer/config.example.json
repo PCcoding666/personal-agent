@@ -1,0 +1,15 @@
+{
+  "listen": { "host": "127.0.0.1", "port": 8790 },
+  "stateDir": "/var/lib/pa-computer",
+  "chrome": { "debugUrl": "http://127.0.0.1:9222" },
+  "desk": { "socket": "/run/pa-computer/desk.sock", "workDir": "/home/pa-desk/work", "downloadDir": "/home/pa-desk/Downloads" },
+  "vnc": { "port": 6080 },
+  "model": {
+    "provider": "openai-compatible",
+    "baseUrl": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    "apiKeyEnv": "DASHSCOPE_API_KEY",
+    "model": "kimi-k3.1-pro",
+    "vision": true
+  },
+  "agent": { "maxSteps": 40, "timeoutSec": 1800 }
+}

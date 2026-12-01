@@ -1,0 +1,16 @@
+[Unit]
+Description=PA 云电脑：图形桌面（Xtigervnc + openbox）
+After=network.target pa-computer-firewall.service
+Requires=pa-computer-firewall.service
+
+[Service]
+User=pa-desk
+Slice=pa-computer.slice
+WorkingDirectory=/home/pa-desk
+ExecStart=/opt/pa-computer/app/deploy/computer/desktop-session.sh
+Restart=always
+RestartSec=2
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=pa-computer.target

@@ -1,0 +1,17 @@
+[Unit]
+Description=PA 云电脑：Chrome
+After=pa-desktop.service
+BindsTo=pa-desktop.service
+
+[Service]
+User=pa-desk
+Slice=pa-computer.slice
+WorkingDirectory=/home/pa-desk
+Environment=TZ=Asia/Shanghai
+ExecStartPre=/bin/sh -c 'for i in $(seq 100); do [ -S /tmp/.X11-unix/X1 ] && exit 0; sleep 0.2; done; exit 1'
+ExecStart=/opt/pa-computer/app/deploy/computer/chrome.sh
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=pa-computer.target

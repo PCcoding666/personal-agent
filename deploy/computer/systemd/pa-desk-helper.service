@@ -1,0 +1,21 @@
+[Unit]
+Description=PA 云电脑：桌面侧助手（以桌面用户执行 shell 和文件操作）
+After=pa-computer-firewall.service
+Requires=pa-computer-firewall.service
+
+[Service]
+User=pa-desk
+Group=pa-computer
+Slice=pa-computer.slice
+WorkingDirectory=/home/pa-desk/work
+Environment=HOME=/home/pa-desk DISPLAY=:1 XAUTHORITY=/home/pa-desk/.Xauthority TZ=Asia/Shanghai
+RuntimeDirectory=pa-computer
+RuntimeDirectoryMode=0750
+UMask=0007
+ExecStart=/opt/pa-computer/node/bin/node --no-warnings /opt/pa-computer/app/src/computer/main.ts desk-helper --socket /run/pa-computer/desk.sock
+Restart=always
+RestartSec=2
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=pa-computer.target

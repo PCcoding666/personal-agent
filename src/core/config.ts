@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import type { HarnessSignal } from './types.ts';
 import type { RunnerConfig } from '../plugins/runners/index.ts';
 import type { MobileOptions } from '../mobile/runtime.ts';
+import { DEFAULT_COMPUTER_OPTIONS, type ComputerOptions } from '../computer/remote.ts';
 
 export interface HarnessConfig {
   enabled: boolean | 'auto'; // auto：本机存在对应数据才接入
@@ -43,6 +44,7 @@ export interface AppConfig {
   };
   phone: { baseUrl: string; dialer?: string; pollSec: number; maxMinutes: number }; // voice-bot 电话工具接口
   mobile: MobileOptions;
+  computer: ComputerOptions; // 云电脑：云端 Linux 桌面，经 SSH 隧道访问（见 docs/computer.md）
   approvalTtlMinutes: number;
   /** 测试阶段：auto=true 时任务不再发审批卡直接执行（真拨电话除外，仍要审批） */
   approval: { auto: boolean };
@@ -85,6 +87,7 @@ export const DEFAULT_CONFIG: AppConfig = {
   weixin: { enabled: 'auto', tokenSource: 'own' },
   phone: { baseUrl: 'http://127.0.0.1:8765', pollSec: 15, maxMinutes: 12 },
   mobile: { enabled: false, device: '', python: 'data/mobile/venv/bin/python', model: '', apiBase: 'https://dashscope.aliyuncs.com/compatible-mode/v1', apiKeyEnv: 'DASHSCOPE_API_KEY', maxSteps: 35, timeoutSec: 600, artifactsDir: 'data/mobile/runs' },
+  computer: structuredClone(DEFAULT_COMPUTER_OPTIONS),
   approvalTtlMinutes: 30,
   approval: { auto: false },
   watchdog: { intervalSec: 60, stallMinutes: 30, remindMinutes: 120 },

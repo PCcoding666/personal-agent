@@ -460,7 +460,9 @@ export class ControlService {
           this.mobileCancellations.get(t.id)?.abort();
           await this.profiles.taskCancelled(t.id);
         }
-        await this.send(ownerId, { type: 'text', text: `已取消任务「${t.title}」`, taskId: t.id });
+        // 任务在外部还有在跑的部分（云电脑上的 run）时，让它也停下，并如实说明有没有确认停住。
+        const stopNote = await this.ctx.workers.get(this.config.worker.runtime)?.cancel?.(t).catch((e: Error) => `停止云端任务时出错：${e.message}`);
+        await this.send(ownerId, { type: 'text', text: `已取消任务「${t.title}」${stopNote ? `\n${stopNote}` : ''}`, taskId: t.id });
         if (t.kind==='mobile_task') this.dispatchQueued(ownerId);
         return { outcome: 'routed', decision: 'cancel', taskId: t.id };
       } else {

@@ -1,0 +1,9 @@
+[Unit]
+Description=定期确认阿里云内网回包规则仍排在 ts-input 之前
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+
+[Install]
+WantedBy=timers.target

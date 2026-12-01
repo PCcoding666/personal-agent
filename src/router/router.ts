@@ -1,6 +1,7 @@
 // Router 会话：常驻，轻量模型，不直接执行任务。
 // 判断事件是否需要行动：直接回复（含跨 harness 召回）、归入已有任务、或新建任务派给 Worker。
 import { nearbyDecision } from '../mobile/nearby.ts';
+import { computerDecision } from './computer.ts';
 import type { InboundEvent, RouterDecision, Task } from '../core/types.ts';
 import type { ModelProvider, RouterContext, RouterProvider } from '../core/plugin.ts';
 import type { RecallHit } from '../context/recall.ts';
@@ -28,10 +29,11 @@ export const ROUTER_SYSTEM_PROMPT = `你是用户本人的 Personal Agent（本�
   —— 能直接回答的问题，尤其是"我之前在哪个会话里做过/讨论过什么"这类跨 harness 回忆。回答要引用来源（harness、会话标题、时间），不要编造检索结果之外的内容。
 {"action":"append","taskId":"<已有任务ID>","ack":"..."}
   —— 仅当用户明确指着某个进行中的任务说话（"继续/接着/刚才那个任务/task_xxx"，或在回答该任务提出的问题）。标题相似不算；用户发来一条新指令（"让 xx 在 xx 做 xx"）一律 new_task，哪怕有个旧任务看起来差不多。
-{"action":"new_task","title":"...","kind":"run|handoff|follow_up|phone_call|mobile_task|public_lookup","args":{...},"subscribe":["<话题ID>"],"ack":"..."}
+{"action":"new_task","title":"...","kind":"run|handoff|follow_up|phone_call|mobile_task|public_lookup|computer_task","args":{...},"subscribe":["<话题ID>"],"ack":"..."}
   —— 需要真正执行：
   kind=run：让某个 harness 在某个目录执行一段任务。args={"harness":"claude-code|codex|dsh|qwen（用户没指定就省略）","cwd":"<绝对路径，可省略>","prompt":"<给 harness 的完整指令>"}
   kind=public_lookup：用户要求办事，且预设场景不适用时，先派发可做的公开信息查询。args={"query":"公开检索所需的主题、日期、地点与待核实事项","homepage":"可选，有把握时提供主办方公开 HTTPS 官网的首页根地址"}。只包含公开线索，排除个人资料、账号和私有会话内容。优先找官方入口、可选项、价格和下一步要求。例如活动报名先查官方票务信息；需要个人资料时走手机私密填写，付款时停下。不要把手机工具的范围当作整个 PA 的能力边界。需要查证的当前事实不得用历史回复代替。
+  kind=computer_task：用户要求用云电脑（云端的一台 Linux 电脑，有真实浏览器、终端和文件）办事，例如「用云电脑查……」「在云端浏览器里打开……并整理」。args={"goal":"<用户的完整要求，保留原话里的网址、关键词和交付要求>"}。任务在云端执行，本机离线也会继续。它不登录账号、不付款、不提交表单，遇到这些会回来问用户。用户没有提到云电脑时不要选它。
   kind=handoff：把某个 harness 会话的上下文接续到另一个 harness。args={"from":"<harness>","sessionId":"<可省略，默认最近一个>","to":"<harness，可省略表示只生成接续说明>","instruction":"<接续后要做什么>"}
   kind=follow_up：harness 会话空闲时仍有未解决的错误或悬而未决的问题，需要跟进。subscribe 填事件的话题ID。
   kind=mobile_task：手机餐厅查找、只读订位/排队查询，以及经确认的美团取号。args={"goal":"<用户完整要求>","scenario":"nearby_restaurants|meituan_booking|dianping_booking|meituan_queue|taobao_water"}。只找附近吃饭、聚餐地点或门店候选时用 nearby_restaurants，按美团当前定位搜索，把菜系、商圈等实际关键词放在 args.nearbyQuery；不要进入订位表单或使用 bookingTarget。用户说“今晚想吃XX，4个人，看看排多久”也使用 meituan_queue。meituan_queue 查询排队等位，args还须提供queueTarget={restaurant:具体门店名,partySize:人数默认4}；用户给了品牌或商圈时先搜索候选，不能把搜索能确定的完整店名反问用户。只有用户明确要求“帮我取号/拿号/排个号”时才加 args.takeTicket=true：系统先只读核对，再单独发确认卡，用户同意后只取一次；只问排多久时不加。任何情况都禁止取消排队。meituan_booking 在美团找餐厅或查看订位信息，dianping_booking 在大众点评。餐厅查询须给 args.bookingTarget={restaurantQuery:品牌与商圈关键词用空格分隔,partySize:已知人数,time:已知24小时制时间,date:已知日期（YYYY-MM-DD，或用户说的今天/明天/后天）}，例如 restaurantQuery="陶陶居 万象城"，partySize=4，time="19:00"。没有人数时间则省略对应字段，先搜索。meituan_booking 在美团找餐厅或查看订位信息；用户明确要求大众点评时必须使用 dianping_booking，不能承诺点评而执行美团；taobao_water 仅在淘宝验证整箱矿泉水的规格和配送页面。均不提交订单或预订、不付款、不拨号、不发送消息。其他 App 中的预览、导航和填写可使用 generic_mobile。美团订位用这个；明确要求打电话才选 phone_call。
@@ -160,6 +162,8 @@ export class LlmRouter implements RouterProvider {
     if (explicit) return explicit;
     const nearby = event.kind === 'dm' ? nearbyDecision(event.text.trim()) : undefined;
     if (nearby) return nearby;
+    const computer = event.kind === 'dm' ? computerDecision(event.text.trim()) : undefined;
+    if (computer) return computer;
     const runtime=ctx.runtimeState?.();
     if(event.kind==='dm'&&runtime&&/(?:用|使用|当前|现在).{0,15}(?:什么|哪个|哪种).{0,5}模型/.test(event.text)&&!/(?:更换|换成|推荐|对比)/.test(event.text)) {
       return {action:'reply',text:`当前配置：Router 用 ${runtime.routerModel}；手机 GUI 执行器用 ${runtime.mobileModel}。手机链路读取 Android 页面结构，由模型选择点击和滑动，当前未开启截图视觉输入。${runtime.activeMobileTasks.length?`当前有 ${runtime.activeMobileTasks.length} 项手机执行器尚未退出。`:'现在没有手机任务在执行。'}（状态读取于 ${runtime.observedAt}）`};
@@ -207,7 +211,7 @@ export class LlmRouter implements RouterProvider {
   }
 }
 
-const TASK_KINDS = ['run', 'handoff', 'follow_up', 'phone_call', 'mobile_task', 'public_lookup'];
+const TASK_KINDS = ['run', 'handoff', 'follow_up', 'phone_call', 'mobile_task', 'public_lookup', 'computer_task'];
 
 /** 解析并校验模型输出；不合法时：用户消息退化为直接回复原文，harness 事件则忽略（不把模型的原始输出发给用户）。 */
 export function parseDecision(raw: string, tasks: Task[], eventKind: InboundEvent['kind'] = 'dm'): RouterDecision {
@@ -288,6 +292,8 @@ export class KeywordRouter implements RouterProvider {
 
     const nearby = nearbyDecision(text);
     if (nearby) return nearby;
+    const computer = computerDecision(text);
+    if (computer) return computer;
     const harnesses = findAllHarness(text);
     // 接续：把 A 的上下文接到 B
     if (/接续|接着|继续|接力|handoff/i.test(text) && harnesses.length) {
