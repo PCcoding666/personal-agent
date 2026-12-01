@@ -49,7 +49,8 @@ export interface AppConfig {
   watchdog: { intervalSec: number; stallMinutes: number; remindMinutes: number };
   runners: Record<string, RunnerConfig | false>; // 覆盖或新增 harness 执行器；false 表示禁用
   defaultCwd: string; // 未指定目录时 harness 在这里执行
-  web: { port: number };
+  /** localAdmin：回环直连是否免登录当管理员（默认 true）。本机有反向代理或隧道转发到这个端口时设为 false。 */
+  web: { port: number; localAdmin?: boolean };
   envFiles: string[]; // 启动时按顺序读取的 .env（已存在的环境变量不覆盖）
 }
 

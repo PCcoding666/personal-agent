@@ -233,3 +233,126 @@ test('访客的手机任务不带 owner 的私人档案；别人的任务在访�
   assert.equal(contexts.find(c=>c.title==='甲的任务')?.private,undefined);
  }finally{await f.close();}
 });
+
+// ---- 独立验证查出的问题（PR #26）的回归 ----
+
+async function mobileFixture(config:Record<string,unknown>={approval:{auto:true}}) {
+ const calls:any[]=[];
+ const run=async(r:any)=>{calls.push(r);
+  if(r.mode==='take_ticket')return {status:'ticket_taken',summary:'美团已取号',artifactDir:'/fixture',steps:1,device:'fixture',model:'fixture',submitted:true};
+  return {status:'preview_ready',summary:'已查询等位',artifactDir:'/fixture',steps:1,device:'fixture',model:'fixture',submitted:false,
+   queue:{ready:true,status:'available',submitted:false,restaurant:'陶陶居',partySize:4,tableType:'中桌',peopleRange:[3,4],ahead:3,eta:null}};};
+ const app=await setup(config,[builtinWorkerPlugin({defaultCwd:'/tmp',handoffDir:'/tmp',mobile:{enabled:true,device:'fixture-serial',run}} as any)]);
+ app.config.mobile.artifactsDir=join(app.fx.root,'mobile','runs');
+ const server=await startWeb(app,0,{captureScreen:async()=>Buffer.from('owner-main-screen'),deviceBusy:()=>false});
+ const call=async(path:string,opts:{cookie?:string;data?:unknown}={})=>{
+  const r=await fetch(server.url+path,{method:opts.data?'POST':'GET',redirect:'manual',body:opts.data?JSON.stringify(opts.data):undefined,
+   headers:{'content-type':'application/json',...(opts.cookie?{cookie:opts.cookie,'x-forwarded-for':'203.0.113.9'}:{})}});
+  return {status:r.status,body:await r.json().catch(()=>undefined) as any};
+ };
+ const guest=async(label:string)=>{
+  const invite=app.control.access.createInvite({label});
+  const r=await fetch(server.url+'/api/auth/login',{method:'POST',headers:{'content-type':'application/json','x-forwarded-for':'203.0.113.9'},body:JSON.stringify({code:invite.code})});
+  const cookie=r.headers.get('set-cookie')!.split(';')[0];
+  return {...invite,cookie,session:(await call('/api/lab/sessions',{cookie,data:{}})).body.id as string};
+ };
+ const say=async(who:{cookie?:string;session:string},text:string,clientId:string)=>{await call(`/api/lab/sessions/${who.session}/chat`,{cookie:who.cookie,data:{text,clientId}});await app.control.idle();};
+ return {app,server,calls,call,guest,say,close:async()=>{await app.control.idle();server.close();await app.close();}};
+}
+
+test('访客的排队任务只查询不取号；owner 的同样指示照旧取号',async()=>{
+ for(const auto of [true,false]){
+  const f=await mobileFixture({approval:{auto}});try{
+   f.app.ctx.router={decide:async()=>({action:'new_task',kind:'mobile_task',title:'取号',args:{goal:'帮我取个号',scenario:'meituan_queue',takeTicket:true,queueTarget:{restaurant:'陶陶居',partySize:4}}})};
+   const g=await f.guest('甲');
+   await f.say(g,'帮我在陶陶居取个号','ticket-guest-001');
+   let view=(await f.call(`/api/lab/sessions/${g.session}`,{cookie:g.cookie})).body;
+   if(!auto){
+    assert.ok(!JSON.stringify(view).includes('fixture-serial'),'审批提示里不出现设备标识');
+    assert.equal((await f.call(`/api/lab/sessions/${g.session}/approval`,{cookie:g.cookie,data:{approvalId:view.approvals[0].id,approve:true}})).status,200);
+    await f.app.control.idle();view=(await f.call(`/api/lab/sessions/${g.session}`,{cookie:g.cookie})).body;
+   }
+   assert.deepEqual(f.calls.map(c=>c.mode),['preview'],`auto=${auto}`);
+   assert.equal(view.tasks[0].state,'done');assert.match(view.tasks[0].result,/没有取号/);
+  }finally{await f.close();}
+ }
+ const f=await mobileFixture();try{
+  f.app.ctx.router={decide:async()=>({action:'new_task',kind:'mobile_task',title:'取号',args:{goal:'帮我取个号',scenario:'meituan_queue',takeTicket:true,queueTarget:{restaurant:'陶陶居',partySize:4}}})};
+  const own={session:(await f.call('/api/lab/sessions',{data:{}})).body.id as string};
+  await f.say(own,'帮我在陶陶居取个号','ticket-owner-001');
+  const last:any=f.app.store.db.prepare("SELECT result FROM tasks ORDER BY rowid DESC LIMIT 1").get();
+  assert.ok(!String(last.result??'').includes('访客'),'owner 的任务不受访客限制影响');
+  assert.deepEqual(f.calls.map(c=>c.mode),['preview','take_ticket'],'owner 的取号照旧执行');
+ }finally{await f.close();}
+});
+
+test('访客不能让 PA 操作“手机当前应用”，Router 看不到模型名和别人的任务 ID',async()=>{
+ const f=await mobileFixture();try{
+  let state:any;
+  f.app.ctx.router={decide:async(_e,_t,ctx)=>{state=ctx.runtimeState?.();return {action:'new_task',kind:'mobile_task',title:'看看当前页面',args:{goal:'读一下屏幕上的内容',scenario:'generic_mobile',currentApp:true}};}};
+  f.app.config.router.model='SECRET-ROUTER-MODEL';f.app.config.mobile.model='SECRET-MOBILE-MODEL';
+  const g=await f.guest('甲');
+  await f.say(g,'读一下手机现在的屏幕','current-guest-01');
+  assert.equal(f.calls.length,0,'没有碰手机');
+  const view=(await f.call(`/api/lab/sessions/${g.session}`,{cookie:g.cookie})).body;
+  assert.equal(view.tasks[0].state,'failed');assert.match(view.tasks[0].result,/请指定要操作的应用/);
+  assert.ok(!JSON.stringify(state).includes('SECRET'),'runtimeState 不带模型名');
+  assert.equal(view.system.router.last,undefined);assert.equal(view.system.worker.last,undefined);assert.equal(view.system.result.last,undefined);assert.equal(view.system.uptimeSec,0);
+ }finally{await f.close();}
+});
+
+test('访客任务不能订阅 owner 的 harness 话题',async()=>{
+ const f=await mobileFixture();try{
+  const topic='claude-code:11111111-2222-3333-4444-555555555555';
+  f.app.ctx.workers.set('builtin',{name:'builtin',run:async(_t:any,_cp:any,tools:any)=>{tools.subscribe(topic);return {status:'waiting_event',checkpoint:{}};}} as any);
+  f.app.ctx.router={decide:async()=>({action:'new_task',kind:'follow_up',title:'盯着那个会话',subscribe:[topic]})};
+  const g=await f.guest('甲');
+  await f.say(g,'帮我盯着那个会话','subscribe-guest-1');
+  assert.equal(f.app.store.findSubscriber(f.app.config.owner.id,topic),undefined);
+ }finally{await f.close();}
+});
+
+test('邀请码吊销后，还在排队的访客任务不再执行',async()=>{
+ const f=await mobileFixture();try{
+  const g=await f.guest('甲');
+  let ran=0;f.app.ctx.workers.set('builtin',{name:'builtin',run:async()=>{ran++;return {status:'done',summary:'完成'};}} as any);
+  f.app.ctx.router={decide:async()=>{f.app.control.access.revokeInvite(g.id);return {action:'new_task',kind:'mobile_task',title:'排队中的任务',args:{goal:'查一下'}};}};
+  await f.say(g,'查一下','revoked-queue-01');
+  assert.equal(ran,0);
+  const task:any=f.app.store.db.prepare('SELECT state,result FROM tasks ORDER BY rowid DESC LIMIT 1').get();
+  assert.equal(task.state,'cancelled');assert.match(task.result,/邀请码已失效/);
+ }finally{await f.close();}
+});
+
+test('本机管理员的判定：代理头、重复 Host、端口不符都不算；localAdmin 可关；管理员写请求要同源',async()=>{
+ const {request}=await import('node:http');const {connect}=await import('node:net');
+ const raw=(url:string,path:string,headers:Record<string,string|string[]>,method='GET',body?:string)=>new Promise<number>((resolve,reject)=>{
+  const req=request(url+path,{method,headers},res=>{res.resume();resolve(res.statusCode!);});req.on('error',reject);req.end(body);});
+ const f=await mobileFixture();try{
+  const port=new URL(f.server.url).port;
+  assert.equal(await raw(f.server.url,'/api/state',{}),200);
+  for(const h of ['x-forwarded-server','x-forwarded-port','cf-connecting-ip','true-client-ip','x-client-ip','x-original-forwarded-for','x-envoy-external-address','fly-client-ip','tailscale-user-login','x-cluster-client-ip','cdn-loop','X_Forwarded_For','via','forwarded','x-real-ip'])
+   assert.equal(await raw(f.server.url,'/api/state',{[h]:'1'}),401,h);
+  const dup=await new Promise<string>((resolve,reject)=>{const s=connect(Number(port),'127.0.0.1',()=>s.write(`GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nHost: evil.example\r\nConnection: close\r\n\r\n`));let out='';s.on('data',d=>out+=d);s.on('end',()=>resolve(out));s.on('error',reject);});
+  assert.match(dup,/^HTTP\/1\.1 40[01]/,'重复 Host');
+  assert.equal(await raw(f.server.url,'/api/state',{host:`127.0.0.1:${Number(port)+1}`}),401,'端口不符');
+  assert.equal(await raw(f.server.url,'/api/state',{host:'evil.example'}),401);
+  // owner 浏览器里别的网页发来的写请求
+  assert.equal(await raw(f.server.url,'/api/chat',{origin:'https://evil.example','content-type':'text/plain'},'POST','{"text":"hi"}'),403);
+  assert.equal(await raw(f.server.url,'/api/approval',{origin:'https://evil.example','content-type':'text/plain'},'POST','{"approvalId":"appr_x","approve":true}'),403);
+  assert.equal(await raw(f.server.url,'/api/approval',{origin:f.server.url,'content-type':'application/json'},'POST','{"approvalId":"appr_x","approve":true}'),200);
+ }finally{await f.close();}
+ const closed=await mobileFixture({web:{port:0,localAdmin:false}});try{
+  assert.equal(await raw(closed.server.url,'/api/state',{}),401,'关掉 localAdmin 后本机直连也要登录');
+  assert.equal((await closed.call('/api/lab/sessions',{cookie:(await closed.guest('甲')).cookie})).status,200);
+ }finally{await closed.close();}
+});
+
+test('登录限流只按来源计数，别人刷失败次数挡不住其他访客',async()=>{
+ const f=await mobileFixture();try{
+  const good=f.app.control.access.createInvite({label:'正常访客'});
+  const attempt=(ip:string,code:string)=>fetch(f.server.url+'/api/auth/login',{method:'POST',headers:{'content-type':'application/json','x-forwarded-for':ip},body:JSON.stringify({code})}).then(r=>r.status);
+  for(let i=0;i<40;i++)await attempt(`198.51.100.${i}`,'pa-wrong-wrong-wrong-wrong');
+  assert.equal(await attempt('192.0.2.50',good.code),200);
+ }finally{await f.close();}
+});

@@ -36,6 +36,8 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
   let genericTarget: Pick<MobileRequest,'expectedPackage'|'currentApp'|'appName'|'privateFormOnly'>={};
   if(scenario==='generic_mobile'){
     const {expectedPackage,currentApp}=cp.args;
+    // “当前应用”是 owner 手机上此刻开着的界面，访客必须指明要用的应用。
+    if(tools.guestTask&&currentApp===true)return {status:'failed',error:'请指定要操作的应用。'};
     const appName=typeof cp.args.appName==='string'?cp.args.appName.trim():undefined;
     if(expectedPackage!==undefined&&!validAndroidPackage(expectedPackage))return {status:'failed',error:'目标应用包名无效。'};
     if(appName!==undefined&&!validAppName(appName))return {status:'failed',error:'目标应用名称无效。'};
@@ -53,7 +55,9 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
   }
   let bookingTarget;
   try{bookingTarget=normalizeBookingTarget(cp.args?.bookingTarget,goal,task.createdAt);}catch(e){return {status:'failed',error:(e as Error).message};}
-  const takeTicket = scenario === 'meituan_queue' && cp.args?.takeTicket === true;
+  // 取号会在 owner 的账号上留下真实排队记录，访客任务只做只读查询。
+  const guestTicket = scenario === 'meituan_queue' && cp.args?.takeTicket === true && tools.guestTask === true;
+  const takeTicket = scenario === 'meituan_queue' && cp.args?.takeTicket === true && !tools.guestTask;
   // Phase 2 of a ticket request: the read-only check already passed.
   if (takeTicket && cp.queuePreview) return ticketPhase(cp, tools, opts, goal, queueTarget!);
   const plan = { goal:scenario==='meituan_waima'?'为歪马送酒准备购物车，结算前停止。':goal, device: opts.device, mode: 'preview' as const, scenario: scenario as MobileRequest['scenario'], ...genericTarget,
@@ -62,7 +66,7 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
     ...(scenario === 'nearby_restaurants' ? {nearbyQuery:cp.args.nearbyQuery.trim()} : {}), ...(queueTarget ? {queueTarget} : {}), ...(['meituan_booking','dianping_booking'].includes(scenario) ? {bookingTarget,verifyRestaurant:true}: {}) };
   if (!tools.autoApprove('mobile_task', plan) && (!cp.approvalId || !tools.isApproved(cp.approvalId, plan))) {
     cp.approvalId = tools.requestApproval('手机界面测试（不提交订单或预订）', plan);
-    return { status: 'waiting_user', reason: 'approval', approvalId: cp.approvalId, prompt: `在 ${opts.device} 测试手机界面，不提交订单或预订：\n${plan.goal}`, checkpoint: cp };
+    return { status: 'waiting_user', reason: 'approval', approvalId: cp.approvalId, prompt: `在 ${tools.guestTask?'手机':opts.device} 测试手机界面，不提交订单或预订：\n${plan.goal}`, checkpoint: cp };
   }
   if(cp.humanVerification) {
     // Only an explicit user answer can resume this paused, read-only action.
@@ -113,6 +117,7 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
       return { status: 'failed', error: summary, traceStatus:result.status==='blocked'?'blocked':result.status==='incomplete'?'incomplete':'error' };
     }
     tools.actions.commit(action.id, summary);
+    if (guestTicket) return {status:'done',summary:summary+'\n这是访客发起的任务，只查询等位，没有取号。'};
     if (takeTicket) {
       const q=result.queue!;
       if (q.ticketAvailability==='distance_limited') return {status:'done',summary:summary+'\n美团提示距离太远，现在不能取号，未取号。'};

@@ -26,7 +26,7 @@ export function startWeb(app: App, port: number, opts: {captureScreen?:()=>Promi
   const { control, store } = app;
   const lab=new LocalLab(app,opts.captureScreen,opts.deviceBusy);
   const taskTraces=new TaskTraces(app);
-  const auth=new WebAuth(control.access);
+  const auth=new WebAuth(control.access,{localAdmin:app.config.web.localAdmin});
   const clients = new Set<ServerResponse>();
   const history: { at: string; from: 'me' | 'agent'; msg: OutboundMessage | { type: 'text'; text: string } }[] = [];
   const push = (from: 'me' | 'agent', msg: any) => {
@@ -72,6 +72,8 @@ export function startWeb(app: App, port: number, opts: {captureScreen?:()=>Promi
           return json(res,200,control.context.recall(url.searchParams.get('q')??'',{limit:20}));
         return json(res,403,{error:'此功能仅限管理员'});
       }
+      // 管理员的写请求也要同源，免得 owner 浏览器里的其他网页替他发指令或批准。
+      if(req.method!=='GET'&&req.headers.origin&&req.headers.origin!==`http://${req.headers.host}`)return json(res,403,{error:'请求来源无效'});
       if(await taskTraces.handle(req,res,url))return;
       if(await lab.handle(req,res,url,principal))return;
       if (req.method === 'GET' && url.pathname === '/') {

@@ -121,8 +121,8 @@ export class ControlService {
     const ownTask=(id:string)=>!guest||!!this.store.db.prepare('SELECT 1 FROM task_inbox i JOIN events e ON e.id=i.event_id WHERE i.task_id=? AND e.source=? LIMIT 1').get(id,event!.source);
     return {
       trackedCases:()=>guest?[]:this.cases.list(),
-      runtimeState:()=>({observedAt:this.now().toISOString(),routerModel:this.config.router.model,mobileModel:this.config.mobile.model||this.config.worker.model,mobileEnabled:this.config.mobile.enabled,
-        activeMobileTasks:[...this.running].map(id=>this.store.getTask(id)!).filter(t=>t.kind==='mobile_task').map(t=>({id:t.id,title:ownTask(t.id)?t.title:'其他人的手机任务',state:t.state}))}),
+      runtimeState:()=>({observedAt:this.now().toISOString(),routerModel:guest?'PA':this.config.router.model,mobileModel:guest?'PA':this.config.mobile.model||this.config.worker.model,mobileEnabled:this.config.mobile.enabled,
+        activeMobileTasks:[...this.running].map(id=>this.store.getTask(id)!).filter(t=>t.kind==='mobile_task').map(t=>ownTask(t.id)?{id:t.id,title:t.title,state:t.state}:{id:'other',title:'其他人的手机任务',state:t.state})}),
       recentRegistrationPage: () => {
         if (!event || event.kind !== 'dm') return undefined;
         const row = this.store.db.prepare(`SELECT t.result FROM tasks t JOIN task_inbox i ON i.task_id=t.id
@@ -403,7 +403,8 @@ export class ControlService {
           this.store.setEventStatus(ev.id,'delivered',task.id);
           this.store.db.exec('COMMIT');
         }catch(e){this.store.db.exec('ROLLBACK');throw e;}
-        for (const topic of decision.subscribe ?? []) this.store.subscribe(ev.ownerId, topic, task.id);
+        // 访客任务不能订阅 owner 的 harness 话题，否则会截走本该给 owner 的事件。
+        if (!this.access.guestOfSource(ev.source)) for (const topic of decision.subscribe ?? []) this.store.subscribe(ev.ownerId, topic, task.id);
         // harness 事件触发的登记回执只进控制台/网页，不打扰外部渠道（微信）
         const mobileWait=this.mobileWaitReason(task);
         if (mobileWait) this.markMobileQueued(task,mobileWait);
@@ -570,6 +571,14 @@ export class ControlService {
 
   private async runTask(taskId: string): Promise<void> {
     const task = this.store.getTask(taskId)!;
+    // 邀请码已吊销或过期：还在排队的访客任务不再执行。
+    const revoked = this.access.guestOfTask(taskId);
+    if (revoked && !revoked.active) {
+      this.store.updateTask(task.id, { state: 'cancelled', waitingFor: undefined, wakeAt: undefined, result: '邀请码已失效，任务没有执行。' }, true);
+      this.store.unsubscribeTask(task.id);
+      this.log(`访客任务未执行（邀请码已失效）：${taskId}`);
+      return;
+    }
     const runtime = this.ctx.require(this.ctx.workers, this.config.worker.runtime, 'Worker 运行时');
     const inbox = this.store.takeInbox(taskId);
     if(task.kind==='mobile_task')this.mobileCancellations.set(task.id,new AbortController());
@@ -737,7 +746,8 @@ export class ControlService {
         this.unavailableRunners.set(name, reason);
         this.log(`[${task.id}] 执行器 ${name} 不可用：${reason}`);
       },
-      subscribe: (topicKey) => this.store.subscribe(task.ownerId, topicKey, task.id),
+      subscribe: (topicKey) => { if (!guest) this.store.subscribe(task.ownerId, topicKey, task.id); },
+      guestTask: !!guest,
       notify: (text) => this.send(task.ownerId, { type: 'text', text, taskId: task.id, data: quietFor(task) }),
       requestApproval: (summary, content) => this.store.createApproval(task.id, task.ownerId, summary, content, ttl),
       isApproved: (id, content) => this.store.isApprovalValid(id, content),

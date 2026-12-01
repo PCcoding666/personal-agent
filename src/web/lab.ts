@@ -208,7 +208,7 @@ export class LocalLab {
     const mask=(p:any)=>({...p,device:'手机',privateProfile:false,busy:p.busy.map((t:any)=>this.guestOwnsTask(guest,t.id)?t:{id:'other',title:'其他人的任务',state:t.state})});
     return {...view,cases:[],phone:mask(view.phone),localOnly:false,capabilities:{...view.capabilities,privateForm:false},
       system:{...view.system,phone:mask(view.system.phone),activity:view.system.activity.filter((a:any)=>a.sessionId&&mine.has(a.sessionId)),
-        channel:{localOnly:false,weixinEnabled:false},router:{...view.system.router,name:'PA'},worker:{...view.system.worker,runtime:'PA',model:'PA'}},
+        uptimeSec:0,channel:{localOnly:false,weixinEnabled:false},router:{...view.system.router,name:'PA',last:undefined},worker:{...view.system.worker,runtime:'PA',model:'PA',last:undefined},result:{last:undefined}},
       viewer:{role:'guest',label:guest.label,perms:guest.perms}};
   }
   async handle(req:IncomingMessage,res:ServerResponse,url:URL,principal:Principal={role:'admin'}):Promise<boolean> {

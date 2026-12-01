@@ -92,6 +92,8 @@ export interface WorkerTools {
   publicLookupTrace?: import('./public-lookup-trace.ts').PublicLookupTrace;
   mobilePrivateContext?: import('../mobile/runtime.ts').MobilePrivateContext;
   mobileSignal?: AbortSignal;
+  /** 访客发起的任务：手机上只读，不取号，不操作“手机当前应用”，提示里不出现设备标识。 */
+  guestTask?: boolean;
   context: {
     search(query: string, opts?: { harness?: string; limit?: number }): SearchHit[];
     recall(query: string, opts?: { harness?: string; limit?: number }): RecallHit[];

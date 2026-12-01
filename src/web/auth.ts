@@ -5,11 +5,11 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Access, Principal } from '../control/access.ts';
 
 const COOKIE = 'pa_session';
-const PROXY_HEADERS = ['x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'x-real-ip', 'forwarded', 'via'];
+// 反向代理、隧道和 CDN 会加的头。出现任何一个，这条请求就不是本机直连。
+const PROXY_HEADER = /^(?:x[-_]forwarded|x[-_]original|x[-_]real[-_]ip|x[-_]client[-_]ip|x[-_]cluster[-_]client[-_]ip|x[-_]envoy|forwarded$|via$|cf-|cdn-loop$|true-client-ip$|fly-|tailscale-)/i;
 const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 const WINDOW_MS = 10 * 60_000;
 const MAX_FAILS_PER_CLIENT = 5;
-const MAX_FAILS_TOTAL = 30;
 
 const json = (res: ServerResponse, status: number, value: unknown, headers: Record<string, string> = {}) => {
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...headers });
@@ -43,16 +43,24 @@ export class WebAuth {
   private access: Access;
   private now: () => number;
   private fails = new Map<string, number[]>();
-  constructor(access: Access, now: () => number = () => Date.now()) {
+  private localAdmin: boolean;
+  constructor(access: Access, opts: { localAdmin?: boolean; now?: () => number } = {}) {
     this.access = access;
-    this.now = now;
+    this.localAdmin = opts.localAdmin !== false;
+    this.now = opts.now ?? (() => Date.now());
   }
 
-  /** 本机直连：任何经过反向代理的请求都会带转发头，或 Host 不是本机地址。 */
+  /**
+   * 本机直连：回环地址进来、没有任何代理头、Host 只有一个且正是本服务监听的本机地址和端口。
+   * 这只是尽力识别：在本机架一个不加转发头、又把 Host 改写成本机地址的转发器，仍会被当成本机。
+   * 那种部署要把 web.localAdmin 设为 false。
+   */
   isLocal(req: IncomingMessage): boolean {
-    if (!LOOPBACK.has(req.socket.remoteAddress ?? '')) return false;
-    if (PROXY_HEADERS.some((h) => req.headers[h] !== undefined)) return false;
-    return /^(?:127\.0\.0\.1|localhost|\[::1\]):\d+$/.test(req.headers.host ?? '');
+    if (!this.localAdmin || !LOOPBACK.has(req.socket.remoteAddress ?? '')) return false;
+    if (Object.keys(req.headers).some((h) => PROXY_HEADER.test(h))) return false;
+    const hosts = req.headersDistinct.host ?? [];
+    const m = hosts.length === 1 ? /^(?:127\.0\.0\.1|localhost|\[::1\]):(\d+)$/.exec(hosts[0]) : null;
+    return !!m && Number(m[1]) === req.socket.localPort;
   }
 
   principal(req: IncomingMessage): Principal | undefined {
@@ -82,11 +90,13 @@ export class WebAuth {
   }
 
   private throttled(req: IncomingMessage): boolean {
-    return this.recent(this.client(req)).length >= MAX_FAILS_PER_CLIENT || this.recent('*').length >= MAX_FAILS_TOTAL;
+    // 只按来源限流：邀请码有约 100 位随机量，全局上限只会让别人能把所有访客挡在门外。
+    return this.recent(this.client(req)).length >= MAX_FAILS_PER_CLIENT;
   }
 
   private failed(req: IncomingMessage): void {
-    for (const key of [this.client(req), '*']) this.fails.set(key, [...this.recent(key), this.now()]);
+    const key = this.client(req);
+    this.fails.set(key, [...this.recent(key), this.now()]);
     if (this.fails.size > 5000) this.fails.clear();
   }
 
