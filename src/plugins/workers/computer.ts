@@ -75,7 +75,7 @@ export async function computerTask(task: Task, cp: Checkpoint, answers: string[]
       cp.approvalId = tools.requestApproval(`在${name}上执行`, plan);
       return {
         status: 'waiting_user', reason: 'approval', approvalId: cp.approvalId, checkpoint: cp,
-        prompt: `请审批：在 **${name}** 上用浏览器和终端完成下面的任务。不会登录账号、付款或提交表单，遇到这些会先问你。\n\n${short(goal, 1200)}`,
+        prompt: `请审批：在 **${name}** 上用浏览器和终端完成下面的任务。按约定它不登录账号、不付款、不提交表单，遇到这些会先问你。\n\n${short(goal, 1200)}`,
       };
     }
     const key = createHash('sha1').update(JSON.stringify(plan)).digest('hex').slice(0, 16);
