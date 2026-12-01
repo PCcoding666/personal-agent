@@ -5,6 +5,9 @@ import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { App } from '../app.ts';
+import type { OutboundMessage } from '../core/plugin.ts';
+import { NEARBY_SELECTION_TTL_MS } from '../control/nearby-selection.ts';
+import { validNearbyCard } from '../mobile/nearby.ts';
 import { looksLikePrivateIdentity, privateInputNotice } from '../private/inbox.ts';
 import { holdPath } from '../private/broker.ts';
 import { PRIVATE_MOBILE_EVIDENCE, PRIVATE_MOBILE_FILLED, PRIVATE_MOBILE_WAIT } from '../mobile/runtime.ts';
@@ -75,17 +78,31 @@ export class LocalLab {
     const old=seed.map(n=>this.app.store.db.prepare('SELECT * FROM events WHERE id=? AND owner_id=?').get(n,this.app.config.owner.id)).filter(Boolean) as any[];
     return [...old,...rows];
   }
+  private replyEntry(row:any, id:string, imported:boolean) {
+    const message:OutboundMessage=JSON.parse(row.body);
+    const text=protectedText(message.text);
+    const entry={id:`m${row.id}`,at:row.created_at,role:'assistant',text,type:message.type,taskId:message.taskId,approvalId:message.approvalId,imported};
+    const card=message.nearbyCard;
+    if (card===undefined || text===privateInputNotice) return entry;
+    if (!validNearbyCard(card)) return {...entry,text:'门店清单暂时不可用，请重新查询。'};
+    if (row.sent!==1 || message.data?.quiet) return entry;
+    const candidates=card.candidates.map(({name,distance,price,rating})=>({name,distance,price,rating}));
+    const age=this.app.now().getTime()-Date.parse(row.created_at);
+    const canSelectNearby=!imported && message.data?.localOnly===true && message.data.localSession===id
+      && !!message.taskId && age>=0 && age<=NEARBY_SELECTION_TTL_MS;
+    return {...entry,nearbyCard:{query:card.query,candidates},canSelectNearby};
+  }
   private dialogue(id:string):any[] {
     const entries:any[]=[];
     for(const e of this.events(id)) {
       const data=JSON.parse(e.body);const imported=e.source!==`lab:${id}`;
       entries.push({id:`e${e.id}`,at:e.received_at,role:'user',text:protectedText(data.text),status:e.status,imported,taskId:e.task_id});
       const replies=this.app.store.db.prepare('SELECT m.* FROM messages m JOIN execution_trace_messages em ON em.message_id=m.id WHERE em.event_id=? ORDER BY m.id').all(e.id) as any[];
-      for(const r of replies){const m=JSON.parse(r.body);entries.push({id:`m${r.id}`,at:r.created_at,role:'assistant',text:protectedText(m.text),type:m.type,taskId:m.taskId,approvalId:m.approvalId,imported});}
+      for(const r of replies) entries.push(this.replyEntry(r,id,imported));
     }
     // Control answers can own the final reply; retain them through local metadata.
     const local=this.app.store.db.prepare("SELECT * FROM messages WHERE json_extract(body,'$.data.localSession')=? ORDER BY id").all(id) as any[];
-    for(const r of local)if(!entries.some(e=>e.id===`m${r.id}`)){const m=JSON.parse(r.body);entries.push({id:`m${r.id}`,at:r.created_at,role:'assistant',text:protectedText(m.text),type:m.type,taskId:m.taskId,approvalId:m.approvalId,imported:false});}
+    for(const r of local) if(!entries.some(e=>e.id===`m${r.id}`)) entries.push(this.replyEntry(r,id,false));
     return entries.sort((a,b)=>a.at.localeCompare(b.at)||a.id.localeCompare(b.id));
   }
   private ownsTask(id:string,taskId:string):boolean {
@@ -247,12 +264,23 @@ export class LocalLab {
         json(res,200,{awakeRequested:true});return true;
       }
       if(action==='chat') {
-        if(typeof input.text!=='string'||!input.text.trim()||input.text.length>6000)throw new Error('请输入6000字以内的指示');
         if(typeof input.clientId!=='string'||!/^[a-zA-Z0-9-]{8,80}$/.test(input.clientId))throw new Error('消息标识无效');
-        if (looksLikePrivateIdentity(input.text)) { json(res,400,{error:privateInputNotice});return true; }
-        const context=this.dialogue(id).filter(m=>m.imported).slice(-20).map(m=>({role:m.role,content:m.text}));
-        const pending=this.app.control.ingest({source:`lab:${id}`,externalId:input.clientId,ownerId:this.app.config.owner.id,senderId:this.app.config.owner.id,kind:'dm',text:input.text.trim(),payload:{conversationContext:context}});
-        this.app.store.db.prepare("UPDATE lab_sessions SET updated_at=?,title=CASE WHEN title='新对话' THEN ? ELSE title END WHERE id=?").run(new Date().toISOString(),input.text.trim().slice(0,32),id);
+        const messages=this.dialogue(id);
+        let text=input.text;
+        let nearbySelection:{taskId:string;index:number}|undefined;
+        if ('nearbySelection' in input) {
+          const selection=input.nearbySelection;
+          if (text!==undefined || !selection || !Number.isSafeInteger(selection.index) || selection.index<1 || typeof selection.taskId!=='string') throw new Error('门店选择无效');
+          const card=messages.find(m=>m.canSelectNearby && m.taskId===selection.taskId);
+          if (!card || selection.index>card.nearbyCard.candidates.length) throw new Error('本会话没有这项可选的门店，请重新查询');
+          nearbySelection={taskId:selection.taskId,index:selection.index};
+          text=`查第 ${selection.index} 家排队`;
+        }
+        if(typeof text!=='string'||!text.trim()||text.length>6000)throw new Error('请输入6000字以内的指示');
+        if (looksLikePrivateIdentity(text)) { json(res,400,{error:privateInputNotice});return true; }
+        const context=messages.filter(m=>m.imported).slice(-20).map(m=>({role:m.role,content:m.text}));
+        const pending=this.app.control.ingest({source:`lab:${id}`,externalId:input.clientId,ownerId:this.app.config.owner.id,senderId:this.app.config.owner.id,kind:'dm',text:text.trim(),payload:{conversationContext:context,...(nearbySelection?{nearbySelection}:{})}});
+        this.app.store.db.prepare("UPDATE lab_sessions SET updated_at=?,title=CASE WHEN title='新对话' THEN ? ELSE title END WHERE id=?").run(new Date().toISOString(),text.trim().slice(0,32),id);
         void pending.catch(e=>this.app.control.log(`工作台路由失败：${e.message}`));json(res,202,{accepted:true});return true;
       }
       if(action==='pause'){this.setPause(true);json(res,200,this.phoneState());return true;}

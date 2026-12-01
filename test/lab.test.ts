@@ -5,14 +5,81 @@ import {readFileSync,mkdirSync,writeFileSync} from 'node:fs';
 import {setup} from './helpers.ts';
 import {startWeb} from '../src/web/server.ts';
 import {builtinWorkerPlugin} from '../src/plugins/workers/builtin.ts';
+import type {MobileOptions, MobileRequest} from '../src/mobile/runtime.ts';
 
-async function fixture() {
- const app=await setup({approval:{auto:true}},[builtinWorkerPlugin({defaultCwd:'/tmp',handoffDir:'/tmp',mobile:{enabled:true,device:'fixture',run:async()=>({status:'incomplete',summary:'未核实4人选项，未提交。',artifactDir:'/fixture',steps:1,device:'fixture',model:'fixture',submitted:false})}} as any)]);
+async function fixture(run:MobileOptions['run']=async()=>({status:'incomplete',summary:'未核实4人选项，未提交。',artifactDir:'/fixture',steps:1,device:'fixture',model:'fixture',submitted:false})) {
+ const app=await setup({approval:{auto:true}},[builtinWorkerPlugin({defaultCwd:'/tmp',handoffDir:'/tmp',mobile:{enabled:true,device:'fixture',run}} as any)]);
  app.config.mobile.artifactsDir=join(app.fx.root,'mobile','runs');
  const server=await startWeb(app,0,{captureScreen:async()=>Buffer.from('test-png'),deviceBusy:()=>false});
  const request=async(path:string,data?:unknown,headers:Record<string,string>={})=>{const r=await fetch(server.url+'/api/lab/'+path,{method:data?'POST':'GET',headers:{'content-type':'application/json',...headers},body:data?JSON.stringify(data):undefined});return {status:r.status,body:await r.json() as any};};
  return {app,server,request,close:async()=>{await app.control.idle();server.close();await app.close();}};
 }
+
+test('工作台展示附近门店，可在原会话按编号只读查排队，过期和跨会话选择被拒绝',async()=>{
+ const candidates=[
+  {name:'茶楼（公园店）',distance:'300 米',price:'¥65',rating:null},
+  {name:'茶楼（南街店）',distance:null,price:'¥80',rating:'4.6'},
+ ];
+ const queries:MobileRequest[]=[];
+ const f=await fixture(async request=>{
+  queries.push(request);
+  const common={artifactDir:'/fixture',steps:1,device:'fixture',model:'fixture',submitted:false};
+  return request.scenario==='nearby_restaurants'
+   ? {...common,status:'preview_ready',summary:'附近餐厅',candidates}
+   : {...common,status:'incomplete',summary:'页面没有给出等位时间'};
+ });
+ try{
+  const a=(await f.request('sessions',{})).body.id,b=(await f.request('sessions',{})).body.id;
+  const url=(s:string)=>`sessions/${s}/chat`;
+  await f.request(url(a),{clientId:'lookup-a1',text:'附近的粤菜'});
+  await f.app.control.idle();
+  const card=(await f.request(`sessions/${a}`)).body.messages.find((m:any)=>m.nearbyCard);
+  assert.ok(card?.canSelectNearby);
+  assert.deepEqual(card.nearbyCard,{query:'粤菜',candidates});
+  assert.equal((await f.request(`sessions/${b}`)).body.messages.length,0);
+  const choice={clientId:'select-branch-02',nearbySelection:{taskId:card.taskId,index:2}};
+  assert.equal((await f.request(url(b),choice)).status,400);
+  assert.equal((await f.request(url(a),{...choice,text:'换一家店并取号'})).status,400);
+  assert.equal((await f.request(url(a),{...choice,nearbySelection:{taskId:card.taskId,index:3}})).status,400);
+  assert.equal((await f.request(url(a),choice)).status,202);
+  await f.app.control.idle();
+  assert.deepEqual(queries.map(q=>q.scenario),['nearby_restaurants','meituan_queue']);
+  assert.equal(queries[1].queueTarget?.restaurant,candidates[1].name);
+  assert.deepEqual(f.app.channel.sent,[]);
+  f.app.advance(121);
+  assert.equal((await f.request(`sessions/${a}`)).body.messages.find((m:any)=>m.nearbyCard).canSelectNearby,false);
+  assert.equal((await f.request(url(a),{...choice,clientId:'expired-branch-02'})).status,400);
+ }finally{await f.close();}
+});
+
+test('导入的门店卡只读，历史私密值和额外字段不会进入卡片响应',async()=>{
+ const f=await fixture();
+ try{
+  const session=(await f.request('sessions',{})).body.id,owner=f.app.config.owner.id;
+  const event=f.app.store.insertEvent({source:'weixin',externalId:'seed-nearby',ownerId:owner,senderId:owner,kind:'dm',text:'附近餐厅'})!;
+  f.app.store.db.prepare('UPDATE lab_sessions SET seed_events=? WHERE id=?').run(JSON.stringify([event.id]),session);
+  const imported={name:'茶楼（北门店）',price:null,distance:'200 米',rating:null};
+  const message=(candidate:unknown,text:string)=>{
+   const id=f.app.store.queueMessage(owner,{type:'text',taskId:'task_imported',text,nearbyCard:{query:'餐厅',candidates:[candidate]}});
+   f.app.store.markMessage(id,true);
+   f.app.store.db.prepare('INSERT INTO execution_trace_messages(message_id,event_id) VALUES (?,?)').run(id,event.id);
+   return `m${id}`;
+  };
+  message(imported,'附近的茶楼');
+  const malformedId=message({...imported,privateNote:'synthetic_secret_marker'},'历史原始摘要');
+  const privateId=message({...imported,name:'手机号：13900000000'},'手机号：13900000000');
+  const snapshot=(await f.request(`sessions/${session}`)).body;
+  const cards=snapshot.messages.filter((m:any)=>m.nearbyCard);
+  assert.equal(cards.length,1);
+  assert.equal(cards[0].imported,true);assert.equal(cards[0].canSelectNearby,false);
+  assert.deepEqual(cards[0].nearbyCard.candidates,[imported]);
+  assert.equal(snapshot.messages.find((m:any)=>m.id===malformedId).text,'门店清单暂时不可用，请重新查询。');
+  assert.match(snapshot.messages.find((m:any)=>m.id===privateId).text,/私密填写/);
+  assert.ok(!JSON.stringify(snapshot.messages).includes('synthetic_secret_marker'));
+  assert.ok(!JSON.stringify(snapshot.messages).includes('13900000000'));
+  assert.equal((await f.request(`sessions/${session}/chat`,{nearbySelection:{taskId:'task_imported',index:1},clientId:'select-imported-1'})).status,400);
+ }finally{await f.close();}
+});
 
 test('本地会话完整运行同一控制链，持久历史/轨迹保留且不发送外部渠道',async()=>{
  const f=await fixture();let external=0;f.app.ctx.channels.set('console',{name:'console',send:async()=>{external++;}});

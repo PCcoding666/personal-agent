@@ -1,3 +1,4 @@
+import type { NearbyCard } from '../mobile/nearby.ts';
 // 领域模型：事件、任务、Router 决策、Worker 执行结果。
 
 export type EventKind = 'dm' | 'harness' | 'schedule' | 'system';
@@ -69,7 +70,7 @@ export type RouterDecision =
 
 /** Worker 一次执行（从被派发到释放）的结果。 */
 export type WorkerOutcome =
-  | { status: 'done'; summary: string }
+  | { status: 'done'; summary: string; nearbyCard?: NearbyCard }
   | { status: 'waiting_device'; checkpoint: unknown }
   | { status: 'waiting_user'; reason: 'approval' | 'question'; prompt: string; checkpoint: unknown; approvalId?: string }
   | { status: 'waiting_event'; checkpoint: unknown; wakeAt?: string; note?: string }
