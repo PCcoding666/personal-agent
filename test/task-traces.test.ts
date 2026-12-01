@@ -111,7 +111,8 @@ test('read endpoints reject nonlocal Host, cross-origin and mutations before ser
     for(const path of ['/tasks','/api/tasks',`/api/tasks/${f.a.id}`]) {
       for(const headers of [{host:'evil.invalid'},{origin:'https://evil.invalid'},{origin:'null'},{'sec-fetch-site':'cross-site'},{origin:'http://localhost:9999'}] as Record<string,string>[]) {
         const status=await new Promise<number|undefined>((resolve,reject)=>{const req=httpRequest(f.server.url+path,{headers},res=>{res.resume();resolve(res.statusCode);});req.on('error',reject);req.end();});
-        assert.equal(status,403,JSON.stringify(headers));
+        // 非本机 Host 不再算管理员：没有登录，页面跳登录页，接口 401，同样拿不到内容。
+        assert.equal(status,headers.host?(path.startsWith('/api/')?401:302):403,JSON.stringify(headers));
       }
       assert.equal((await fetch(f.server.url+path,{method:'POST'})).status,405);
     }

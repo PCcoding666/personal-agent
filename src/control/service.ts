@@ -8,6 +8,7 @@ import type { AppConfig } from '../core/config.ts';
 import { MESSAGE_DISCARDED, Store, type Clock, type PendingMessage } from './store.ts';
 import { mobileControlPaused, probeScreenUnlock, type UnlockProbe } from '../mobile/screen-unlock.ts';
 import { programFilter } from './filter.ts';
+import { Access } from './access.ts';
 import { ProfileInbox, looksLikePrivateIdentity, privateInputNotice } from '../private/inbox.ts';
 import { holdPath } from '../private/broker.ts';
 import { CaseManager } from '../events/cases.ts';
@@ -72,6 +73,7 @@ type MobileWait = 'mobile_busy' | 'mobile_paused' | 'mobile_user_wait' | 'mobile
 
 export class ControlService {
   readonly trace: ExecutionTrace;
+  readonly access: Access;
   readonly profiles: ProfileInbox;
   readonly cases: CaseManager;
   private checkingUnlock = false;
@@ -101,6 +103,7 @@ export class ControlService {
     this.now = now;
     this.context = new ContextStore(store.db);
     this.trace = new ExecutionTrace(store.db, now);
+    this.access = new Access(store.db, now);
     this.profiles = new ProfileInbox(this);
     this.cases = new CaseManager(this);
   }
@@ -112,10 +115,14 @@ export class ControlService {
   }
 
   routerContext(event?: StoredEvent): RouterContext {
+    // 访客发起的对话：看不到 owner 的跟踪事项和别人的任务标题；没有上下文权限时，会话召回为空。
+    const guest=this.access.guestOfSource(event?.source);
+    const useContext=!guest||guest.perms.context;
+    const ownTask=(id:string)=>!guest||!!this.store.db.prepare('SELECT 1 FROM task_inbox i JOIN events e ON e.id=i.event_id WHERE i.task_id=? AND e.source=? LIMIT 1').get(id,event!.source);
     return {
-      trackedCases:()=>this.cases.list(),
+      trackedCases:()=>guest?[]:this.cases.list(),
       runtimeState:()=>({observedAt:this.now().toISOString(),routerModel:this.config.router.model,mobileModel:this.config.mobile.model||this.config.worker.model,mobileEnabled:this.config.mobile.enabled,
-        activeMobileTasks:[...this.running].map(id=>this.store.getTask(id)!).filter(t=>t.kind==='mobile_task').map(t=>({id:t.id,title:t.title,state:t.state}))}),
+        activeMobileTasks:[...this.running].map(id=>this.store.getTask(id)!).filter(t=>t.kind==='mobile_task').map(t=>({id:t.id,title:ownTask(t.id)?t.title:'其他人的手机任务',state:t.state}))}),
       recentRegistrationPage: () => {
         if (!event || event.kind !== 'dm') return undefined;
         const row = this.store.db.prepare(`SELECT t.result FROM tasks t JOIN task_inbox i ON i.task_id=t.id
@@ -139,8 +146,8 @@ export class ControlService {
         }
         return dialogue;
       },
-      search: (q, limit) => this.context.recall(q, { limit }),
-      recentSessions: (limit) => this.context.recentSessions({ limit }),
+      search: (q, limit) => useContext ? this.context.recall(q, { limit }) : [],
+      recentSessions: (limit) => useContext ? this.context.recentSessions({ limit }) : [],
       runners: () => this.runnerOrder(),
     };
   }
@@ -408,6 +415,8 @@ export class ControlService {
       case 'append': {
         const task = this.store.getTask(decision.taskId);
         if (!task) throw new Error(`Router 指向不存在的任务 ${decision.taskId}`);
+        // 访客的指示只能追加到他自己这段对话里的任务，Router 给出别的任务 ID 也不执行。
+        if (this.access.guestOfSource(ev.source) && !this.tasksForEvent(ev).some(t => t.id === task.id)) throw new Error('Router 指向了不属于这段对话的任务');
         const taskTrace=this.trace.lookup(`task:${task.id}`);
         if(traceId && taskTrace) this.trace.merge(traceId,taskTrace);
         if(task.kind==='mobile_task' && decision.args) {
@@ -674,7 +683,7 @@ export class ControlService {
         }
         if(privateWait)checkpoint={...(checkpoint as Record<string,unknown>),holdMobileQueue:false};
         this.store.updateTask(task.id, { state: 'waiting_user', checkpoint, waitingFor }, true);
-        if((checkpoint as any)?.waitReason==='registration_form' && (checkpoint as any)?.selectedTicket==='探索票'){
+        if((checkpoint as any)?.waitReason==='registration_form' && (checkpoint as any)?.selectedTicket==='探索票' && !this.access.guestOfTask(task.id)){
           try {
             await this.profiles.arm(this.profiles.scopeForOwner(), task.id);
             break;
@@ -695,16 +704,19 @@ export class ControlService {
     const ttl = this.config.approvalTtlMinutes * 60_000;
     const holder = `agent:${task.id}`;
     const publicTraceId = task.kind === 'public_lookup' ? this.trace.lookup('task:' + task.id) : undefined;
+    // 访客任务：不带 owner 的私人档案；没有上下文权限时读不到 harness 会话；手机任务之外的动作不自动放行。
+    const guest = this.access.guestOfTask(task.id);
+    const useContext = !guest || guest.perms.context;
     return {
       publicLookupTrace: publicTraceId ? this.trace.publicLookup(publicTraceId) : undefined,
-      mobilePrivateContext:task.kind==='mobile_task'&&task.ownerId===this.config.owner.id?{owner:this.profiles.scopeForOwner(),taskId:task.id}:undefined,
+      mobilePrivateContext:task.kind==='mobile_task'&&task.ownerId===this.config.owner.id&&!guest?{owner:this.profiles.scopeForOwner(),taskId:task.id}:undefined,
       mobileSignal:this.mobileCancellations.get(task.id)?.signal,
       context: {
-        search: (q, opts) => this.context.search(q, opts),
-        recall: (q, opts) => this.context.recall(q, opts),
-        bundle: (h, sid, tail) => this.context.bundle(h, sid, tail),
+        search: (q, opts) => useContext ? this.context.search(q, opts) : [],
+        recall: (q, opts) => useContext ? this.context.recall(q, opts) : [],
+        bundle: (h, sid, tail) => useContext ? this.context.bundle(h, sid, tail) : undefined,
         render: renderBundle,
-        recentSessions: (opts) => this.context.recentSessions(opts),
+        recentSessions: (opts) => useContext ? this.context.recentSessions(opts) : [],
       },
       runHarness: async (name, req) => {
         const runner = this.ctx.runners.get(name);
@@ -730,6 +742,7 @@ export class ControlService {
       requestApproval: (summary, content) => this.store.createApproval(task.id, task.ownerId, summary, content, ttl),
       isApproved: (id, content) => this.store.isApprovalValid(id, content),
       autoApprove: (kind, content) => {
+        if (guest && kind !== 'mobile_task') return false;
         const traceId=this.trace.lookup(`task:${task.id}`);
         const span=traceId ? this.trace.start(traceId,'approval_policy') : undefined;
         const writeQueue=false; // ticket taking no longer needs a separate approval

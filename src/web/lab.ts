@@ -9,6 +9,7 @@ import { looksLikePrivateIdentity, privateInputNotice } from '../private/inbox.t
 import { holdPath } from '../private/broker.ts';
 import { PRIVATE_MOBILE_EVIDENCE, PRIVATE_MOBILE_FILLED, PRIVATE_MOBILE_WAIT } from '../mobile/runtime.ts';
 import { labStatus } from './lab-status.ts';
+import type { Guest, Principal } from '../control/access.ts';
 
 const exec=promisify(execFile);
 const HTML=readFileSync(new URL('./lab.html',import.meta.url),'utf8');
@@ -16,6 +17,8 @@ const RUN=/^\d{4}-\d{2}-\d{2}T[\dTZ.-]+-[a-f0-9]{8}$/;
 const FRAME=/^(?:final|\d{3}-[a-z-]+)\.png$/;
 const protectedText=(value:unknown)=>typeof value==='string'?(looksLikePrivateIdentity(value)?privateInputNotice:value):undefined;
 type Screen={bytes:Buffer;at:string;source:'device'|'worker'};
+class Denied extends Error {status:number;constructor(message:string,status=403){super(message);this.status=status;}}
+const CHAT_WINDOW_MS=10*60_000,CHAT_LIMIT=30,SESSION_LIMIT=100;
 const json=(res:ServerResponse,status:number,value:unknown)=>{res.writeHead(status,{'content-type':'application/json; charset=utf-8','cache-control':'no-store'});res.end(JSON.stringify(value));};
 async function body(req:IncomingMessage):Promise<any> {
   let text='';for await(const chunk of req){text+=chunk;if(text.length>30_000)throw new Error('内容过长');}
@@ -52,6 +55,7 @@ export class LocalLab {
   private screenFailedAt?:string;
   private capturePending?:Promise<Screen>;
   private screenEpoch=0;
+  private guestChats=new Map<string,number[]>();
   private artifactRoot:string;
   readonly controlFile:string;
   constructor(app:App,capture?:()=>Promise<Buffer>,deviceBusy?:()=>boolean) {
@@ -63,7 +67,6 @@ export class LocalLab {
     this.controlFile=resolve(app.config.mobile.controlFile??join(this.artifactRoot,'..','control.json'));
     this.capture=capture??(()=>phoneScreen(app.config.mobile.device,{python:app.config.mobile.python,
       holdFile:holdPath(app.config.mobile),controlFile:this.controlFile}));
-    app.store.db.exec(`CREATE TABLE IF NOT EXISTS lab_sessions(id TEXT PRIMARY KEY,title TEXT NOT NULL,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,seed_events TEXT NOT NULL DEFAULT '[]')`);
   }
   private session(id:string):any {
     const row=this.app.store.db.prepare('SELECT * FROM lab_sessions WHERE id=?').get(id) as any;
@@ -90,6 +93,28 @@ export class LocalLab {
   }
   private ownsTask(id:string,taskId:string):boolean {
     return !!this.app.store.db.prepare('SELECT 1 FROM task_inbox i JOIN events e ON e.id=i.event_id WHERE i.task_id=? AND e.source=? LIMIT 1').get(taskId,`lab:${id}`);
+  }
+  // ---- 访客范围：只认他名下会话里的任务、轨迹和截图 ----
+  private guestOwnsTask(guest:Guest,taskId:string):boolean {
+    return this.app.control.access.guestOfTask(taskId)?.id===guest.id;
+  }
+  private guestSessions(guest:Guest):Set<string> {
+    return new Set((this.app.store.db.prepare('SELECT id FROM lab_sessions WHERE principal=?').all(guest.id) as any[]).map(r=>r.id));
+  }
+  private guestTraces(guest:Guest):Set<string> {
+    const rows=this.app.store.db.prepare("SELECT e.id FROM events e JOIN lab_sessions s ON e.source='lab:'||s.id WHERE s.principal=?").all(guest.id) as any[];
+    return new Set(rows.flatMap(r=>this.app.control.trace.lookup(`event:${r.id}`)??[]));
+  }
+  private runTrace(run:string):string|undefined {
+    try{const req=JSON.parse(readFileSync(join(this.artifactRoot,run,'request.json'),'utf8'));return req.traceId??req.runId;}catch{return undefined;}
+  }
+  private requireTaskPerm(guest:Guest):void {
+    if(!guest.active||!guest.perms.task)throw new Denied('这个邀请码不能发起或处理任务');
+  }
+  private countChat(guest:Guest):void {
+    const now=Date.now(),recent=(this.guestChats.get(guest.id)??[]).filter(t=>t>now-CHAT_WINDOW_MS);
+    if(recent.length>=CHAT_LIMIT)throw new Denied('发送太频繁，请稍后再试',429);
+    this.guestChats.set(guest.id,[...recent,now]);
   }
   private phoneState():any {
     const paused=this.manuallyPaused();
@@ -134,8 +159,8 @@ export class LocalLab {
     if(!bytes.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10])))throw new Error('证据文件无效');
     return {bytes,at:stat.mtime.toISOString()};
   }
-  private workerScreen():Screen|undefined{
-    const traces=new Set(this.app.control.activeWorkerTaskIds().filter(id=>this.app.store.getTask(id)?.kind==='mobile_task')
+  private workerScreen(only?:(taskId:string)=>boolean):Screen|undefined{
+    const traces=new Set(this.app.control.activeWorkerTaskIds().filter(id=>this.app.store.getTask(id)?.kind==='mobile_task'&&(!only||only(id)))
       .flatMap(id=>this.app.control.trace.lookup(`task:${id}`)??[]));
     if(!traces.size)return;
     const current=this.runs(traces).findLast(run=>{
@@ -166,7 +191,7 @@ export class LocalLab {
     }
     return out;
   }
-  snapshot(id:string):any {
+  snapshot(id:string,guest?:Guest):any {
     const events=this.events(id);const tasks=[...new Set(events.map(e=>e.task_id).filter(Boolean))].map(t=>this.app.store.getTask(String(t))).filter(Boolean);
     const traceIds=new Set<string>();for(const e of events){const t=this.app.control.trace.lookup(`event:${e.id}`);if(t)traceIds.add(t);}
     const trace=[...traceIds].flatMap(id=>this.app.store.db.prepare('SELECT * FROM execution_trace WHERE trace_id=? ORDER BY started_at').all(id)).map((r:any)=>({id:r.step_id,at:r.started_at,name:r.name,phase:r.category,attempt:r.attempt,status:r.status,durationMs:r.duration_ms,reason:r.reason_code,traceId:r.trace_id}));
@@ -175,32 +200,61 @@ export class LocalLab {
     for(const taskId of this.app.control.activeWorkerTaskIds()){const tid=this.app.control.trace.lookup(`task:${taskId}`);if(tid)globalTraceIds.add(tid);}
     const runs=this.runs(globalTraceIds),phone=this.phoneState();
     const session=this.session(id);
-    return {session:{id:session.id,title:protectedText(session.title),created_at:session.created_at,updated_at:session.updated_at},messages:this.dialogue(id),cases:this.app.control.cases.list(),tasks:tasks.map(t=>({id:t!.id,title:protectedText(t!.title),state:t!.state,waitingFor:t!.waitingFor,result:protectedText(t!.result),waitReason:(t!.checkpoint as any)?.waitReason,canCancel:this.ownsTask(id,t!.id)&&!['done','failed','cancelled'].includes(t!.state)})),trace,runs:runs.filter(r=>traceIds.has(r.traceId)),approvals,phone,
+    const view:any={session:{id:session.id,title:protectedText(session.title),created_at:session.created_at,updated_at:session.updated_at},messages:this.dialogue(id),cases:this.app.control.cases.list(),tasks:tasks.map(t=>({id:t!.id,title:protectedText(t!.title),state:t!.state,waitingFor:t!.waitingFor,result:protectedText(t!.result),waitReason:(t!.checkpoint as any)?.waitReason,canCancel:this.ownsTask(id,t!.id)&&!['done','failed','cancelled'].includes(t!.state)})),trace,runs:runs.filter(r=>traceIds.has(r.traceId)),approvals,phone,
       ...labStatus(this.app,id,new Set(tasks.map(t=>t!.id)),phone,runs),capabilities:{query:true,privateForm:true,submitBooking:false,queueTicket:false,cancelTicket:false},localOnly:true};
+    if(!guest)return {...view,viewer:{role:'admin'}};
+    // 访客视图：去掉 owner 的跟踪事项、设备标识、模型与渠道信息，别人的任务只留“有人在用”。
+    const mine=this.guestSessions(guest);
+    const mask=(p:any)=>({...p,device:'手机',privateProfile:false,busy:p.busy.map((t:any)=>this.guestOwnsTask(guest,t.id)?t:{id:'other',title:'其他人的任务',state:t.state})});
+    return {...view,cases:[],phone:mask(view.phone),localOnly:false,capabilities:{...view.capabilities,privateForm:false},
+      system:{...view.system,phone:mask(view.system.phone),activity:view.system.activity.filter((a:any)=>a.sessionId&&mine.has(a.sessionId)),
+        channel:{localOnly:false,weixinEnabled:false},router:{...view.system.router,name:'PA'},worker:{...view.system.worker,runtime:'PA',model:'PA'}},
+      viewer:{role:'guest',label:guest.label,perms:guest.perms}};
   }
-  async handle(req:IncomingMessage,res:ServerResponse,url:URL):Promise<boolean> {
+  async handle(req:IncomingMessage,res:ServerResponse,url:URL,principal:Principal={role:'admin'}):Promise<boolean> {
     if(url.pathname==='/lab' && req.method==='GET'){res.writeHead(200,{'content-type':'text/html; charset=utf-8','cache-control':'no-store','x-frame-options':'DENY'});res.end(HTML);return true;}
     if(!url.pathname.startsWith('/api/lab/'))return false;
+    const guest=principal.role==='guest'?principal.guest:undefined;
     const host=req.headers.host??'';
-    if(!/^(?:127\.0\.0\.1|localhost):\d+$/.test(host) || (req.headers.origin && req.headers.origin!==`http://${host}`)){json(res,403,{error:'仅支持本地工作台访问'});return true;}
+    // 管理员只从本机来；访客的同源校验在 server.ts 里做。
+    if(!guest && (!/^(?:127\.0\.0\.1|localhost):\d+$/.test(host) || (req.headers.origin && req.headers.origin!==`http://${host}`))){json(res,403,{error:'仅支持本地工作台访问'});return true;}
+    const adminOnly=()=>{if(guest)throw new Denied('此操作仅限管理员');};
     try {
       const path=url.pathname;
       if(path==='/api/lab/sessions' && req.method==='GET') {
-        const sessions=this.app.store.db.prepare('SELECT id,title,created_at,updated_at FROM lab_sessions ORDER BY updated_at DESC').all()
-          .map(row=>({...row,title:protectedText(row.title)}));
-        json(res,200,{sessions,localOnly:true,weixinEnabled:this.app.ctx.sources.has('weixin')});return true;
+        const rows=guest
+          ? this.app.store.db.prepare('SELECT id,title,created_at,updated_at FROM lab_sessions WHERE principal=? ORDER BY updated_at DESC').all(guest.id)
+          : this.app.store.db.prepare('SELECT s.id,s.title,s.created_at,s.updated_at,i.label AS visitor FROM lab_sessions s LEFT JOIN invites i ON i.id=s.principal ORDER BY s.updated_at DESC').all();
+        const sessions=rows.map(row=>({...row,title:protectedText(row.title)}));
+        json(res,200,{sessions,localOnly:!guest,weixinEnabled:!guest&&this.app.ctx.sources.has('weixin'),
+          viewer:guest?{role:'guest',label:guest.label,perms:guest.perms}:{role:'admin'}});return true;
       }
       if(path==='/api/lab/sessions' && req.method==='POST') {
         const input=await body(req),id=randomUUID(),now=new Date().toISOString();
-        const seed=input.resumeRecent===true ? (this.app.store.db.prepare("SELECT id FROM events WHERE source='weixin' AND owner_id=? AND json_extract(body,'$.kind')='dm' AND received_at>=? ORDER BY id DESC LIMIT 12").all(this.app.config.owner.id,new Date(Date.now()-4*3600_000).toISOString()) as any[]).reverse().map(r=>r.id) : [];
-        this.app.store.db.prepare('INSERT INTO lab_sessions VALUES (?,?,?,?,?)').run(id,seed.length?'继续餐厅任务':'新对话',now,now,JSON.stringify(seed));json(res,201,{id});return true;
+        if(guest){
+          this.requireTaskPerm(guest);
+          if(this.guestSessions(guest).size>=SESSION_LIMIT)throw new Denied('对话数量已达上限');
+        }
+        const seed=!guest&&input.resumeRecent===true ? (this.app.store.db.prepare("SELECT id FROM events WHERE source='weixin' AND owner_id=? AND json_extract(body,'$.kind')='dm' AND received_at>=? ORDER BY id DESC LIMIT 12").all(this.app.config.owner.id,new Date(Date.now()-4*3600_000).toISOString()) as any[]).reverse().map(r=>r.id) : [];
+        this.app.store.db.prepare('INSERT INTO lab_sessions(id,title,created_at,updated_at,seed_events,principal) VALUES (?,?,?,?,?,?)').run(id,seed.length?'继续餐厅任务':'新对话',now,now,JSON.stringify(seed),guest?.id??null);json(res,201,{id});return true;
       }
       if(path==='/api/lab/private-profile/request' && req.method==='POST'){
+        adminOnly();
         const input=await body(req);
         if(Object.keys(input).length!==1||!/^task_[a-zA-Z0-9]+$/.test(input.taskId))throw new Error('需要已核实的报名任务');
         const profiles = this.app.control.profiles;
         await profiles.arm(profiles.scopeForOwner(), input.taskId);
         json(res,202,{status:'accepted'});return true;
+      }
+      if(path==='/api/lab/screen' && req.method==='GET' && guest) {
+        // 访客只看自己正在执行的手机任务留下的画面；从不直接截主屏，那可能是 owner 正在用的界面。
+        if(!guest.perms.screen)throw new Denied('这个邀请码不能查看手机画面');
+        const blocked=this.screenPolicy();
+        if(blocked){json(res,423,{error:blocked});return true;}
+        const own=this.workerScreen(taskId=>this.guestOwnsTask(guest,taskId));
+        if(!own){json(res,409,{error:'只在你的手机任务执行期间显示画面'});return true;}
+        res.writeHead(200,{'content-type':'image/png','cache-control':'no-store','x-captured-at':own.at,'x-screen-source':own.source});
+        res.end(own.bytes);return true;
       }
       if(path==='/api/lab/screen' && req.method==='GET') {
         const blocked=this.screenPolicy();
@@ -229,6 +283,11 @@ export class LocalLab {
       const evidence=path.match(/^\/api\/lab\/evidence\/([^/]+)\/([^/]+)$/);
       if(evidence && req.method==='GET') {
         const [,run,file]=evidence;if(!RUN.test(run)||!FRAME.test(file))throw new Error('证据路径无效');
+        if(guest){
+          if(!guest.perms.screen)throw new Denied('这个邀请码不能查看手机画面');
+          const trace=this.runTrace(run);
+          if(!trace||!this.guestTraces(guest).has(trace))throw new Denied('证据不存在',404);
+        }
         if(this.protectedRun(join(this.artifactRoot,run))){json(res,423,{error:'私密流程的画面受到保护'});return true;}
         const {bytes}=this.evidenceImage(run,file);
         if(this.protectedRun(join(this.artifactRoot,run))){json(res,423,{error:'私密流程的画面受到保护'});return true;}
@@ -236,10 +295,13 @@ export class LocalLab {
       }
       const m=path.match(/^\/api\/lab\/sessions\/([a-f0-9-]+)(?:\/(chat|pause|resume|approval|answer|cancel|wake))?$/);
       if(!m){json(res,404,{error:'接口不存在'});return true;}
-      const [,id,action]=m;this.session(id);
-      if(!action && req.method==='GET'){json(res,200,this.snapshot(id));return true;}
+      const [,id,action]=m;
+      if(this.session(id).principal!==(guest?.id??null) && guest)throw new Denied('会话不存在',404);
+      if(!action && req.method==='GET'){json(res,200,this.snapshot(id,guest));return true;}
       if(req.method!=='POST'){json(res,405,{error:'方法不支持'});return true;}
       const input=await body(req);
+      if(guest)this.requireTaskPerm(guest);
+      if(action==='wake'||action==='pause'||action==='resume')adminOnly(); // 这三项操作的是 owner 手里的那台手机
       if(action==='wake') {
         const device=this.app.config.mobile.adbSerial||this.app.config.mobile.device;
         if(!/^[a-zA-Z0-9._:-]+$/.test(device)||device.startsWith('-'))throw new Error('当前设备不支持点亮');
@@ -250,6 +312,7 @@ export class LocalLab {
         if(typeof input.text!=='string'||!input.text.trim()||input.text.length>6000)throw new Error('请输入6000字以内的指示');
         if(typeof input.clientId!=='string'||!/^[a-zA-Z0-9-]{8,80}$/.test(input.clientId))throw new Error('消息标识无效');
         if (looksLikePrivateIdentity(input.text)) { json(res,400,{error:privateInputNotice});return true; }
+        if(guest)this.countChat(guest);
         const context=this.dialogue(id).filter(m=>m.imported).slice(-20).map(m=>({role:m.role,content:m.text}));
         const pending=this.app.control.ingest({source:`lab:${id}`,externalId:input.clientId,ownerId:this.app.config.owner.id,senderId:this.app.config.owner.id,kind:'dm',text:input.text.trim(),payload:{conversationContext:context}});
         this.app.store.db.prepare("UPDATE lab_sessions SET updated_at=?,title=CASE WHEN title='新对话' THEN ? ELSE title END WHERE id=?").run(new Date().toISOString(),input.text.trim().slice(0,32),id);
@@ -269,6 +332,8 @@ export class LocalLab {
       if(action==='approval') {
         const approval=this.app.store.db.prepare("SELECT task_id FROM approvals WHERE id=? AND state='pending'").get(input.approvalId) as any;
         if(!approval||!this.ownsTask(id,approval.task_id)||typeof input.approve!=='boolean')throw new Error('本会话没有此待审批动作');
+        // 访客只能放行只读的手机界面任务；打电话、在本机运行 harness 等动作留给管理员。
+        if(guest&&this.app.store.getTask(approval.task_id)?.kind!=='mobile_task')throw new Denied('这个动作需要管理员批准');
         json(res,200,await this.app.control.command(this.app.config.owner.id,{type:'approval',approvalId:input.approvalId,approve:input.approve,cmdId:randomUUID()}));return true;
       }
       if(action==='answer') {
@@ -282,7 +347,7 @@ export class LocalLab {
         json(res,200,await this.app.control.command(this.app.config.owner.id,{type:'cancel',taskId:task.id,cmdId:randomUUID()}));return true;
       }
       json(res,404,{error:'接口不存在'});
-    }catch(e){json(res,400,{error:(e as Error).message});}
+    }catch(e){json(res,e instanceof Denied?e.status:400,{error:(e as Error).message});}
     return true;
   }
 }

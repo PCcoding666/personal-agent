@@ -1,4 +1,5 @@
-// 本地网页界面：聊天（向 Router 提问）、待审批事项、任务、已接入的 harness 会话。只监听 127.0.0.1。
+// 网页界面：聊天（向 Router 提问）、待审批事项、任务、已接入的 harness 会话。只监听 127.0.0.1。
+// 本机直连是管理员；其余请求凭邀请码登录后按访客处理，只能进自己的工作台会话（见 auth.ts）。
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -8,6 +9,7 @@ import { looksLikePrivateIdentity, privateInputNotice } from '../private/inbox.t
 import type { OutboundMessage } from '../core/plugin.ts';
 import { LocalLab } from './lab.ts';
 import { TaskTraces } from './tasks.ts';
+import { WebAuth } from './auth.ts';
 
 const HTML = readFileSync(new URL('./index.html', import.meta.url), 'utf8');
 
@@ -24,6 +26,7 @@ export function startWeb(app: App, port: number, opts: {captureScreen?:()=>Promi
   const { control, store } = app;
   const lab=new LocalLab(app,opts.captureScreen,opts.deviceBusy);
   const taskTraces=new TaskTraces(app);
+  const auth=new WebAuth(control.access);
   const clients = new Set<ServerResponse>();
   const history: { at: string; from: 'me' | 'agent'; msg: OutboundMessage | { type: 'text'; text: string } }[] = [];
   const push = (from: 'me' | 'agent', msg: any) => {
@@ -54,8 +57,23 @@ export function startWeb(app: App, port: number, opts: {captureScreen?:()=>Promi
   const server = createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://localhost');
     try {
+      const principal=auth.principal(req);
+      if(await auth.handle(req,res,url,principal))return;
+      if(!principal){
+        if(req.method==='GET'&&!url.pathname.startsWith('/api/')){res.writeHead(302,{location:'/login'});res.end();return;}
+        return json(res,401,{error:'请先登录'});
+      }
+      if(principal.role==='guest'){
+        // 访客只能进工作台；任务轨迹、控制台和全局状态接口都只给管理员。
+        if(req.method!=='GET'&&!auth.sameOrigin(req))return json(res,403,{error:'请求来源无效'});
+        if(await lab.handle(req,res,url,principal))return;
+        if(req.method==='GET'&&url.pathname==='/'){res.writeHead(302,{location:'/lab'});res.end();return;}
+        if(req.method==='GET'&&url.pathname==='/api/search'&&principal.guest.perms.context)
+          return json(res,200,control.context.recall(url.searchParams.get('q')??'',{limit:20}));
+        return json(res,403,{error:'此功能仅限管理员'});
+      }
       if(await taskTraces.handle(req,res,url))return;
-      if(await lab.handle(req,res,url))return;
+      if(await lab.handle(req,res,url,principal))return;
       if (req.method === 'GET' && url.pathname === '/') {
         res.writeHead(302,{location:'/lab'});res.end();return;
       }

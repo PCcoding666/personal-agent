@@ -102,6 +102,26 @@ claude mcp add personal-context -- node --no-warnings ~/MyProject/personal-agent
 
 工具：`context_search`（跨 harness 检索）、`context_recent_sessions`（最近会话）、`context_session`（某个会话的接续说明）。Codex、dsh 等支持 stdio MCP 的 harness 同样可以注册这条命令。
 
+### 让受邀的人使用（访客）
+
+网页界面默认只有本机能用。要让别人用，先给他发一个邀请码：
+
+    pa invite create 小林              # 生成邀请码，只显示这一次
+    pa invite create 小林 --days 7     # 7 天后失效
+    pa invite list                     # 查看
+    pa invite revoke inv_xxxxxxxx      # 吊销，对方立即掉线
+
+访客用邀请码在 `/login` 登录后进入工作台，能做的事：
+
+- 发起对话和任务，只看得到自己的对话、任务、审批和截图。
+- 看自己的手机任务在执行期间留下的画面（`--no-screen` 可关）。访客拿不到手机主屏的实时截图，也不能暂停、恢复或点亮手机。
+- 放行自己的只读手机界面任务。打电话、在本机运行 harness 这类动作只有你能批准，`approval.auto` 对访客的这类任务不生效。
+- 默认用不到你的 harness 会话上下文和私人档案。加 `--context` 才允许 PA 在回答这位访客时使用会话上下文；跟踪事项和私人档案始终只给你自己。
+
+付款、下单、提交、发送一类的按钮在手机执行层对所有人都不点，访客也一样。
+
+本机直连（`127.0.0.1`，不经过任何代理）仍然是管理员，不用登录，能看到所有访客的会话。服务目前仍只监听 `127.0.0.1`；公网入口见 Issue #24 的后续阶段。如果你自己在这台 Mac 上架反向代理，务必让它带上 `X-Forwarded-For`，否则经它进来的请求会被当成本机管理员。
+
 ### 从微信操作（微信 ClawBot）
 
 微信里的「微信 ClawBot」是腾讯官方的机器人通道（与 OpenClaw 微信插件 `@tencent-weixin/openclaw-weixin` 同一套接口，不是逆向协议）。绑定后，微信里发给 ClawBot 的消息直达本服务，回复、审批卡、任务结果发回微信：

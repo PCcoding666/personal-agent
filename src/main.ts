@@ -13,6 +13,8 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadConfig, loadEnvFiles, type AppConfig } from './core/config.ts';
 import { createApp, type App } from './app.ts';
+import { Store } from './control/store.ts';
+import { Access } from './control/access.ts';
 import {REVIEW_INTERVAL_MS} from './events/cases.ts';
 import { startWeb, serverInfoPath } from './web/server.ts';
 import { resolveHarnesses } from './plugins/harness/index.ts';
@@ -49,6 +51,7 @@ else if (sub === 'events'){
     console.log(JSON.stringify(app.control.cases.list(),null,2));
   }finally{await app.close();}
 }
+else if (sub === 'invite') await inviteCommand(rest);
 else if (sub === 'mobile' && rest[0] === 'watch-portal') watchPortal(config.mobile);
 else if (sub === 'mobile' && rest[0] === 'health') await healthCommand();
 else if (sub === 'mobile') await mobileCommand(rest);
@@ -70,6 +73,8 @@ function HELP_CLI(): string {
   pa weixin login          扫码绑定微信 ClawBot（之后微信里发给它的消息直达本服务）
   pa weixin status|logout  查看 / 解除微信绑定
   pa events list|track|stop  查看跟踪事项，或按报名任务 ID 开始和停止跟踪
+  pa invite create <备注名> [--days N] [--context] [--no-screen]  生成访客邀请码（只显示一次）
+  pa invite list | revoke <邀请ID>  查看 / 吊销邀请码（吊销后该访客立即掉线）
   pa mobile doctor        检查已配置的手机连接
   pa mobile watch-portal  每分钟检查无线 Portal，记录断线和恢复
   pa mobile health        检查一次手机：Portal、网络调试、无障碍服务、省电策略（常驻服务每 3 分钟自动查，出问题发微信）
@@ -80,6 +85,31 @@ function HELP_CLI(): string {
   pa mobile run "<目标>"   默认使用美团；加 --app "<应用名称>" 或 --current 可操作其他 App
   pa bench run|pending|grade|report|import|list  手机评测：跑题、评分、对照（pa bench help 查看参数）
   --config <路径>           指定配置文件`;
+}
+
+async function inviteCommand(args: string[]): Promise<void> {
+  const [action, ...words] = args;
+  const store = new Store(config.dbPath);
+  try {
+    const access = new Access(store.db);
+    if (action === 'create') {
+      const flag = (name: string) => { const i = words.indexOf(name); if (i < 0) return false; words.splice(i, 1); return true; };
+      const context = flag('--context'), noScreen = flag('--no-screen');
+      const at = words.indexOf('--days');
+      const days = at >= 0 ? Number(words.splice(at, 2)[1]) : undefined;
+      const made = access.createInvite({ label: words.join(' '), days, perms: { context, screen: !noScreen } });
+      console.log(`邀请码（只显示这一次）：${made.code}\n邀请 ID：${made.id}\n权限：发起任务、${noScreen ? '不可看画面' : '看自己任务的画面'}、${context ? '可使用你的会话上下文' : '不可使用你的会话上下文'}${days ? `\n有效期：${days} 天` : ''}`);
+    } else if (action === 'revoke' && words[0]) {
+      console.log(access.revokeInvite(words[0]) ? `已吊销 ${words[0]}` : `没有可吊销的邀请：${words[0]}`);
+    } else if (!action || action === 'list') {
+      const rows = access.listInvites();
+      if (!rows.length) console.log('还没有邀请码。用 pa invite create <备注名> 生成。');
+      for (const r of rows) console.log(`${r.id}  ${r.active ? '有效' : r.revokedAt ? '已吊销' : '已过期'}  ${r.label}  ${[r.perms.task && '任务', r.perms.screen && '画面', r.perms.context && '上下文'].filter(Boolean).join('/')}${r.expiresAt ? `  到期 ${r.expiresAt.slice(0, 10)}` : ''}`);
+    } else {
+      console.error('用法：pa invite create <备注名> [--days N] [--context] [--no-screen] | list | revoke <邀请ID>'); process.exitCode = 2;
+    }
+  } catch (e) { console.error((e as Error).message); process.exitCode ||= 1; }
+  finally { store.close(); }
 }
 
 function phoneHealthEnabled(): boolean {
