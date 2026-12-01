@@ -8,13 +8,20 @@ import type { App } from '../app.ts';
 import { looksLikePrivateIdentity, privateInputNotice } from '../private/inbox.ts';
 import { holdPath } from '../private/broker.ts';
 import { PRIVATE_MOBILE_EVIDENCE, PRIVATE_MOBILE_FILLED, PRIVATE_MOBILE_WAIT } from '../mobile/runtime.ts';
-import { labStatus } from './lab-status.ts';
+import { labStatus, labTaskOrigin, labTaskWait, safeLabText } from './lab-status.ts';
 
 const exec=promisify(execFile);
 const HTML=readFileSync(new URL('./lab.html',import.meta.url),'utf8');
+const assets = new Map([
+  ['workspace.js', 'lab-workspace.js'], ['conversation.js', 'lab-conversation.js'],
+  ['detail.js', 'lab-detail.js'], ['workspace.css', 'lab-workspace.css'],
+].map(([path, file]) => [`/lab/${path}`, {
+  type: file.endsWith('.css') ? 'text/css' : 'text/javascript',
+  content: readFileSync(new URL(file, import.meta.url), 'utf8'),
+}]));
 const RUN=/^\d{4}-\d{2}-\d{2}T[\dTZ.-]+-[a-f0-9]{8}$/;
 const FRAME=/^(?:final|\d{3}-[a-z-]+)\.png$/;
-const protectedText=(value:unknown)=>typeof value==='string'?(looksLikePrivateIdentity(value)?privateInputNotice:value):undefined;
+const protectedText=safeLabText;
 type Screen={bytes:Buffer;at:string;source:'device'|'worker'};
 const json=(res:ServerResponse,status:number,value:unknown)=>{res.writeHead(status,{'content-type':'application/json; charset=utf-8','cache-control':'no-store'});res.end(JSON.stringify(value));};
 async function body(req:IncomingMessage):Promise<any> {
@@ -71,36 +78,37 @@ export class LocalLab {
   }
   private events(id:string):any[] {
     const s=this.session(id);const seed:number[]=JSON.parse(s.seed_events);
-    const rows=this.app.store.db.prepare('SELECT * FROM events WHERE source=? ORDER BY id').all(`lab:${id}`) as any[];
+    const rows=this.app.store.db.prepare('SELECT * FROM events WHERE source=? AND owner_id=? ORDER BY id').all(`lab:${id}`,this.app.config.owner.id) as any[];
     const old=seed.map(n=>this.app.store.db.prepare('SELECT * FROM events WHERE id=? AND owner_id=?').get(n,this.app.config.owner.id)).filter(Boolean) as any[];
     return [...old,...rows];
   }
-  private dialogue(id:string):any[] {
+  private dialogue(id:string,events=this.events(id)):any[] {
     const entries:any[]=[];
-    for(const e of this.events(id)) {
+    for(const e of events) {
       const data=JSON.parse(e.body);const imported=e.source!==`lab:${id}`;
       entries.push({id:`e${e.id}`,at:e.received_at,role:'user',text:protectedText(data.text),status:e.status,imported,taskId:e.task_id});
-      const replies=this.app.store.db.prepare('SELECT m.* FROM messages m JOIN execution_trace_messages em ON em.message_id=m.id WHERE em.event_id=? ORDER BY m.id').all(e.id) as any[];
+      const replies=this.app.store.db.prepare('SELECT m.* FROM messages m JOIN execution_trace_messages em ON em.message_id=m.id WHERE em.event_id=? AND m.owner_id=? ORDER BY m.id').all(e.id,this.app.config.owner.id) as any[];
       for(const r of replies){const m=JSON.parse(r.body);entries.push({id:`m${r.id}`,at:r.created_at,role:'assistant',text:protectedText(m.text),type:m.type,taskId:m.taskId,approvalId:m.approvalId,imported});}
     }
     // Control answers can own the final reply; retain them through local metadata.
-    const local=this.app.store.db.prepare("SELECT * FROM messages WHERE json_extract(body,'$.data.localSession')=? ORDER BY id").all(id) as any[];
+    const local=this.app.store.db.prepare("SELECT * FROM messages WHERE json_extract(body,'$.data.localSession')=? AND owner_id=? ORDER BY id").all(id,this.app.config.owner.id) as any[];
     for(const r of local)if(!entries.some(e=>e.id===`m${r.id}`)){const m=JSON.parse(r.body);entries.push({id:`m${r.id}`,at:r.created_at,role:'assistant',text:protectedText(m.text),type:m.type,taskId:m.taskId,approvalId:m.approvalId,imported:false});}
     return entries.sort((a,b)=>a.at.localeCompare(b.at)||a.id.localeCompare(b.id));
   }
   private ownsTask(id:string,taskId:string):boolean {
-    return !!this.app.store.db.prepare('SELECT 1 FROM task_inbox i JOIN events e ON e.id=i.event_id WHERE i.task_id=? AND e.source=? LIMIT 1').get(taskId,`lab:${id}`);
+    return typeof taskId==='string' && labTaskOrigin(this.app,taskId)?.source===`lab:${id}`;
   }
   private phoneState():any {
     const paused=this.manuallyPaused();
     const ids=new Set(this.app.control.activeWorkerTaskIds());
-    const busy=(this.app.store.db.prepare("SELECT id,title,state FROM tasks WHERE kind='mobile_task'").all() as any[])
+    const busy=(this.app.store.db.prepare("SELECT id,title,state FROM tasks WHERE owner_id=? AND kind='mobile_task'").all(this.app.config.owner.id) as any[])
       .filter(t=>t.state==='running'||ids.has(t.id)).map(t=>({...t,title:protectedText(t.title)}));
     const locked=this.deviceBusy();
     const privateProfile=existsSync(holdPath(this.app.config.mobile));
     const screenBlocked=privateProfile?'private':paused?'manual':undefined;
     if(screenBlocked)this.invalidateScreen();
-    return {privateProfile,screenBlocked,manualPaused:paused,state:(paused||privateProfile)?(busy.length||locked?'pausing':'paused'):(busy.length||locked?'running':'idle'),busy,locked,device:this.app.config.mobile.device,
+    const occupancy=busy.some(t=>ids.has(t.id))?'pa':locked?'device_busy':busy.length?'unconfirmed':'idle';
+    return {privateProfile,screenBlocked,manualPaused:paused,state:(paused||privateProfile)?(busy.length||locked?'pausing':'paused'):(busy.length||locked?'running':'idle'),occupancy,busy,locked,device:this.app.config.mobile.device,
       observation:{state:screenBlocked?'protected':this.screenFailedAt?'error':!this.screen?'unknown':Date.now()-Date.parse(this.screen.at)>15_000?'stale':'observed',at:this.screenFailedAt??this.screen?.at}};
   }
   private manuallyPaused(){
@@ -166,20 +174,47 @@ export class LocalLab {
     }
     return out;
   }
-  snapshot(id:string):any {
-    const events=this.events(id);const tasks=[...new Set(events.map(e=>e.task_id).filter(Boolean))].map(t=>this.app.store.getTask(String(t))).filter(Boolean);
-    const traceIds=new Set<string>();for(const e of events){const t=this.app.control.trace.lookup(`event:${e.id}`);if(t)traceIds.add(t);}
+  private sessionMessages(id:string,events:any[]):any[] {
+    const entries=this.dialogue(id,events);
+    // Inline answers are persisted as control events. Include the person's reply on reload.
+    const answers=this.app.store.db.prepare(`SELECT e.id,e.received_at,e.body,e.status,e.task_id
+      FROM events e JOIN tasks t ON t.id=e.task_id AND t.owner_id=e.owner_id
+      WHERE e.source='control' AND e.owner_id=? AND json_extract(e.body,'$.payload.type')='answer'
+      AND (SELECT origin.source FROM task_inbox i JOIN events origin ON origin.id=i.event_id
+        WHERE i.task_id=t.id AND origin.owner_id=t.owner_id ORDER BY origin.id LIMIT 1)=?`).all(this.app.config.owner.id,`lab:${id}`) as any[];
+    for(const e of answers)entries.push({id:`e${e.id}`,at:e.received_at,role:'user',text:protectedText(JSON.parse(e.body).text),status:e.status,taskId:e.task_id,imported:false});
+    return entries.sort((a,b)=>a.at.localeCompare(b.at)||a.id[0].localeCompare(b.id[0])||Number(a.id.slice(1))-Number(b.id.slice(1)));
+  }
+  snapshot(id:string,workspace=false):any {
+    const events=this.events(id);const tasks=[...new Set(events.map(e=>e.task_id).filter(Boolean))]
+      .map(t=>this.app.store.getTask(String(t))).filter(t=>t?.ownerId===this.app.config.owner.id);
+    const traceIds=new Set<string>();
+    if(!workspace)for(const e of events){const t=this.app.control.trace.lookup(`event:${e.id}`);if(t)traceIds.add(t);}
     const trace=[...traceIds].flatMap(id=>this.app.store.db.prepare('SELECT * FROM execution_trace WHERE trace_id=? ORDER BY started_at').all(id)).map((r:any)=>({id:r.step_id,at:r.started_at,name:r.name,phase:r.category,attempt:r.attempt,status:r.status,durationMs:r.duration_ms,reason:r.reason_code,traceId:r.trace_id}));
-    const approvals=(this.app.store.db.prepare("SELECT id,task_id,summary,expires_at FROM approvals WHERE state='pending'").all() as any[]).filter(a=>this.ownsTask(id,a.task_id)).map(a=>({id:a.id,taskId:a.task_id,summary:protectedText(a.summary),expiresAt:a.expires_at}));
+    const approvals=(this.app.store.db.prepare(`SELECT a.id,a.task_id,a.summary,a.expires_at FROM approvals a
+      JOIN tasks t ON t.id=a.task_id AND t.owner_id=a.owner_id
+      WHERE a.owner_id=? AND a.state='pending' AND a.expires_at>=? AND t.state='waiting_user'
+      AND t.waiting_for='approval:'||a.id`).all(this.app.config.owner.id,this.app.now().toISOString()) as any[])
+      .filter(a=>this.ownsTask(id,a.task_id)).map(a=>({id:a.id,taskId:a.task_id,summary:protectedText(a.summary),expiresAt:a.expires_at}));
     const globalTraceIds=new Set(traceIds);
-    for(const taskId of this.app.control.activeWorkerTaskIds()){const tid=this.app.control.trace.lookup(`task:${taskId}`);if(tid)globalTraceIds.add(tid);}
-    const runs=this.runs(globalTraceIds),phone=this.phoneState();
+    for(const taskId of this.app.control.activeWorkerTaskIds()){
+      const task=this.app.store.getTask(taskId);
+      if(task?.ownerId!==this.app.config.owner.id||task.kind!=='mobile_task')continue;
+      const tid=this.app.control.trace.lookup(`task:${taskId}`);if(tid)globalTraceIds.add(tid);
+    }
+    const runs=globalTraceIds.size?this.runs(globalTraceIds):[],phone=this.phoneState();
     const session=this.session(id);
-    return {session:{id:session.id,title:protectedText(session.title),created_at:session.created_at,updated_at:session.updated_at},messages:this.dialogue(id),cases:this.app.control.cases.list(),tasks:tasks.map(t=>({id:t!.id,title:protectedText(t!.title),state:t!.state,waitingFor:t!.waitingFor,result:protectedText(t!.result),waitReason:(t!.checkpoint as any)?.waitReason,canCancel:this.ownsTask(id,t!.id)&&!['done','failed','cancelled'].includes(t!.state)})),trace,runs:runs.filter(r=>traceIds.has(r.traceId)),approvals,phone,
-      ...labStatus(this.app,id,new Set(tasks.map(t=>t!.id)),phone,runs),capabilities:{query:true,privateForm:true,submitBooking:false,queueTicket:false,cancelTicket:false},localOnly:true};
+    const messages=this.sessionMessages(id,events);
+    return {session:{id:session.id,title:protectedText(session.title),created_at:session.created_at,updated_at:session.updated_at},messages,cases:this.app.control.cases.list(),tasks:tasks.map(t=>({id:t!.id,title:protectedText(t!.title),state:t!.state,waitingFor:t!.waitingFor,result:protectedText(t!.result),waitReason:(t!.checkpoint as any)?.waitReason,canCancel:this.ownsTask(id,t!.id)&&!['done','failed','cancelled'].includes(t!.state)})),trace,runs:runs.filter(r=>traceIds.has(r.traceId)),approvals,phone,
+      ...labStatus(this.app,id,new Set(tasks.map(t=>t!.id)),phone,runs,messages),capabilities:{query:true,privateForm:true,submitBooking:false,queueTicket:false,cancelTicket:false},localOnly:true};
   }
   async handle(req:IncomingMessage,res:ServerResponse,url:URL):Promise<boolean> {
     if(url.pathname==='/lab' && req.method==='GET'){res.writeHead(200,{'content-type':'text/html; charset=utf-8','cache-control':'no-store','x-frame-options':'DENY'});res.end(HTML);return true;}
+    const asset = assets.get(url.pathname);
+    if (asset && req.method === 'GET') {
+      res.writeHead(200, {'content-type': asset.type+'; charset=utf-8', 'cache-control':'no-cache','x-content-type-options':'nosniff'});
+      res.end(asset.content); return true;
+    }
     if(!url.pathname.startsWith('/api/lab/'))return false;
     const host=req.headers.host??'';
     if(!/^(?:127\.0\.0\.1|localhost):\d+$/.test(host) || (req.headers.origin && req.headers.origin!==`http://${host}`)){json(res,403,{error:'仅支持本地工作台访问'});return true;}
@@ -191,8 +226,8 @@ export class LocalLab {
         json(res,200,{sessions,localOnly:true,weixinEnabled:this.app.ctx.sources.has('weixin')});return true;
       }
       if(path==='/api/lab/sessions' && req.method==='POST') {
-        const input=await body(req),id=randomUUID(),now=new Date().toISOString();
-        const seed=input.resumeRecent===true ? (this.app.store.db.prepare("SELECT id FROM events WHERE source='weixin' AND owner_id=? AND json_extract(body,'$.kind')='dm' AND received_at>=? ORDER BY id DESC LIMIT 12").all(this.app.config.owner.id,new Date(Date.now()-4*3600_000).toISOString()) as any[]).reverse().map(r=>r.id) : [];
+        const input=await body(req),id=randomUUID(),now=this.app.now().toISOString();
+        const seed=input.resumeRecent===true ? (this.app.store.db.prepare("SELECT id FROM events WHERE source='weixin' AND owner_id=? AND json_extract(body,'$.kind')='dm' AND received_at>=? ORDER BY id DESC LIMIT 12").all(this.app.config.owner.id,new Date(this.app.now().getTime()-4*3600_000).toISOString()) as any[]).reverse().map(r=>r.id) : [];
         this.app.store.db.prepare('INSERT INTO lab_sessions VALUES (?,?,?,?,?)').run(id,seed.length?'继续餐厅任务':'新对话',now,now,JSON.stringify(seed));json(res,201,{id});return true;
       }
       if(path==='/api/lab/private-profile/request' && req.method==='POST'){
@@ -237,7 +272,7 @@ export class LocalLab {
       const m=path.match(/^\/api\/lab\/sessions\/([a-f0-9-]+)(?:\/(chat|pause|resume|approval|answer|cancel|wake))?$/);
       if(!m){json(res,404,{error:'接口不存在'});return true;}
       const [,id,action]=m;this.session(id);
-      if(!action && req.method==='GET'){json(res,200,this.snapshot(id));return true;}
+      if(!action && req.method==='GET'){json(res,200,this.snapshot(id,url.searchParams.get('view')==='workspace'));return true;}
       if(req.method!=='POST'){json(res,405,{error:'方法不支持'});return true;}
       const input=await body(req);
       if(action==='wake') {
@@ -252,7 +287,7 @@ export class LocalLab {
         if (looksLikePrivateIdentity(input.text)) { json(res,400,{error:privateInputNotice});return true; }
         const context=this.dialogue(id).filter(m=>m.imported).slice(-20).map(m=>({role:m.role,content:m.text}));
         const pending=this.app.control.ingest({source:`lab:${id}`,externalId:input.clientId,ownerId:this.app.config.owner.id,senderId:this.app.config.owner.id,kind:'dm',text:input.text.trim(),payload:{conversationContext:context}});
-        this.app.store.db.prepare("UPDATE lab_sessions SET updated_at=?,title=CASE WHEN title='新对话' THEN ? ELSE title END WHERE id=?").run(new Date().toISOString(),input.text.trim().slice(0,32),id);
+        this.app.store.db.prepare("UPDATE lab_sessions SET updated_at=?,title=CASE WHEN title='新对话' THEN ? ELSE title END WHERE id=?").run(this.app.now().toISOString(),input.text.trim().slice(0,32),id);
         void pending.catch(e=>this.app.control.log(`工作台路由失败：${e.message}`));json(res,202,{accepted:true});return true;
       }
       if(action==='pause'){this.setPause(true);json(res,200,this.phoneState());return true;}
@@ -267,12 +302,16 @@ export class LocalLab {
         json(res,200,this.phoneState());return true;
       }
       if(action==='approval') {
-        const approval=this.app.store.db.prepare("SELECT task_id FROM approvals WHERE id=? AND state='pending'").get(input.approvalId) as any;
-        if(!approval||!this.ownsTask(id,approval.task_id)||typeof input.approve!=='boolean')throw new Error('本会话没有此待审批动作');
+        const approval=typeof input.approvalId==='string' ? this.app.store.getApproval(input.approvalId) : undefined;
+        const task=approval && this.app.store.getTask(approval.task_id);
+        if(!task||!this.ownsTask(id,task.id)||labTaskWait(this.app,task)?.approvalId!==input.approvalId||typeof input.approve!=='boolean')throw new Error('本会话没有此待审批动作');
         json(res,200,await this.app.control.command(this.app.config.owner.id,{type:'approval',approvalId:input.approvalId,approve:input.approve,cmdId:randomUUID()}));return true;
       }
       if(action==='answer') {
-        if(!this.ownsTask(id,input.taskId)||typeof input.text!=='string'||input.text.length>6000)throw new Error('回复目标无效');
+        if(!this.ownsTask(id,input.taskId)||typeof input.text!=='string'||!input.text.trim()||input.text.length>6000)throw new Error('回复目标无效');
+        if(looksLikePrivateIdentity(input.text)){json(res,400,{error:privateInputNotice});return true;}
+        const wait=labTaskWait(this.app,this.app.store.getTask(input.taskId)!);
+        if(!wait?.canAnswer||(input.waitToken!==undefined&&wait.waitToken!==input.waitToken))throw new Error('任务的待处理请求已变化，请刷新后重试');
         json(res,200,await this.app.control.command(this.app.config.owner.id,{type:'answer',taskId:input.taskId,text:input.text,cmdId:randomUUID()}));return true;
       }
       if(action==='cancel') {

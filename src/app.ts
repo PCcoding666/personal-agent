@@ -18,6 +18,7 @@ import type { PublicLookup } from './plugins/workers/public-lookup.ts';
 import { qwenRunnerPlugin } from './plugins/runners/qwen.ts';
 
 export interface App {
+  readonly now: Clock;
   config: AppConfig;
   ctx: PluginContext;
   store: Store;
@@ -126,6 +127,7 @@ export async function createApp(config: AppConfig, opts: { plugins?: Plugin[]; n
   });
   const watchdog = new Watchdog(control, store, config.watchdog, now);
   return {
+    now,
     config,
     ctx,
     store,
