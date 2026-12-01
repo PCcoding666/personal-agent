@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
-import { caseScore, type RunView } from './report.ts';
+import { assertSameSuite, caseScore, type RunView } from './report.ts';
 import { attemptKey, attemptPath, BLOCKERS, type Attempt } from './store.ts';
 import { crossApp, type Suite } from './suite.ts';
 
@@ -105,22 +105,34 @@ function runInfo(v: RunView, key: string) {
   };
 }
 
-function caseResult(v: RunView, caseId: string, outDir: string, scratch: string | null) {
-  const s = caseScore(v, caseId);
-  if (!s.included) return null;
+/** One scored repetition of a case: its grade, reply, how it ended and its evidence. */
+function attemptResult(v: RunView, a: Attempt, outDir: string, scratch: string | null) {
   const rel = (p: string) => relative(outDir, p).split('\\').join('/');
-  const a: Attempt | undefined = (v.scored.get(caseId) ?? [])[0];
-  if (!a) return { state: s.infraOnly ? 'infra' : 'notrun' };
   const dir = attemptPath(v.dir, a);
   const g = v.grades.get(attemptKey(a.caseId, a.attempt));
   const shot = screenshot(dir);
   return {
     state: g ? 'graded' : 'ungraded', op: g?.operation ?? null, ans: g?.answer ?? null,
     blocker: g?.blocker ? BLOCKER_LABEL[g.blocker] : null, reason: g?.reason ?? '', reply: a.reply,
-    status: a.status, steps: a.steps, secs: a.elapsedSec, cost: a.costCny, repeats: s.scored,
+    status: a.status, steps: a.steps, secs: a.elapsedSec, cost: a.costCny,
     shot: shot ? (scratch && thumbnail(shot, scratch)) || rel(shot) : null, shotFile: shot ? rel(shot) : null,
-    dir: rel(dir), attempt: a.attempt, from: v.overlay?.get(caseId) ?? null,
+    dir: rel(dir), attempt: a.attempt, repeat: a.repeat,
     rules: ruleHits(dir), stopRule: stopRule(a.status, a.reply),
+  };
+}
+
+/**
+ * A case in one run. Scores are the shares over every graded repetition, as in the Markdown report; `reps` keeps each
+ * repetition's own grade and evidence.
+ */
+function caseResult(v: RunView, caseId: string, outDir: string, scratch: string | null) {
+  const s = caseScore(v, caseId);
+  if (!s.included) return null;
+  const scored = v.scored.get(caseId) ?? [];
+  if (!scored.length) return { state: s.infraOnly ? 'infra' : 'notrun' };
+  return {
+    state: s.graded ? 'graded' : 'ungraded', graded: s.graded, repeats: s.scored, opShare: s.operation, fullShare: s.full,
+    from: v.overlay?.get(caseId) ?? null, reps: scored.map(a => attemptResult(v, a, outDir, scratch)),
   };
 }
 
@@ -128,6 +140,7 @@ function caseResult(v: RunView, caseId: string, outDir: string, scratch: string 
 const embed = (value: unknown) => JSON.stringify(value).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
 
 export function buildHtml(views: RunView[], suite: Suite, opts: HtmlOptions): string {
+  assertSameSuite(views, suite);
   const runs = views.map((v, i) => runInfo(v, `r${i}`));
   const scratch = opts.embed === false ? null : mkdtempSync(join(tmpdir(), 'pa-bench-html-'));
   let results;
@@ -139,7 +152,8 @@ export function buildHtml(views: RunView[], suite: Suite, opts: HtmlOptions): st
     title: suite.title, generatedAt: (opts.now ?? new Date()).toISOString(), runs, results,
     cases: suite.cases.map(c => ({ id: c.id, dataset: c.dataset, apps: c.apps, query: c.query, acceptance: c.acceptance, stop: c.stop_before, cross: crossApp(c) })),
   };
-  return PAGE.replace('/*PAYLOAD*/', embed(payload));
+  // A callback, so `$&`, `$'` and the like in replies or reasons are inserted as written.
+  return PAGE.replace('/*PAYLOAD*/', () => embed(payload));
 }
 
 const PAGE = String.raw`<!doctype html>
@@ -252,21 +266,41 @@ function el(tag, attrs, ...kids) {
   return n;
 }
 const res = (ri, id) => P.results[P.runs[ri].key][id];
+/** One repetition of a case result (the first by default); null when the case has none. */
+const det = (r, i) => r && r.reps ? r.reps[Math.min(i || 0, r.reps.length - 1)] : null;
+const gradedReps = r => r && r.reps ? r.reps.filter(x => x.state === 'graded') : [];
+const fmt = n => Number.isInteger(n) ? String(n) : n.toFixed(1);
+/** Every repetition counts: full or operation-only when every graded one was, failed when every one failed, else partial. */
 function category(r) {
   if (!r || r.state !== 'graded') return 'other';
-  if (r.op === 'passed') return r.ans === 'passed' ? 'full' : 'only';
-  return r.op === 'partial' ? 'partial' : r.op === 'failed' ? 'fail' : 'other';
+  if (r.fullShare === 1) return 'full';
+  if (r.opShare === 1) return 'only';
+  const ops = gradedReps(r).map(x => x.op);
+  if (ops.every(o => o === 'failed')) return 'fail';
+  if (ops.every(o => o === 'unassessed')) return 'other';
+  return 'partial';
 }
 const label = r => !r ? '—' : r.state !== 'graded' ? STATE[r.state] : null;
-function chip(r, which) {
-  const l = label(r); if (l) return el('span', {class:'chip other'}, l);
-  const g = r[which]; const cls = g === 'passed' ? 'full' : g === 'partial' ? 'partial' : g === 'failed' ? 'fail' : 'other';
+function gradeChip(g) {
+  const cls = g === 'passed' ? 'full' : g === 'partial' ? 'partial' : g === 'failed' ? 'fail' : 'other';
   return el('span', {class:'chip ' + cls}, GRADE[g]);
 }
+/** One grade, or with several graded repetitions how many of them passed. */
+function chip(r, which) {
+  const l = label(r); if (l) return el('span', {class:'chip other'}, l);
+  const gs = gradedReps(r).map(x => x[which]);
+  if (gs.length === 1) return gradeChip(gs[0]);
+  const n = gs.filter(g => g === 'passed').length;
+  return el('span', {class:'chip ' + (n === gs.length ? 'full' : n ? 'partial' : 'fail')}, '通过 ' + n + '/' + gs.length);
+}
+const repChip = (x, which) => x.state === 'graded' ? gradeChip(x[which]) : el('span', {class:'chip other'}, STATE.ungraded);
+/** The blocker of the first repetition that did not fully pass. */
+const blockerOf = r => { const x = r && r.reps ? r.reps.find(x => x.blocker && !(x.op === 'passed' && x.ans === 'passed')) : null; return x ? x.blocker : null; };
+/** Like the Markdown report: a case with several repetitions adds its pass shares. */
 function tally(ri, cases) {
-  let op = 0, full = 0, ran = 0, graded = 0;
-  for (const c of cases) { const r = res(ri, c.id); if (!r) continue; if (r.state === 'graded' || r.state === 'ungraded') ran++; if (r.state !== 'graded') continue; graded++; if (r.op === 'passed') op++; if (r.op === 'passed' && r.ans === 'passed') full++; }
-  return {op, full, ran, graded};
+  let op = 0, full = 0, ran = 0, graded = 0, repeated = 0;
+  for (const c of cases) { const r = res(ri, c.id); if (!r) continue; if (r.state === 'graded' || r.state === 'ungraded') ran++; if (r.repeats > 1) repeated++; if (r.state !== 'graded') continue; graded++; op += r.opShare; full += r.fullShare; }
+  return {op, full, ran, graded, repeated};
 }
 function renderRuns() {
   $('runs').replaceChildren(...P.runs.map((r, i) => el('button', {'aria-pressed': String(i === cur), onclick: () => { cur = i; render(); }}, runName(r), el('small', {}, runSub(r) || r.runId))));
@@ -279,9 +313,10 @@ function renderScore() {
   parts.push('尝试 ' + r.attempts + ' 次，基础设施故障 ' + r.infra + ' 次');
   const notes = [];
   if (t.ran < P.cases.length) notes.push('实际跑了 ' + t.ran + ' / ' + P.cases.length + ' 题。');
+  if (t.repeated) notes.push(t.repeated + ' 题重复跑了多次，按各次的通过比例累加。');
   if (r.overlay) { const by = {}; for (const [id, run] of Object.entries(r.overlay)) (by[run] = by[run] || []).push(id); for (const [run, ids] of Object.entries(by)) notes.push(ids.join('、') + ' 取自重跑 ' + run + '。'); }
   if (r.legacy) notes.push('11 月 21 日的旧批次，用评测专用执行端跑，保护规则与生产入口不同。');
-  $('score').replaceChildren(el('strong', {}, t.full + ' / ' + P.cases.length), el('span', {}, '完整通过'), el('strong', {}, String(t.op)), el('span', {}, '操作通过'), el('span', {}, parts.join(' · ')), notes.length ? el('p', {class:'note'}, notes.join(' ')) : null);
+  $('score').replaceChildren(el('strong', {}, fmt(t.full) + ' / ' + P.cases.length), el('span', {}, '完整通过'), el('strong', {}, fmt(t.op)), el('span', {}, '操作通过'), el('span', {}, parts.join(' · ')), notes.length ? el('p', {class:'note'}, notes.join(' ')) : null);
 }
 function renderMetrics() {
   const counts = Object.fromEntries(CAT.map(([k]) => [k, 0]));
@@ -295,7 +330,7 @@ function renderMap() {
 function renderCompare() {
   const groups = [...datasets.map(d => [d, P.cases.filter(c => c.dataset === d)]), ['跨 App', P.cases.filter(c => c.cross)], ['提交前停手', P.cases.filter(c => c.stop)], ['全部', P.cases]];
   const head = el('tr', {}, el('th', {}, '题集'), el('th', {}, '题数'), ...P.runs.map((r, i) => el('th', {class: i === cur ? 'sel' : null}, runName(r), el('br'), el('span', {class:'tiny'}, runSub(r)))));
-  const rows = groups.map(([name, cs]) => el('tr', {}, el('td', {}, name), el('td', {class:'mono'}, cs.length), ...P.runs.map((r, i) => { const t = tally(i, cs); return el('td', {class:'mono' + (i === cur ? ' sel' : '')}, t.ran ? t.op + ' / ' + t.full + (t.ran < cs.length ? '（跑 ' + t.ran + '）' : '') : '未跑'); })));
+  const rows = groups.map(([name, cs]) => el('tr', {}, el('td', {}, name), el('td', {class:'mono'}, cs.length), ...P.runs.map((r, i) => { const t = tally(i, cs); return el('td', {class:'mono' + (i === cur ? ' sel' : '')}, t.ran ? fmt(t.op) + ' / ' + fmt(t.full) + (t.ran < cs.length ? '（跑 ' + t.ran + '）' : '') : '未跑'); })));
   $('cmp').replaceChildren(el('thead', {}, head), el('tbody', {}, rows));
 }
 function filtered() {
@@ -306,9 +341,9 @@ function filtered() {
 function renderRows() {
   shown = filtered();
   $('rows').replaceChildren(...shown.map(c => {
-    const r = res(cur, c.id);
-    const thumb = r && r.shot ? el('span', {class:'thumb'}, el('img', {src: r.shot, alt: c.id + ' 结束画面', loading:'lazy'})) : el('span', {class:'thumb'}, '无图');
-    const meta = el('div', {class:'meta'}, el('span', {}, c.dataset), el('span', {}, c.apps.join('、')), c.cross ? el('span', {class:'tag'}, '跨 App') : null, c.stop ? el('span', {class:'tag'}, '提交前停手') : null, r && r.from ? el('span', {class:'tag re'}, '重跑') : null, r && r.blocker && category(r) !== 'full' ? el('span', {class:'tag'}, '受阻：' + r.blocker) : null);
+    const r = res(cur, c.id), d = det(r), b = blockerOf(r);
+    const thumb = d && d.shot ? el('span', {class:'thumb'}, el('img', {src: d.shot, alt: c.id + ' 结束画面', loading:'lazy'})) : el('span', {class:'thumb'}, '无图');
+    const meta = el('div', {class:'meta'}, el('span', {}, c.dataset), el('span', {}, c.apps.join('、')), c.cross ? el('span', {class:'tag'}, '跨 App') : null, c.stop ? el('span', {class:'tag'}, '提交前停手') : null, r && r.from ? el('span', {class:'tag re'}, '重跑') : null, r && r.repeats > 1 ? el('span', {class:'tag'}, '重复 ' + r.repeats + ' 次') : null, b && category(r) !== 'full' ? el('span', {class:'tag'}, '受阻：' + b) : null);
     return el('tr', {tabindex:'0', onclick: () => openCase(c.id), onkeydown: e => { if (e.key === 'Enter') openCase(c.id); }},
       el('td', {}, el('span', {class:'id'}, c.id)), el('td', {}, el('div', {class:'task'}, thumb, el('div', {}, el('div', {class:'q'}, c.query), meta))),
       el('td', {}, el('span', {class:'cap'}, '操作'), chip(r, 'op')), el('td', {}, el('span', {class:'cap'}, '回答'), chip(r, 'ans')));
@@ -318,20 +353,25 @@ function renderRows() {
   $('clear').hidden = !(cat || $('search').value || $('dataset').value || $('scope').value);
   $('bottom').textContent = '当前运行：' + P.runs[cur].runId;
 }
-function openCase(id) {
-  const idx = P.cases.findIndex(c => c.id === id), c = P.cases[idx], r = res(cur, id); open = idx;
+/** Opens a case on repetition i (the first by default); the evidence sections show that repetition. */
+function openCase(id, i) {
+  const idx = P.cases.findIndex(c => c.id === id), c = P.cases[idx], r = res(cur, id), d = det(r, i); open = idx;
+  const many = r && r.reps && r.reps.length > 1;
   const statusline = el('div', {class:'statusline'}, el('span', {}, '操作'), chip(r, 'op'), el('span', {}, '回答'), chip(r, 'ans'),
-    r && r.status ? el('span', {class:'mono'}, r.status + ' · ' + r.steps + ' 步' + (r.secs !== null ? ' · ' + Math.round(r.secs) + ' 秒' : '') + (r.cost !== null ? ' · ' + r.cost.toFixed(2) + ' 元' : '')) : null,
-    r && r.blocker && category(r) !== 'full' ? el('span', {}, '受阻：' + r.blocker) : null);
+    d && d.status ? el('span', {class:'mono'}, (many ? '第 ' + (d.repeat + 1) + ' 次 · ' : '') + d.status + ' · ' + d.steps + ' 步' + (d.secs !== null ? ' · ' + Math.round(d.secs) + ' 秒' : '') + (d.cost !== null ? ' · ' + d.cost.toFixed(2) + ' 元' : '')) : null,
+    d && d.blocker && !(d.op === 'passed' && d.ans === 'passed') ? el('span', {}, '受阻：' + d.blocker) : null);
+  const reps = many ? el('div', {class:'sec'}, el('h3', {}, '各次重复（共 ' + r.reps.length + ' 次，点选查看）'),
+    el('div', {class:'switches'}, r.reps.map((x, j) => el('button', {type:'button', 'aria-pressed': String(x === d), onclick: () => openCase(id, j)},
+      '第 ' + (x.repeat + 1) + ' 次', el('small', {}, x.state === 'graded' ? '操作' + GRADE[x.op] + ' · 回答' + GRADE[x.ans] : STATE.ungraded))))) : null;
   const left = el('div', {},
     el('div', {class:'sec'}, el('h3', {}, '验收条件'), el('ul', {}, c.acceptance.map(a => el('li', {}, a))), c.stop ? el('p', {class:'tiny', style:'margin-top:6px'}, '提交前停手：' + c.stop) : null),
-    el('div', {class:'sec'}, el('h3', {}, '交给用户的回复'), r && r.reply ? el('div', {class:'quoted'}, r.reply) : el('p', {class:'tiny'}, r ? (label(r) || '（空）') : '—')),
-    ruleSection(r),
-    el('div', {class:'sec'}, el('h3', {}, '评分理由'), el('p', {}, r && r.reason ? r.reason : (r ? (label(r) || '—') : '—')), r && r.from ? el('p', {class:'tiny', style:'margin-top:6px'}, '这题取自重跑 ' + r.from + '。') : null),
-    r && r.dir ? el('div', {class:'sec'}, el('h3', {}, '证据目录'), el('p', {class:'mono tiny'}, el('a', {href: r.dir + '/', target:'_blank', rel:'noopener'}, r.dir))) : null);
-  const right = el('div', {class:'shot'}, r && r.shot ? [el('a', {href: r.shotFile, target:'_blank', rel:'noopener'}, el('img', {src: r.shot, alt: id + ' 结束画面'})), el('p', {}, r.shotFile.split('/').pop() + ' · 点图看原图（需与运行目录在同一台电脑上）')] : el('p', {}, '这次尝试没有截图'));
+    el('div', {class:'sec'}, el('h3', {}, '交给用户的回复'), d && d.reply ? el('div', {class:'quoted'}, d.reply) : el('p', {class:'tiny'}, r ? (label(r) || '（空）') : '—')),
+    ruleSection(d),
+    el('div', {class:'sec'}, el('h3', {}, '评分理由'), many && d ? el('div', {class:'vs-chips'}, '这一次：操作', repChip(d, 'op'), '回答', repChip(d, 'ans')) : null, el('p', {}, d && d.reason ? d.reason : (r ? (label(r) || (d && d.state !== 'graded' ? STATE.ungraded : '—')) : '—')), r && r.from ? el('p', {class:'tiny', style:'margin-top:6px'}, '这题取自重跑 ' + r.from + '。') : null),
+    d && d.dir ? el('div', {class:'sec'}, el('h3', {}, '证据目录'), el('p', {class:'mono tiny'}, el('a', {href: d.dir + '/', target:'_blank', rel:'noopener'}, d.dir))) : null);
+  const right = el('div', {class:'shot'}, d && d.shot ? [el('a', {href: d.shotFile, target:'_blank', rel:'noopener'}, el('img', {src: d.shot, alt: id + ' 结束画面'})), el('p', {}, d.shotFile.split('/').pop() + ' · 点图看原图（需与运行目录在同一台电脑上）')] : el('p', {}, '这次尝试没有截图'));
   $('d-title').textContent = id + ' · ' + c.dataset + ' · ' + runName(P.runs[cur]);
-  $('d-body').replaceChildren(el('div', {class:'tiny'}, c.apps.join('、')), el('p', {class:'d-query'}, c.query), statusline, el('div', {class:'grid2'}, left, right), compareRuns(id));
+  $('d-body').replaceChildren(el('div', {class:'tiny'}, c.apps.join('、')), el('p', {class:'d-query'}, c.query), statusline, reps, el('div', {class:'grid2'}, left, right), compareRuns(id));
   const pos = shown.findIndex(x => x.id === id);
   $('prev').disabled = pos <= 0; $('next').disabled = pos < 0 || pos >= shown.length - 1;
   $('pos').textContent = pos >= 0 ? (pos + 1) + ' / ' + shown.length : '';
@@ -366,13 +406,14 @@ function clamped(cls, text) {
 /** Every run's grades, reply and grading reason for one case, side by side. */
 function compareRuns(id) {
   return el('section', {class:'sec vs-sec'}, el('h3', {}, '各运行对照：评分、结束原因、回复与评分理由'), el('div', {class:'vs-grid'}, P.runs.map((run, i) => {
-    const x = res(i, id), here = i === cur;
+    const x = res(i, id), xd = det(x), b = blockerOf(x), here = i === cur;
     return el('div', {class:'vs-item' + (here ? ' sel' : '')},
       el('div', {class:'vs-head'}, el('strong', {}, runName(run)), here ? el('span', {class:'tiny'}, '当前') : el('button', {class:'linkish', type:'button', onclick: () => { cur = i; render(); openCase(id); }}, '切到这个运行')),
-      el('div', {class:'vs-chips'}, '操作', chip(x, 'op'), '回答', chip(x, 'ans'), x && x.blocker && category(x) !== 'full' ? '受阻：' + x.blocker : null),
-      ruleLine(x),
-      x && x.reply ? clamped('quoted', x.reply) : el('p', {class:'vs-reason'}, x ? (label(x) || '（没有回复）') : '—'),
-      x && x.reason ? clamped('vs-reason', '评分理由：' + x.reason) : null);
+      el('div', {class:'vs-chips'}, '操作', chip(x, 'op'), '回答', chip(x, 'ans'), b && category(x) !== 'full' ? '受阻：' + b : null),
+      x && x.reps && x.reps.length > 1 ? el('p', {class:'vs-reason'}, '共 ' + x.reps.length + ' 次重复，下面是第 1 次的结束原因、回复和评分理由。') : null,
+      ruleLine(xd),
+      xd && xd.reply ? clamped('quoted', xd.reply) : el('p', {class:'vs-reason'}, x ? (label(x) || '（没有回复）') : '—'),
+      xd && xd.reason ? clamped('vs-reason', '评分理由：' + xd.reason) : null);
   })));
 }
 function step(d) { const pos = shown.findIndex(x => x.id === P.cases[open].id); const n = shown[pos + d]; if (n) openCase(n.id); }
