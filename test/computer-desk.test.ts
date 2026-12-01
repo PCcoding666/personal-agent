@@ -16,7 +16,7 @@ const alive = (pid: number) => {
   }
 };
 
-test('桌面侧：执行命令、超时终止整个进程组、读写文件', async () => {
+test('桌面侧：执行命令、超时和停止时结束整个进程组、读写文件', async () => {
   const workDir = mkdtempSync(join(tmpdir(), 'pa-desk-'));
   const desk = new LocalDesk({ workDir });
   const ok = await desk.exec('echo 你好 && pwd && echo oops >&2 && exit 3');
@@ -25,11 +25,25 @@ test('桌面侧：执行命令、超时终止整个进程组、读写文件', as
   assert.equal(ok.stderr.trim(), 'oops');
   assert.equal(ok.timedOut, false);
 
-  // 命令自己又起了后台子进程：超时后两个都要结束。
-  const slow = await desk.exec('sleep 30 & echo $! > child.pid; sleep 30', { timeoutMs: 2000 });
+  const slow = await desk.exec('sleep 30', { timeoutMs: 600 });
   assert.equal(slow.timedOut, true);
-  const child = Number(readFileSync(join(workDir, 'child.pid'), 'utf8'));
-  await new Promise((r) => setTimeout(r, 200));
+
+  // 命令自己又起了后台子进程：停止时两个都要结束。等它把子进程号写出来再停，不依赖 shell 的启动速度。
+  const abort = new AbortController();
+  const running = desk.exec('sleep 30 & echo $! > child.pid; sleep 30', { timeoutMs: 30_000, signal: abort.signal });
+  let child = 0;
+  for (let i = 0; i < 300 && !child; i++) {
+    await new Promise((r) => setTimeout(r, 30));
+    try {
+      child = Number(readFileSync(join(workDir, 'child.pid'), 'utf8'));
+    } catch {
+      /* 还没写出来 */
+    }
+  }
+  assert.ok(child > 0, '命令应该已经启动');
+  abort.abort();
+  assert.equal((await running).timedOut, false);
+  for (let i = 0; i < 100 && alive(child); i++) await new Promise((r) => setTimeout(r, 30));
   assert.equal(alive(child), false, '后台子进程也被结束');
 
   const written = await desk.writeFile('notes/a.txt', '第一行\n');

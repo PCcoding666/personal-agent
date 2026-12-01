@@ -67,7 +67,7 @@ export class ComputerService {
     const clamp = (v: unknown, fallback: number, min: number, max: number) => (typeof v === 'number' && Number.isFinite(v) ? Math.min(max, Math.max(min, Math.round(v))) : fallback);
     const created = this.deps.store.create(
       { goal, idempotencyKey: typeof req.idempotencyKey === 'string' && req.idempotencyKey ? req.idempotencyKey.slice(0, 120) : undefined },
-      { model: req.script ? 'script' : model.model, maxSteps: clamp(req.maxSteps, agent.maxSteps, 1, 100), timeoutSec: clamp(req.timeoutSec, agent.timeoutSec, 30, 7200) },
+      { model: req.script || model.provider === 'script' ? 'script' : model.model, maxSteps: clamp(req.maxSteps, agent.maxSteps, 1, 100), timeoutSec: clamp(req.timeoutSec, agent.timeoutSec, 30, 7200) },
     );
     if (created.created) {
       if (req.script) this.scripts.set(created.run.id, req.script);

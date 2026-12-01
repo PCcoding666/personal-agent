@@ -2,7 +2,7 @@
 //   node src/computer/main.ts daemon [--config <文件>]        常驻服务：Agent 循环、任务、控制权、HTTP 接口
 //   node src/computer/main.ts desk-helper --socket <路径>     桌面侧助手：以桌面用户执行 shell 和文件操作
 // 访问令牌从环境变量 PA_COMPUTER_TOKEN 读，模型密钥从配置里 apiKeyEnv 指定的环境变量读。
-import { existsSync, mkdirSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { CdpBrowser } from './browser.ts';
 import { loadDaemonConfig } from './config.ts';
@@ -40,6 +40,10 @@ async function daemon(args: string[]): Promise<void> {
     connectBrowser: () => CdpBrowser.connect(config.chrome.debugUrl, { downloadDir: config.desk.downloadDir }),
     makeModel: (script?: ScriptStep[]) => {
       if (script) return new ScriptedModel(script);
+      if (config.model.provider === 'script') {
+        if (!config.model.scriptFile) throw new Error('云端配置的是脚本模式，但没有给 model.scriptFile');
+        return new ScriptedModel(JSON.parse(readFileSync(config.model.scriptFile, 'utf8')) as ScriptStep[]);
+      }
       const ready = modelReady();
       if (ready !== true) throw new Error(ready);
       return new OpenAIToolModel({ baseUrl: config.model.baseUrl, apiKey: process.env[config.model.apiKeyEnv]!, model: config.model.model, vision: config.model.vision });
@@ -47,7 +51,7 @@ async function daemon(args: string[]): Promise<void> {
   });
   const server = createDaemon({ config, token, service, store, control, vncPassword: process.env.PA_VNC_PASSWORD, probes: { desk: socket ? () => (desk as SocketDesk).ping() : undefined, modelReady } });
   server.listen(config.listen.port, config.listen.host, () => {
-    console.log(`pa-computer 已启动：http://${config.listen.host}:${config.listen.port}｜控制权 ${control.get().mode}｜模型 ${config.model.model}${modelReady() === true ? '' : '（未配置密钥）'}`);
+    console.log(`pa-computer 已启动：http://${config.listen.host}:${config.listen.port}｜控制权 ${control.get().mode}｜模型 ${config.model.provider === 'script' ? '固定脚本（不调模型）' : config.model.model}${modelReady() === true ? '' : '（未配置密钥）'}`);
   });
   const shutdown = () => {
     server.close();
@@ -63,6 +67,9 @@ async function deskHelper(args: string[]): Promise<void> {
   const workDir = resolve(option(args, '--work-dir') ?? join(process.env.HOME ?? '.', 'work'));
   if (!existsSync(workDir)) mkdirSync(workDir, { recursive: true });
   const server = await startDeskHelper(socket, new LocalDesk({ workDir, vncDisplay: process.env.DISPLAY }));
+  // 套接字要让常驻服务所在的组能连；之后 Agent 创建的文件用普通权限，不带组写。
+  chmodSync(socket, 0o660);
+  process.umask(0o022);
   console.log(`pa-computer 桌面侧助手已启动：${socket}｜工作目录 ${workDir}`);
   const shutdown = () => {
     server.close();

@@ -170,7 +170,8 @@ export interface DaemonConfig {
   chrome: { debugUrl: string };
   desk: { socket?: string; workDir: string; downloadDir: string };
   vnc: { port: number };
-  model: { provider: 'openai-compatible' | 'script'; baseUrl: string; apiKeyEnv: string; model: string; vision: boolean };
+  /** provider 为 script 时不调模型，所有任务都按 scriptFile 里的固定步骤执行（没有模型密钥时验证整条链路用） */
+  model: { provider: 'openai-compatible' | 'script'; baseUrl: string; apiKeyEnv: string; model: string; vision: boolean; scriptFile?: string };
   agent: { maxSteps: number; timeoutSec: number; allowScript?: boolean };
 }
 

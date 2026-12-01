@@ -100,7 +100,7 @@ export function createDaemon(deps: DaemonDeps): Server {
           queued: store.queued().length,
           browser: browser === true ? { ok: true } : { ok: false, error: browser },
           desk: { ok: (await deps.probes?.desk?.()) ?? true },
-          model: { name: config.model.model, vision: config.model.vision, ...(model === true ? { ready: true } : { ready: false, error: model }) },
+          model: { name: config.model.provider === 'script' ? '固定脚本（不调模型）' : config.model.model, vision: config.model.provider !== 'script' && config.model.vision, ...(model === true ? { ready: true } : { ready: false, error: model }) },
           vncPort: config.vnc.port,
           memory: memory(),
         });
