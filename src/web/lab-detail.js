@@ -52,13 +52,17 @@ export function createTaskDetail({panel, api, status, names, why, esc, stamp, du
       const html=content(data,current);
       if(html!==signature) {
         const open=new Map([...panel.querySelectorAll('details')].map(d=>[d.dataset.part,d.open]));
-        const focus=document.activeElement?.closest('details')?.dataset.part;
+        const focused=panel.contains(document.activeElement)?document.activeElement:null;
+        const part=focused?.closest('details')?.dataset.part;
+        const href=focused?.closest('a')?.getAttribute('href');
         const scroll=panel.closest('dialog').scrollTop;
         panel.innerHTML=html;
         for(const d of panel.querySelectorAll('details')) {
           if(open.has(d.dataset.part)) d.open=open.get(d.dataset.part);
-          if(d.dataset.part===focus) d.querySelector('summary').focus({preventScroll:true});
         }
+        const link=href && [...panel.querySelectorAll('a')].find(a=>a.getAttribute('href')===href);
+        const group=part && [...panel.querySelectorAll('details')].find(d=>d.dataset.part===part);
+        (link || group?.querySelector('summary'))?.focus({preventScroll:true});
         panel.closest('dialog').scrollTop=scroll;
         signature=html;
       }
