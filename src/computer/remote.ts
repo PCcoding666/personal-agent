@@ -11,9 +11,9 @@ export interface ComputerOptions {
   name: string;
   /** target 例如 "root@203.0.113.10" 或 ~/.ssh/config 里的主机别名；留空表示不建隧道，直接访问本机端口（开发用） */
   ssh: { target: string; args: string[] };
-  /** 云端端口 */
-  apiPort: number;
-  vncPort: number;
+  /** 隧道在云端连到哪里：Unix 套接字路径，或 host:port。服务接口默认是只有服务用户能进的目录里的套接字 */
+  apiTarget: string;
+  vncTarget: string;
   /** 隧道在本机的端口 */
   localApiPort: number;
   localVncPort: number;
@@ -26,8 +26,8 @@ export const DEFAULT_COMPUTER_OPTIONS: ComputerOptions = {
   enabled: false,
   name: '云电脑',
   ssh: { target: '', args: [] },
-  apiPort: 8790,
-  vncPort: 6080,
+  apiTarget: '/run/pa-computer-ctl/api.sock',
+  vncTarget: '127.0.0.1:6080',
   localApiPort: 18790,
   localVncPort: 16080,
   tokenFile: 'data/computer/token',
@@ -47,7 +47,6 @@ export interface Health {
   browser: { ok: boolean; error?: string };
   desk: { ok: boolean };
   model: { name: string; vision: boolean; ready: boolean; error?: string };
-  vncPort: number;
   memory?: { totalMb: number; availableMb: number };
 }
 
@@ -120,16 +119,17 @@ export class ComputerClient {
   async shot(id: string, name: string): Promise<Buffer> {
     return Buffer.from(await (await this.request('GET', `/runs/${id}/shots/${name}`)).arrayBuffer());
   }
-  async screenshot(): Promise<Buffer> {
-    return Buffer.from(await (await this.request('GET', '/screenshot')).arrayBuffer());
+  /** 按提交时用的幂等键停止：不知道任务 ID（提交的答复丢了，或提交还没到）时用。 */
+  stopByKey(idempotencyKey: string): Promise<{ run: Run | null; confirmed: boolean }> {
+    return this.json('POST', '/runs/stop-by-key', { idempotencyKey }, 20_000);
   }
-  desktop(): Promise<{ vncPort: number; password: string }> {
+  desktop(): Promise<{ password: string }> {
     return this.json('GET', '/desktop');
   }
 }
 
 /** Worker、命令行和工作台用到的客户端方法；测试里用假的实现替换。 */
-export type ComputerClientLike = Pick<ComputerClient, 'health' | 'submit' | 'run' | 'runs' | 'events' | 'stop' | 'answer' | 'control' | 'setControl' | 'shot' | 'screenshot' | 'desktop'>;
+export type ComputerClientLike = Pick<ComputerClient, 'health' | 'submit' | 'run' | 'runs' | 'events' | 'stop' | 'answer' | 'stopByKey' | 'control' | 'setControl' | 'shot' | 'desktop'>;
 
 export interface ComputerLike {
   readonly opts: ComputerOptions;
@@ -199,13 +199,13 @@ export class Computer implements ComputerLike {
 
   private async open(): Promise<void> {
     this.child?.kill();
-    const { ssh, apiPort, vncPort, localApiPort, localVncPort } = this.opts;
+    const { ssh, apiTarget, vncTarget, localApiPort, localVncPort } = this.opts;
     this.stderr = '';
     const child = spawn('ssh', [
       '-N', '-o', 'BatchMode=yes', '-o', 'ExitOnForwardFailure=yes', '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3',
       ...ssh.args.map(expandHome),
-      '-L', `127.0.0.1:${localApiPort}:127.0.0.1:${apiPort}`,
-      '-L', `127.0.0.1:${localVncPort}:127.0.0.1:${vncPort}`,
+      '-L', `127.0.0.1:${localApiPort}:${apiTarget}`,
+      '-L', `127.0.0.1:${localVncPort}:${vncTarget}`,
       ssh.target,
     ], { stdio: ['ignore', 'ignore', 'pipe'] });
     this.child = child;

@@ -78,7 +78,7 @@ textarea,input[type=text]{width:100%;border:1px solid var(--line);border-radius:
       <div class="mode" role="group" aria-label="控制模式"><button id="mode-agent" aria-pressed="false" disabled>云端接管（Agent）</button><button id="mode-human" aria-pressed="false" disabled>手动接管（我）</button></div>
     </div>
     <div class="notice" id="notice" role="status">正在连接云电脑…</div>
-    <div class="screen" id="screen"><iframe id="desk" title="云桌面实时画面" allow="clipboard-read; clipboard-write; fullscreen"></iframe><div class="veil" id="veil">正在连接…</div></div>
+    <div class="screen" id="screen"><iframe id="desk" title="云桌面实时画面" sandbox="allow-scripts allow-same-origin" allow="fullscreen"></iframe><div class="veil" id="veil">正在连接…</div></div>
     <div class="meta"><span id="meta"></span><span><button id="reload">重连画面</button> <button id="full">全屏</button></span></div>
   </section>
   <aside class="side">
@@ -186,7 +186,8 @@ async function pollRun() {
   try {
     const page = await api('runs/' + id + '?after=' + (events.length ? events[events.length - 1].seq : 0));
     if (id !== selected || page.reachable === false) return;
-    run = page.run; events = events.concat(page.events || []); renderRun();
+    const last = events.length ? events[events.length - 1].seq : 0;
+    run = page.run; events = events.concat((page.events || []).filter((e) => e.seq > last)); renderRun();
   } catch (e) { /* 下一轮再试 */ }
 }
 async function setMode(mode) {
@@ -210,7 +211,7 @@ $('new').onsubmit = async (e) => {
   const goal = $('goal').value.trim(); if (!goal) return;
   $('send').disabled = true;
   try {
-    const res = await fetch('/api/chat', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text: '用云电脑 ' + goal }) });
+    const res = await fetch('/api/chat', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text: '用云电脑：' + goal }) });
     if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || '提交失败');
     $('goal').value = ''; pinned = false; $('new-hint').textContent = '已交给 PA。需要审批时到「审批与对话」里确认。';
   } catch (err) { $('new-hint').textContent = err.message; }

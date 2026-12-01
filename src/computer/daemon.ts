@@ -8,8 +8,8 @@
 //   POST /runs/:id/stop                  停止，答复里的 confirmed 表示 Agent 是否已确认停下
 //   POST /runs/:id/answer {text}         回答 Agent 的提问
 //   GET  /control  ·  POST /control {mode}  查看 / 切换「云端接管（agent）」和「手动接管（human）」
-//   GET  /screenshot                     当前画面（手动接管期间不截图）
-//   GET  /desktop                        实时画面的连接信息（noVNC 端口和 VNC 密码）
+//   POST /runs/stop-by-key {idempotencyKey}  按提交时的幂等键停止；还没提交到的会被记下，之后带这个键的提交不再执行
+//   GET  /desktop                        实时画面的 VNC 密码
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { createReadStream, readFileSync } from 'node:fs';
 import { timingSafeEqual } from 'node:crypto';
@@ -36,23 +36,26 @@ function sameToken(given: string, expected: string): boolean {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-function readBody(req: IncomingMessage, limit = 1_000_000): Promise<any> {
+function readBody(req: IncomingMessage, limit = 1_000_000): Promise<Record<string, unknown>> {
   return new Promise((done, reject) => {
     let size = 0;
     const chunks: Buffer[] = [];
     req.on('data', (d: Buffer) => {
       size += d.length;
-      if (size > limit) {
-        reject(new RequestError(413, '请求太大'));
-        req.destroy();
-      } else chunks.push(d);
+      // 超限后不再保存，但把剩下的读完，这样对方能收到 413 而不是连接被重置。
+      if (size <= limit) chunks.push(d);
+      else chunks.length = 0;
     });
     req.on('end', () => {
+      if (size > limit) return reject(new RequestError(413, '请求太大'));
+      let value: unknown;
       try {
-        done(chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {});
+        value = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
       } catch {
-        reject(new RequestError(400, '请求不是合法的 JSON'));
+        return reject(new RequestError(400, '请求不是合法的 JSON'));
       }
+      if (!value || typeof value !== 'object' || Array.isArray(value)) return reject(new RequestError(400, '请求体应该是一个 JSON 对象'));
+      done(value as Record<string, unknown>);
     });
     req.on('error', reject);
   });
@@ -77,9 +80,15 @@ export function createDaemon(deps: DaemonDeps): Server {
   };
 
   return createServer(async (req, res) => {
-    const url = new URL(req.url ?? '/', 'http://localhost');
-    const path = url.pathname.replace(/\/+$/, '') || '/';
     try {
+      // 地址解析也放在 try 里：畸形的请求行（例如 "//["）不能让进程退出。
+      let url: URL;
+      try {
+        url = new URL(req.url ?? '/', 'http://localhost');
+      } catch {
+        return json(res, 400, { error: '请求地址不合法' });
+      }
+      const path = url.pathname.replace(/\/+$/, '') || '/';
       const given = (req.headers.authorization ?? '').replace(/^Bearer\s+/i, '');
       if (!given || !sameToken(given, deps.token)) return json(res, 401, { error: '访问令牌不对' });
 
@@ -101,18 +110,19 @@ export function createDaemon(deps: DaemonDeps): Server {
           browser: browser === true ? { ok: true } : { ok: false, error: browser },
           desk: { ok: (await deps.probes?.desk?.()) ?? true },
           model: { name: config.model.provider === 'script' ? '固定脚本（不调模型）' : config.model.model, vision: config.model.provider !== 'script' && config.model.vision, ...(model === true ? { ready: true } : { ready: false, error: model }) },
-          vncPort: config.vnc.port,
           memory: memory(),
         });
       }
 
       if (path === '/runs') {
         if (req.method === 'POST') {
-          const { run, created } = service.submit((await readBody(req)) as SubmitRequest);
+          const { run, created } = service.submit((await readBody(req)) as unknown as SubmitRequest);
           return json(res, created ? 202 : 200, { run, created });
         }
         if (req.method === 'GET') return json(res, 200, { runs: store.list(Math.min(100, Number(url.searchParams.get('limit')) || 20)) });
       }
+
+      if (req.method === 'POST' && path === '/runs/stop-by-key') return json(res, 200, await service.stopByKey(String((await readBody(req)).idempotencyKey ?? '')));
 
       const m = path.match(/^\/runs\/(run_[0-9a-f]+)(?:\/(events|stop|answer|shots\/(\d{4}\.jpg)))?$/);
       if (m) {
@@ -145,15 +155,7 @@ export function createDaemon(deps: DaemonDeps): Server {
         }
       }
 
-      if (req.method === 'GET' && path === '/desktop') return json(res, 200, { vncPort: config.vnc.port, password: deps.vncPassword ?? '' });
-
-      if (req.method === 'GET' && path === '/screenshot') {
-        const c = control.get();
-        if (c.mode !== 'agent' || c.switching) return json(res, 409, { error: '手动接管期间不截图' });
-        const image = await (await service.getBrowser()).screenshot();
-        res.writeHead(200, { 'content-type': 'image/jpeg', 'cache-control': 'no-store' });
-        return void res.end(image);
-      }
+      if (req.method === 'GET' && path === '/desktop') return json(res, 200, { password: deps.vncPassword ?? '' });
 
       json(res, 404, { error: '没有这个接口' });
     } catch (error) {

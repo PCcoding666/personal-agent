@@ -24,6 +24,8 @@ const INDEX = `<!doctype html><meta charset="utf-8"><title>测试首页</title>
 <a href="/download">下载报告</a>
 <button onclick="out.textContent='点了按钮'">点我</button>
 <button onclick="alert('你好，弹窗')">弹个窗</button>
+<button onclick="out.textContent = confirm('确认删除这条记录？') ? '点了确定' : '点了取消'">删除记录</button>
+<button onclick="setTimeout(() => { out.textContent = confirm('稍后弹出的确认') ? '点了确定' : '点了取消' }, 1500)">延迟确认</button>
 <input type="password" value="secret-value" aria-label="密码">
 <label><input type="checkbox" id="agree"> 同意条款</label>
 <select id="city" aria-label="城市"><option>广州</option><option>深圳</option><option>杭州</option></select>
@@ -43,6 +45,8 @@ let base: string;
 let chrome: LaunchedChrome;
 let browser: CdpBrowser;
 let downloads: string;
+/** 模拟控制权：false 表示用户正在手动接管 */
+let agentTurn = true;
 
 before(async () => {
   if (skip) return;
@@ -66,7 +70,7 @@ before(async () => {
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   downloads = mkdtempSync(join(tmpdir(), 'pa-dl-'));
   chrome = await launchChrome();
-  browser = await CdpBrowser.connect(chrome.debugUrl, { downloadDir: downloads });
+  browser = await CdpBrowser.connect(chrome.debugUrl, { downloadDir: downloads, canAct: () => agentTurn });
 });
 
 after(async () => {
@@ -226,6 +230,30 @@ test('真实浏览器：弹窗自动确认并告知，下载完成后告知文�
   }
   assert.ok(notices.some((n) => n.includes(`文件已下载：${downloads}/report.csv`)), notices.join('|'));
   assert.equal((await browser.snapshot()).title, '测试首页', '下载不离开当前页面');
+});
+
+test('真实浏览器：确认框默认取消；用户接管期间的弹窗留给用户，交还后才处理', { skip }, async () => {
+  await browser.navigate(`${base}/`);
+  let s = await browser.snapshot();
+  await browser.click(find(s, '删除记录').index);
+  s = await browser.snapshot();
+  assert.match(s.text, /点了取消/, '不替用户点确定');
+  assert.ok(s.notices.some((n) => n.includes('确认框「确认删除这条记录？」') && n.includes('已自动取消')), s.notices.join('|'));
+
+  // 点完之后用户接管，1.5 秒后页面才弹确认框：接管期间不处理。
+  await browser.click(find(s, '延迟确认').index);
+  agentTurn = false;
+  try {
+    await new Promise((r) => setTimeout(r, 2200));
+  } finally {
+    agentTurn = true;
+  }
+  // 交还后读页面：先把还开着的弹窗处理掉（否则页面是卡住的），再读。
+  s = await browser.snapshot();
+  assert.ok(s.notices.some((n) => n.includes('稍后弹出的确认') && n.includes('已自动取消')), s.notices.join('|'));
+  assert.match((await browser.snapshot()).text, /点了取消/);
+  browser.clearNotices();
+  assert.deepEqual((await browser.snapshot()).notices, []);
 });
 
 test('真实浏览器：打不开的地址给出原因；不允许的协议被拒绝', { skip }, async () => {

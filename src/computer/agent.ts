@@ -1,7 +1,7 @@
 // Agent 循环：看页面 → 调模型 → 执行一个工具 → 再看页面，直到模型调用 finish。
 // 控制权由外部决定：每个动作开始前核对控制版本，用户接管期间不操作也不截图。
 import type { AgentModel, ChatMsg, ContentPart } from './model.ts';
-import { executeTool, renderSnapshot, toolDefs, type ToolOutcome } from './tools.ts';
+import { executeTool, neutralize, renderSnapshot, toolDefs, type ToolOutcome } from './tools.ts';
 import type { BrowserLike, Desk, RunEvent, RunUsage } from './types.ts';
 
 export class StoppedError extends Error {
@@ -20,7 +20,7 @@ export interface AgentHooks {
    * 在控制版本仍是 version 时执行一个动作。版本变了（用户接管过）就不执行，返回 stale。
    * 动作进行期间，接管请求会等它结束。
    */
-  act<T>(version: number, fn: () => Promise<T>): Promise<{ stale: true } | { stale: false; value: T }>;
+  act<T>(version: number, fn: (interrupt: AbortSignal) => Promise<T>): Promise<{ stale: true } | { stale: false; value: T }>;
   /** 向用户提问并等回答 */
   ask(question: string, takeover: boolean): Promise<string>;
 }
@@ -90,6 +90,9 @@ export function describeCall(name: string, args: Record<string, unknown>): strin
   }
 }
 
+/** 模型连续这么多轮没有给出可执行的操作就中止，不能一直空转到时限 */
+const MAX_STALLS = 3;
+
 interface Entry {
   msg: ChatMsg;
   /** 页面观察：变旧之后换成这段简短说明，控制上下文长度 */
@@ -128,7 +131,7 @@ export async function runAgent(input: AgentInput): Promise<AgentResult> {
     } catch {
       /* 截图失败不影响继续，模型还有页面文字 */
     }
-    return { text, stub: `（当时的页面内容已省略：${snap.title.slice(0, 60)} ${snap.url.slice(0, 160)}）`, url: snap.url, title: snap.title, shot, image };
+    return { text, stub: neutralize(`（当时的页面内容已省略：${snap.title.slice(0, 60)} ${snap.url.slice(0, 160)}）`), url: snap.url, title: snap.title, shot, image };
   };
 
   const pushImage = (look: Look) => {
@@ -204,6 +207,8 @@ export async function runAgent(input: AgentInput): Promise<AgentResult> {
     hooks.emit({ type: 'note', text: '已读取当前页面，开始执行。', url: first.url, title: first.title, shot: first.shot });
 
     let nudges = 0;
+    /** 连续多少轮模型没有给出可执行的操作（不调工具，或参数不是合法 JSON） */
+    let stalls = 0;
     let lastSignature = '';
     let repeats = 0;
     for (;;) {
@@ -224,7 +229,9 @@ export async function runAgent(input: AgentInput): Promise<AgentResult> {
       const call = reply.toolCalls[0];
       if (!call) {
         const text = reply.content.trim();
-        if (text && ++nudges >= 2) return result({ status: 'done', result: text, sources: [], success: true });
+        // 模型两次都只说话不调 finish：把它的话交给用户，但不能替它声称目标已经达成。
+        if (text && ++nudges >= 2) return result({ status: 'done', result: text, sources: [], success: false });
+        if (++stalls >= MAX_STALLS) return result({ status: 'failed', error: `模型连续 ${stalls} 次没有给出可执行的操作，任务中止。` });
         entries.push({ msg: { role: 'assistant', content: text || '（没有输出）' } });
         entries.push({ msg: { role: 'user', content: '请调用工具继续。如果任务已经完成，调用 finish 给出结论。' } });
         continue;
@@ -235,13 +242,15 @@ export async function runAgent(input: AgentInput): Promise<AgentResult> {
       });
       const toolResult = (content: string, stub?: string) => entries.push({ msg: { role: 'tool', tool_call_id: call.id, content }, stub });
       if (call.invalid !== undefined) {
-        toolResult(`工具参数不是合法的 JSON，操作没有执行。请重新调用 ${call.name}。`);
+        if (++stalls >= MAX_STALLS) return result({ status: 'failed', error: `模型连续 ${stalls} 次给出不合法的工具参数，任务中止。` });
+        toolResult(`工具参数不是合法的 JSON，操作没有执行。请重新调用 ${call.name}；内容很长时分几次写。`);
         continue;
       }
+      stalls = 0;
 
       steps++;
-      const acted = await hooks.act(version, async () => {
-        const outcome = await executeTool(call.name, call.args, { browser, desk, vision: model.vision, signal });
+      const acted = await hooks.act(version, async (interrupt) => {
+        const outcome = await executeTool(call.name, call.args, { browser, desk, vision: model.vision, signal, interrupt });
         const needLook = outcome.kind === 'observe' || (outcome.kind === 'text' && !outcome.ok && call.name.startsWith('browser_'));
         return { outcome, seen: needLook ? await look(outcome.kind === 'observe' ? outcome.textOffset : 0) : undefined };
       });

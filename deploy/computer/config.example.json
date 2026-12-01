@@ -1,5 +1,5 @@
 {
-  "listen": { "host": "127.0.0.1", "port": 8790 },
+  "listen": { "socket": "/run/pa-computer-ctl/api.sock" },
   "stateDir": "/var/lib/pa-computer",
   "chrome": { "debugUrl": "http://127.0.0.1:9222" },
   "desk": { "socket": "/run/pa-computer/desk.sock", "workDir": "/home/pa-desk/work", "downloadDir": "/home/pa-desk/Downloads" },

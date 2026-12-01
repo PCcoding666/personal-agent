@@ -1,8 +1,10 @@
 // 工作台的「云电脑」页：实时桌面、控制模式切换、当前任务的步骤和截图。
 // 页面只和本机工作台通信；访问令牌留在服务端，由这里转发到云电脑。
 import { readFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { ComputerUnreachable, type ComputerLike } from '../computer/remote.ts';
+import type { Task } from '../core/types.ts';
 
 const HTML = readFileSync(new URL('./computer.html', import.meta.url), 'utf8');
 const RUN = /^run_[0-9a-f]{6,40}$/;
@@ -30,38 +32,58 @@ function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
   });
 }
 
-/** 会改变云电脑状态的请求只接受本页面发出的：别的网站即使能打到本机端口，Origin 也对不上。 */
-export function sameOrigin(req: IncomingMessage): boolean {
+/**
+ * 只接受发给本机地址、并且（带 Origin 时）来自本页面自己的请求。
+ * Host 检查挡 DNS 重绑定：别的域名解析到 127.0.0.1 后，页面虽然和我们「同源」，Host 却是它的域名。
+ * Origin 检查挡别的网站直接向本机端口发请求。
+ */
+export function localRequest(req: IncomingMessage): boolean {
+  const host = req.headers.host ?? '';
+  if (!/^(?:127\.0\.0\.1|localhost|\[::1\]):\d+$/.test(host)) return false;
   const origin = req.headers.origin;
-  if (!origin) return true; // 命令行和同源的 GET 导航不带 Origin
-  try {
-    const o = new URL(origin);
-    return o.host === req.headers.host && ['127.0.0.1', 'localhost', '[::1]'].includes(o.hostname);
-  } catch {
-    return false;
-  }
+  return !origin || origin === `http://${host}`;
+}
+
+/** 页面需要的本机任务系统能力：把直接在页面上做的回答和停止，转给拥有这个云端任务的本机任务。 */
+export interface LocalTasks {
+  ownerId: string;
+  activeTasks(ownerId: string): Task[];
+  command(ownerId: string, cmd: { type: 'answer'; taskId: string; text: string; cmdId: string } | { type: 'cancel'; taskId: string; cmdId: string }): Promise<unknown>;
+  idle(): Promise<void>;
 }
 
 export class ComputerPage {
   private computer?: ComputerLike;
-  constructor(computer?: ComputerLike) {
+  private tasks?: LocalTasks;
+  constructor(computer?: ComputerLike, tasks?: LocalTasks) {
     this.computer = computer;
+    this.tasks = tasks;
+  }
+
+  /** 这个云端任务是不是某个本机任务提交的。 */
+  private owner(runId: string): Task | undefined {
+    return this.tasks?.activeTasks(this.tasks.ownerId).find((t) => t.kind === 'computer_task' && (t.checkpoint as { runId?: string } | undefined)?.runId === runId);
   }
 
   async handle(req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {
-    if (req.method === 'GET' && url.pathname === '/computer') {
+    const page = url.pathname === '/computer';
+    if (!page && !url.pathname.startsWith('/api/computer/')) return false;
+    // 页面不允许被别的网站嵌进去（点击劫持），接口的答复也不给跨源读取。
+    res.setHeader('x-frame-options', 'DENY');
+    res.setHeader('cross-origin-resource-policy', 'same-origin');
+    if (!localRequest(req)) {
+      json(res, 403, { error: '仅允许本机同源访问' });
+      return true;
+    }
+    if (page) {
+      if (req.method !== 'GET') return false;
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
       res.end(HTML);
       return true;
     }
-    if (!url.pathname.startsWith('/api/computer/')) return false;
     const computer = this.computer;
     if (!computer) {
       json(res, 200, { enabled: false });
-      return true;
-    }
-    if (req.method !== 'GET' && !sameOrigin(req)) {
-      json(res, 403, { error: '这个请求不是从工作台页面发出的' });
       return true;
     }
     const path = url.pathname.slice('/api/computer/'.length);
@@ -85,12 +107,25 @@ export class ComputerPage {
           json(res, 200, await client.events(id, Math.max(0, Number(url.searchParams.get('after')) || 0)));
           return true;
         }
+        // 这个云端任务如果是本机任务提交的，回答和停止要经过本机任务系统：
+        // 直接改云端的话，本机任务还停在「等你回答」，结论回不到对话里。
+        const local = this.owner(id);
         if (action === 'stop' && req.method === 'POST') {
-          json(res, 200, await client.stop(id));
+          if (local && this.tasks) {
+            await this.tasks.command(this.tasks.ownerId, { type: 'cancel', taskId: local.id, cmdId: randomUUID() });
+            const run = await client.run(id);
+            json(res, 200, { run, confirmed: ['stopped', 'done', 'failed', 'interrupted'].includes(run.status) });
+          } else json(res, 200, await client.stop(id));
           return true;
         }
         if (action === 'answer' && req.method === 'POST') {
-          json(res, 200, { run: await client.answer(id, String((await readJson(req)).text ?? '')) });
+          const text = String((await readJson(req)).text ?? '').trim();
+          if (!text) json(res, 400, { error: '回答不能为空' });
+          else if (local && this.tasks) {
+            await this.tasks.command(this.tasks.ownerId, { type: 'answer', taskId: local.id, text, cmdId: randomUUID() });
+            await this.tasks.idle();
+            json(res, 200, { run: await client.run(id) });
+          } else json(res, 200, { run: await client.answer(id, text) });
           return true;
         }
         if (shot && SHOT.test(shot) && req.method === 'GET') {

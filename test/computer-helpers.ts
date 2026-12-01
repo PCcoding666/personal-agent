@@ -127,10 +127,10 @@ export class FakeDesk implements Desk {
   vncInput: boolean[] = [];
   failVncInput = false;
 
-  async exec(command: string): Promise<ExecResult> {
+  exec: Desk['exec'] = async (command: string): Promise<ExecResult> => {
     this.commands.push(command);
     return { code: 0, stdout: `ran: ${command}`, stderr: '', timedOut: false };
-  }
+  };
 
   async readFile(path: string) {
     if (!(path in this.files)) throw new Error(`ENOENT: ${path}`);

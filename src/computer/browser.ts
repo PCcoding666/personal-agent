@@ -91,6 +91,15 @@ interface TargetInfo {
 export interface CdpBrowserOptions {
   /** 浏览器下载文件的保存目录；不设置则不改浏览器的下载行为 */
   downloadDir?: string;
+  /** 现在是不是轮到 Agent 操作。用户手动接管期间返回 false，这时页面弹窗留给用户自己处理 */
+  canAct?: () => boolean;
+}
+
+const MAX_NOTICES = 20;
+
+interface Dialog {
+  type: string;
+  message: string;
 }
 
 export class CdpBrowser implements BrowserLike {
@@ -102,6 +111,8 @@ export class CdpBrowser implements BrowserLike {
   private notices: string[] = [];
   private opened: TargetInfo[] = [];
   private downloads = new Map<string, string>();
+  /** 还开着、没有处理的页面弹窗（按会话） */
+  private dialogs = new Map<string, Dialog>();
 
   private constructor(cdp: CdpConnection, opts: CdpBrowserOptions) {
     this.cdp = cdp;
@@ -133,23 +144,48 @@ export class CdpBrowser implements BrowserLike {
     this.cdp.on('Target.detachedFromTarget', ({ targetId }: { targetId?: string }) => {
       if (targetId) this.sessions.delete(targetId);
     });
-    // 弹窗会卡住页面：自动确认，并把内容告诉模型。
-    this.cdp.on('Page.javascriptDialogOpening', (p: { type: string; message: string }, sessionId) => {
-      this.notices.push(`页面弹出了${p.type === 'confirm' ? '确认框' : p.type === 'prompt' ? '输入框' : '提示框'}「${p.message.slice(0, 200)}」，已自动${p.type === 'beforeunload' ? '离开' : '确认'}。`);
-      void this.cdp.send('Page.handleJavaScriptDialog', { accept: true }, sessionId).catch(() => {});
+    // 弹窗会卡住页面。轮到 Agent 时自动处理并把内容告诉模型；用户接管期间留给用户自己点。
+    this.cdp.on('Page.javascriptDialogOpening', (p: Dialog, sessionId) => {
+      if (!sessionId) return;
+      this.dialogs.set(sessionId, { type: p.type, message: p.message });
+      if (this.opts.canAct?.() ?? true) this.dismissDialog(sessionId);
     });
+    this.cdp.on('Page.javascriptDialogClosed', (_p: unknown, sessionId) => void (sessionId && this.dialogs.delete(sessionId)));
     this.cdp.on('Browser.downloadWillBegin', (p: { guid: string; suggestedFilename: string }) => void this.downloads.set(p.guid, p.suggestedFilename));
     this.cdp.on('Browser.downloadProgress', (p: { guid: string; state: string }) => {
       const name = this.downloads.get(p.guid);
       if (!name || p.state === 'inProgress') return;
       this.downloads.delete(p.guid);
-      this.notices.push(p.state === 'completed' ? `文件已下载：${this.opts.downloadDir ?? '下载目录'}/${name}` : `下载没有完成：${name}`);
+      this.notice(p.state === 'completed' ? `文件已下载：${this.opts.downloadDir ?? '下载目录'}/${name}` : `下载没有完成：${name}`);
     });
     await this.cdp.send('Target.setDiscoverTargets', { discover: true });
     if (this.opts.downloadDir) {
       await this.cdp.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: this.opts.downloadDir, eventsEnabled: true }).catch(() => {});
     }
     await this.page();
+  }
+
+  private notice(text: string): void {
+    this.notices.push(text);
+    if (this.notices.length > MAX_NOTICES) this.notices.splice(0, this.notices.length - MAX_NOTICES);
+  }
+
+  clearNotices(): void {
+    this.notices = [];
+  }
+
+  /**
+   * 处理一个页面弹窗。提示框点确定；确认框和输入框一律取消——点「确定」可能就是确认删除或付款，
+   * 那种动作应该先问用户；离开页面的确认照常放行。
+   */
+  private dismissDialog(sessionId: string): void {
+    const d = this.dialogs.get(sessionId);
+    if (!d) return;
+    this.dialogs.delete(sessionId);
+    const accept = d.type === 'alert' || d.type === 'beforeunload';
+    const kind = d.type === 'confirm' ? '确认框' : d.type === 'prompt' ? '输入框' : d.type === 'beforeunload' ? '离开页面的确认' : '提示框';
+    this.notice(`页面弹出了${kind}「${d.message.slice(0, 200)}」，已自动${accept ? '确认' : '取消（需要点确定时先问用户）'}。`);
+    void this.cdp.send('Page.handleJavaScriptDialog', { accept }, sessionId).catch(() => {});
   }
 
   private async targets(): Promise<TargetInfo[]> {
@@ -202,7 +238,7 @@ export class CdpBrowser implements BrowserLike {
     if (popup && this.order.includes(popup.targetId)) {
       this.current = popup.targetId;
       await this.cdp.send('Target.activateTarget', { targetId: popup.targetId }).catch(() => {});
-      this.notices.push('这次操作打开了一个新标签页，已切换过去。');
+      this.notice('这次操作打开了一个新标签页，已切换过去。');
     }
     const deadline = Date.now() + maxMs;
     while (Date.now() < deadline) {
@@ -217,6 +253,8 @@ export class CdpBrowser implements BrowserLike {
   }
 
   async snapshot(opts: { textOffset?: number; maxText?: number } = {}): Promise<PageSnapshot> {
+    // 用户接管期间留下的弹窗还开着的话，页面是卡住的，先处理掉才读得了。
+    for (const sessionId of [...this.dialogs.keys()]) this.dismissDialog(sessionId);
     let snap: Omit<PageSnapshot, 'tabs' | 'notices'> | undefined;
     for (let attempt = 0; attempt < 3 && !snap; attempt++) {
       try {

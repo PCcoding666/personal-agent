@@ -57,6 +57,8 @@ export interface BrowserLike {
   closeTab(index: number): Promise<void>;
   /** 人工接管后交还：以用户最后停留的可见标签页为准。 */
   adoptVisibleTab(): Promise<void>;
+  /** 丢掉攒着没报告的提示（新任务开始时调用，不把上一个任务的弹窗和下载带过来） */
+  clearNotices?(): void;
   close(): Promise<void>;
 }
 
@@ -165,14 +167,16 @@ export interface ScriptStep {
 }
 
 export interface DaemonConfig {
-  listen: { host: string; port: number };
+  /** socket 有值时监听 Unix 套接字（云端用：放在只有服务用户能进的目录里，别的用户没法顶替它）；否则监听 host:port（本机开发和测试） */
+  listen: { host: string; port: number; socket?: string };
   stateDir: string;
   chrome: { debugUrl: string };
   desk: { socket?: string; workDir: string; downloadDir: string };
   vnc: { port: number };
   /** provider 为 script 时不调模型，所有任务都按 scriptFile 里的固定步骤执行（没有模型密钥时验证整条链路用） */
   model: { provider: 'openai-compatible' | 'script'; baseUrl: string; apiKeyEnv: string; model: string; vision: boolean; scriptFile?: string };
-  agent: { maxSteps: number; timeoutSec: number; allowScript?: boolean };
+  /** askTimeoutSec：Agent 提问后最多等多久，超时后让它按已有信息收尾，不一直占着桌面 */
+  agent: { maxSteps: number; timeoutSec: number; allowScript?: boolean; askTimeoutSec?: number };
 }
 
 export const DEFAULT_DAEMON_CONFIG: DaemonConfig = {

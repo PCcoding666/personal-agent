@@ -1,10 +1,10 @@
 [Unit]
-Description=PA 云电脑：noVNC 网页画面（只听本机）
+Description=PA 云电脑：noVNC 网页画面（只听本机；不以桌面用户运行，它提供的页面会在本人的浏览器里执行）
 After=pa-desktop.service
 BindsTo=pa-desktop.service
 
 [Service]
-User=pa-desk
+User=pa-ctl
 Slice=pa-computer.slice
 ExecStart=/usr/bin/websockify --web=/usr/share/novnc 127.0.0.1:6080 127.0.0.1:5901
 Restart=always

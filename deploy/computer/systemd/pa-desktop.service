@@ -6,6 +6,8 @@ Requires=pa-computer-firewall.service
 [Service]
 User=pa-desk
 Slice=pa-computer.slice
+# 不让桌面用户碰 tailscaled 的本地接口：经它发起的连接由 root 的进程发出，按用户匹配的防火墙规则管不到。
+InaccessiblePaths=-/run/tailscale
 WorkingDirectory=/home/pa-desk
 ExecStart=/opt/pa-computer/app/deploy/computer/desktop-session.sh
 Restart=always

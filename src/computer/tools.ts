@@ -44,23 +44,34 @@ function describeElement(e: ElementInfo): string {
   return parts.join(' ');
 }
 
-/** 把页面观察结果写成给模型看的文字。网页内容包在 page 标签里，提示它只是资料。 */
+/** 网页能控制的文字里不能出现我们自己的边界标签，否则它可以提前「关上」资料区，把后面的字伪装成系统说明。 */
+export function neutralize(text: string): string {
+  return text.replace(/<(\/?)page>/gi, '＜$1page＞');
+}
+
+/**
+ * 把页面观察结果写成给模型看的文字。凡是网页能控制的内容（标题、网址、弹窗文字、下载文件名、
+ * 元素和正文）都放在 page 标签里面，提示词说明这里面只是资料；标签外面只有我们自己生成的说明。
+ */
 export function renderSnapshot(s: PageSnapshot): string {
   const screens = Math.max(1, Math.ceil(s.scroll.pageHeight / Math.max(1, s.scroll.viewportHeight)));
   const at = Math.min(screens, Math.floor(s.scroll.y / Math.max(1, s.scroll.viewportHeight)) + 1);
-  const lines = [
-    ...s.notices.map((n) => `提示：${n}`),
-    `当前页面：${s.title || '（无标题）'}`,
+  const inside = [
+    `页面标题：${s.title || '（无标题）'}`,
     `网址：${s.url}`,
     s.tabs.length > 1 ? `标签页：${s.tabs.map((t) => `[${t.index}]${t.active ? '（当前）' : ''}${(t.title || t.url).slice(0, 30)}`).join('  ')}` : '',
-    `滚动位置：第 ${at} / ${screens} 屏`,
-    '<page>',
+    ...s.notices.map((n) => `浏览器提示：${n}`),
     s.elements.length ? '可交互元素：' : '（没有找到可交互元素）',
     ...s.elements.map(describeElement),
-    s.moreElements > 0 ? `（另有 ${s.moreElements} 个元素没有列出，滚动后再读取）` : '',
     s.text ? `页面文字（第 ${s.textOffset}–${s.textOffset + s.text.length} 字，共 ${s.textTotal} 字）：` : '（页面没有文字）',
     s.text,
+  ];
+  const lines = [
+    `滚动位置：第 ${at} / ${screens} 屏`,
+    '<page>',
+    neutralize(inside.filter(Boolean).join('\n')),
     '</page>',
+    s.moreElements > 0 ? `另有 ${s.moreElements} 个元素没有列出，滚动后再读取。` : '',
     s.textOffset + s.text.length < s.textTotal ? `页面文字还没读完，可用 browser_view 的 offset=${s.textOffset + s.text.length} 继续。` : '',
   ];
   return lines.filter(Boolean).join('\n');
@@ -71,6 +82,8 @@ export interface ToolContext {
   desk: Desk;
   vision: boolean;
   signal?: AbortSignal;
+  /** 用户请求接管、而当前动作迟迟不结束时触发：终端命令据此提前结束 */
+  interrupt?: AbortSignal;
 }
 
 export type ToolOutcome =
@@ -135,7 +148,18 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
       }
       case 'shell_exec': {
         const seconds = Math.min(600, Math.max(1, typeof args.timeout_sec === 'number' ? args.timeout_sec : 60));
-        const r = await desk.exec(str(args.command, 'command'), { timeoutMs: seconds * 1000, signal: ctx.signal });
+        const signals = [ctx.signal, ctx.interrupt].filter((s): s is AbortSignal => !!s);
+        let r;
+        try {
+          r = await desk.exec(str(args.command, 'command'), { timeoutMs: seconds * 1000, signal: signals.length ? AbortSignal.any(signals) : undefined });
+        } catch (error) {
+          if (!ctx.interrupt?.aborted || ctx.signal?.aborted) throw error;
+          r = undefined;
+        }
+        if (ctx.interrupt?.aborted && !ctx.signal?.aborted) {
+          return { kind: 'text', ok: false, text: '命令被打断：用户接管了桌面。它可能只执行了一部分，需要的话先检查结果再决定是否重跑。' };
+        }
+        if (!r) throw new Error('命令没有返回结果');
         const out = [r.stdout.trim() && `输出：\n${clip(r.stdout.trim(), 5000)}`, r.stderr.trim() && `错误输出：\n${clip(r.stderr.trim(), 2000)}`].filter(Boolean).join('\n');
         const status = r.timedOut ? `命令超过 ${seconds} 秒，已终止。` : `退出码 ${r.code}。`;
         return { kind: 'text', ok: r.code === 0 && !r.timedOut, text: `${status}\n${out || '（没有输出）'}` };

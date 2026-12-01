@@ -24,11 +24,16 @@ interface Checkpoint {
   runId?: string;
   cursor?: number;
   question?: string;
+  /** 用户的回答还没送到云端（当时连不上），下次回查时重送 */
+  pendingAnswer?: string;
   unreachableSince?: string;
   pausedNotified?: boolean;
 }
 
 const short = (s: string, n: number) => (s.length > n ? `${s.slice(0, n)}…` : s);
+
+/** 一个任务在云端只对应一个 run：用任务 ID 当幂等键，取消时不知道 run ID 也能按它找到。 */
+export const idempotencyKey = (task: Pick<Task, 'id'>) => `task:${task.id}`;
 
 export function formatComputerResult(run: Run, name: string): string {
   const seconds = run.startedAt && run.endedAt ? Math.round((Date.parse(run.endedAt) - Date.parse(run.startedAt)) / 1000) : undefined;
@@ -80,7 +85,7 @@ export async function computerTask(task: Task, cp: Checkpoint, answers: string[]
     tools.actions.markUnknown(action.id);
     try {
       const client = await computer.client();
-      const { run } = await client.submit({ goal, maxSteps: plan.maxSteps, timeoutSec: plan.timeoutSec, idempotencyKey: action.id });
+      const { run } = await client.submit({ goal, maxSteps: plan.maxSteps, timeoutSec: plan.timeoutSec, idempotencyKey: idempotencyKey(task) });
       cp.runId = run.id;
       cp.actionId = action.id;
       cp.cursor = 0;
@@ -96,11 +101,14 @@ export async function computerTask(task: Task, cp: Checkpoint, answers: string[]
   let run: Run;
   try {
     const client = await computer.client();
-    if (answers.length && cp.question) {
+    // 先记进检查点再送：这时连不上的话，下次回查会重送，回答不会丢。
+    if (answers.length && cp.question) cp.pendingAnswer = answers.at(-1);
+    if (cp.pendingAnswer !== undefined) {
       // 任务已经不在等回答（比如被停掉）时云端会拒绝，按最新状态处理即可。
-      await client.answer(cp.runId, answers.at(-1)!).catch((e) => {
+      await client.answer(cp.runId, cp.pendingAnswer).catch((e) => {
         if (e instanceof ComputerUnreachable) throw e;
       });
+      cp.pendingAnswer = undefined;
       cp.question = undefined;
     }
     const page = await client.events(cp.runId, cp.cursor ?? 0);
@@ -119,6 +127,11 @@ export async function computerTask(task: Task, cp: Checkpoint, answers: string[]
   switch (run.status) {
     case 'done': {
       const summary = formatComputerResult(run, name);
+      // Agent 自己说目标没达成：把查到的内容交给用户，但任务不能记成完成。
+      if (run.success === false) {
+        if (cp.actionId) tools.actions.fail(cp.actionId, summary);
+        return { status: 'failed', traceStatus: 'incomplete', error: summary };
+      }
       if (cp.actionId) tools.actions.commit(cp.actionId, summary);
       return { status: 'done', summary };
     }
@@ -153,16 +166,22 @@ export async function computerTask(task: Task, cp: Checkpoint, answers: string[]
   }
 }
 
-/** 用户取消任务时让云端也停下。返回给用户看的一句说明。 */
-export async function cancelComputerTask(cp: Checkpoint | undefined, opts: ComputerWorkerOptions): Promise<string | undefined> {
-  if (!cp?.runId) return undefined;
+/**
+ * 用户取消任务时让云端也停下，返回给用户看的一句说明。
+ * 取消可能发生在提交途中或提交的答复丢了之后，这时检查点里还没有 run ID，所以按任务的幂等键去停：
+ * 云端已经有对应的 run 就停掉；还没有就记下这个键，之后到达的那次提交不会执行。
+ */
+export async function cancelComputerTask(task: Pick<Task, 'id'>, cp: Checkpoint | undefined, opts: ComputerWorkerOptions): Promise<string | undefined> {
   const name = opts.computer.opts.name;
+  if (!opts.computer.opts.enabled) return undefined;
   try {
-    const r = await (await opts.computer.client()).stop(cp.runId);
+    const client = await opts.computer.client();
+    const r = cp?.runId ? await client.stop(cp.runId) : await client.stopByKey(idempotencyKey(task));
+    if (!r.run) return `${name}上还没有开始执行，已确保不会再执行。`;
     return r.confirmed ? `${name}已确认停止。` : `已向${name}发出停止请求，它还没有确认停下。`;
   } catch (e) {
     return e instanceof ComputerUnreachable
-      ? `${name}现在连不上，没法确认云端的任务是否停下。连上后可运行 pa computer stop ${cp.runId}。`
+      ? `${name}现在连不上，没法确认云端的任务是否停下。连上后用 pa computer runs 查看，需要时运行 pa computer stop${cp?.runId ? ` ${cp.runId}` : ' <任务ID>'}。`
       : `让${name}停止时出错：${(e as Error).message}`;
   }
 }

@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { FINAL_STATUSES, type Run, type RunEvent, type SubmitRequest } from './types.ts';
 
 const KEEP_RUNS = 200;
+const KEEP_CANCELLED_KEYS = 500;
 
 export class RunStore {
   private dir: string;
@@ -14,11 +15,19 @@ export class RunStore {
   private byKey = new Map<string, string>();
   private events = new Map<string, RunEvent[]>();
   private waiters = new Map<string, Set<() => void>>();
+  /** 在提交到达之前就被取消的幂等键：之后带这个键的提交不再执行 */
+  private cancelled: string[] = [];
 
   constructor(dir: string, now: () => Date = () => new Date()) {
     this.dir = dir;
     this.now = now;
     mkdirSync(dir, { recursive: true });
+    try {
+      const saved = JSON.parse(readFileSync(join(dir, 'cancelled-keys.json'), 'utf8'));
+      if (Array.isArray(saved)) this.cancelled = saved.filter((k) => typeof k === 'string');
+    } catch {
+      /* 还没有这个文件 */
+    }
     for (const id of readdirSync(dir)) {
       try {
         const run = JSON.parse(readFileSync(join(dir, id, 'run.json'), 'utf8')) as Run;
@@ -41,6 +50,7 @@ export class RunStore {
   private prune(): void {
     const old = [...this.runs.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(KEEP_RUNS);
     for (const run of old) {
+      if (!FINAL_STATUSES.includes(run.status)) continue;
       this.runs.delete(run.id);
       if (run.idempotencyKey) this.byKey.delete(run.idempotencyKey);
       this.events.delete(run.id);
@@ -52,6 +62,22 @@ export class RunStore {
     const file = join(this.dir, run.id, 'run.json');
     writeFileSync(`${file}.tmp`, JSON.stringify(run, null, 2));
     renameSync(`${file}.tmp`, file);
+  }
+
+  byIdempotencyKey(key: string): Run | undefined {
+    const id = this.byKey.get(key);
+    return id ? this.runs.get(id) : undefined;
+  }
+
+  /** 记下一个被取消的幂等键（对应的提交还没到）。 */
+  cancelKey(key: string): void {
+    if (this.cancelled.includes(key)) return;
+    this.cancelled = [...this.cancelled, key].slice(-KEEP_CANCELLED_KEYS);
+    writeFileSync(join(this.dir, 'cancelled-keys.json'), JSON.stringify(this.cancelled));
+  }
+
+  isCancelledKey(key: string): boolean {
+    return this.cancelled.includes(key);
   }
 
   /** 新建任务；同一个幂等键重复提交时返回已有的那个。 */
@@ -78,6 +104,7 @@ export class RunStore {
     if (run.idempotencyKey) this.byKey.set(run.idempotencyKey, run.id);
     this.events.set(run.id, []);
     this.persist(run);
+    if (this.runs.size > KEEP_RUNS + 20) this.prune();
     return { run, created: true };
   }
 

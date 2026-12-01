@@ -23,12 +23,14 @@ const STATUS: Record<string, string> = {
 };
 
 const clock = (iso: string) => new Date(iso).toLocaleTimeString('zh-CN', { hour12: false });
+/** 网页标题和模型输出里可能带终端控制序列，打印前去掉（保留换行和制表符）。 */
+export const plain = (s: string) => s.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, '');
 
 export function formatEvent(e: RunEvent, withDetail = false): string {
   const mark = e.type === 'step' ? (e.ok === false ? `✗ ${e.step}.` : `${e.step}.`) : e.type === 'error' ? '✗' : e.type === 'question' ? '？' : e.type === 'answer' ? '答' : e.type === 'result' ? '✓' : '·';
-  const where = e.type === 'step' && e.title ? `  〔${e.title.slice(0, 30)}〕` : '';
-  const detail = withDetail && e.detail ? `\n${e.detail.split('\n').slice(0, 12).map((l) => `            ${l.slice(0, 160)}`).join('\n')}` : '';
-  return `${clock(e.at)}  ${mark} ${e.type === 'result' ? '已给出结论' : e.text}${where}${detail}`;
+  const where = e.type === 'step' && e.title ? `  〔${plain(e.title).slice(0, 30)}〕` : '';
+  const detail = withDetail && e.detail ? `\n${plain(e.detail).split('\n').slice(0, 12).map((l) => `            ${l.slice(0, 160)}`).join('\n')}` : '';
+  return `${clock(e.at)}  ${mark} ${e.type === 'result' ? '已给出结论' : plain(e.text)}${where}${detail}`;
 }
 
 export function formatRun(run: Run): string {
@@ -39,7 +41,20 @@ export function formatRun(run: Run): string {
   if (run.error) lines.push(`原因：${run.error}`);
   if (run.result) lines.push(run.status === 'done' ? `${run.success === false ? '结论（目标没有达成）' : '结论'}：\n${run.result}` : `已经查到的内容：\n${run.result}`);
   if (run.sources?.length) lines.push(`来源：\n${run.sources.map((s) => `  - ${s}`).join('\n')}`);
-  return lines.join('\n');
+  return plain(lines.join('\n'));
+}
+
+/**
+ * 经本机 PA 服务的工作台接口转交（它知道哪个本机任务拥有这个云端任务）。
+ * 服务没在运行、或者那个服务没有启用云电脑时返回 undefined，调用方改为直接找云端。
+ */
+async function viaServer(server: string | undefined, path: string, body: unknown): Promise<unknown> {
+  if (!server) return undefined;
+  const res = await fetch(`${server}/api/computer/${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(60_000) });
+  const data = (await res.json().catch(() => ({}))) as { error?: string; enabled?: boolean };
+  if (res.status === 404 || data.enabled === false) return undefined;
+  if (!res.ok || data.error) throw new Error(data.error ?? `PA 服务返回 HTTP ${res.status}`);
+  return data;
 }
 
 function take(args: string[], flag: string): string | undefined {
@@ -112,7 +127,7 @@ async function follow(computer: Computer, id: string, out: (line: string) => voi
   }
 }
 
-export async function computerCommand(args: string[], opts: ComputerOptions, extra: { workbenchUrl?: () => Promise<string | undefined> } = {}): Promise<void> {
+export async function computerCommand(args: string[], opts: ComputerOptions, extra: { serverUrl?: () => Promise<string | undefined> } = {}): Promise<void> {
   const [action, ...rest] = args;
   const out = (line: string) => console.log(line);
   if (!action || action === 'help') return void out(COMPUTER_HELP);
@@ -172,14 +187,15 @@ export async function computerCommand(args: string[], opts: ComputerOptions, ext
       case 'answer': {
         const [id, ...words] = rest;
         if (!id || !words.length) throw new Error('用法：pa computer answer <任务ID> <内容>');
-        await client.answer(id, words.join(' '));
+        // PA 常驻服务在运行时经它转交：这个云端任务如果是本机任务提交的，直接答云端会让本机任务一直停在「等你回答」。
+        if ((await viaServer(await extra.serverUrl?.(), `runs/${id}/answer`, { text: words.join(' ') })) === undefined) await client.answer(id, words.join(' '));
         out('已回答，Agent 继续。');
         break;
       }
       case 'stop': {
         const id = rest[0] ?? (await client.health()).activeRun?.id;
         if (!id) return void out('现在没有正在执行的任务。');
-        const r = await client.stop(id);
+        const r = ((await viaServer(await extra.serverUrl?.(), `runs/${id}/stop`, {})) as { run: Run; confirmed: boolean } | undefined) ?? (await client.stop(id));
         out(r.confirmed ? `${id} 已停止（云端已确认）。` : `${id} 已请求停止，云端还没有确认停下，当前状态：${STATUS[r.run.status] ?? r.run.status}。`);
         break;
       }
@@ -191,7 +207,8 @@ export async function computerCommand(args: string[], opts: ComputerOptions, ext
       }
       case 'open': {
         const mode = (await client.control()).mode;
-        const workbench = await extra.workbenchUrl?.();
+        const server = await extra.serverUrl?.();
+        const workbench = server ? `${server}/computer` : undefined;
         const url = workbench ?? (await computer.viewerUrl(mode === 'agent'));
         // 直连地址里带着 VNC 密码，不打印到终端。
         out(`云桌面：${workbench ?? '已在浏览器里打开'}\n当前${mode === 'agent' ? '由 Agent 接管，你只能观看；要操作先运行 pa computer takeover' : '由你手动接管'}。`);

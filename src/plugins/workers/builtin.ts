@@ -77,7 +77,7 @@ export class BuiltinWorker implements WorkerRuntime {
   }
 
   async cancel(task: Task): Promise<string | undefined> {
-    if (task.kind === 'computer_task' && this.opts.computer) return cancelComputerTask(task.checkpoint as any, this.opts.computer);
+    if (task.kind === 'computer_task' && this.opts.computer) return cancelComputerTask(task, task.checkpoint as any, this.opts.computer);
     return undefined;
   }
 

@@ -38,6 +38,7 @@ export class ComputerService {
   private active?: Active;
   private scripts = new Map<string, ScriptStep[]>();
   private browser?: BrowserLike & { connected?: boolean };
+  private connecting?: Promise<BrowserLike & { connected?: boolean }>;
   private closing = false;
 
   constructor(deps: ServiceDeps) {
@@ -50,14 +51,18 @@ export class ComputerService {
     return this.active ? this.deps.store.get(this.active.id) : undefined;
   }
 
+  /** 同时到达的多个请求共用一次连接，不会各建一条到浏览器的连接。 */
   async getBrowser(): Promise<BrowserLike> {
-    if (!this.browser || this.browser.connected === false) this.browser = await this.deps.connectBrowser();
+    if (this.browser && this.browser.connected !== false) return this.browser;
+    this.connecting ??= this.deps.connectBrowser().finally(() => (this.connecting = undefined));
+    this.browser = await this.connecting;
     return this.browser;
   }
 
   submit(req: SubmitRequest): { run: Run; created: boolean } {
-    const goal = typeof req.goal === 'string' ? req.goal.trim() : '';
+    const goal = typeof req?.goal === 'string' ? req.goal.trim() : '';
     if (!goal) throw new RequestError(400, '缺少任务目标');
+    if (req.idempotencyKey !== undefined && (typeof req.idempotencyKey !== 'string' || !req.idempotencyKey || req.idempotencyKey.length > 120)) throw new RequestError(400, '幂等键应该是 1 到 120 个字符的字符串');
     if (goal.length > 4000) throw new RequestError(400, '任务目标太长（上限 4000 字）');
     const { agent, model } = this.deps.config;
     if (req.script !== undefined) {
@@ -66,9 +71,14 @@ export class ComputerService {
     }
     const clamp = (v: unknown, fallback: number, min: number, max: number) => (typeof v === 'number' && Number.isFinite(v) ? Math.min(max, Math.max(min, Math.round(v))) : fallback);
     const created = this.deps.store.create(
-      { goal, idempotencyKey: typeof req.idempotencyKey === 'string' && req.idempotencyKey ? req.idempotencyKey.slice(0, 120) : undefined },
+      { goal, idempotencyKey: req.idempotencyKey },
       { model: req.script || model.provider === 'script' ? 'script' : model.model, maxSteps: clamp(req.maxSteps, agent.maxSteps, 1, 100), timeoutSec: clamp(req.timeoutSec, agent.timeoutSec, 30, 7200) },
     );
+    if (created.created && req.idempotencyKey && this.deps.store.isCancelledKey(req.idempotencyKey)) {
+      // 调用方在这次提交到达之前就取消了任务：留一条记录，但不执行。
+      this.deps.store.append(created.run.id, { type: 'status', text: '提交到达之前任务已被取消，没有执行。' });
+      return { run: this.deps.store.update(created.run.id, { status: 'stopped', endedAt: (this.deps.now ?? (() => new Date()))().toISOString() }), created: true };
+    }
     if (created.created) {
       if (req.script) this.scripts.set(created.run.id, req.script);
       const ahead = this.deps.store.queued().length - 1 + (this.active ? 1 : 0);
@@ -79,17 +89,27 @@ export class ComputerService {
   }
 
   private pump(): void {
-    if (this.active) return;
+    // 服务在退出时不再启动排队的任务，免得刚标成执行中就被杀掉。
+    if (this.active || this.closing) return;
     const next = this.deps.store.queued()[0];
     if (!next) return;
     const abort = new AbortController();
     const active: Active = { id: next.id, abort, done: Promise.resolve() };
     this.active = active;
-    active.done = this.execute(next, active).finally(() => {
-      if (this.active === active) this.active = undefined;
-      this.scripts.delete(next.id);
-      this.pump();
-    });
+    active.done = this.execute(next, active)
+      .catch((e) => {
+        // 写盘之类的故障：尽量把任务标成失败，不能让一个没人接的异常把进程带崩。
+        try {
+          this.deps.store.update(next.id, { status: 'failed', error: `云电脑服务内部出错：${(e as Error).message}`, endedAt: new Date().toISOString() });
+        } catch {
+          /* 连状态都写不了，只能留给重启后的恢复逻辑 */
+        }
+      })
+      .finally(() => {
+        if (this.active === active) this.active = undefined;
+        this.scripts.delete(next.id);
+        this.pump();
+      });
   }
 
   private onControl(s: ControlState): void {
@@ -124,6 +144,7 @@ export class ComputerService {
       const error = `连不上云电脑里的浏览器：${(e as Error).message}`;
       return finish({ status: 'failed', error }, { type: 'error', text: error });
     }
+    browser.clearNotices?.();
     store.update(run.id, { status: control.get().mode === 'human' ? 'paused' : 'running', startedAt: now().toISOString() });
     store.append(run.id, { type: 'status', text: control.get().mode === 'human' ? '桌面正由你手动接管，等你交还后开始。' : '开始执行。' });
 
@@ -140,15 +161,25 @@ export class ComputerService {
       act: (version, fn) => control.act(version, fn),
       ask: (question, takeover) =>
         new Promise<string>((resolve) => {
-          const onAbort = () => resolve('');
-          active.abort.signal.addEventListener('abort', onAbort, { once: true });
-          active.answer = (text) => {
+          const waitSec = config.agent.askTimeoutSec ?? 3600;
+          const settle = (text: string, event: { type: 'answer' | 'note'; text: string } | undefined) => {
             active.answer = undefined;
+            clearTimeout(timer);
             active.abort.signal.removeEventListener('abort', onAbort);
-            store.append(run.id, { type: 'answer', text });
-            store.update(run.id, { status: control.get().mode === 'human' ? 'paused' : 'running', question: undefined, takeover: undefined });
+            if (event) {
+              store.append(run.id, event);
+              store.update(run.id, { status: control.get().mode === 'human' ? 'paused' : 'running', question: undefined, takeover: undefined });
+            }
             resolve(text);
           };
+          const onAbort = () => settle('', undefined);
+          // 一直没人回答时不能永远占着桌面：超时后让 Agent 按已有信息收尾。
+          const timer = setTimeout(
+            () => settle(`用户在 ${Math.round(waitSec / 60)} 分钟内没有回答。不要再提问，按已经掌握的信息给出结论，并说明哪一步因为没有得到回答而没做。`, { type: 'note', text: `等了 ${Math.round(waitSec / 60)} 分钟没有收到回答，让 Agent 按已有信息收尾。` }),
+            waitSec * 1000,
+          );
+          active.abort.signal.addEventListener('abort', onAbort, { once: true });
+          active.answer = (text) => settle(text, { type: 'answer', text });
           store.append(run.id, { type: 'question', text: question });
           store.update(run.id, { status: 'waiting_user', question, takeover });
         }),
@@ -183,6 +214,18 @@ export class ComputerService {
     store.update(id, { status: 'stopping' });
     active.abort.abort();
     return { run: store.get(id)!, confirmed: await settled(active.done, waitMs) };
+  }
+
+  /**
+   * 按提交时的幂等键停止。调用方取消任务时可能还不知道任务 ID（提交的答复在路上丢了，或提交还没到）：
+   * 已经有对应的任务就停掉它；还没有就把键记下来，之后带这个键的提交不再执行。
+   */
+  async stopByKey(key: string): Promise<{ run: Run | null; confirmed: boolean }> {
+    if (!key || key.length > 120) throw new RequestError(400, '缺少幂等键');
+    const run = this.deps.store.byIdempotencyKey(key);
+    if (run) return this.stop(run.id);
+    this.deps.store.cancelKey(key);
+    return { run: null, confirmed: true };
   }
 
   answer(id: string, text: string): Run {

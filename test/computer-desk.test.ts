@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { LocalDesk, SocketDesk, clip, startDeskHelper } from '../src/computer/desk.ts';
+import { LocalDesk, SocketDesk, clip, scrubEnv, startDeskHelper } from '../src/computer/desk.ts';
 import { OpenAIToolModel, ModelError, stripImages, type ChatMsg } from '../src/computer/model.ts';
 import { loadDaemonConfig } from '../src/computer/config.ts';
 
@@ -58,6 +58,18 @@ test('桌面侧：执行命令、超时和停止时结束整个进程组、读�
   await assert.rejects(desk.readFile('missing.txt'), /ENOENT/);
   await desk.setVncInput(true); // 没有配置 VNC 显示时是空操作
 
+  // 交给 shell 的环境变量里没有令牌和密钥（本机开发时常驻服务和 shell 是同一个进程身份）。
+  process.env.PA_COMPUTER_TOKEN = 'secret-token-value';
+  process.env.DASHSCOPE_API_KEY = 'sk-secret-key-value';
+  try {
+    const env = await desk.exec('echo "[$PA_COMPUTER_TOKEN][$DASHSCOPE_API_KEY][$HOME]"');
+    assert.match(env.stdout, /^\[\]\[\]\[\/.+\]/);
+    assert.deepEqual(Object.keys(scrubEnv({ PATH: '/bin', MY_SECRET: 'x', GITHUB_TOKEN: 'x', DB_PASSWORD: 'x', OPENAI_APIKEY: 'x', LANG: 'C' })), ['PATH', 'LANG']);
+  } finally {
+    delete process.env.PA_COMPUTER_TOKEN;
+    delete process.env.DASHSCOPE_API_KEY;
+  }
+
   assert.equal(clip('短', 10), '短');
   const long = clip('a'.repeat(50) + 'b'.repeat(50), 20);
   assert.match(long, /^a{6}\n…（中间省略 80 字）…\nb{14}$/);
@@ -105,11 +117,11 @@ test('桌面输入开关：鼠标走 VNC 参数、键盘走 X 设备，切换后
     return file;
   };
   // 假命令把状态记在文件里。silent 版本模仿 TigerVNC：设置不生效，退出码照样是 0。
-  const xinputStub = (name: string, silent = false) => stub(name, `f="${dir}/${name}.state"
+  const xinputStub = (name: string, silent = false, initial = '1') => stub(name, `f="${dir}/${name}.state"
 case "$1" in
   enable) ${silent ? ':' : 'echo 1 > "$f"'} ;;
   disable) ${silent ? ':' : 'echo 0 > "$f"'} ;;
-  list-props) printf '\\tDevice Enabled (117):\\t%s\\n' "$(cat "$f" 2>/dev/null || echo 1)" ;;
+  list-props) printf '\\tDevice Enabled (117):\\t%s\\n' "$(cat "$f" 2>/dev/null || echo ${initial})" ;;
 esac
 echo "$DISPLAY $*" >> "${dir}/${name}.log"`);
   const vncStub = (name: string, silent = false) => stub(name, `f="${dir}/${name}.state"
@@ -132,6 +144,11 @@ esac`);
   assert.ok(read('vncconfig.log').split('\n').includes('-display :7 -set AcceptCutText=1 -set SendCutText=1'));
 
   await assert.rejects(new LocalDesk({ workDir: dir, vncDisplay: ':7', xinput: xinputStub('xinput-stuck', true), vncconfig }).setVncInput(false), /键盘输入没有切到关闭（当前 1）/);
+  assert.equal(read('vncconfig.state'), '1', '键盘没关成时把已经关掉的鼠标恢复回去，不留下只切了一半的状态');
+  // 反过来：打开时键盘没开成，鼠标也要退回关闭，不能出现观看者的鼠标和 Agent 同时操作。
+  await desk.setVncInput(false);
+  await assert.rejects(new LocalDesk({ workDir: dir, vncDisplay: ':7', xinput: xinputStub('xinput-dead', true, '0'), vncconfig }).setVncInput(true), /键盘输入没有切到打开/);
+  assert.equal(read('vncconfig.state'), '0');
   await assert.rejects(new LocalDesk({ workDir: dir, vncDisplay: ':7', xinput, vncconfig: vncStub('vnc-stuck', true) }).setVncInput(false), /鼠标输入没有切到关闭（当前 1）/);
   await assert.rejects(new LocalDesk({ workDir: dir, vncDisplay: ':7', xinput: join(dir, 'missing'), vncconfig }).setVncInput(true), /切换桌面输入失败/);
 });
@@ -206,6 +223,7 @@ test('云电脑配置：默认值叠加文件，密钥不在配置里', () => {
   assert.equal(cfg.agent.maxSteps, 40);
   assert.equal(loadDaemonConfig().listen.host, '127.0.0.1', '默认只监听本机');
   const example = JSON.parse(readFileSync(new URL('../deploy/computer/config.example.json', import.meta.url), 'utf8'));
-  assert.equal(example.listen.host, '127.0.0.1');
+  assert.equal(example.listen.socket, '/run/pa-computer-ctl/api.sock', '云端的服务接口是只有服务用户能进的目录里的套接字');
+  assert.equal(loadDaemonConfig(new URL('../deploy/computer/config.example.json', import.meta.url).pathname).listen.host, '127.0.0.1');
   assert.ok(!JSON.stringify(example).match(/sk-|token/i), '样例配置里没有密钥');
 });

@@ -160,10 +160,11 @@ export class LlmRouter implements RouterProvider {
   async decide(event: InboundEvent, tasks: Task[], ctx: RouterContext): Promise<RouterDecision> {
     const explicit = event.kind === 'dm' ? directFormRequest(event.text.trim()) : undefined;
     if (explicit) return explicit;
-    const nearby = event.kind === 'dm' ? nearbyDecision(event.text.trim()) : undefined;
-    if (nearby) return nearby;
+    // 点名云电脑的排在「附近餐厅」前面：「用云电脑查一下附近的餐厅」是要云电脑去查，不是让手机开美团。
     const computer = event.kind === 'dm' ? computerDecision(event.text.trim()) : undefined;
     if (computer) return computer;
+    const nearby = event.kind === 'dm' ? nearbyDecision(event.text.trim()) : undefined;
+    if (nearby) return nearby;
     const runtime=ctx.runtimeState?.();
     if(event.kind==='dm'&&runtime&&/(?:用|使用|当前|现在).{0,15}(?:什么|哪个|哪种).{0,5}模型/.test(event.text)&&!/(?:更换|换成|推荐|对比)/.test(event.text)) {
       return {action:'reply',text:`当前配置：Router 用 ${runtime.routerModel}；手机 GUI 执行器用 ${runtime.mobileModel}。手机链路读取 Android 页面结构，由模型选择点击和滑动，当前未开启截图视觉输入。${runtime.activeMobileTasks.length?`当前有 ${runtime.activeMobileTasks.length} 项手机执行器尚未退出。`:'现在没有手机任务在执行。'}（状态读取于 ${runtime.observedAt}）`};
@@ -290,10 +291,10 @@ export class KeywordRouter implements RouterProvider {
     if (explicit) return explicit;
     if (/^(你好|在吗|hi|hello)\b/i.test(text)) return { action: 'reply', text: '在的。可以问我在各个 harness 里做过什么，或者让我派一个 harness 去执行任务。' };
 
-    const nearby = nearbyDecision(text);
-    if (nearby) return nearby;
     const computer = computerDecision(text);
     if (computer) return computer;
+    const nearby = nearbyDecision(text);
+    if (nearby) return nearby;
     const harnesses = findAllHarness(text);
     // 接续：把 A 的上下文接到 B
     if (/接续|接着|继续|接力|handoff/i.test(text) && harnesses.length) {

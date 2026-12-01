@@ -2,7 +2,7 @@
 //   node src/computer/main.ts daemon [--config <文件>]        常驻服务：Agent 循环、任务、控制权、HTTP 接口
 //   node src/computer/main.ts desk-helper --socket <路径>     桌面侧助手：以桌面用户执行 shell 和文件操作
 // 访问令牌从环境变量 PA_COMPUTER_TOKEN 读，模型密钥从配置里 apiKeyEnv 指定的环境变量读。
-import { chmodSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { CdpBrowser } from './browser.ts';
 import { loadDaemonConfig } from './config.ts';
@@ -29,15 +29,18 @@ async function daemon(args: string[]): Promise<void> {
   const socket = config.desk.socket;
   const desk = socket ? new SocketDesk(socket) : new LocalDesk({ workDir: resolve(config.desk.workDir) });
   const control = new Control({ file: join(stateDir, 'control.json'), setInput: (enabled) => desk.setVncInput(enabled) });
-  await control.init();
   const store = new RunStore(join(stateDir, 'runs'));
   const modelReady = (): string | true =>
     config.model.provider === 'script' || process.env[config.model.apiKeyEnv]
       ? true
       : `云端没有配置模型密钥（${config.model.apiKeyEnv}）。在本机运行 deploy/computer/deploy.sh --with-model-key 写入后再试。`;
+  const agentTurn = () => {
+    const c = control.get();
+    return c.mode === 'agent' && !c.switching;
+  };
   const service = new ComputerService({
     config, store, control, desk,
-    connectBrowser: () => CdpBrowser.connect(config.chrome.debugUrl, { downloadDir: config.desk.downloadDir }),
+    connectBrowser: () => CdpBrowser.connect(config.chrome.debugUrl, { downloadDir: config.desk.downloadDir, canAct: agentTurn }),
     makeModel: (script?: ScriptStep[]) => {
       if (script) return new ScriptedModel(script);
       if (config.model.provider === 'script') {
@@ -50,9 +53,23 @@ async function daemon(args: string[]): Promise<void> {
     },
   });
   const server = createDaemon({ config, token, service, store, control, vncPassword: process.env.PA_VNC_PASSWORD, probes: { desk: socket ? () => (desk as SocketDesk).ping() : undefined, modelReady } });
-  server.listen(config.listen.port, config.listen.host, () => {
-    console.log(`pa-computer 已启动：http://${config.listen.host}:${config.listen.port}｜控制权 ${control.get().mode}｜模型 ${config.model.provider === 'script' ? '固定脚本（不调模型）' : config.model.model}${modelReady() === true ? '' : '（未配置密钥）'}`);
+  // 监听不上（端口被占、目录不可写）就明确退出，交给 systemd 重启，不留一个没在服务的进程。
+  server.once('error', (e) => {
+    console.error(`pa-computer 监听失败：${(e as Error).message}`);
+    process.exit(1);
   });
+  const where = config.listen.socket ?? `http://${config.listen.host}:${config.listen.port}`;
+  const ready = () => {
+    if (config.listen.socket) chmodSync(config.listen.socket, 0o600);
+    console.log(`pa-computer 已启动：${where}｜控制权 ${control.get().mode}｜模型 ${config.model.provider === 'script' ? '固定脚本（不调模型）' : config.model.model}${modelReady() === true ? '' : '（未配置密钥）'}`);
+  };
+  if (config.listen.socket) {
+    // 套接字放在只有服务用户能进的目录里。上次异常退出留下的旧文件先删掉。
+    rmSync(config.listen.socket, { force: true });
+    server.listen(config.listen.socket, ready);
+  } else server.listen(config.listen.port, config.listen.host, ready);
+  // 先开始监听，再去把保存的控制模式落到桌面上：这一步要等桌面侧助手，不能让它拖着服务不上线。
+  void control.init();
   const shutdown = () => {
     server.close();
     void service.close().finally(() => process.exit(0));

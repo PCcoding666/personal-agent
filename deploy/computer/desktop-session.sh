@@ -13,7 +13,7 @@ touch "$XAUTHORITY" && chmod 600 "$XAUTHORITY"
 xauth -q remove :1 2>/dev/null || true
 xauth -q add :1 . "$(mcookie)"
 
-Xtigervnc :1 -geometry "$GEOMETRY" -depth 24 -rfbport 5901 -localhost=1 -SecurityTypes VncAuth -PasswordFile "$HOME/.vnc/passwd" \
+Xtigervnc :1 -geometry "$GEOMETRY" -depth 24 -rfbport 5901 -localhost=1 -SecurityTypes VncAuth -PasswordFile /etc/pa-computer/vnc.passwd \
   -AlwaysShared=1 -AcceptSetDesktopSize=0 -AcceptPointerEvents=0 -AcceptCutText=0 -SendCutText=0 \
   -auth "$XAUTHORITY" -desktop pa-computer &
 for _ in $(seq 100); do [ -S /tmp/.X11-unix/X1 ] && break; sleep 0.1; done

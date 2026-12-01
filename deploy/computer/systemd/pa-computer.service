@@ -12,6 +12,9 @@ EnvironmentFile=/etc/pa-computer/env
 Environment=TZ=Asia/Shanghai
 StateDirectory=pa-computer
 StateDirectoryMode=0700
+# 服务接口是这个目录里的 Unix 套接字。目录只有 pa-ctl 能进，桌面用户没法顶替它来骗取访问令牌。
+RuntimeDirectory=pa-computer-ctl
+RuntimeDirectoryMode=0700
 ExecStart=/opt/pa-computer/node/bin/node --no-warnings /opt/pa-computer/app/src/computer/main.ts daemon --config /etc/pa-computer/config.json
 Restart=always
 RestartSec=2

@@ -54,7 +54,7 @@ else if (sub === 'events'){
 else if (sub === 'mobile' && rest[0] === 'watch-portal') watchPortal(config.mobile);
 else if (sub === 'mobile' && rest[0] === 'health') await healthCommand();
 else if (sub === 'mobile') await mobileCommand(rest);
-else if (sub === 'computer') await computerCommand(rest, config.computer, { workbenchUrl: async () => { const s = await findServer(); return s ? `${s}/computer` : undefined; } });
+else if (sub === 'computer') await computerCommand(rest, config.computer, { serverUrl: findServer });
 else if (sub === 'bench') {
   try { await benchCommand(rest, config); }
   catch (e) { console.error((e as Error).message); process.exitCode ||= 1; }

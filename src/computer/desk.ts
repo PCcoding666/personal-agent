@@ -9,6 +9,15 @@ import { dirname, isAbsolute, resolve } from 'node:path';
 import type { Desk, ExecResult } from './types.ts';
 
 const OUTPUT_CAP = 200_000;
+/** 桌面侧助手一次答复的上限：它在不可信的一侧，不能让一个超长答复撑爆常驻服务 */
+const REPLY_CAP = 4_000_000;
+
+/** 交给 shell 的环境变量里去掉令牌、密钥一类的值（本机开发时常驻服务和 shell 是同一个进程身份）。 */
+export function scrubEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(env)) if (!/TOKEN|SECRET|PASSWORD|API_?KEY|CREDENTIAL/i.test(k)) out[k] = v;
+  return out;
+}
 
 /** 输出过长时保留开头和结尾。 */
 export function clip(text: string, max: number): string {
@@ -42,7 +51,7 @@ export class LocalDesk implements Desk {
       const cwd = opts.cwd ? this.path(opts.cwd) : this.opts.workDir;
       if (!existsSync(cwd)) mkdirSync(cwd, { recursive: true });
       // 独立进程组：超时或停止时连同它启动的子进程一起结束。
-      const child = spawn('bash', ['-lc', command], { cwd, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+      const child = spawn('bash', ['-lc', command], { cwd, detached: true, stdio: ['ignore', 'pipe', 'pipe'], env: scrubEnv(process.env) });
       let stdout = '', stderr = '', timedOut = false, finished = false;
       const kill = () => {
         if (finished || !child.pid) return;
@@ -98,8 +107,18 @@ export class LocalDesk implements Desk {
    * vncconfig 设置失败时退出码也是 0，所以两项都回读确认。
    */
   async setVncInput(enabled: boolean): Promise<void> {
-    const display = this.opts.vncDisplay;
-    if (!display) return;
+    if (!this.opts.vncDisplay) return;
+    try {
+      await this.applyVncInput(enabled);
+    } catch (error) {
+      // 只切了一半（比如鼠标开了、键盘没开）：退回切换前的状态，不能留下两边都能操作的局面。
+      await this.applyVncInput(!enabled).catch(() => {});
+      throw error;
+    }
+  }
+
+  private async applyVncInput(enabled: boolean): Promise<void> {
+    const display = this.opts.vncDisplay!;
     const xinput = `DISPLAY=${display} ${this.opts.xinput ?? 'xinput'}`;
     const vncconfig = `DISPLAY=${display} ${this.opts.vncconfig ?? 'vncconfig'} -display ${display}`;
     const v = enabled ? 1 : 0;
@@ -190,7 +209,10 @@ export class SocketDesk implements Desk {
       const onAbort = () => finish(() => reject(new Error('已停止')));
       signal?.addEventListener('abort', onAbort, { once: true });
       socket.on('connect', () => socket.write(`${JSON.stringify(req)}\n`));
-      socket.on('data', (chunk) => (buffer += chunk.toString('utf8')));
+      socket.on('data', (chunk) => {
+        buffer += chunk.toString('utf8');
+        if (buffer.length > REPLY_CAP) finish(() => reject(new Error('桌面侧助手的答复过长，已断开')));
+      });
       socket.on('error', (e) => finish(() => reject(new Error(`连不上桌面侧助手：${e.message}`))));
       socket.on('end', () => finish(() => {
         try {
