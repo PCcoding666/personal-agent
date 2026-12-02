@@ -254,6 +254,8 @@ class PrivateInput:
         self.last_trigger = None
         # Set by generic vision runs: may a screenshot go out when there is no fresh tree to check it with?
         self.screen_check = None
+        # What the agent typed in this run: text from the task itself, not personal data read off the phone.
+        self.typed = set()
 
     @property
     def display_id(self):
@@ -325,7 +327,11 @@ class PrivateInput:
         # View-only tasks never type. An empty box (汽车之家's sign-in sheet, OL-10 2026-11-29) holds no data, so the
         # page stays readable with the box locked; a filled box, any password box or a payment gate still hands off.
         return bool(fields) and self.view_only and not self.protected and all(
-            blank_field(node) and not password_field(node, key) for node, key, _ in fields)
+            (blank_field(node) or self.agent_typed(node)) and not password_field(node, key) for node, key, _ in fields)
+
+    def agent_typed(self, node):
+        # 美团外卖's address search held 「良渚洲际酒店」, typed from the task, and the run stopped (MQ-03, 2026-12-02).
+        return editable(node) and str(node.get('text') or '').strip() in self.typed
 
     async def observe(self, data):
         self.latch.ensure()

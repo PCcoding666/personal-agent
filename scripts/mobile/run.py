@@ -244,6 +244,38 @@ async def clear_target_display(serial, timeout=15):
         proc.kill(); await proc.wait()
 
 
+# The Portal keyboard writes into whichever window holds input focus, on any display. While the owner types on the
+# main screen, text meant for the hidden display lands in their app: VB-039 typed 「新疆旅游攻略」 14 times into 钉钉
+# (2026-12-02). Typing on the hidden display therefore checks the keyboard's target first and the field afterwards.
+IME_TARGET = re.compile(r'imeInputTarget in display#\s*(\d+)\s+Window\{\S+ u\d+ ([A-Za-z][\w.]*)')
+TYPING_BLOCKED_MAX = 2
+MAIN_SCREEN_TYPING = '手机主屏正在用输入法，后台虚拟屏上的任务没法安全输入，已停止。不用手机的时候再试。'
+
+
+async def ime_target(serial):
+    """(display id, package) the keyboard writes into right now, from `dumpsys window`; None if adb cannot tell."""
+    try:
+        out = await adb_text('-s', serial, 'shell', 'dumpsys window | grep imeInputTarget', timeout=5)
+    except OSError:
+        return None
+    match = IME_TARGET.search(out)
+    return (int(match[1]), match[2]) if match else None
+
+
+def typed_into(elements, text):
+    """Whether an input box on this screen now holds the typed text."""
+    squash = lambda value: re.sub(r'\s+', '', unicodedata.normalize('NFKC', str(value or '')))
+    want = squash(text)
+    return bool(want) and any(editable_node(node) and want in squash(node.get('text')) for node in flatten(elements))
+
+
+def action_succeeded(result):
+    ok = getattr(result, 'success', None)
+    if ok is None and isinstance(result, tuple) and result:
+        ok = result[0]
+    return ok is True
+
+
 MEITUAN = 'com.sankuai.meituan'
 def app_frozen_hint(app):
     return f'{app}在锁屏时被小米省电冻结了，后台虚拟屏没法继续：把手机里{app}的省电策略设为「无限制」后，锁屏也能在后台运行。'
@@ -873,7 +905,8 @@ async def execute(req, trace=None):
     virtual_screen = None
     handoff = False
     virtual = req.get('virtualDisplay') is True and not (current_app or fill_only)
-    if virtual and device.startswith(('http://', 'https://')):
+    wireless = device.startswith(('http://', 'https://'))
+    if virtual and wireless:
         # Wireless hidden display: adb over the network (adb tcpip) next to the HTTP Portal.
         serial = req.get('adbSerial')
         if not isinstance(serial, str) or not ADB_SERIAL.fullmatch(serial):
@@ -887,7 +920,13 @@ async def execute(req, trace=None):
                 virtual = False
                 span.finish('error', 'device_offline')
                 print('PA_PROGRESS 网络调试（adb）未连上，改用主屏模式：需要手机保持解锁', file=sys.stderr, flush=True)
+    if virtual and not wireless:
+        # A run stopped mid-task leaves the Portal reading a display that no longer exists, over USB too (2026-12-02).
+        await clear_target_display(device)
     if virtual: virtual_screen = VirtualDisplay(device, root / 'virtual-display.log')
+    # The adb serial for keyboard-focus checks on the hidden display (see IME_TARGET).
+    typing_serial = device if virtual and not device.startswith(('http://', 'https://')) else None
+    typing = {'blocked': 0}
     if device.startswith(('http://', 'https://')):
         driver = portal_driver(device, token_file=req.get('tokenFile'))
     else:
@@ -1073,9 +1112,32 @@ async def execute(req, trace=None):
                 with trace.span('verification','tool_policy') as span: span.finish('blocked','policy_rejected',rule_code='search_only')
                 raise RecoverableObservation('目标不是可编辑输入框；未输入。请先点击输入框或地址搜索栏，等它变成可编辑后再输入。')
             ctx.ui = ui
+            if typing_serial is not None and getattr(driver, 'display_id', None) is not None:
+                target = await ime_target(typing_serial)
+                if target is None or target[0] != driver.display_id:
+                    typing_blocked('keyboard_elsewhere')
+                    raise RecoverableObservation('输入焦点不在任务所在的屏幕上（手机主屏可能正在打字）；未输入。先点一下输入框，再输入。')
+            # Text the agent typed came from the task, not from the phone: it never makes a page private.
+            if provider.private_input is not None:
+                provider.private_input.typed.add(text.strip())
             # Input may now be personal data: log only its length.
             print(f'PA_PROGRESS 输入文字：{len(text)}字', file=sys.stderr, flush=True)
-            return await latch.action(lambda: actions.type_text(text, index=None, clear=clear, ctx=ctx), 'type')
+            result = await latch.action(lambda: actions.type_text(text, index=None, clear=clear, ctx=ctx), 'type')
+            if typing_serial is not None and action_succeeded(result):
+                after = await ctx.state_provider.get_state()
+                if not typed_into(after.elements, text):
+                    typing_blocked('text_missing')
+                    return ActionResult(success=False, summary='输入后任务屏的输入框里没有这段文字，可能输入到了手机主屏正在用的应用。'
+                                                              '不要重复输入：先点一下输入框，确认它可编辑后再试。')
+            return result
+
+        def typing_blocked(reason):
+            with trace.span('verification', 'tool_policy') as span:
+                span.finish('blocked', 'policy_rejected', rule_code='search_only')
+            typing['blocked'] += 1
+            print(f'PA_PROGRESS 没有输入：{"输入焦点在手机主屏" if reason == "keyboard_elsewhere" else "任务屏的输入框里没有这段文字"}', file=sys.stderr, flush=True)
+            if typing['blocked'] >= TYPING_BLOCKED_MAX:
+                latch.fail(MAIN_SCREEN_TYPING)
 
         async def guarded_button(button, *, ctx):
             ui = await snapshot(ctx, 'before-button')

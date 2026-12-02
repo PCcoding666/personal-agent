@@ -870,3 +870,34 @@ class UnreadableScreenCheckTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await nearby_restaurants.recognize('x.png'), [])
             with self.assertRaises(nearby_restaurants.OcrUnavailable):
                 await nearby_restaurants.recognize_checked('x.png')
+
+
+class HiddenDisplayTypingTests(unittest.IsolatedAsyncioTestCase):
+    # VB-039 typed 「新疆旅游攻略」 14 times into 钉钉 on the main screen while the owner used it (2026-12-02).
+    async def test_the_keyboard_target_is_read_from_dumpsys_window(self):
+        line = '  imeInputTarget in display# 0 Window{555728d u0 com.alibaba.android.rimet.aliding/com.alibaba.android.rimet.biz.LaunchHomeActivity}\n'
+        with patch.object(run, 'adb_text', AsyncMock(return_value=line)) as adb:
+            self.assertEqual(await run.ime_target('74061835'), (0, 'com.alibaba.android.rimet.aliding'))
+        self.assertIn('dumpsys window', adb.await_args.args[-1])
+        with patch.object(run, 'adb_text', AsyncMock(return_value='  imeInputTarget in display# 239 Window{1 u0 com.ss.android.ugc.aweme/x.y.Z}\n')):
+            self.assertEqual(await run.ime_target('74061835'), (239, 'com.ss.android.ugc.aweme'))
+        for out in ('', 'mTopFocusedDisplayId=0\n'):
+            with patch.object(run, 'adb_text', AsyncMock(return_value=out)):
+                self.assertIsNone(await run.ime_target('74061835'))
+        with patch.object(run, 'adb_text', AsyncMock(side_effect=OSError('no adb'))):
+            self.assertIsNone(await run.ime_target('74061835'))
+
+    def test_typed_text_must_show_up_in_an_input_box(self):
+        box = {'className': 'EditText', 'editable': True, 'text': '新疆 旅游攻略'}
+        hint = {'className': 'EditText', 'editable': True, 'text': 'ted演讲书籍'}
+        label = {'className': 'TextView', 'text': '新疆旅游攻略'}
+        self.assertTrue(run.typed_into([box], '新疆旅游攻略'))
+        self.assertFalse(run.typed_into([hint, label], '新疆旅游攻略'))
+        self.assertFalse(run.typed_into([dict(box, paPrivate=True)], '新疆旅游攻略'))
+        self.assertFalse(run.typed_into([box], '  '))
+
+    def test_action_results_and_failure_tuples_are_read_alike(self):
+        self.assertTrue(run.action_succeeded(SimpleNamespace(success=True)))
+        self.assertFalse(run.action_succeeded(SimpleNamespace(success=False)))
+        self.assertFalse(run.action_succeeded((False, '动作执行失败')))
+        self.assertFalse(run.action_succeeded(None))

@@ -49,6 +49,21 @@ class ViewOnlyBlankFieldTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(box=box), self.assertRaises(PrivateHandoff):
                 await view_only().observe(screen(box))
 
+    async def test_text_the_agent_typed_does_not_make_a_page_private(self):
+        # 美团外卖's address search held 「良渚洲际酒店」, typed from the task (MQ-03, 2026-12-02).
+        guard = view_only()
+        guard.typed.add('良渚洲际酒店')
+        web = {'className': 'android.webkit.WebView', 'isVisibleToUser': True,
+               'children': [edit(text='良渚洲际酒店', inputType=1)]}
+        data = await guard.observe(screen(web, package='com.sankuai.meituan'))
+        self.assertFalse(data['a11y_tree']['children'][0]['children'][0]['isEditable'])
+        self.assertFalse(guard.protected)
+        other = view_only()
+        other.typed.add('良渚洲际酒店')
+        with self.assertRaises(PrivateHandoff):
+            await other.observe(screen({'className': 'android.webkit.WebView', 'isVisibleToUser': True,
+                                        'children': [edit(text='广州市天河区某某路 1 号', inputType=1)]}))
+
     async def test_the_screenshot_of_an_empty_sign_in_sheet_is_kept(self):
         image = b'\x89PNG real'
         driver = SimpleNamespace()
