@@ -55,10 +55,12 @@ export class LocalDesk implements Desk {
       let stdout = '', stderr = '', timedOut = false, finished = false;
       const kill = () => {
         if (finished || !child.pid) return;
-        try { process.kill(-child.pid, 'SIGTERM'); } catch { /* 已经退出 */ }
+        const group = -child.pid;
+        try { process.kill(group, 'SIGTERM'); } catch { /* 已经退出 */ }
+        // 2 秒后不管 shell 退没退都再强杀一次整个进程组：shell 可能已经退出，
+        // 但它起的后台进程忽略了 SIGTERM 还活着，不能让被停掉的任务留下还在跑的进程。
         setTimeout(() => {
-          if (finished || !child.pid) return;
-          try { process.kill(-child.pid, 'SIGKILL'); } catch { /* 已经退出 */ }
+          try { process.kill(group, 'SIGKILL'); } catch { /* 组里已经没有进程 */ }
         }, 2_000).unref();
       };
       const timer = setTimeout(() => { timedOut = true; kill(); }, opts.timeoutMs ?? 60_000);

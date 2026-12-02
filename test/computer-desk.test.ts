@@ -46,6 +46,14 @@ test('桌面侧：执行命令、超时和停止时结束整个进程组、读�
   for (let i = 0; i < 100 && alive(child); i++) await new Promise((r) => setTimeout(r, 30));
   assert.equal(alive(child), false, '后台子进程也被结束');
 
+  // shell 收到 SIGTERM 就退出了，但它起的后台进程忽略 SIGTERM、输出也重定向走了：超时后这个进程也必须被杀掉。
+  const stubborn = await desk.exec("(trap '' TERM; exec sleep 30 >/dev/null 2>&1) & echo $! > stubborn.pid; sleep 30", { timeoutMs: 1500 });
+  assert.equal(stubborn.timedOut, true);
+  const stubbornPid = Number(readFileSync(join(workDir, 'stubborn.pid'), 'utf8'));
+  assert.ok(stubbornPid > 0);
+  for (let i = 0; i < 120 && alive(stubbornPid); i++) await new Promise((r) => setTimeout(r, 30));
+  assert.equal(alive(stubbornPid), false, '忽略 SIGTERM 的后台进程在 2 秒后被强杀');
+
   const written = await desk.writeFile('notes/a.txt', '第一行\n');
   assert.equal(written.path, join(workDir, 'notes/a.txt'));
   await desk.writeFile('notes/a.txt', '第二行\n', true);

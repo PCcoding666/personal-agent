@@ -27,6 +27,7 @@ import { HEALTH_INTERVAL_MS, describeHealth, healthStateFile, probePhone, watchP
 import { runMobile, formatMobileResult, parseQueueArgs, MEITUAN_PREVIEW_GOAL, TAOBAO_WATER_GOAL } from './mobile/runtime.ts';
 import { benchCommand } from './bench/cli.ts';
 import { computerCommand } from './computer/cli.ts';
+import { wakeAnsweredComputerTasks } from './plugins/workers/computer.ts';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 process.chdir(ROOT);
@@ -347,6 +348,11 @@ async function serve(): Promise<void> {
   runHealth();
   const healthTimer = healthTick ? setInterval(runHealth, HEALTH_INTERVAL_MS) : undefined;
   const wdTimer = setInterval(() => void watchdog.check().catch(() => {}), config.watchdog.intervalSec * 1000);
+  // 云电脑上的提问可能在别处被回答（命令行直连、别的设备）：定期看一眼，把还停在「等你回答」的本机任务唤醒。
+  const computer = app.computer;
+  const computerTimer = computer
+    ? setInterval(() => void wakeAnsweredComputerTasks(store.activeTasks(owner.id), { computer }, (id) => control.resumeTask(id)).catch(() => {}), 30_000)
+    : undefined;
   const checkCases=()=>void control.cases.tick().catch(()=>control.log('跟踪事项检查暂时失败，将在下一轮重试'));
   checkCases();
   const caseTimer=setInterval(checkCases,REVIEW_INTERVAL_MS);
@@ -436,6 +442,7 @@ async function serve(): Promise<void> {
   async function shutdown(): Promise<void> {
     clearInterval(scanTimer);
     clearInterval(wdTimer);
+    if (computerTimer) clearInterval(computerTimer);
     clearInterval(unlockTimer);
     if (wakeTimer) clearInterval(wakeTimer);
     if (healthTimer) clearInterval(healthTimer);

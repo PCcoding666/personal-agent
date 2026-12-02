@@ -155,6 +155,7 @@ export async function computerTask(task: Task, cp: Checkpoint, answers: string[]
       return later(pollMs, 'computer_waiting_answer');
     }
     case 'paused':
+      cp.question = undefined;
       if (!cp.pausedNotified) {
         cp.pausedNotified = true;
         tools.log(`${name}正由用户手动接管，任务暂停`);
@@ -162,6 +163,8 @@ export async function computerTask(task: Task, cp: Checkpoint, answers: string[]
       return later(pollMs, 'computer_paused');
     default:
       cp.pausedNotified = false;
+      // 云端已经不在等回答了（在别处答过）：这个问题作废，之后再问同样的话要重新转给用户。
+      cp.question = undefined;
       return later(pollMs, 'computer_running');
   }
 }
@@ -184,4 +187,28 @@ export async function cancelComputerTask(task: Pick<Task, 'id'>, cp: Checkpoint 
       ? `${name}现在连不上，没法确认云端的任务是否停下。连上后用 pa computer runs 查看，需要时运行 pa computer stop${cp?.runId ? ` ${cp.runId}` : ' <任务ID>'}。`
       : `让${name}停止时出错：${(e as Error).message}`;
   }
+}
+
+/**
+ * 本机任务停在「等你回答」时不会自己回查。如果用户绕过本机服务直接答了云端（服务没运行时用命令行、
+ * 或从别的设备），云端任务会继续甚至结束，本机任务却还在等。这里定期看一眼这些任务对应的云端任务：
+ * 已经不在等同一个问题了，就把本机任务唤醒去回查。返回唤醒了几个。
+ */
+export async function wakeAnsweredComputerTasks(tasks: Task[], opts: ComputerWorkerOptions, wake: (taskId: string) => void): Promise<number> {
+  const waiting = tasks.filter((t) => t.kind === 'computer_task' && t.state === 'waiting_user' && (t.checkpoint as Checkpoint | undefined)?.runId && (t.checkpoint as Checkpoint).question);
+  if (!waiting.length) return 0;
+  let woken = 0;
+  try {
+    const client = await opts.computer.client();
+    for (const t of waiting) {
+      const cp = t.checkpoint as Checkpoint;
+      const run = await client.run(cp.runId!);
+      if (run.status === 'waiting_user' && run.question === cp.question) continue;
+      wake(t.id);
+      woken++;
+    }
+  } catch {
+    /* 连不上就下一轮再看 */
+  }
+  return woken;
 }

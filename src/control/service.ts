@@ -502,6 +502,14 @@ export class ControlService {
     }
   }
 
+  /** 把一个停在「等用户」的任务重新排队去执行（它等的事情已经在别处发生了）。 */
+  resumeTask(taskId: string): void {
+    const task = this.store.getTask(taskId);
+    if (!task || task.state !== 'waiting_user') return;
+    this.store.updateTask(taskId, { state: 'queued', waitingFor: undefined });
+    this.dispatch(taskId);
+  }
+
   // ---------------- 派发与执行 ----------------
   dispatch(taskId: string): void {
     const task = this.store.getTask(taskId);

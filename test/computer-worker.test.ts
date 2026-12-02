@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { setup, dm } from './helpers.ts';
 import { builtinWorkerPlugin } from '../src/plugins/workers/builtin.ts';
+import { wakeAnsweredComputerTasks } from '../src/plugins/workers/computer.ts';
 import { ComputerUnreachable, DEFAULT_COMPUTER_OPTIONS, type ComputerClientLike, type ComputerLike } from '../src/computer/remote.ts';
 import { computerDecision } from '../src/router/computer.ts';
 import { parseDecision } from '../src/router/router.ts';
@@ -58,6 +59,7 @@ class FakeCloud implements ComputerLike {
       return { run, created: true };
     },
     events: async (id: string, after = 0) => ({ run: this.runs.get(id)!, events: this.events.get(id)!.filter((e) => e.seq > after) }),
+    run: async (id: string) => this.runs.get(id)!,
     answer: async (id: string, text: string) => {
       if (this.failAnswer) throw new ComputerUnreachable('连不上云电脑：socket hang up');
       this.answers.push(text);
@@ -272,6 +274,36 @@ test('云电脑任务：Agent 自己说目标没达成时，任务不记成完�
   await tick();
   assert.equal(task().state, 'failed');
   assert.match(app.last()!.text, /^云电脑没有完成目标，已查到的情况：\n\n网站一直打不开，没有查到。/);
+});
+
+test('云电脑任务：提问在别处被回答后，还停在「等你回答」的本机任务会被唤醒', async () => {
+  const { app, cloud, tick, task } = await start({ approval: { auto: true } });
+  await app.control.ingest(dm('用云电脑查一下需要我确认的事'));
+  await app.control.idle();
+  const run = cloud.only;
+  cloud.set(run.id, 'waiting_user', { question: '要继续吗？' });
+  await tick();
+  assert.equal(task().state, 'waiting_user');
+  const wake = () => wakeAnsweredComputerTasks(app.store.activeTasks('me'), { computer: cloud }, (id) => app.control.resumeTask(id));
+
+  // 云端还在等同一个问题：不动。
+  assert.equal(await wake(), 0);
+  await tick(5);
+  assert.equal(task().state, 'waiting_user', '停在等回答的任务不会自己回查');
+
+  // 连不上时不误判，下一轮再看。
+  cloud.down = true;
+  assert.equal(await wake(), 0);
+  cloud.down = false;
+
+  // 用户绕过本机服务直接答了云端（本机服务没运行时用命令行，或从别的设备），云端任务已经结束。
+  cloud.set(run.id, 'done', { question: undefined, result: '已按你的回答完成。', success: true });
+  assert.equal(await wake(), 1);
+  await app.control.idle();
+  assert.equal(task().state, 'done');
+  assert.match(app.last()!.text, /已按你的回答完成。/);
+  assert.deepEqual(cloud.answers, [], '本机没有重复回答');
+  assert.equal(await wake(), 0);
 });
 
 test('云电脑任务：没有启用时说明怎么配置', async () => {

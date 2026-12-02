@@ -113,7 +113,7 @@ const api = async (path, body) => {
 const clock = (iso) => new Date(iso).toLocaleTimeString('zh-CN', { hour12: false });
 const httpUrl = (u) => /^https?:\/\//i.test(u || '');
 
-let state = null, viewer = '', selected = null, pinned = false, events = [], run = null, switching = false, flash = null;
+let state = null, viewer = '', selected = null, pinned = false, events = [], run = null, switching = false, flash = null, rendered = '';
 
 function setNotice(text, kind) { const n = $('notice'); n.textContent = text; n.className = 'notice' + (kind ? ' ' + kind : ''); }
 
@@ -152,6 +152,12 @@ function renderState() {
 
 function renderRun() {
   const box = $('run');
+  // 内容没变就不重画：否则每两秒一次的轮询会把正在输入的回答和光标一起清掉。
+  const key = run ? JSON.stringify([run.id, run.status, run.steps, run.question, run.result, run.error, events.length]) : '';
+  if (key === rendered && box.childElementCount) return;
+  rendered = key;
+  const old = box.querySelector('input[type=text]');
+  const draft = old ? { value: old.value, focused: document.activeElement === old, at: old.selectionStart } : null;
   if (!run) { box.replaceChildren(h('h2', {}, '当前任务'), h('div', { class: 'empty' }, '还没有任务。')); return; }
   const live = !FINAL.includes(run.status);
   const parts = [h('h2', {}, live ? '当前任务' : '任务记录'), h('div', { class: 'row', style: 'margin-top:0;align-items:flex-start' }, h('div', { class: 'goal' }, run.goal), h('span', { class: 'chip ' + run.status }, STATUS[run.status] || run.status))];
@@ -171,10 +177,13 @@ function renderRun() {
   const steps = box.querySelector('.steps'), stick = !steps || steps.scrollTop + steps.clientHeight >= steps.scrollHeight - 30;
   box.replaceChildren(...parts);
   if (stick) { const now = box.querySelector('.steps'); now.scrollTop = now.scrollHeight; }
+  // 确实要重画时（比如来了新的步骤），把没发出去的回答和光标放回去。
+  const input = box.querySelector('input[type=text]');
+  if (input && draft && draft.value) { input.value = draft.value; if (draft.focused) { input.focus(); input.setSelectionRange(draft.at, draft.at); } }
 }
 
 function setFlash(text, kind) { flash = { text, kind, until: Date.now() + 8000 }; setNotice(text, kind); }
-function select(id, byUser) { selected = id; pinned = byUser && !(state && state.health && state.health.activeRun && state.health.activeRun.id === id); events = []; run = null; pollRun(); }
+function select(id, byUser) { rendered = ''; selected = id; pinned = byUser && !(state && state.health && state.health.activeRun && state.health.activeRun.id === id); events = []; run = null; pollRun(); }
 
 async function pollState() {
   try { state = await api('state'); } catch (e) { state = { enabled: true, reachable: false, error: e.message, name: state && state.name }; }
