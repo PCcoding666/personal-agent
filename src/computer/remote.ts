@@ -202,7 +202,7 @@ export class Computer implements ComputerLike {
     const { ssh, apiTarget, vncTarget, localApiPort, localVncPort } = this.opts;
     this.stderr = '';
     const child = spawn('ssh', [
-      '-N', '-o', 'BatchMode=yes', '-o', 'ExitOnForwardFailure=yes', '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3',
+      '-N', '-o', 'BatchMode=yes', '-o', 'ExitOnForwardFailure=yes', '-o', 'ConnectTimeout=20', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3',
       ...ssh.args.map(expandHome),
       '-L', `127.0.0.1:${localApiPort}:${apiTarget}`,
       '-L', `127.0.0.1:${localVncPort}:${vncTarget}`,
@@ -214,14 +214,15 @@ export class Computer implements ComputerLike {
       if (this.child === child) this.child = undefined;
     });
     this.log(`云电脑：正在建立 SSH 隧道（${ssh.target}）`);
-    const deadline = Date.now() + 20_000;
+    // 跨境线路上 SSH 登录偶尔要十几秒，等得宽一些。
+    const deadline = Date.now() + 45_000;
     while (Date.now() < deadline) {
       if (await this.answering()) return void this.log('云电脑：隧道已就绪');
       if (child.exitCode !== null) break;
       await new Promise((r) => setTimeout(r, 300));
     }
     child.kill();
-    throw new ComputerUnreachable(`SSH 隧道没有建起来：${this.stderr.trim().split('\n').at(-1) ?? '超时'}`);
+    throw new ComputerUnreachable(`SSH 隧道没有建起来：${this.stderr.trim().split('\n').at(-1) || '等了 45 秒 SSH 还没有连上'}`);
   }
 
   close(): void {

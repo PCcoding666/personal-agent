@@ -182,7 +182,10 @@ export async function runAgent(input: AgentInput): Promise<AgentResult> {
   };
 
   const callModel = async (withTools: boolean) => {
+    const sawImages = model.vision;
     const reply = await model.complete(wire(), withTools ? toolDefs({ vision: model.vision }) : [], signal);
+    // 接口不收图片时模型层会自动改成只发文字；在轨迹里留一条，免得以为它一直在看截图。
+    if (sawImages && !model.vision) hooks.emit({ type: 'note', text: '模型接口不接受图片，这次任务后面只发页面文字，不发截图。' });
     usage.modelCalls++;
     usage.inputTokens += reply.usage.input;
     usage.outputTokens += reply.usage.output;
