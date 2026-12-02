@@ -55,6 +55,7 @@ export async function createApp(config: AppConfig, opts: { plugins?: Plugin[]; n
         if (config.dbPath === ':memory:' && config.weixin.enabled !== true) return; // 内存库（测试/演示）不自动绑定真实微信
         const channel = new WeixinChannel({
           stateDir: config.dbPath === ':memory:' ? join(process.cwd(), 'data', 'weixin') : join(dirname(resolve(config.dbPath)), 'weixin'),
+          cardPython: config.mobile.python,
           tokenSource: config.weixin.tokenSource,
           openclawDir: config.weixin.openclawDir,
           openclawAccount: config.weixin.openclawAccount,
