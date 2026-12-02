@@ -1,0 +1,215 @@
+import assert from 'node:assert/strict';
+import {test, type TestContext} from 'node:test';
+import {readFileSync} from 'node:fs';
+import {setup} from './helpers.ts';
+import {startWeb} from '../src/web/server.ts';
+
+type JsonRow = Record<string, any>;
+type Session = {id: string; title: string; created_at: string; updated_at: string};
+type SessionHelpers = {
+  untouched(session: Session): boolean;
+  matchSessions(rows: Session[], query: string): Session[];
+  groupSessions(rows: Session[], now: number, timeZone: string): {label: string; rows: Session[]}[];
+  greeting(hour: number): string;
+};
+
+const web = (file: string) => new URL('../src/web/' + file, import.meta.url);
+// The browser module is plain JavaScript; load it by URL so the type checker does not need a declaration.
+const helpers = await import(web('lab-sessions.js').href) as SessionHelpers;
+
+async function fixture(t: TestContext) {
+  const app = await setup();
+  const server = await startWeb(app, 0, {deviceBusy: () => false, captureScreen: async () => { throw new Error('No test device'); }});
+  t.after(async () => { server.close(); await app.control.idle(); await app.close(); });
+  const request = async (path: string, body?: object) => {
+    const response = await fetch(server.url + path, body === undefined ? {} : {
+      method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify(body),
+    });
+    return {status: response.status, body: await response.json() as JsonRow};
+  };
+  const session = async () => String((await request('/api/lab/sessions', {})).body.id);
+  const url = (id: string, action?: string) => '/api/lab/sessions/' + id + (action ? '/' + action : '');
+  const list = async () => (await request('/api/lab/sessions')).body.sessions as Session[];
+  return {app, server, request, session, url, list};
+}
+
+function gate() {
+  let release!: () => void;
+  const wait = new Promise<void>(resolve => { release = resolve; });
+  return {wait, release};
+}
+
+test('a conversation can be renamed, and a later message keeps the chosen title', async t => {
+  const f = await fixture(t);
+  const id = await f.session();
+  f.app.ctx.router = {decide: async () => ({action: 'reply', text: '好的。'})};
+
+  const renamed = await f.request(f.url(id, 'rename'), {title: '  周末  出行\n计划 '});
+  assert.equal(renamed.status, 200);
+  assert.equal(renamed.body.title, '周末 出行 计划');
+  await f.request(f.url(id, 'chat'), {text: '这条消息不该变成标题', clientId: 'rename-keeps-title'});
+  await f.app.control.idle();
+  assert.equal((await f.list()).find(s => s.id === id)?.title, '周末 出行 计划');
+
+  for (const title of ['', '   ', 'x'.repeat(61), 42, undefined]) {
+    assert.equal((await f.request(f.url(id, 'rename'), {title})).status, 400, `title ${JSON.stringify(title)}`);
+  }
+  const privateTitle = await f.request(f.url(id, 'rename'), {title: '手机号：13900000000'});
+  assert.equal(privateTitle.status, 400);
+  assert.doesNotMatch(JSON.stringify(privateTitle.body), /13900000000/);
+  assert.equal((await f.list()).find(s => s.id === id)?.title, '周末 出行 计划');
+  assert.equal((await f.request(f.url('00000000-0000-0000-0000-000000000000', 'rename'), {title: '不存在'})).status, 400);
+});
+
+test('deleting a settled conversation removes only the workbench entry', async t => {
+  const f = await fixture(t);
+  const keep = await f.session(), gone = await f.session();
+  f.app.ctx.router = {decide: async () => ({action: 'new_task', kind: 'generic', title: '已结束的任务'})};
+  f.app.ctx.workers.set('builtin', {name: 'builtin', run: async () => ({status: 'done', summary: '办完了'})});
+  await f.request(f.url(gone, 'chat'), {text: '办一件事', clientId: 'delete-settled-1'});
+  await f.app.control.idle();
+  const [task] = (await f.request(f.url(gone))).body.tasks;
+  assert.equal(task.state, 'done');
+
+  assert.deepEqual((await f.request(f.url(gone, 'delete'), {})).body, {deleted: true});
+  assert.deepEqual((await f.list()).map(s => s.id), [keep]);
+  assert.equal((await f.request(f.url(gone))).status, 400);
+  assert.equal((await f.request(f.url(gone, 'chat'), {text: '还在吗', clientId: 'delete-settled-2'})).status, 400);
+  assert.equal((await f.request(f.url(gone, 'delete'), {})).status, 400);
+  // The work itself is still on record.
+  assert.equal(f.app.store.getTask(task.id)?.state, 'done');
+  assert.equal((await f.request('/api/tasks/' + task.id)).body.task.id, task.id);
+  assert.equal((await f.request(f.url(keep))).status, 200);
+});
+
+test('a conversation with work in flight cannot be deleted until that work is settled', async t => {
+  const f = await fixture(t);
+  const id = await f.session(), other = await f.session();
+  const enteredRouter = gate(), allowRoute = gate();
+  f.app.ctx.router = {decide: async () => {
+    enteredRouter.release();
+    await allowRoute.wait;
+    return {action: 'new_task', kind: 'generic', title: '等你回答的任务'};
+  }};
+  f.app.ctx.workers.set('builtin', {name: 'builtin', run: async () =>
+    ({status: 'waiting_user', reason: 'question', prompt: '几个人？', checkpoint: {waitPrompt: '几个人？'}})});
+  try {
+    await f.request(f.url(id, 'chat'), {text: '订位', clientId: 'delete-busy-1'});
+    await enteredRouter.wait;
+    // Still being routed: no task exists yet, but the request is not settled.
+    assert.equal((await f.request(f.url(id, 'delete'), {})).status, 409);
+    allowRoute.release();
+    await f.app.control.idle();
+    const [waiting] = (await f.request(f.url(other))).body.inbox;
+    assert.equal(waiting.sessionId, id);
+    const refused = await f.request(f.url(id, 'delete'), {});
+    assert.equal(refused.status, 409);
+    assert.match(refused.body.error, /没结束的任务/);
+    assert.ok((await f.list()).some(s => s.id === id));
+
+    assert.equal((await f.request(f.url(id, 'cancel'), {taskId: waiting.id})).status, 200);
+    await f.app.control.idle();
+    assert.equal((await f.request(f.url(id, 'delete'), {})).status, 200);
+    assert.deepEqual((await f.list()).map(s => s.id), [other]);
+  } finally { allowRoute.release(); }
+});
+
+test('a task whose conversation is gone is reached through the trace page, not a dead conversation', async t => {
+  const f = await fixture(t);
+  const id = await f.session(), other = await f.session();
+  f.app.ctx.router = {decide: async () => ({action: 'new_task', kind: 'generic', title: '孤立的待办'})};
+  f.app.ctx.workers.set('builtin', {name: 'builtin', run: async () =>
+    ({status: 'waiting_user', reason: 'question', prompt: '选哪家？', checkpoint: {waitPrompt: '选哪家？'}})});
+  await f.request(f.url(id, 'chat'), {text: '查分店', clientId: 'orphan-task-1'});
+  await f.app.control.idle();
+  // The interface refuses this; removing the row directly stands in for a lost race.
+  f.app.store.db.prepare('DELETE FROM lab_sessions WHERE id=?').run(id);
+  const [orphan] = (await f.request(f.url(other))).body.inbox;
+  assert.equal(orphan.title, '孤立的待办');
+  assert.equal(orphan.sessionId, undefined);
+  assert.equal(orphan.source, 'lab');
+  assert.equal(orphan.canAnswer, false);
+  assert.equal(orphan.canCancel, false);
+  assert.doesNotMatch(JSON.stringify(orphan), new RegExp(id));
+});
+
+test('the page, its scripts and its stylesheet are served, and nothing else under /lab is', async t => {
+  const f = await fixture(t);
+  const page = await fetch(f.server.url + '/lab');
+  assert.equal(page.status, 200);
+  assert.equal(page.headers.get('x-frame-options'), 'DENY');
+  const html = await page.text();
+  for (const [path, type] of [['boot.js', 'text/javascript'], ['workspace.js', 'text/javascript'], ['sessions.js', 'text/javascript'],
+    ['conversation.js', 'text/javascript'], ['detail.js', 'text/javascript'], ['workspace.css', 'text/css']]) {
+    assert.ok(html.includes('/lab/' + path) || path !== 'boot.js' && path !== 'workspace.js' && path !== 'workspace.css', path);
+    const asset = await fetch(f.server.url + '/lab/' + path);
+    assert.equal(asset.status, 200, path);
+    assert.match(asset.headers.get('content-type') ?? '', new RegExp('^' + type));
+    assert.equal(asset.headers.get('x-content-type-options'), 'nosniff');
+    await asset.arrayBuffer();
+  }
+  const missing = await fetch(f.server.url + '/lab/lab.ts');
+  assert.notEqual(missing.status, 200);
+  await missing.arrayBuffer();
+});
+
+test('every element the page script looks up exists in the page, exactly once', () => {
+  const html = readFileSync(web('lab.html'), 'utf8');
+  const script = readFileSync(web('lab-workspace.js'), 'utf8');
+  const ids = new Set([...script.matchAll(/\$\('([a-z][a-z0-9-]*)'\)/g)].map(m => m[1]));
+  // Looked up through a loop or a computed name rather than a literal.
+  for (const id of ['error', 'drawer-error', 'pause', 'resume', 'wake', 'new', 'quick-new', 'import',
+    'detail-panel', 'phone-panel', 'system-panel']) ids.add(id);
+  assert.ok(ids.size > 40, 'the lookup pattern no longer matches the script');
+  for (const id of ids) {
+    const found = html.split(`id="${id}"`).length - 1;
+    assert.equal(found, 1, `#${id} appears ${found} times in lab.html`);
+  }
+  // Controls another branch hides for guests keep the selectors it relies on.
+  assert.match(html, /<a class="nav-item" href="\/tasks">/);
+  for (const symbol of new Set([...(html + script).matchAll(/#i-([a-z]+)/g)].map(m => m[1]))) {
+    assert.ok(html.includes(`<symbol id="i-${symbol}"`), `icon ${symbol} is not defined`);
+  }
+});
+
+test('conversation list helpers: unused conversations, title search and calendar-day groups', () => {
+  const at = (iso: string, title = '查机票'): Session => ({id: iso, title, created_at: '2026-11-01T00:00:00.000Z', updated_at: iso});
+  const fresh: Session = {id: 'n', title: '新对话', created_at: '2026-12-02T01:00:00.000Z', updated_at: '2026-12-02T01:00:00.000Z'};
+  assert.equal(helpers.untouched(fresh), true);
+  assert.equal(helpers.untouched({...fresh, updated_at: '2026-12-02T01:00:05.000Z'}), false);
+  assert.equal(helpers.untouched({...fresh, title: '继续餐厅任务'}), false);
+
+  const rows = [at('2026-12-02T10:00:00Z', '查 Hotel 价格'), at('2026-12-01T10:00:00Z', '订机票'), at('2026-11-30T10:00:00Z', '附近的粤菜')];
+  assert.deepEqual(helpers.matchSessions(rows, '  hotel ').map(r => r.title), ['查 Hotel 价格']);
+  assert.deepEqual(helpers.matchSessions(rows, '机票').map(r => r.title), ['订机票']);
+  assert.equal(helpers.matchSessions(rows, '   '), rows);
+  assert.deepEqual(helpers.matchSessions(rows, '没有这个'), []);
+
+  // 00:30 on 3 December in Singapore.
+  const now = Date.parse('2026-12-02T16:30:00Z');
+  const grouped = helpers.groupSessions([
+    at('2026-12-02T16:00:00Z'),      // 3 Dec 00:00 local
+    at('2026-12-02T15:59:59Z'),      // 2 Dec 23:59 local
+    at('2026-11-26T16:00:00Z'),      // 27 Nov 00:00 local, six days back
+    at('2026-11-26T15:59:59Z'),      // 26 Nov 23:59 local, seven days back
+    at('not a date'),
+  ], now, 'Asia/Singapore');
+  assert.deepEqual(grouped.map(g => [g.label, g.rows.map(r => r.id)]), [
+    ['今天', ['2026-12-02T16:00:00Z']],
+    ['昨天', ['2026-12-02T15:59:59Z']],
+    ['7 天内', ['2026-11-26T16:00:00Z']],
+    ['更早', ['2026-11-26T15:59:59Z', 'not a date']],
+  ]);
+  // The same instants fall on different days elsewhere.
+  assert.deepEqual(helpers.groupSessions([at('2026-12-02T16:00:00Z')], now, 'America/Los_Angeles').map(g => g.label), ['今天']);
+  assert.deepEqual(helpers.groupSessions([at('2026-12-02T07:00:00Z')], now, 'America/Los_Angeles').map(g => g.label), ['昨天']);
+  assert.deepEqual(helpers.groupSessions([], now, 'Asia/Singapore'), []);
+  // A clock that is slightly behind the server must not create a "future" bucket.
+  assert.deepEqual(helpers.groupSessions([at('2026-12-03T18:00:00Z')], now, 'Asia/Singapore').map(g => g.label), ['今天']);
+
+  assert.match(helpers.greeting(8), /^早上好/);
+  assert.match(helpers.greeting(12), /^中午好/);
+  assert.match(helpers.greeting(15), /^下午好/);
+  assert.match(helpers.greeting(21), /^晚上好/);
+  assert.match(helpers.greeting(2), /^夜深了/);
+});

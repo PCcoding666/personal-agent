@@ -18,6 +18,7 @@ const HTML=readFileSync(new URL('./lab.html',import.meta.url),'utf8');
 const assets = new Map([
   ['workspace.js', 'lab-workspace.js'], ['conversation.js', 'lab-conversation.js'],
   ['detail.js', 'lab-detail.js'], ['workspace.css', 'lab-workspace.css'],
+  ['sessions.js', 'lab-sessions.js'], ['boot.js', 'lab-boot.js'],
 ].map(([path, file]) => [`/lab/${path}`, {
   type: file.endsWith('.css') ? 'text/css' : 'text/javascript',
   content: readFileSync(new URL(file, import.meta.url), 'utf8'),
@@ -114,6 +115,13 @@ export class LocalLab {
   }
   private ownsTask(id:string,taskId:string):boolean {
     return typeof taskId==='string' && labTaskOrigin(this.app,taskId)?.source===`lab:${id}`;
+  }
+  private unsettled(id:string):boolean {
+    const owner=this.app.config.owner.id;
+    const pending=this.app.store.db.prepare("SELECT 1 FROM events WHERE source=? AND owner_id=? AND status='new' LIMIT 1").get(`lab:${id}`,owner);
+    const live=new Set(this.app.control.activeWorkerTaskIds());
+    const tasks=new Set([...this.app.store.activeTasks(owner).map(t=>t.id),...live]);
+    return Boolean(pending) || [...tasks].some(taskId=>this.ownsTask(id,taskId));
   }
   private phoneState():any {
     const paused=this.manuallyPaused();
@@ -287,12 +295,26 @@ export class LocalLab {
         if(this.protectedRun(join(this.artifactRoot,run))){json(res,423,{error:'私密流程的画面受到保护'});return true;}
         res.writeHead(200,{'content-type':'image/png','cache-control':'no-store'});res.end(bytes);return true;
       }
-      const m=path.match(/^\/api\/lab\/sessions\/([a-f0-9-]+)(?:\/(chat|pause|resume|approval|answer|cancel|wake))?$/);
+      const m=path.match(/^\/api\/lab\/sessions\/([a-f0-9-]+)(?:\/(chat|pause|resume|approval|answer|cancel|wake|rename|delete))?$/);
       if(!m){json(res,404,{error:'接口不存在'});return true;}
       const [,id,action]=m;this.session(id);
       if(!action && req.method==='GET'){json(res,200,this.snapshot(id,url.searchParams.get('view')==='workspace'));return true;}
       if(req.method!=='POST'){json(res,405,{error:'方法不支持'});return true;}
       const input=await body(req);
+      if(action==='rename') {
+        const title=typeof input.title==='string'?input.title.replace(/\s+/g,' ').trim():'';
+        if(!title||title.length>60)throw new Error('标题需要 1 到 60 个字');
+        if(looksLikePrivateIdentity(title)){json(res,400,{error:privateInputNotice});return true;}
+        this.app.store.db.prepare('UPDATE lab_sessions SET title=? WHERE id=?').run(title,id);
+        json(res,200,{id,title:protectedText(title)});return true;
+      }
+      if(action==='delete') {
+        // Only the workbench entry goes away. Events, tasks and their traces stay, so a
+        // conversation with work still in flight must be settled first.
+        if(this.unsettled(id)){json(res,409,{error:'这个对话里还有没结束的任务，先取消或等它结束。'});return true;}
+        this.app.store.db.prepare('DELETE FROM lab_sessions WHERE id=?').run(id);
+        json(res,200,{deleted:true});return true;
+      }
       if(action==='wake') {
         const device=this.app.config.mobile.adbSerial||this.app.config.mobile.device;
         if(!/^[a-zA-Z0-9._:-]+$/.test(device)||device.startsWith('-'))throw new Error('当前设备不支持点亮');
