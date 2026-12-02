@@ -1,3 +1,5 @@
+import { redact } from '../context/redact.ts';
+import { looksLikePrivateIdentity } from '../private/identity.ts';
 import type { RouterDecision } from '../core/types.ts';
 
 export interface NearbyCandidate {
@@ -5,6 +7,23 @@ export interface NearbyCandidate {
   distance: string | null;
   price: string | null;
   rating: string | null;
+}
+
+export interface NearbyCard {
+  query: string;
+  candidates: NearbyCandidate[];
+}
+
+export function validNearbyCard(value: unknown): value is NearbyCard {
+  if (!value || typeof value !== 'object') return false;
+  const card = value as Partial<NearbyCard>;
+  if (!validNearbyQuery(card.query) || !validNearbyCandidates(card.candidates)) return false;
+  if (Object.keys(card).some(key => key !== 'query' && key !== 'candidates')) return false;
+  const safe = (text: string) => !/[\p{Cc}\p{Cf}]/u.test(text) && !/\bBearer\s+\S+|(?:^|\D)1[3-9]\d{9}(?:$|\D)/iu.test(text)
+    && redact(text) === text && !looksLikePrivateIdentity(text);
+  return safe(card.query) && card.candidates.every(candidate =>
+    Object.keys(candidate).every(key => ['name', 'distance', 'price', 'rating'].includes(key)) &&
+    [candidate.name, candidate.distance, candidate.price, candidate.rating].every(value => value === null || safe(value)));
 }
 
 const cuisines = /粤菜|广东菜|广式早茶|早茶|茶餐厅|川菜|湘菜|杭帮菜|江浙菜|本帮菜|鲁菜|苏菜|浙菜|闽菜|徽菜|东北菜|潮汕菜|火锅|烤肉|烧烤|日料|西餐|自助餐|海鲜|素食/;

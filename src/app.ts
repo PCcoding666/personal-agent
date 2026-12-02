@@ -18,6 +18,7 @@ import type { PublicLookup } from './plugins/workers/public-lookup.ts';
 import { qwenRunnerPlugin } from './plugins/runners/qwen.ts';
 
 export interface App {
+  readonly now: Clock;
   config: AppConfig;
   ctx: PluginContext;
   store: Store;
@@ -54,6 +55,7 @@ export async function createApp(config: AppConfig, opts: { plugins?: Plugin[]; n
         if (config.dbPath === ':memory:' && config.weixin.enabled !== true) return; // 内存库（测试/演示）不自动绑定真实微信
         const channel = new WeixinChannel({
           stateDir: config.dbPath === ':memory:' ? join(process.cwd(), 'data', 'weixin') : join(dirname(resolve(config.dbPath)), 'weixin'),
+          cardPython: config.mobile.python,
           tokenSource: config.weixin.tokenSource,
           openclawDir: config.weixin.openclawDir,
           openclawAccount: config.weixin.openclawAccount,
@@ -126,6 +128,7 @@ export async function createApp(config: AppConfig, opts: { plugins?: Plugin[]; n
   });
   const watchdog = new Watchdog(control, store, config.watchdog, now);
   return {
+    now,
     config,
     ctx,
     store,

@@ -1,4 +1,4 @@
-import { validNearbyCandidates, validNearbyQuery } from '../../mobile/nearby.ts';
+import { nearbySummary, validNearbyCard, validNearbyQuery } from '../../mobile/nearby.ts';
 import { createHash } from 'node:crypto';
 import type { WorkerTools } from '../../core/plugin.ts';
 import type { Task, WorkerOutcome } from '../../core/types.ts';
@@ -73,7 +73,16 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
     : cp.humanResumeAttempt ? [plan,cp.humanResumeAttempt] : plan;
   const key = createHash('sha256').update(JSON.stringify(attempt)).digest('hex');
   const action = tools.actions.prepare('mobile_task', key, plan);
-  if (action.state === 'committed') return { status: 'done', summary: action.result ?? '已执行，请查看先前记录' };
+  if (action.state === 'committed') {
+    // Historical actions stored just the human-readable summary.
+    if (scenario === 'nearby_restaurants' && action.result && /^[\s]*[\[{]/u.test(action.result)) {
+      let stored: unknown;
+      try { stored = JSON.parse(action.result); } catch { /* A damaged structured snapshot cannot be shown. */ }
+      if (validNearbyCard(stored)) return { status:'done', summary:nearbySummary(stored.query, stored.candidates), nearbyCard:stored };
+      return { status:'failed', error:'已保存的餐厅清单无法核对，请重新查询。' };
+    }
+    return { status:'done', summary:action.result ?? '已执行，请查看先前记录' };
+  }
   if (action.state === 'unknown' || action.state === 'failed') return { status: 'waiting_user', reason: 'question', prompt: '上次手机任务结果不明或失败，请先核对手机页面；不会自动重跑。', checkpoint: cp };
   tools.actions.markUnknown(action.id);
   try {
@@ -85,7 +94,12 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
       return {status:'waiting_device',checkpoint:cp};
     }
     if (queueTarget && result.status === 'preview_ready' && !validQueueSnapshot(result.queue,queueTarget) && !noWaitAnswer(result.queue,queueTarget)) throw new Error('等位结果缺少对应门店及桌型证据');
-    if (scenario === 'nearby_restaurants' && result.status === 'preview_ready' && !validNearbyCandidates(result.candidates)) throw new Error('尚未从手机页面核对到门店候选');
+    if (scenario === 'nearby_restaurants' && result.status === 'preview_ready') {
+      const card = {query:cp.args.nearbyQuery.trim(), candidates:result.candidates};
+      if (result.submitted !== false || !validNearbyCard(card)) throw new Error('尚未取得可展示的门店候选');
+      tools.actions.commit(action.id, JSON.stringify(card));
+      return {status:'done', summary:nearbySummary(card.query, card.candidates), nearbyCard:card};
+    }
     result.scenario=scenario;
     if(result.status==='waiting_user') {
       if (scenario==='nearby_restaurants' && result.waitReason==='screen_unlock' && !result.submitted) {

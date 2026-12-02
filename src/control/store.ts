@@ -7,6 +7,7 @@ import { ACTIVE_STATES } from '../core/types.ts';
 
 export type Clock = () => Date;
 export const MESSAGE_DISCARDED = 2;
+export const MESSAGE_UNKNOWN = 3;
 
 export interface PendingMessage {
   id: number;
@@ -401,13 +402,23 @@ export class Store {
   }
 
   discardMessage(id: number): void {
-    this.db.prepare('UPDATE messages SET sent = ? WHERE id = ? AND sent = 0').run(MESSAGE_DISCARDED, id);
+    this.db.prepare('UPDATE messages SET sent = ? WHERE id = ? AND sent IN (0, 3)').run(MESSAGE_DISCARDED, id);
+  }
+
+  acceptNearbyCard(id: number): void {
+    this.db.prepare(`UPDATE messages SET sent=1, last_error=NULL, next_attempt_at=NULL,
+      body=json_set(body,'$.data.nearbyAcceptedAt',?) WHERE id=?`).run(this.ts(), id);
+  }
+
+  parkUnknownMessage(id: number, attempts: number): boolean {
+    return this.db.prepare('UPDATE messages SET sent=?, last_error=?, next_attempt_at=NULL WHERE id=? AND sent=0 AND attempts=?')
+      .run(MESSAGE_UNKNOWN, '微信投递回执未知', id, attempts).changes > 0;
   }
 
   /** 未发出时记一次尝试；可带上失败原因和下次重试时间（ISO）。 */
   markMessage(id: number, sent: boolean, failure?: { error: string; retryAt: string }): void {
-    if (sent) this.db.prepare('UPDATE messages SET sent = 1, next_attempt_at = NULL WHERE id = ?').run(id);
-    else if (failure) this.db.prepare('UPDATE messages SET attempts = attempts + 1, last_error = ?, next_attempt_at = ? WHERE id = ?').run(failure.error.slice(0, 500), failure.retryAt, id);
+    if (sent) this.db.prepare('UPDATE messages SET sent = 1, last_error = NULL, next_attempt_at = NULL WHERE id = ?').run(id);
+    else if (failure) this.db.prepare('UPDATE messages SET sent = 0, attempts = attempts + 1, last_error = ?, next_attempt_at = ? WHERE id = ?').run(failure.error.slice(0, 500), failure.retryAt, id);
     else this.db.prepare('UPDATE messages SET attempts = attempts + 1 WHERE id = ?').run(id);
   }
 
