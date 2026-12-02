@@ -1,3 +1,4 @@
+import type { NearbyCard } from '../mobile/nearby.ts';
 // "Everything is a plugin"：harness 上下文接入、harness 执行器、通知渠道、模型、Worker 运行时都按插件注册，可替换。
 import type { InboundEvent, RouterDecision, Task, WorkerOutcome } from './types.ts';
 import type { ReviewEvidence } from '../events/review-sms.ts';
@@ -26,6 +27,7 @@ export interface InboundSource {
 }
 
 export interface OutboundMessage {
+  nearbyCard?: NearbyCard;
   type: 'text' | 'approval_card' | 'question';
   text: string;
   taskId?: string;
@@ -65,6 +67,8 @@ export interface RouterContext {
 export interface WorkerRuntime {
   name: string;
   run(task: Task, inbox: InboundEvent[], tools: WorkerTools): Promise<WorkerOutcome>;
+  /** 用户取消任务时调用：停掉任务在外部（例如云电脑上）还在跑的部分，返回一句给用户看的说明。 */
+  cancel?(task: Task): Promise<string | undefined>;
 }
 
 /** 本地 harness 执行器：以非交互方式让某个 harness 在指定目录执行一段任务。 */
@@ -115,7 +119,7 @@ export interface WorkerTools {
   requestApproval(summary: string, content: unknown): string;
   isApproved(approvalId: string, content: unknown): boolean;
   /** 测试模式开关：这类操作是否可以跳过审批直接执行（config.approval.auto；真拨电话永远 false）。 */
-  autoApprove(kind: 'run_harness' | 'phone_call' | 'mobile_task', content?: unknown): boolean;
+  autoApprove(kind: 'run_harness' | 'phone_call' | 'mobile_task' | 'computer_task', content?: unknown): boolean;
   /** 有副作用的操作先登记，结果不明时必须先回查。 */
   actions: ActionLogHandle;
   log(msg: string): void;

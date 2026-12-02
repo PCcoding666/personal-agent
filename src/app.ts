@@ -16,8 +16,10 @@ import { runnersPlugin } from './plugins/runners/index.ts';
 import { builtinWorkerPlugin } from './plugins/workers/builtin.ts';
 import type { PublicLookup } from './plugins/workers/public-lookup.ts';
 import { qwenRunnerPlugin } from './plugins/runners/qwen.ts';
+import { Computer, type ComputerLike } from './computer/remote.ts';
 
 export interface App {
+  readonly now: Clock;
   config: AppConfig;
   ctx: PluginContext;
   store: Store;
@@ -25,11 +27,17 @@ export interface App {
   ingestor: Ingestor;
   watchdog: Watchdog;
   routerName: string;
+  /** 云电脑（配置里启用时才有） */
+  computer?: ComputerLike;
+  /** 本地网页界面启动后的地址，通知里要给出页面链接时用 */
+  workbench: { url?: string };
   close(): Promise<void>;
 }
 
-export async function createApp(config: AppConfig, opts: { plugins?: Plugin[]; now?: Clock } = {}): Promise<App> {
+export async function createApp(config: AppConfig, opts: { plugins?: Plugin[]; now?: Clock; computer?: ComputerLike } = {}): Promise<App> {
   const now = opts.now ?? (() => new Date());
+  const workbench: { url?: string } = {};
+  const computer = opts.computer ?? (config.computer.enabled ? new Computer(config.computer, (m) => logSink(m)) : undefined);
   if (config.dbPath !== ':memory:') mkdirSync(dirname(resolve(config.dbPath)), { recursive: true });
 
   const ctx = new PluginContext();
@@ -54,6 +62,7 @@ export async function createApp(config: AppConfig, opts: { plugins?: Plugin[]; n
         if (config.dbPath === ':memory:' && config.weixin.enabled !== true) return; // 内存库（测试/演示）不自动绑定真实微信
         const channel = new WeixinChannel({
           stateDir: config.dbPath === ':memory:' ? join(process.cwd(), 'data', 'weixin') : join(dirname(resolve(config.dbPath)), 'weixin'),
+          cardPython: config.mobile.python,
           tokenSource: config.weixin.tokenSource,
           openclawDir: config.weixin.openclawDir,
           openclawAccount: config.weixin.openclawAccount,
@@ -74,6 +83,7 @@ export async function createApp(config: AppConfig, opts: { plugins?: Plugin[]; n
       } : {}),
       phone: config.phone,
       mobile: { ...config.mobile, model: config.mobile.model || config.worker.model },
+      ...(computer ? { computer: { computer, workbenchUrl: () => (workbench.url ? `${workbench.url}/computer` : undefined) } } : {}),
     }),
   ];
   // 后注册的同名插件覆盖先注册的，测试可以传入自己的 mock
@@ -126,6 +136,7 @@ export async function createApp(config: AppConfig, opts: { plugins?: Plugin[]; n
   });
   const watchdog = new Watchdog(control, store, config.watchdog, now);
   return {
+    now,
     config,
     ctx,
     store,
@@ -133,9 +144,12 @@ export async function createApp(config: AppConfig, opts: { plugins?: Plugin[]; n
     ingestor,
     watchdog,
     routerName,
+    computer,
+    workbench,
     async close() {
       await control.idle();
       await control.cases.idle();
+      computer?.close();
       await ctx.dispose();
       store.close();
     },

@@ -183,6 +183,14 @@ test('访客任务里，在本机运行 harness 这类动作不自动放行，�
   const view=(await f.call(`/api/lab/sessions/${s}`,{cookie:a.cookie})).body;
   assert.equal(ran,0,'approval.auto 对访客的非手机任务不生效');
   assert.equal(view.tasks[0].state,'waiting_user');assert.equal(view.approvals.length,1);
+  // “待我处理”：发起人看得到自己这一项，别的访客看不到，owner 看得到
+  assert.deepEqual(view.inbox.map((i:any)=>i.id),[view.tasks[0].id]);
+  const other=await f.login('乙');const so=(await f.call('/api/lab/sessions',{cookie:other.cookie,data:{}})).body.id;
+  const foreign=(await f.call(`/api/lab/sessions/${so}`,{cookie:other.cookie})).body;
+  assert.deepEqual(foreign.inbox,[]);assert.ok(!JSON.stringify(foreign).includes('在本机执行'));
+  assert.equal((await f.call(`/api/lab/sessions/${so}?view=workspace`,{cookie:other.cookie})).body.inbox.length,0);
+  const mineAdmin=(await f.call('/api/lab/sessions',{remote:false,data:{}})).body.id;
+  assert.equal((await f.call(`/api/lab/sessions/${mineAdmin}`,{remote:false})).body.inbox.length,1);
   const approvalId=view.approvals[0].id;
   const denied=await f.call(`/api/lab/sessions/${s}/approval`,{cookie:a.cookie,data:{approvalId,approve:true}});
   assert.equal(denied.status,403);assert.match(denied.body.error,/管理员/);

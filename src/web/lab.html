@@ -1,126 +1,61 @@
 <!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PA · 工作台</title>
-<style>
-:root{--bg:#f7f7f5;--panel:#fff;--ink:#252723;--muted:#7a7e75;--line:#e5e7df;--accent:#405a43;--soft:#eef2ea;--bad:#a44335;--wait:#9a691f}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif}button,textarea,select{font:inherit}button{cursor:pointer;border:1px solid var(--line);background:var(--panel);border-radius:8px;padding:7px 12px;color:inherit}button:hover{background:var(--soft)}button:disabled{opacity:.5;cursor:default}.primary{background:var(--accent);color:white;border-color:var(--accent)}.primary:hover{background:#324936}.app{display:grid;grid-template-columns:220px minmax(340px,1fr) 360px;height:100dvh}.sidebar{background:#eeefe9;border-right:1px solid var(--line);padding:24px 14px;display:flex;flex-direction:column;gap:20px}.brand{font-size:18px;letter-spacing:-.5px;font-weight:650;padding:0 10px}.brand small{font-size:11px;letter-spacing:1.5px;color:var(--muted);margin-left:8px}.sidebar .new{background:transparent;text-align:left}.sessions{overflow:auto;flex:1}.session{display:block;width:100%;border:0;background:transparent;text-align:left;margin:4px 0;padding:12px}.session.active{background:#fff;box-shadow:0 1px 4px #00000005}.session small{display:block;color:var(--muted);font-size:11px;margin-top:4px}.foot{color:var(--muted);font-size:11px;padding:10px}.dot{display:inline-block;width:6px;height:6px;border-radius:50%;background:#5f8865;margin-right:7px}.chat{display:flex;flex-direction:column;min-width:0;min-height:0}header{height:77px;border-bottom:1px solid var(--line);padding:19px 28px;display:flex;align-items:center;justify-content:space-between;gap:15px}h1{font-size:15px;margin:0;font-weight:600}.sub{font-size:11px;color:var(--muted)}.badge{font-size:11px;background:var(--soft);padding:4px 9px;border-radius:5px;white-space:nowrap}.messages{flex:1;overflow:auto;padding:28px;scroll-behavior:smooth}.empty{padding:15vh 8px 30px;max-width:500px;margin:auto}.empty h2{font-size:27px;line-height:1.4;font-weight:500;letter-spacing:-.8px}.empty p{color:var(--muted)}.msg{max-width:740px;margin:0 auto 25px;white-space:pre-wrap;overflow-wrap:anywhere}.msg.user{background:#eaf0e5;border-radius:14px 14px 3px 14px;padding:13px 17px;margin-left:15%;max-width:85%}.msg .who{font-size:10px;color:var(--muted);letter-spacing:.6px;margin-bottom:7px}.msg.imported{opacity:.72}.msg.question{border-left:2px solid #bd913d;padding-left:16px}.divider{text-align:center;font-size:10px;color:var(--muted);margin:15px 0 30px}.composer{padding:15px 28px 23px}.input-wrap{border:1px solid #d7dbd0;border-radius:14px;background:white;padding:10px 12px;box-shadow:0 2px 7px #00000003}.input-wrap:focus-within{border-color:#829378}textarea{width:100%;border:0;outline:0;resize:none;min-height:52px;max-height:140px;background:transparent;color:var(--ink);padding:4px 3px}.input-bottom{display:flex;align-items:center;justify-content:space-between}.hint{color:var(--muted);font-size:10px}.error{color:var(--bad);font-size:12px;min-height:18px}aside{background:var(--panel);border-left:1px solid var(--line);overflow:auto}.tabs{display:flex;gap:20px;padding:25px 20px 0;border-bottom:1px solid var(--line);height:77px}.tab{border:0;border-radius:0;padding:0 0 15px;color:var(--muted);background:none}.tab.active{border-bottom:2px solid var(--accent);color:var(--accent)}.panel{padding:18px 20px}.phone-head{display:flex;justify-content:space-between;align-items:center}.phone-head b{font-size:12px}.phone-wrap{background:#f0f1ed;min-height:350px;border-radius:15px;margin:14px auto 12px;display:flex;align-items:center;justify-content:center;overflow:hidden;position:relative}.phone-wrap img{width:100%;display:block;max-height:54vh;object-fit:contain}.phone-wrap.stale{opacity:.45}.phone-empty{padding:100px 15px;color:var(--muted);font-size:12px}.actions{display:flex;gap:8px}.actions button{flex:1;font-size:12px}.state{font-size:11px;margin:8px 0 16px;color:var(--muted)}.capabilities{border-top:1px solid var(--line);margin-top:20px;padding-top:16px;font-size:11px;color:var(--muted)}.capabilities strong{color:var(--ink);display:block;margin-bottom:7px;font-weight:500}.capabilities span{display:inline-block;background:#f6f7f3;padding:3px 6px;border-radius:4px;margin:3px 2px 0 0}.capabilities .yes{color:#46744d;background:#edf4e9}.task{padding:12px 0;border-bottom:1px solid var(--line)}.task h3{font-size:12px;margin:5px 0;font-weight:500}.status{font-size:10px;display:inline-block;color:var(--muted)}.status.running,.status.queued{color:#41698a}.status.waiting_user,.status.incomplete{color:var(--wait)}.status.error,.status.failed,.status.blocked{color:var(--bad)}.status.done,.status.success{color:var(--accent)}.task p{font-size:11px;color:var(--muted);margin:4px 0;overflow-wrap:anywhere}.trace-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;font-size:12px}.trace-row{border-left:1px solid var(--line);padding:0 0 14px 14px;margin-left:4px;position:relative}.trace-row:before{position:absolute;content:'';width:5px;height:5px;border-radius:50%;background:#a5afa0;left:-3px;top:7px}.trace-row .line{display:flex;justify-content:space-between;font-size:11px}.trace-row small{font-size:10px;color:var(--muted)}.trace-row .why{font-size:10px;color:var(--bad)}.trace-row a,.evidence-link{font-size:10px;color:var(--accent)}select{width:100%;padding:8px;border:1px solid var(--line);border-radius:7px;background:#fff;margin-bottom:15px;font-size:11px}.approval{border:1px solid #d9bf8e;padding:13px;margin:13px 0;border-radius:8px;font-size:12px}.approval button{margin:8px 6px 0 0}.hidden{display:none!important}.toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:#283528;color:white;padding:9px 16px;border-radius:9px;font-size:12px;z-index:10}.screen-link{font-size:10px;color:var(--muted);text-decoration:none}@media(max-width:1050px){.app{grid-template-columns:170px minmax(300px,1fr) 300px}.sidebar{padding:20px 10px}header,.messages,.composer{padding-left:20px;padding-right:20px}}@media(max-width:780px){.app{grid-template-columns:1fr;height:auto}.sidebar{display:none}.chat{height:75dvh}aside{border-left:0;border-top:1px solid var(--line)}.phone-wrap{max-width:280px}.phone-wrap img{max-height:70vh}}
-
-/* Keep system visibility outside the conversation and its scroll area. */
-.app{grid-template-rows:auto minmax(0,1fr)}.global{grid-column:1/-1;background:#fcfdf9;border-bottom:1px solid var(--line);padding:13px 22px 15px;min-width:0}.global-head{display:flex;align-items:center;gap:16px;margin-bottom:10px}.global-head h2{font-size:12px;margin:0;font-weight:650}.global-summary{display:flex;gap:12px;font-size:11px;color:var(--muted);flex:1}.service-status{font-size:10px;color:var(--accent)}.architecture{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:22px}.arch-node{position:relative;border:1px solid var(--line);background:white;border-radius:9px;padding:9px 12px;min-width:0}.arch-node:not(:last-child):after{content:'→';position:absolute;right:-18px;top:22px;color:#a1aa9b}.arch-label{font-size:11px;font-weight:600;display:flex;justify-content:space-between;gap:8px}.arch-detail{font-size:10px;color:var(--muted);overflow-wrap:anywhere;margin-top:3px}.signal{width:6px;height:6px;flex-shrink:0;border-radius:50%;background:#aab1a5;display:inline-block;margin-top:6px}.arch-node[data-state=running]{border-color:#9eb3cc;background:#f5f9fc}.arch-node[data-state=running] .signal{background:#4677a0;box-shadow:0 0 0 3px #e0eaf4}.arch-node[data-state=error]{border-color:#dcb8b0;background:#fff8f5}.arch-node[data-state=error] .signal{background:var(--bad)}.arch-node[data-state=success] .signal{background:#658d65}.arch-node[data-state=waiting] .signal{background:var(--wait)}.global-tasks{font-size:11px;color:var(--muted);margin-top:8px}.global-tasks summary{cursor:pointer;display:inline-block}.global-list{max-height:150px;overflow:auto;padding-top:5px}.global-item{display:flex;align-items:center;gap:10px;border-top:1px solid var(--line);padding:6px 0}.global-item .label{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.global-item button{font-size:10px;padding:2px 7px}.current{border-bottom:1px solid var(--line);background:#f0f3ec;padding:14px 28px;flex-shrink:0}.current-head{display:flex;align-items:center;justify-content:space-between;font-size:11px;color:var(--accent);margin-bottom:7px}.current-head button{border:0;background:none;font-size:10px;padding:0;color:var(--muted)}.current-list{max-height:190px;overflow:auto}.current-item+.current-item{margin-top:10px;border-top:1px solid #dce2d6;padding-top:10px}.current-title{font-size:13px;font-weight:550;overflow-wrap:anywhere;margin:4px 0}.current-meta{display:flex;gap:10px;flex-wrap:wrap;font-size:10px;color:var(--muted)}.current-step{font-size:12px;margin:4px 0}.current-note{font-size:11px;color:var(--wait);margin:3px 0;overflow-wrap:anywhere}.current-idle{font-size:12px;color:var(--muted)}.status.routing,.status.stopping{color:#41698a}.status.interrupted{color:var(--bad)}.status.waiting_event{color:var(--wait)}.offline .architecture,.offline .global-summary{opacity:.4}.offline .service-status{color:var(--bad)}.current.stale{opacity:.6}header{flex-shrink:0}.sidebar,aside{min-height:0}.empty{padding-top:6vh}
-@media(max-width:1050px){.global{padding:12px 16px}.architecture{gap:15px}.arch-node{padding:8px}.arch-node:not(:last-child):after{right:-13px}.current{padding:12px 20px}.global-head{gap:8px}.global-summary{gap:8px}}@media(max-width:780px){.app{grid-template-rows:auto auto auto}.global{padding:12px}.architecture{display:flex;overflow-x:auto;padding-bottom:3px;gap:18px}.arch-node{flex:0 0 165px}.arch-node:not(:last-child):after{right:-15px}.global-head{flex-wrap:wrap}.global-summary{order:3;flex-basis:100%}.service-status{margin-left:auto}.current-list{max-height:170px}header{height:auto;min-height:77px;padding-top:14px;padding-bottom:14px}.chat{height:85dvh}.global-item{flex-wrap:wrap}}
-.guest #global,.guest #import,.guest #pause,.guest #resume,.guest #wake,.guest a[href="/tasks"]{display:none!important}</style></head><body><div class="app">
-<section class="global" id="global" aria-label="全局架构与状态"><div class="global-head"><h2>架构 & 状态</h2><div id="global-summary" class="global-summary">正在读取全局状态…</div><div id="service-status" class="service-status">连接中</div></div><div id="architecture" class="architecture"></div><details id="global-tasks" class="global-tasks"><summary id="global-tasks-label">查看全局任务</summary><div id="global-list" class="global-list"></div></details><details id="tracked-cases" class="global-tasks" hidden><summary id="case-count">跟踪事项</summary><div id="case-list" class="global-list"></div></details></section>
-<nav class="sidebar"><div class="brand">PA <small>WORKSPACE</small></div><button class="new" id="new">＋ 新对话</button><div class="sessions" id="sessions"></div><div><button id="import" class="new">↗ 接续最近餐厅对话</button><div class="foot"><span class="dot"></span>本地测试 · 回复留在这里<br>同一个 PA，同一台 Redmi</div></div></nav>
-<section class="chat"><header><div><h1 id="title">手机任务工作台</h1><div class="sub" id="connection">连接中</div></div><div><a href="/tasks" class="screen-link" style="margin-right:12px">全部任务轨迹 ↗</a><span class="badge">手机任务</span></div></header><section class="current" id="current" aria-label="当前任务状态"><div class="current-head"><b id="current-label">当前任务</b><button id="show-trace">查看执行记录 ↗</button></div><div id="current-list" class="current-list">读取任务状态…</div></section><div class="messages" id="messages"><div class="empty"><div class="sub">PERSONAL AGENT</div><h2>把任务交给 PA，<br>看着它一步步完成。</h2><p>在这里继续指示、看手机画面，或接手处理。实际进度和卡点都会留在同一段对话中。</p></div></div><div class="composer"><div class="error" id="error"></div><form id="compose" class="input-wrap"><textarea id="input" aria-label="给 PA 的指示" placeholder="告诉 PA 要做什么，或补充刚才的任务…"></textarea><div class="input-bottom"><span class="hint">Enter 发送 · Shift + Enter 换行</span><button id="send" class="primary">发送 ↑</button></div></form></div></section>
-<aside><div class="tabs"><button class="tab active" data-tab="phone">手机画面</button><button class="tab" data-tab="execution">执行记录</button></div>
-<div class="panel" id="phone"><div class="phone-head"><b>Redmi</b><div><button id="wake">点亮</button> <button id="refresh-screen" title="刷新手机画面">↻</button></div></div><div class="phone-wrap" id="phone-wrap"><div class="phone-empty" id="phone-empty">正在连接手机画面…</div><img id="screen" class="hidden" alt="当前 Redmi 手机画面"></div><div class="sub" id="screen-time">尚未取得画面</div><div class="state" id="phone-state">读取执行状态…</div><div class="actions"><button id="pause">暂停，手动接管</button><button id="resume" class="primary" disabled>继续执行</button></div><div class="capabilities"><strong>手机工具</strong><span class="yes">应用内查询</span><span class="yes">原生表单私密填写</span><span class="yes">美团取号 · 需单独确认</span><p>资料不足时，在 Mac 的 PA 私密填写窗口输入。涉及付款或提交时，按任务提示在手机上核对。</p></div><div id="approvals"></div><div id="tasks"></div></div>
-<div class="panel hidden" id="execution"><div class="trace-head"><b>真实执行轨迹</b><span class="hint">持续更新</span></div><select id="run-select" aria-label="选择执行记录"><option value="control">接收、路由与回传</option></select><div id="trace-info" class="sub"></div><div id="trace" style="margin-top:16px"></div></div></aside></div>
-<script>
-const $=id=>document.getElementById(id),esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const status={routing:'理解指示中',stopping:'正在停止',interrupted:'执行已中断',idle:'空闲',paused:'已暂停',pausing:'正在暂停',running:'正在执行',queued:'等待执行',success:'完成',done:'已完成',failed:'未完成',error:'执行失败',blocked:'规则阻止',waiting_user:'等待你处理',incomplete:'尚未完成',cancelled:'已取消',waiting_event:'等待事件',new:'已收到',delivered:'已派发',replied:'已回复'};
-const names={device_queue:'等待 Redmi',recovery_skip:'跳过已被后续指示替代的重试',receive:'收到指示',route:'理解与分派',worker:'执行任务',approval_policy:'检查动作权限',approval_wait:'等待审批',answer_wait:'等待你处理',result_send:'回传结果',execute:'本次手机执行',connect:'连接手机',launch_app:'启动应用',get_state:'读取页面',screenshot:'保存页面证据',achat:'模型判断',inference_attempt:'模型请求',backoff:'重试前等待',agent_run:'手机操作过程',tool_policy:'动作检查',click:'点击',type:'输入搜索词',system_button:'返回 / 搜索',swipe:'滑动',complete:'结束本轮读取',evidence:'核实页面信息',restore_keyboard:'恢复输入法',wait:'等待页面加载'};
-Object.assign(names,{
- private_intake:'等待私密填写',private_fill:'填写并核对私密资料',registration_review:'在手机上复核报名',
- public_homepage_model:'模型识别官网',public_homepage_parse:'读取官网判断',public_homepage_check:'检查官网地址',
- public_page_read:'抓取公开网页',public_link_selection:'筛选同站链接',public_summary_model:'模型核对网页',
- public_search_request:'等待公开检索服务',public_retry_wait:'等待限流重试',
- public_response_check:'核对模型响应',public_result_check:'核验结论与来源',
-});
-
-const why={registration_choice:'等待选择票种',registration_form:'等待处理报名表',mobile_busy:'Redmi 正被其他任务使用',mobile_paused:'手机已暂停，等待继续执行',mobile_user_wait:'前一个手机任务等待人工处理',mobile_queue:'等待前面的手机任务',worker_capacity:'等待执行名额',device_ready:'已轮到本任务',waiting_device:'手机被占用，已重新排队',router_error:'理解与分派调用失败',explicit_approval_required:'需要本次动作的明确同意',ok:'',policy_rejected:'命中操作规则',stale_target:'页面已变化，旧目标被拒绝',search_only:'只允许在搜索框输入',human_verification:'等待手动处理手机上的验证或登录',manual_takeover:'你请求了手动接管',evidence_incomplete:'页面证据不完整',verification_blocked:'页面核实被阻止',provider_rate_limit:'模型限流',channel_accepted:'接口已接受',user_answered:'已收到你的回复',read_or_configured_auto:'只读动作可执行',failed:'未完成',waiting_user:'等待你处理'};
-Object.assign(why,{private_input:'等待私密填写或在手机上接管',private_fill:'等待手机表单就绪',private_review:'请在手机上核对',manual_profile:'已停止自动填写'});
-const emptyHTML=$('messages').innerHTML;
-let sessionId=localStorage.getItem('pa-lab-session'),snapshot,lastMessages='',lastRuns='',polling=false,screenBusy=false,screenUrl,screenEpoch=0,statusFresh=false,statusReceived=0,connectionError='';
-const time=s=>s?new Date(s).toLocaleTimeString('zh-CN',{timeZone:'Asia/Singapore',hour:'2-digit',minute:'2-digit',second:'2-digit'}):'';
-async function api(path,method='GET',data){const r=await fetch(path,{method,headers:data?{'content-type':'application/json'}:{},body:data?JSON.stringify(data):undefined});if(r.status===401){location.href='/login';throw new Error('请先登录');}const result=await r.json();if(!r.ok)throw new Error(result.error||'请求未成功');return result;}
-function fail(e){$('error').textContent=e.message||String(e);}
-function hideScreen(message){
- screenEpoch++;
- if(screenUrl){URL.revokeObjectURL(screenUrl);screenUrl=undefined;}
- $('screen').removeAttribute('src');$('screen').classList.add('hidden');
- $('phone-empty').classList.remove('hidden');$('phone-empty').textContent=message;
- $('screen-time').textContent='';
-}
-async function makeSession(resumeRecent=false){const s=await api('/api/lab/sessions','POST',{resumeRecent});sessionId=s.id;localStorage.setItem('pa-lab-session',sessionId);lastMessages='';await refresh();$('input').focus();}
-async function refresh(){if(polling)return;polling=true;try{
- const all=await api('/api/lab/sessions');if(!sessionId||!all.sessions.some(s=>s.id===sessionId)){sessionId=all.sessions[0]?.id;if(!sessionId){polling=false;await makeSession();return;}localStorage.setItem('pa-lab-session',sessionId);}
- $('sessions').innerHTML=all.sessions.map(s=>`<button class="session ${s.id===sessionId?'active':''}" data-session="${s.id}">${esc(s.title)}<small>${time(s.updated_at)}</small></button>`).join('');
- snapshot=await api('/api/lab/sessions/'+sessionId);document.body.classList.toggle('guest',snapshot.viewer?.role==='guest');statusFresh=true;statusReceived=performance.now();if(connectionError&&$('error').textContent===connectionError)$('error').textContent='';connectionError='';renderStatus();$('title').textContent=snapshot.session.title;$('connection').textContent='已连接 · 对话与执行记录自动保存';
- const signature=JSON.stringify(snapshot.messages);if(signature!==lastMessages){const nearEnd=$('messages').scrollHeight-$('messages').scrollTop-$('messages').clientHeight<120;lastMessages=signature;$('messages').innerHTML=snapshot.messages.length?snapshot.messages.map(m=>`<div class="msg ${m.role==='user'?'user':''} ${m.type||''} ${m.imported?'imported':''}"><div class="who">${m.role==='user'?'你':'PA'} · ${time(m.at)}${m.imported?' · 历史对话':''}${m.role==='user'?' · '+esc(status[m.status]||m.status):''}</div>${esc(m.text)}</div>`).join(''):emptyHTML;if(nearEnd||snapshot.messages.length<4)$('messages').scrollTop=$('messages').scrollHeight;}
- const p=snapshot.phone;if(p.screenBlocked)hideScreen(p.screenBlocked==='private'?'私密流程的画面受到保护':'人工接管期间暂停显示手机画面');
- $('phone-state').textContent=p.manualPaused&&p.privateProfile?'手机处于人工接管。私密页面清除后，点击继续执行可恢复。':p.privateProfile?'需要资料时，Mac 会打开私密填写窗口。受保护页面清除后，已排队的手机任务会继续。':{idle:'当前没有手机任务执行，可以直接给出指示。',running:'PA 正在操作手机。需要接手时请先暂停。',pausing:'正在暂停，等待当前执行停止后再操作手机…',paused:'执行已停止。现在可以在 Redmi 上手动操作。'}[p.state];
- $('pause').disabled=p.manualPaused;
- $('resume').disabled=p.state==='pausing'||(!p.manualPaused&&(p.privateProfile||!snapshot.tasks.some(t=>t.state==='waiting_user'&&['human_verification','manual_takeover'].includes(t.waitReason))));
- $('approvals').innerHTML=snapshot.approvals.map(a=>`<div class="approval">${esc(a.summary)}<br><button class="primary" data-approval="${a.id}" data-approve="true">同意这次动作</button><button data-approval="${a.id}" data-approve="false">拒绝</button></div>`).join('');
- $('tasks').innerHTML=snapshot.tasks.slice(-4).reverse().map(t=>`<div class="task"><span class="status ${t.state}">${status[t.state]||t.state}</span><h3>${esc(t.title)}</h3>${t.result?`<p>${esc(t.result)}</p>`:''}${t.canCancel?`<button data-cancel-task="${esc(t.id)}">取消任务</button>`:''}</div>`).join('');
- const runs=snapshot.runs.map(r=>r.id).join();if(lastRuns!==runs){const prev=$('run-select').value;lastRuns=runs;$('run-select').innerHTML='<option value="control">接收、路由与回传</option>'+snapshot.runs.map(r=>`<option value="${r.id}">手机执行 · ${time(r.steps[0]?.at)} · ${status[r.status]||r.status}</option>`).join('');$('run-select').value=snapshot.runs.some(r=>r.id===prev)?prev:(snapshot.runs.at(-1)?.id||'control');}renderTrace();
- }catch(e){statusFresh=false;hideScreen('状态连接中断，等待恢复');renderStatus();$('connection').textContent='连接中断，正在重试';connectionError=e.message||String(e);fail(e);}finally{polling=false;}}
-const elapsed=(at,now)=>at&&Number.isFinite(Date.parse(at))?Math.max(0,now-Date.parse(at)):0;
-function duration(ms){const sec=Math.floor(ms/1000);return sec<60?sec+' 秒':sec<3600?Math.floor(sec/60)+' 分 '+sec%60+' 秒':Math.floor(sec/3600)+' 小时 '+Math.floor(sec%3600/60)+' 分';}
-const queueText=a=>a.queuePosition?'Redmi 队列第 '+a.queuePosition+' 位':'';
-function activityCard(a,now){const step=a.step;const waiting=a.state==='waiting_user';return `<div class="current-item" data-activity="${esc(a.id)}"><span class="status ${esc(a.state)}">${esc(queueText(a)||status[a.state]||a.state)}</span><div class="current-title">${esc(a.title)}</div>${step?`<div class="current-step">${esc(names[step.name]||step.name)} <span class="sub">· 第 ${step.attempt||1} 次 · ${duration(step.durationMs??elapsed(step.at,now))}</span></div>`:''}<div class="current-meta"><span>任务已历时 ${duration(elapsed(a.startedAt,now))}</span>${waiting?`<span>其中本次等待 ${duration(elapsed(a.waitingSince,now))}</span>`:''}<span>${esc(a.kind==='request'?'已收到指示':a.id)}</span></div>${a.waitReason&&(waiting||a.queuePosition)?`<div class="current-note">${esc((waiting&&a.waitPrompt)||why[a.waitReason]||(a.waitReason.startsWith('approval:')?'等待这次动作的审批':'等待你补充信息'))}</div>`:''}${a.state==='stopping'?'<div class="current-note">已请求停止，执行器尚未退出。</div>':''}${a.state==='interrupted'?'<div class="current-note">没有正在运行的执行器，请查看记录确认中断原因。</div>':''}</div>`;}
-function renderStatus(){
- $('global').classList.toggle('offline',!statusFresh);$('current').classList.toggle('stale',!statusFresh);
- if(!statusFresh){$('service-status').textContent='连接中断 · 以下为上次状态';$('current-label').textContent='当前状态未更新';return;}
- const s=snapshot.system;if(!s)return;const now=Date.parse(s.at)+(performance.now()-statusReceived),c=s.counts;
- $('service-status').textContent='服务在线 · 已运行 '+duration(s.uptimeSec*1000+performance.now()-statusReceived)+' · '+time(s.at)+' 更新';
- $('global-summary').innerHTML=`<span>理解中 <b>${c.routing}</b></span><span>执行中 <b>${c.executing}</b></span><span>排队 <b>${c.queued}</b></span><span>等你处理 <b>${c.waiting}</b></span><span>后台跟进 <b>${c.watching}</b></span>`;
- const last=r=>r?`${status[r.status]||r.status} · ${duration(r.durationMs||0)} · ${time(r.endedAt)}`:'尚无调用记录';
- const observation={observed:'画面可读取',unknown:'画面连接尚未验证',error:'画面读取失败',stale:'画面状态已过期',protected:'画面受到保护'}[s.phone.observation.state];
- const nodes=[
-  {label:'01  本地工作台',state:'success',detail:s.channel.weixinEnabled?'本地回复 · 微信入口仍开启':'本地回复 · 微信入口已关闭',note:'会话与消息持久保存'},
-  {label:'02  理解与分派',state:s.router.state,detail:s.router.name,note:s.router.state==='running'?'正在理解并分派指示':'最近调用：'+last(s.router.last)},
-  {label:'03  任务执行',state:c.executing?'running':c.waiting?'waiting':'idle',detail:s.worker.runtime+' · 手机模型配置：'+s.worker.model,note:s.worker.mobileEnabled?`${c.executing} 个执行中 · ${c.queued} 个排队 · 最近：${last(s.worker.last)}`:'手机执行未启用'},
-  {label:'04  手机界面',state:s.phone.observation.state==='error'?'error':['pausing','paused'].includes(s.phone.state)?'waiting':s.phone.state==='running'?'running':s.phone.observation.state==='observed'?'success':'idle',detail:s.phone.device+' · '+(status[s.phone.state]||s.phone.state),note:observation+(s.phone.observation.at?' · '+time(s.phone.observation.at):'')},
-  {label:'05  结果与轨迹',state:s.result.last?.status==='error'?'error':s.result.last?'success':'idle',detail:'对话记录 · 步骤耗时 · 页面证据',note:'最近回传：'+last(s.result.last)}
- ];
- $('architecture').innerHTML=nodes.map(n=>`<div class="arch-node" data-state="${n.state}"><div class="arch-label">${n.label}<i class="signal"></i></div><div class="arch-detail">${esc(n.detail)}</div><div class="arch-detail">${esc(n.note)}</div></div>`).join('');
- const cases=snapshot.cases||[];
- $('tracked-cases').hidden=cases.length===0;
- $('case-count').textContent='跟踪事项 · '+cases.filter(c=>['open','notifying'].includes(c.state)).length+' 项未结案';
- const caseState={open:'等待审核结果',notifying:'等待微信通知送达',closed:'已结案',stopped:'已停止跟踪'};
- const facts={pending:'审核中',submitted:'申请已提交',approved:'审核通过',rejected:'审核未通过',unclear:'短信未给出明确结论'};
- $('case-list').innerHTML=cases.map(c=>{
-   const connection={unavailable:'手机暂时不可读，重连后补查',binding_changed:'微信绑定已变更',unchecked:'等待首次检查'}[c.sourceStatus];
-   const reason=c.reviewStatus==='keep_open'?'中控决定继续跟踪':c.reviewStatus==='model_unavailable'?'等待中控复核':c.reviewStatus==='close_authorized'?'中控已核对最终结果':c.reviewStatus==='awaiting_model'?'等待中控判断':'证据需复核';
-   const source={organizer_sms:'主办方短信',official_form:'官网回执'}[c.decisionSource];
-   const basis=source&&c.evidenceTime?source+' '+time(c.evidenceTime)+' · '+(facts[c.decisionFact]||'待复核'):facts[c.latestFact];
-   return `<div class="global-item"><b>${esc(caseState[c.state]||c.state)}</b><span>${esc(c.goal)}</span><span class="sub">${esc([basis,reason,connection,c.lastChecked?'最近检查 '+time(c.lastChecked):''].filter(Boolean).join(' · '))}</span></div>`;
- }).join('');
- $('global-tasks-label').textContent=s.activity.length?`查看全局任务 · ${s.activity.length} 项（跨会话）`:'全局当前没有未结束任务';
- $('global-list').innerHTML=s.activity.map(a=>`<div class="global-item"><span class="status ${esc(a.state)}">${esc(queueText(a)||status[a.state]||a.state)}</span><span class="label" title="${esc(a.title)}">${esc(a.title)}</span><span>${esc(a.queuePosition?(why[a.waitReason]||names.device_queue):a.state==='waiting_user'&&why[a.waitReason]?why[a.waitReason]:a.step?names[a.step.name]||a.step.name:'')} · ${duration(elapsed(a.step?.at||a.startedAt,now))}</span>${a.sessionId?`<button data-open-session="${esc(a.sessionId)}">${a.sessionId===sessionId?'当前对话':'进入对话'}</button>`:a.kind==='task'?`<a href="/tasks#${encodeURIComponent(a.id)}">查看轨迹</a>`:`<span>${esc(a.source)} 来源</span>`}</div>`).join('')||'所有执行器已空闲。';
- $('current-label').textContent=snapshot.activity.length?`当前对话 · ${snapshot.activity.length} 项进行中`:'当前对话 · 暂无正在执行的任务';
- if(snapshot.activity.length){$('current-list').innerHTML=snapshot.activity.map(a=>activityCard(a,now)).join('');}
- else {const t=snapshot.latestTask;$('current-list').innerHTML=t?`<div class="current-idle">最近任务 <span class="status ${esc(t.state)}">${esc(status[t.state]||t.state)}</span></div><div class="current-title">${esc(t.title)}</div>${t.result?`<div class="current-note">${esc(t.result.slice(0,180))}${t.result.length>180?'…':''}</div>`:''}`:'<div class="current-idle">发出指示后，这里会持续显示当前步骤、耗时和卡点。</div>';}
-}
-function renderTrace(){if(!snapshot)return;const run=snapshot.runs.find(r=>r.id===$('run-select').value);const rows=run?run.steps:snapshot.trace;$('trace-info').innerHTML=run?`${esc(run.summary||'执行中，尚无最终结果')}${run.evidence?`<br><a class="evidence-link" target="_blank" rel="noopener" href="${run.evidence}">查看本次历史画面 ↗</a>`:''}`:'每次请求、分派、审批等待和回传均单独记录。';$('trace').innerHTML=rows.slice(-100).map(r=>{const ms=r.durationMs??Math.max(0,Date.now()-Date.parse(r.at));return `<div class="trace-row"><div class="line"><span>${esc(names[r.name]||r.name)}</span><span>${(ms/1000).toFixed(2)} 秒</span></div><small>${time(r.at)} · 第 ${r.attempt||1} 次 · <span class="status ${r.status}">${status[r.status]||r.status}</span></small>${r.reason&&why[r.reason]!==''?`<div class="why">${esc(why[r.reason]||r.reason)}</div>`:''}${(r.artifacts||[]).map(a=>`<a target="_blank" rel="noopener" href="${a}">页面证据 ↗</a>`).join('')}</div>`;}).join('')||'<div class="sub">发出指示后，这里会显示真实步骤。</div>';}
-async function getScreen(){
- if(screenBusy||document.hidden||!statusFresh||snapshot?.phone?.screenBlocked)return;
- screenBusy=true;const epoch=screenEpoch;
- try{
-  const r=await fetch('/api/lab/screen',{cache:'no-store'});
-  if(!r.ok)throw new Error((await r.json()).error);
-  const blob=await r.blob();
-  if(epoch!==screenEpoch||document.hidden||!statusFresh||snapshot?.phone?.screenBlocked)return;
-  if(screenUrl)URL.revokeObjectURL(screenUrl);
-  screenUrl=URL.createObjectURL(blob);
-  $('screen').src=screenUrl;$('screen').classList.remove('hidden');$('phone-empty').classList.add('hidden');
-  $('phone-wrap').classList.remove('stale');
-  $('screen-time').textContent=(r.headers.get('x-screen-source')==='worker'?'最近一次执行画面':'当前画面')+' · '+time(r.headers.get('x-captured-at'));
- }catch(e){if(epoch===screenEpoch)hideScreen(e.message||'当前没有可显示的画面');}
- finally{screenBusy=false;}
-}
-$('compose').onsubmit=async e=>{e.preventDefault();const text=$('input').value.trim();if(!text)return;hideScreen('等待最新手机状态');$('send').disabled=true;$('error').textContent='';try{await api('/api/lab/sessions/'+sessionId+'/chat','POST',{text,clientId:crypto.randomUUID()});$('input').value='';await refresh();$('messages').scrollTop=$('messages').scrollHeight;}catch(e){fail(e);}finally{$('send').disabled=false;}};
-$('input').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();$('compose').requestSubmit();}};
-$('new').onclick=()=>makeSession().catch(fail);$('import').onclick=()=>makeSession(true).catch(fail);$('sessions').onclick=e=>{const b=e.target.closest('[data-session]');if(b){sessionId=b.dataset.session;localStorage.setItem('pa-lab-session',sessionId);lastMessages='';refresh();}};
-for(const b of document.querySelectorAll('[data-tab]'))b.onclick=()=>{document.querySelectorAll('[data-tab]').forEach(t=>t.classList.toggle('active',t===b));$('phone').classList.toggle('hidden',b.dataset.tab!=='phone');$('execution').classList.toggle('hidden',b.dataset.tab!=='execution');};
-for(const action of ['pause','resume'])$(action).onclick=async()=>{hideScreen('等待最新手机状态');try{await api('/api/lab/sessions/'+sessionId+'/'+action,'POST',{});await refresh();}catch(e){fail(e);}};
-$('tasks').onclick=async e=>{const b=e.target.closest('[data-cancel-task]');if(!b)return;b.disabled=true;try{
- const result=await api('/api/lab/sessions/'+sessionId+'/cancel','POST',{taskId:b.dataset.cancelTask});
- if(result.outcome==='error')throw new Error(result.error);
- await refresh();
- }catch(error){b.disabled=false;fail(error);}
-};
-$('approvals').onclick=async e=>{const b=e.target.closest('[data-approval]');if(b)try{await api('/api/lab/sessions/'+sessionId+'/approval','POST',{approvalId:b.dataset.approval,approve:b.dataset.approve==='true'});await refresh();}catch(e){fail(e);}};
-$('wake').onclick=async()=>{try{await api('/api/lab/sessions/'+sessionId+'/wake','POST',{});await getScreen();}catch(e){fail(e);}};
-$('show-trace').onclick=()=>document.querySelector('[data-tab=execution]').click();$('global-list').onclick=e=>{const b=e.target.closest('[data-open-session]');if(b){sessionId=b.dataset.openSession;localStorage.setItem('pa-lab-session',sessionId);lastMessages='';refresh();}};setInterval(()=>{if(!document.hidden)renderStatus();},1000);
-$('run-select').onchange=renderTrace;$('refresh-screen').onclick=getScreen;document.addEventListener('visibilitychange',()=>{if(document.hidden)hideScreen('等待最新手机状态');else refresh().then(getScreen);});refresh().then(getScreen);setInterval(()=>{if(!document.hidden)refresh();},2000);setInterval(getScreen,5000);
-</script></body></html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>PA · 工作台</title>
+  <link rel="stylesheet" href="/lab/workspace.css">
+  <script type="module" src="/lab/workspace.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="monogram" aria-hidden="true">PA</span>工作台</div>
+    <button id="toggle-nav" aria-expanded="false" aria-controls="sidebar">会话</button>
+    <span id="service-status" role="status">连接中</span>
+    <button id="open-inbox" aria-controls="inbox-view">待我处理 <b id="inbox-count">—</b></button>
+    <button id="open-phone">手机画面</button>
+    <button id="open-system">系统状态</button>
+  </header>
+  <div class="workspace">
+    <nav class="sidebar" id="sidebar" aria-label="会话导航">
+      <button class="new-session" id="new">＋ 新对话</button>
+      <h2>我的对话</h2>
+      <div id="sessions"></div>
+      <div class="sidebar-foot">
+        <button id="nav-system">系统状态</button>
+        <button id="import">接续最近微信对话</button>
+        <a href="/computer">云电脑 ↗</a>
+        <a href="/tasks">全部任务轨迹 ↗</a>
+      </div>
+    </nav>
+    <main>
+      <section id="chat-view" aria-labelledby="title">
+        <header class="view-head"><div class="eyebrow">当前对话</div><h1 id="title">工作台</h1></header>
+        <div id="messages" aria-label="对话与任务"></div>
+        <footer class="composer">
+          <form id="compose"><textarea id="input" rows="2" maxlength="6000" aria-label="给 PA 的指示" placeholder="告诉 PA 要做什么，或继续刚才的任务…" required></textarea>
+            <div class="input-bottom"><span>Enter 发送 · Shift + Enter 换行</span><button id="send" class="primary">发送 ↑</button></div>
+          </form>
+        </footer>
+      </section>
+      <section id="inbox-view" hidden aria-labelledby="inbox-title">
+        <header class="view-head with-action"><div><div class="eyebrow">所有会话</div><h1 id="inbox-title" tabindex="-1">待我处理</h1></div><button id="back-chat">返回对话</button></header>
+        <div id="inbox-list"></div>
+      </section>
+      <p id="error" role="alert" hidden></p>
+    </main>
+  </div>
+  <dialog id="drawer" aria-labelledby="drawer-title">
+    <header class="drawer-head"><div><div class="eyebrow" id="drawer-scope"></div><h2 id="drawer-title"></h2></div><button id="close-drawer" aria-label="关闭面板">关闭</button></header>
+    <section id="detail-panel" hidden></section>
+    <section id="phone-panel" hidden>
+      <div class="panel-heading"><h3>Redmi</h3><button id="wake">点亮</button><button id="refresh-screen">刷新画面</button></div>
+      <div id="phone-wrap"><span id="phone-empty">尚未取得画面</span><img id="screen" alt="Redmi 手机画面" hidden></div>
+      <p class="sub" id="screen-time"></p><p id="phone-state"></p>
+      <div class="action-row"><button id="pause">暂停，手动接管</button><button class="primary" id="resume" disabled>继续执行</button></div>
+    </section>
+    <section id="system-panel" hidden></section>
+    <p id="drawer-error" role="alert" hidden></p>
+  </dialog>
+</body>
+</html>
