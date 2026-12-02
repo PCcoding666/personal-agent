@@ -59,6 +59,8 @@ export interface BrowserLike {
   adoptVisibleTab(): Promise<void>;
   /** 丢掉攒着没报告的提示（新任务开始时调用，不把上一个任务的弹窗和下载带过来） */
   clearNotices?(): void;
+  /** 标签页超过 keep 个时关掉最早打开的那些（当前标签页保留），返回关了几个。之前的任务留下的标签页会一直占内存 */
+  trimTabs?(keep: number): Promise<number>;
   close(): Promise<void>;
 }
 
@@ -176,7 +178,8 @@ export interface DaemonConfig {
   /** provider 为 script 时不调模型，所有任务都按 scriptFile 里的固定步骤执行（没有模型密钥时验证整条链路用） */
   model: { provider: 'openai-compatible' | 'script'; baseUrl: string; apiKeyEnv: string; model: string; vision: boolean; scriptFile?: string };
   /** askTimeoutSec：Agent 提问后最多等多久，超时后让它按已有信息收尾，不一直占着桌面 */
-  agent: { maxSteps: number; timeoutSec: number; allowScript?: boolean; askTimeoutSec?: number };
+  /** keepTabs：每个任务开始前最多保留多少个旧标签页，默认 4 */
+  agent: { maxSteps: number; timeoutSec: number; allowScript?: boolean; askTimeoutSec?: number; keepTabs?: number };
 }
 
 export const DEFAULT_DAEMON_CONFIG: DaemonConfig = {

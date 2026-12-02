@@ -145,6 +145,8 @@ export class ComputerService {
       return finish({ status: 'failed', error }, { type: 'error', text: error });
     }
     browser.clearNotices?.();
+    // 之前的任务留下的标签页会一直占内存：只在 Agent 持有控制权时清理，不动用户接管时正在用的页面。
+    if (control.get().mode === 'agent') await browser.trimTabs?.(config.agent.keepTabs ?? 4).catch(() => 0);
     store.update(run.id, { status: control.get().mode === 'human' ? 'paused' : 'running', startedAt: now().toISOString() });
     store.append(run.id, { type: 'status', text: control.get().mode === 'human' ? '桌面正由你手动接管，等你交还后开始。' : '开始执行。' });
 

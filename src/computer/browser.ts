@@ -420,6 +420,14 @@ export class CdpBrowser implements BrowserLike {
     await this.cdp.send('Page.bringToFront', {}, session).catch(() => {});
   }
 
+  async trimTabs(keep: number): Promise<number> {
+    const pages = await this.targets();
+    const extra = pages.filter((t) => t.targetId !== this.current).slice(0, Math.max(0, pages.length - Math.max(1, keep)));
+    for (const t of extra) await this.cdp.send('Target.closeTarget', { targetId: t.targetId }).catch(() => {});
+    if (extra.length) await sleep(200);
+    return extra.length;
+  }
+
   async adoptVisibleTab(): Promise<void> {
     for (const t of await this.targets()) {
       try {

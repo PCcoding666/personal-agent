@@ -205,6 +205,20 @@ test('真实浏览器：新标签页自动跟进，可切换和关闭；交还�
   assert.equal(left.tabs.length, 1);
   assert.equal(left.title, '测试首页');
 
+  // 之前的任务留下很多标签页时，只保留最近的几个；当前标签页不关。
+  await browser.newTab(`${base}/doc`);
+  await browser.newTab(`${base}/result?q=a`);
+  await browser.newTab(`${base}/result?q=b`);
+  assert.equal((await browser.snapshot()).tabs.length, 4);
+  assert.equal(await browser.trimTabs(2), 2);
+  const kept = await browser.snapshot();
+  assert.equal(kept.tabs.length, 2);
+  assert.match(kept.text, /你搜索了：b/, '当前标签页还在');
+  assert.equal(await browser.trimTabs(2), 0);
+  await browser.switchTab(0);
+  await browser.closeTab(1);
+  await browser.navigate(`${base}/`);
+
   await browser.newTab(`${base}/doc`);
   assert.equal((await browser.snapshot()).title, '文档');
   await browser.switchTab(0);
