@@ -2,6 +2,7 @@
 // 本机直连（回环地址、Host 是 127.0.0.1/localhost、没有任何代理转发头）视为管理员，沿用原来的用法；
 // 其余请求必须带邀请码换来的登录 cookie，按访客处理。
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import type { Access, Principal } from '../control/access.ts';
 
 const COOKIE = 'pa_session';
@@ -44,16 +45,20 @@ export class WebAuth {
   private now: () => number;
   private fails = new Map<string, number[]>();
   private localAdmin: boolean;
-  constructor(access: Access, opts: { localAdmin?: boolean; now?: () => number } = {}) {
+  private adminToken?: Buffer;
+  constructor(access: Access, opts: { localAdmin?: unknown; adminToken?: string; now?: () => number } = {}) {
     this.access = access;
-    this.localAdmin = opts.localAdmin !== false;
+    // 只有没配置或明确为 true 才信任回环直连；写成 "false"、0 之类也按关闭处理。
+    this.localAdmin = opts.localAdmin === undefined || opts.localAdmin === true;
+    this.adminToken = opts.adminToken ? createHash('sha256').update(opts.adminToken).digest() : undefined;
     this.now = opts.now ?? (() => Date.now());
   }
 
   /**
    * 本机直连：回环地址进来、没有任何代理头、Host 只有一个且正是本服务监听的本机地址和端口。
-   * 这只是尽力识别：在本机架一个不加转发头、又把 Host 改写成本机地址的转发器，仍会被当成本机。
-   * 那种部署要把 web.localAdmin 设为 false。
+   * 这只是尽力识别。服务只监听回环地址，所以经本机任何转发器进来的请求，对端也都是回环：
+   * 不加转发头的转发器（ssh -R、frp 或 socat 的 TCP 转发、nginx stream 等）会让对方只要把 Host 写成
+   * 本机地址就被当成本机。本机上有这类转发时，必须把 web.localAdmin 设为 false。
    */
   isLocal(req: IncomingMessage): boolean {
     if (!this.localAdmin || !LOOPBACK.has(req.socket.remoteAddress ?? '')) return false;
@@ -65,6 +70,9 @@ export class WebAuth {
 
   principal(req: IncomingMessage): Principal | undefined {
     if (this.isLocal(req)) return { role: 'admin' };
+    // 本机命令行（pa ask / approve / status）带着服务写在 data/server.json 里的令牌来，localAdmin 关掉后也认。
+    const presented = req.headers['x-pa-admin'];
+    if (this.adminToken && typeof presented === 'string' && timingSafeEqual(createHash('sha256').update(presented).digest(), this.adminToken)) return { role: 'admin' };
     const token = cookie(req);
     const guest = token ? this.access.guestByToken(token) : undefined;
     return guest ? { role: 'guest', guest } : undefined;

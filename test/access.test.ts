@@ -407,3 +407,47 @@ test('应用名单的解析：别名转包名，认不出的条目报错，旧�
  assert.throws(()=>access.setApps(old.id,['微信']),/认不出的应用/);
  store.close();
 });
+
+// ---- 独立代码审查（针对 6c5898d、3a69fe6）查出的问题的回归 ----
+
+test('邀请码失效后，访客那个等人处理的手机任务不再占着手机队列',async()=>{
+ const f=await mobileFixture();try{
+  const g=await f.guest('甲');
+  let ownerRan=0;
+  f.app.ctx.workers.set('builtin',{name:'builtin',run:async(task:any)=>{
+   if(task.title==='访客的任务')return {status:'waiting_user',reason:'question',prompt:'请在手机上完成验证码',checkpoint:{args:{goal:'x'},humanVerification:true,waitReason:'human_verification'}};
+   ownerRan++;return {status:'done',summary:'完成'};}} as any);
+  f.app.ctx.router={decide:async(e)=>({action:'new_task',kind:'mobile_task',title:e.source===`lab:${g.session}`?'访客的任务':'owner 的任务',args:{goal:e.text}})};
+  await f.say(g,'查一下','hold-guest-0001');
+  const held:any=f.app.store.db.prepare("SELECT id,state,checkpoint FROM tasks WHERE title='访客的任务'").get();
+  assert.equal(held.state,'waiting_user');assert.equal(JSON.parse(held.checkpoint).holdMobileQueue,true);
+  f.app.control.access.revokeInvite(g.id);
+  const own={session:(await f.call('/api/lab/sessions',{data:{}})).body.id as string};
+  await f.say(own,'查一下','hold-owner-0001');
+  assert.equal(ownerRan,1,'owner 的任务没有被卡住');
+  const after:any=f.app.store.db.prepare('SELECT state,result FROM tasks WHERE id=?').get(held.id);
+  assert.equal(after.state,'cancelled');assert.match(after.result,/邀请码已失效/);
+ }finally{await f.close();}
+});
+
+test('关掉 localAdmin 后，本机命令行凭 server.json 里的令牌仍是管理员；配置写成 "false" 也算关',async()=>{
+ for(const localAdmin of [false,'false',0] as any[]){
+  const f=await mobileFixture({web:{port:0,localAdmin}});try{
+   const get=(headers:Record<string,string>={})=>fetch(f.server.url+'/api/state',{headers}).then(r=>r.status);
+   assert.equal(await get(),401,String(localAdmin));
+   assert.equal(await get({'x-pa-admin':'wrong'}),401);
+   assert.equal(await get({'x-pa-admin':f.server.adminToken}),200);
+   // 令牌对经代理进来的请求同样有效（对方拿不到这个文件），但不带令牌的仍是 401
+   assert.equal(await get({'x-pa-admin':f.server.adminToken,'x-forwarded-for':'203.0.113.9'}),200);
+   const ask=await fetch(f.server.url+'/api/approval',{method:'POST',headers:{'x-pa-admin':f.server.adminToken},body:JSON.stringify({approvalId:'appr_x',approve:true})});
+   assert.equal(ask.status,200);
+  }finally{await f.close();}
+ }
+});
+
+test('应用名单只收手机端也认的包名',async()=>{
+ const {parseApps}=await import('../src/control/access.ts');
+ const {validAndroidPackage}=await import('../src/mobile/runtime.ts');
+ for(const bad of ['com.1foo.bar','com._foo.bar','com.foo.2'])assert.throws(()=>parseApps(bad),/认不出的应用/,bad);
+ for(const pkg of parseApps('美团,大众点评,淘宝,chrome,com.Foo_1.bar2'))assert.ok(validAndroidPackage(pkg),pkg);
+});

@@ -192,7 +192,7 @@ export class ControlService {
     }
     const otherWaiting=this.store.activeTasks(task.ownerId).some(other => other.id!==task.id &&
       other.kind==='mobile_task' && other.state==='waiting_user' &&
-      (other.checkpoint as {holdMobileQueue?:boolean}|undefined)?.holdMobileQueue===true);
+      (other.checkpoint as {holdMobileQueue?:boolean}|undefined)?.holdMobileQueue===true && !this.closeRevokedGuestTask(other));
     if (otherWaiting) return 'mobile_user_wait';
     const head=this.queuedMobileTasks()[0];
     if (head && head.id!==task.id) return 'mobile_queue';
@@ -210,6 +210,18 @@ export class ControlService {
   }
 
   activeRequests(): {eventId:number;state:'queued'|'routing'}[] {return [...this.requests].map(([eventId,state])=>({eventId,state}));}
+  /** 邀请码失效后，访客那个等人处理的任务没人能回应了：取消它，别让它一直占着手机队列。 */
+  private closeRevokedGuestTask(task:Task):boolean {
+    const guest=this.access.guestOfTask(task.id);
+    if(!guest||guest.active)return false;
+    const traceId=this.trace.lookup(`task:${task.id}`);
+    if(traceId)this.trace.finishWait(traceId,'cancelled','invite_revoked');
+    this.store.updateTask(task.id,{state:'cancelled',waitingFor:undefined,wakeAt:undefined,result:'邀请码已失效，任务已取消。'},true);
+    this.store.unsubscribeTask(task.id);
+    this.log(`访客任务已取消（邀请码已失效）：${task.id}`);
+    return true;
+  }
+
   hasNewerMobileTask(task:Task):boolean {
     return !!this.store.db.prepare(`SELECT 1 FROM tasks t JOIN task_inbox i ON i.task_id=t.id JOIN events e ON e.id=i.event_id
       WHERE t.owner_id=? AND t.kind='mobile_task' AND t.rowid>(SELECT rowid FROM tasks WHERE id=?)

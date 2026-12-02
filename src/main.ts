@@ -88,6 +88,12 @@ function HELP_CLI(): string {
   --config <路径>           指定配置文件`;
 }
 
+/** 命令行里的应用名单：none 表示一个都不给；漏写名单直接报错，不当成空名单。 */
+function appList(value: string | undefined): string[] {
+  if (!value?.trim() || value.startsWith('--')) throw new Error('--apps 后面要写应用名单，例如 美团,淘宝；一个都不给写 none');
+  return value.trim() === 'none' ? [] : parseApps(value);
+}
+
 async function inviteCommand(args: string[]): Promise<void> {
   const [action, ...words] = args;
   const store = new Store(config.dbPath);
@@ -99,11 +105,11 @@ async function inviteCommand(args: string[]): Promise<void> {
       const at = words.indexOf('--days');
       const days = at >= 0 ? Number(words.splice(at, 2)[1]) : undefined;
       const appsAt = words.indexOf('--apps');
-      const apps = appsAt >= 0 ? parseApps(words.splice(appsAt, 2)[1] ?? '') : undefined;
+      const apps = appsAt >= 0 ? appList(words.splice(appsAt, 2)[1]) : undefined;
       const made = access.createInvite({ label: words.join(' '), days, perms: { context, screen: !noScreen, apps } });
       console.log(`邀请码（只显示这一次）：${made.code}\n邀请 ID：${made.id}\n权限：发起任务、${noScreen ? '不可看画面' : '看自己任务的画面'}、${context ? '可使用你的会话上下文' : '不可使用你的会话上下文'}\n手机可用应用：${access.listInvites().find((r) => r.id === made.id)!.perms.apps.join('、') || '无'}${days ? `\n有效期：${days} 天` : ''}`);
     } else if (action === 'apps' && words[0] && words[1]) {
-      const apps = parseApps(words.slice(1).join(','));
+      const apps = appList(words.slice(1).join(','));
       console.log(access.setApps(words[0], apps) ? `${words[0]} 现在可用：${apps.join('、')}` : `没有这个邀请：${words[0]}`);
     } else if (action === 'revoke' && words[0]) {
       console.log(access.revokeInvite(words[0]) ? `已吊销 ${words[0]}` : `没有可吊销的邀请：${words[0]}`);
@@ -186,12 +192,20 @@ async function mobileCommand(args: string[]): Promise<void> {
   }
 }
 
+/** 服务每次启动写进 data/server.json 的本机管理令牌；web.localAdmin 关掉后命令行靠它访问服务。 */
+function adminHeaders(): Record<string, string> {
+  try {
+    const token = JSON.parse(readFileSync(serverInfoPath(config.dbPath), 'utf8')).adminToken;
+    return typeof token === 'string' ? { 'x-pa-admin': token } : {};
+  } catch { return {}; }
+}
+
 /** 找到正在运行的服务地址：先看服务写下的 data/server.json，再并行探测端口。 */
 async function findServer(): Promise<string | undefined> {
   // 服务首次回灌大量历史时事件循环会被占住几秒，对记录在册的地址放宽超时
   const probe = async (url: string, timeoutMs = 1500) => {
     try {
-      const r = await fetch(`${url}/api/state`, { signal: AbortSignal.timeout(timeoutMs) });
+      const r = await fetch(`${url}/api/state`, { signal: AbortSignal.timeout(timeoutMs), headers: adminHeaders() });
       const j = r.ok ? await r.json() : undefined;
       return j && typeof j.router === 'string' ? url : undefined;
     } catch {
@@ -222,7 +236,7 @@ async function askCommand(text: string): Promise<void> {
   }
   const server = await findServer();
   if (server) {
-    const r = await fetch(`${server}/api/ask`, { method: 'POST', body: JSON.stringify({ text }) });
+    const r = await fetch(`${server}/api/ask`, { method: 'POST', headers: adminHeaders(), body: JSON.stringify({ text }) });
     if (!r.ok) {
       const body = await r.json().catch(() => ({})) as {error?:string};
       console.error(body.error ?? 'PA 请求失败');
@@ -249,7 +263,7 @@ async function askCommand(text: string): Promise<void> {
 async function statusCommand(): Promise<void> {
   const server = await findServer();
   if (server) {
-    const s = (await (await fetch(`${server}/api/state`)).json()) as any;
+    const s = (await (await fetch(`${server}/api/state`, { headers: adminHeaders() })).json()) as any;
     console.log(`服务：${server}\nRouter：${s.router}\n可执行 harness：${(s.runnerLabels ?? s.runners).join(', ') || '无'}`);
     printStats(s.harnesses);
     if (s.active?.length) console.log(`活跃会话：${s.active.map((a: any) => `${a.harness}:${a.sessionId.slice(0, 8)}`).join(', ')}`);
@@ -276,7 +290,7 @@ async function approveCommand(approve: boolean, id?: string): Promise<void> {
     console.error('服务未在运行，审批需要在运行中的服务里处理（先执行 pa）。');
     process.exit(1);
   }
-  const r = await fetch(`${server}/api/approval`, { method: 'POST', body: JSON.stringify({ approvalId: id, approve }) });
+  const r = await fetch(`${server}/api/approval`, { method: 'POST', headers: adminHeaders(), body: JSON.stringify({ approvalId: id, approve }) });
   console.log(await r.json());
 }
 
@@ -292,7 +306,7 @@ async function weixinCommand(action?: string): Promise<void> {
     console.log(`微信：已绑定（${a.savedAt.slice(0, 16).replace('T', ' ')}）\n  机器人 ${a.botId ?? '?'}\n  微信用户 ${a.userId ?? '?'}\n  凭证文件 ${join(weixinStateDir(), 'account.json')}`);
     const server = await findServer();
     if (server) {
-      const s = (await (await fetch(`${server}/api/state`)).json()) as any;
+      const s = (await (await fetch(`${server}/api/state`, { headers: adminHeaders() })).json()) as any;
       if (s.weixin) console.log(`  服务状态 ${s.weixin.status}${s.weixin.lastPollAt ? `，最近轮询 ${s.weixin.lastPollAt.slice(11, 19)}` : ''}${s.weixin.lastError ? `，错误：${s.weixin.lastError}` : ''}`);
     } else console.log('  服务未运行：启动 pa 后才会收微信消息');
     return;

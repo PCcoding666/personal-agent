@@ -62,7 +62,9 @@ async def inspect_registration(driver, target, trace, latch, artifact_dir, priva
     # Resume the live form in place after manual input.
     package = BROWSERS[0] if target.get('resume') else None
     with trace.span('device_connect','launch_app'):
-        for browser in (() if package else BROWSERS):
+        allowed = target.get('allowedPackages')
+        if package and isinstance(allowed, list) and package not in allowed: package = None
+        for browser in (() if package else [b for b in BROWSERS if not isinstance(allowed, list) or b in allowed]):
             latch.ensure()
             try:
                 await driver.open_deep_link(url, package=browser)

@@ -22,7 +22,8 @@ const NO_PERMS: GuestPerms = { task: false, screen: false, context: false, apps:
 /** 新邀请码默认可用的应用：现有只读场景用到的三个。 */
 export const DEFAULT_GUEST_APPS = ['com.sankuai.meituan', 'com.dianping.v1', 'com.taobao.taobao'];
 const APP_ALIASES: Record<string, string> = { 美团: 'com.sankuai.meituan', 大众点评: 'com.dianping.v1', 点评: 'com.dianping.v1', 淘宝: 'com.taobao.taobao', chrome: 'com.android.chrome', 浏览器: 'com.android.chrome' };
-const PACKAGE = /^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+$/;
+// 和 mobile/runtime.ts 的 validAndroidPackage 同一条规则：每段以字母开头。
+const PACKAGE = /^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+$/i;
 /** 把「美团,com.foo.bar」这样的名单规范成包名；认不出的条目直接报错，不猜。 */
 export function parseApps(input: string | string[]): string[] {
   const items = (Array.isArray(input) ? input : input.split(/[,，\s]+/)).map((s) => s.trim()).filter(Boolean);
