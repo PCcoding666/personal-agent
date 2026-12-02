@@ -874,14 +874,15 @@ class UnreadableScreenCheckTests(unittest.IsolatedAsyncioTestCase):
 
 class HiddenDisplayTypingTests(unittest.IsolatedAsyncioTestCase):
     # VB-039 typed 「新疆旅游攻略」 14 times into 钉钉 on the main screen while the owner used it (2026-12-02).
-    async def test_the_keyboard_target_is_read_from_dumpsys_window(self):
-        line = '  imeInputTarget in display# 0 Window{555728d u0 com.alibaba.android.rimet.aliding/com.alibaba.android.rimet.biz.LaunchHomeActivity}\n'
+    async def test_the_keyboard_client_is_read_from_the_input_method_service(self):
+        line = '    mCurClient=ClientState{49ab852 mUid=10308 mPid=24339 mSelfReportedDisplayId=0}\n'
         with patch.object(run, 'adb_text', AsyncMock(return_value=line)) as adb:
-            self.assertEqual(await run.ime_target('74061835'), (0, 'com.alibaba.android.rimet.aliding'))
-        self.assertIn('dumpsys window', adb.await_args.args[-1])
-        with patch.object(run, 'adb_text', AsyncMock(return_value='  imeInputTarget in display# 239 Window{1 u0 com.ss.android.ugc.aweme/x.y.Z}\n')):
-            self.assertEqual(await run.ime_target('74061835'), (239, 'com.ss.android.ugc.aweme'))
-        for out in ('', 'mTopFocusedDisplayId=0\n'):
+            self.assertEqual(await run.ime_target('74061835'), (0, 10308))
+        self.assertIn('dumpsys input_method', adb.await_args.args[-1])
+        with patch.object(run, 'adb_text', AsyncMock(return_value='    mCurClient=ClientState{1 mUid=10290 mPid=1 mSelfReportedDisplayId=361}\n')):
+            self.assertEqual(await run.ime_target('74061835'), (361, 10290))
+        # No client: Portal's text would go nowhere (抖音's box on the hidden display never took the keyboard).
+        for out in ('    mCurClient=null\n', ''):
             with patch.object(run, 'adb_text', AsyncMock(return_value=out)):
                 self.assertIsNone(await run.ime_target('74061835'))
         with patch.object(run, 'adb_text', AsyncMock(side_effect=OSError('no adb'))):

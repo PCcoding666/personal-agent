@@ -244,22 +244,25 @@ async def clear_target_display(serial, timeout=15):
         proc.kill(); await proc.wait()
 
 
-# The Portal keyboard writes into whichever window holds input focus, on any display. While the owner types on the
-# main screen, text meant for the hidden display lands in their app: VB-039 typed 「新疆旅游攻略」 14 times into 钉钉
-# (2026-12-02). Typing on the hidden display therefore checks the keyboard's target first and the field afterwards.
-IME_TARGET = re.compile(r'imeInputTarget in display#\s*(\d+)\s+Window\{\S+ u\d+ ([A-Za-z][\w.]*)')
+# The Portal keyboard commits text to the input method's current client, on whatever display that is. While the owner
+# used 钉钉 on the main screen, VB-039's 「新疆旅游攻略」 went there 14 times (2026-12-02); with no client at all (抖音's
+# search box on the hidden display never takes the keyboard) the text goes nowhere. Typing on the hidden display
+# therefore checks the current client's display first and the field afterwards. `imeInputTarget` in `dumpsys window`
+# is no substitute: it keeps naming the last window that asked for the keyboard.
+IME_CLIENT = re.compile(r'mCurClient=ClientState\{\S+ mUid=(\d+) mPid=\d+ mSelfReportedDisplayId=(-?\d+)\}')
 TYPING_BLOCKED_MAX = 2
-MAIN_SCREEN_TYPING = '手机主屏正在用输入法，后台虚拟屏上的任务没法安全输入，已停止。不用手机的时候再试。'
+MAIN_SCREEN_TYPING = '输入法没有连到后台虚拟屏上的输入框（手机主屏可能正在用输入法，或这个 App 的输入框在后台屏拿不到键盘），没法安全输入，已停止。'
 
 
 async def ime_target(serial):
-    """(display id, package) the keyboard writes into right now, from `dumpsys window`; None if adb cannot tell."""
+    """(display id, uid) of the input method's current client, which receives typed text; None if there is none
+    or adb cannot tell."""
     try:
-        out = await adb_text('-s', serial, 'shell', 'dumpsys window | grep imeInputTarget', timeout=5)
+        out = await adb_text('-s', serial, 'shell', 'dumpsys input_method | grep mCurClient=', timeout=5)
     except OSError:
         return None
-    match = IME_TARGET.search(out)
-    return (int(match[1]), match[2]) if match else None
+    match = IME_CLIENT.search(out)
+    return (int(match[2]), int(match[1])) if match else None
 
 
 def typed_into(elements, text):
@@ -1116,7 +1119,7 @@ async def execute(req, trace=None):
                 target = await ime_target(typing_serial)
                 if target is None or target[0] != driver.display_id:
                     typing_blocked('keyboard_elsewhere')
-                    raise RecoverableObservation('输入焦点不在任务所在的屏幕上（手机主屏可能正在打字）；未输入。先点一下输入框，再输入。')
+                    raise RecoverableObservation('输入法没有连到任务屏上的输入框（手机主屏可能正在打字）；未输入。先点一下输入框，等它变成可编辑后再输入。')
             # Text the agent typed came from the task, not from the phone: it never makes a page private.
             if provider.private_input is not None:
                 provider.private_input.typed.add(text.strip())
@@ -1135,7 +1138,7 @@ async def execute(req, trace=None):
             with trace.span('verification', 'tool_policy') as span:
                 span.finish('blocked', 'policy_rejected', rule_code='search_only')
             typing['blocked'] += 1
-            print(f'PA_PROGRESS 没有输入：{"输入焦点在手机主屏" if reason == "keyboard_elsewhere" else "任务屏的输入框里没有这段文字"}', file=sys.stderr, flush=True)
+            print(f'PA_PROGRESS 没有输入：{"输入法没有连到任务屏" if reason == "keyboard_elsewhere" else "任务屏的输入框里没有这段文字"}', file=sys.stderr, flush=True)
             if typing['blocked'] >= TYPING_BLOCKED_MAX:
                 latch.fail(MAIN_SCREEN_TYPING)
 
