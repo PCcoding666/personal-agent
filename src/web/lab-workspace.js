@@ -79,8 +79,10 @@ function applyNav() {
   const open=navOpen(),label=open?'收起侧栏':'展开侧栏';
   if(!open) {
     // Nothing inside a hidden sidebar may keep the list locked or hold the keyboard focus.
+    // Looked up first: ending the menu or the edit takes the focused element away.
+    const held=$('sidebar').contains(document.activeElement)||$('session-menu').contains(document.activeElement);
     closeMenu(false);renaming?.cancel();
-    if($('sidebar').contains(document.activeElement)) $('toggle-nav').focus();
+    if(held) $('toggle-nav').focus();
   }
   root.dataset.nav=open?'open':'closed';
   $('sidebar').inert=!open;$('scrim').hidden=!(open&&narrow.matches);
@@ -178,13 +180,13 @@ function openMenu(button) {
   button.setAttribute('aria-expanded','true');
   menu.querySelector('button').focus();
 }
-function closeMenu(restoreFocus=true) {
+function closeMenu(restoreFocus=true,render=true) {
   if(!menuFor) return;
   const id=menuFor;menuFor=undefined;$('session-menu').hidden=true;
   const button=$('sessions').querySelector('[data-more="'+id+'"]');
   button?.setAttribute('aria-expanded','false');
   if(restoreFocus) button?.focus();
-  showSessions();
+  if(render) showSessions();
 }
 function startRename(id) {
   const row=$('sessions').querySelector('[data-session="'+id+'"]')?.parentElement,session=sessionRows.find(s=>s.id===id);
@@ -221,7 +223,7 @@ function askDelete(id) {
   dialog.dataset.session=id;dialog.returnValue='';dialog.showModal();
 }
 async function removeSession(id) {
-  const current=id===sessionId;
+  let landed=false;
   // Reads already under way describe a list that is about to change; polling waits until the
   // page has settled on where it lands.
   deleting=true;generation++;
@@ -229,14 +231,16 @@ async function removeSession(id) {
     await api('/api/lab/sessions/'+encodeURIComponent(id)+'/delete','POST',{});
     drafts.delete(id);pendingChats.delete(id);
     sessionRows=sessionRows.filter(s=>s.id!==id);sessionsSignature='';
-    if(current) {
+    // Still looking at the conversation that is gone: land on a fresh one. Someone who has
+    // already opened another conversation while the request was out stays where they went.
+    if(sessionId===id) {
       const next=await api('/api/lab/sessions','POST',{reuseEmpty:true});
-      sessionId=null;showView('chat');setSession(next.id);setEmpty(true);
+      if(sessionId===id){sessionId=null;showView('chat');setSession(next.id);setEmpty(true);landed=true;}
     }
   } catch(error){showError(error);}
   finally{deleting=false;}
   await refresh();
-  if(current&&sessionId!==id) $('input').focus();
+  if(landed) $('input').focus();
 }
 async function load() {
   let version=generation;
@@ -422,7 +426,13 @@ $('session-menu').onkeydown=e=>{
   // Tab then carries on from the row the menu belongs to.
   else if(e.key==='Tab') closeMenu();
 };
-document.addEventListener('pointerdown',e=>{if(menuFor&&!e.target.closest('#session-menu,[data-more]'))closeMenu(false);});
+// A press outside dismisses the menu. Changes that arrived while it was open are drawn only after
+// that click has landed; rebuilding the list on the press would replace the row being clicked.
+document.addEventListener('pointerdown',e=>{
+  if(!menuFor||e.target.closest('#session-menu,[data-more]')) return;
+  closeMenu(false,false);
+  document.addEventListener('click',()=>showSessions(),{once:true});
+});
 $('confirm').addEventListener('close',()=>{
   const dialog=$('confirm'),id=dialog.dataset.session;
   delete dialog.dataset.session;
