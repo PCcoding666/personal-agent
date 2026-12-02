@@ -108,12 +108,14 @@ export function labStatus(app:App, sessionId:string, sessionTaskIds:Set<string>,
     const child=currentRun?.status==='running' ? currentRun.steps.findLast((r:any)=>r.status==='running'&&!['execute','agent_run'].includes(r.name)) : undefined;
     const lookupStep=live&&worker ? trace.findLast(r=>r.phase==='public_lookup'&&!r.endedAt&&r.at>=worker.at) : undefined;
     const origin=labTaskOrigin(app,t.id), source=origin?.source;
-    const local=source?.startsWith('lab:')?source.slice(4):undefined;
+    // A removed conversation no longer accepts answers; its task is reached through the trace page.
+    const session=source?.startsWith('lab:')?source.slice(4):undefined;
+    const local=session&&db.prepare('SELECT 1 FROM lab_sessions WHERE id=?').get(session)?session:undefined;
     const waiting=labTaskWait(app,t);
     // A terminal outcome can already be persisted while its worker awaits delivery.
     const state=t.state==='cancelled'&&live?'stopping':t.state==='running'&&!live?'interrupted':
       t.state==='failed'&&['blocked','incomplete'].includes(worker?.status)?worker.status:t.state;
-    return {id:t.id,kind:'task',title:safeLabText(t.title),state,sessionId:local,source:local?'lab':source??'system',
+    return {id:t.id,kind:'task',title:safeLabText(t.title),state,sessionId:local,source:session?'lab':source??'system',
       originEventId:origin?.id,traceId,startedAt:t.createdAt,updatedAt:t.updatedAt,
       step:state==='running'?(child??lookupStep??worker):t.state==='waiting_user'?wait:queue,
       queuePosition:mobileQueue.get(t.id),waitingSince:t.state==='waiting_user'?(wait?.at??t.updatedAt):undefined,

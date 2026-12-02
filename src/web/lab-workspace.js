@@ -1,5 +1,6 @@
 import {createConversation} from './conversation.js';
 import {createTaskDetail} from './detail.js';
+import {untouched, matchSessions, groupSessions, greeting} from './sessions.js';
 
 const $ = id => document.getElementById(id);
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -19,7 +20,8 @@ Object.assign(status, {channel_accepted:'渠道已接受', pending_delivery:'待
   delivery_unknown:'送达待核实', unfinished:'未记录结束', unknown:'未记录结果', preview_ready:'读取完成',
   reported_success:'工具报告成功', reported_failure:'工具报告失败', ticket_taken:'已取号'});
 Object.assign(names,{virtual_display:'准备手机画面',check_lock:'检查设备占用'});
-const timeFormat=new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Singapore',month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
+const TIME_ZONE='Asia/Singapore';
+const timeFormat=new Intl.DateTimeFormat('zh-CN',{timeZone:TIME_ZONE,month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
 const stamp=value=>Number.isFinite(Date.parse(value))?timeFormat.format(new Date(value)):'';
 const duration=ms=>ms<1000?Math.round(ms)+' 毫秒':ms<60000?(ms/1000).toFixed(1)+' 秒':Math.floor(ms/60000)+' 分 '+Math.floor((ms%60000)/1000)+' 秒';
 const drafts=new Map();
@@ -27,6 +29,12 @@ const pendingChats=new Map();
 let sessionId=localStorage.getItem('pa-lab-session'), generation=0, snapshot, fresh=false;
 let screenUrl, screenEpoch=0, screenBusy=false, panel='', openedView='chat', sessionsSignature='';
 let polling, again=false, lastConnectionError='';
+let sessionRows=[], query='', menuFor, renaming, creating=false, deleting=false;
+const root=document.documentElement, drawer=$('drawer');
+const narrow=matchMedia('(max-width:760px)'), wide=matchMedia('(min-width:1100px)');
+const mac=/Mac|iPhone|iPad/.test(navigator.platform);
+const keys=letter=>mac?'⌘⇧'+letter:'Ctrl+Shift+'+letter;
+const icon=name=>'<svg class="i" aria-hidden="true"><use href="#i-'+name+'"/></svg>';
 const taskDetail=createTaskDetail({panel:$('detail-panel'),api,status,names,why,esc,stamp,duration,
   liveState:id=>snapshot?.system?.activity.find(item=>item.id===id)?.state});
 const conversation=createConversation({messages:$('messages'),inbox:$('inbox-list'),status,names,why,
@@ -39,8 +47,15 @@ async function api(path,method='GET',body) {
   if(!response.ok||result.outcome==='error') throw Error(result.error||'请求未成功');
   return result;
 }
+const errorTimers={};
+// The panel's own notice is only in view while the panel covers the page as a sheet. Docked beside
+// the conversation it can sit below the fold, so everything goes to the notice over the conversation.
 function showError(error) {
-  const node=$(panel?'drawer-error':'error');node.textContent=error.message||String(error);node.hidden=false;
+  const node=$(drawer.matches(':modal')?'drawer-error':'error'),text=error.message||String(error);
+  node.textContent=text;node.hidden=false;
+  // A lost connection keeps its notice until the next successful read; anything else fades by itself.
+  clearTimeout(errorTimers[node.id]);
+  errorTimers[node.id]=setTimeout(()=>{if(node.textContent===text&&text!==lastConnectionError)node.hidden=true;},8000);
 }
 function clearErrors() {for(const id of ['error','drawer-error']){$(id).hidden=true;$(id).textContent='';}}
 function hideScreen(text) {
@@ -52,15 +67,59 @@ function hideScreen(text) {
 function showView(view) {
   openedView=view;closePanel();clearErrors();toggleNav(false);
   $('chat-view').hidden=view!=='chat';$('inbox-view').hidden=view!=='inbox';
+  $('title').hidden=view!=='chat';$('inbox-title').hidden=$('back-chat').hidden=view!=='inbox';
   $('open-inbox').setAttribute('aria-pressed',String(view==='inbox'));
+  markNewChat();syncInbox();
   if(view==='inbox') $('inbox-title').focus();
 }
-function toggleNav(open) {$('sidebar').classList.toggle('open',open);$('toggle-nav').setAttribute('aria-expanded',String(open));}
+// Wide screens remember whether the sidebar is pinned. Narrow screens use a transient sheet.
+let navPinned=localStorage.getItem('pa-lab-nav')!=='closed', navSheet=false;
+const navOpen=()=>narrow.matches?navSheet:navPinned;
+function applyNav() {
+  const open=navOpen(),label=open?'收起侧栏':'展开侧栏';
+  if(!open) {
+    // Nothing inside a hidden sidebar may keep the list locked or hold the keyboard focus.
+    // Looked up first: ending the menu or the edit takes the focused element away.
+    const held=$('sidebar').contains(document.activeElement)||$('session-menu').contains(document.activeElement);
+    closeMenu(false);renaming?.cancel();
+    if(held) $('toggle-nav').focus();
+  }
+  root.dataset.nav=open?'open':'closed';
+  $('sidebar').inert=!open;$('scrim').hidden=!(open&&narrow.matches);
+  $('toggle-nav').setAttribute('aria-expanded',String(open));
+  $('toggle-nav').setAttribute('aria-label',label);$('toggle-nav').title=label+'（'+keys('S')+'）';
+}
+// Called with false wherever a selection should dismiss the sheet; that leaves a pinned sidebar alone.
+function toggleNav(open) {
+  if(narrow.matches) navSheet=open??!navSheet;
+  else if(open===undefined){navPinned=!navPinned;localStorage.setItem('pa-lab-nav',navPinned?'open':'closed');}
+  applyNav();
+}
+// The header reminder only matters while the list itself is out of sight.
+function syncInbox(count=Number($('inbox-chip-count').textContent)||0) {
+  $('inbox-count').textContent=$('inbox-chip-count').textContent=count;
+  $('open-inbox').dataset.actionable=count>0;$('inbox-chip').hidden=count===0||openedView==='inbox';
+}
+function fitInput() {
+  const input=$('input');
+  input.style.height='auto';
+  input.style.height=Math.min(input.scrollHeight,Math.round(innerHeight*.4))+'px';
+}
+function setEmpty(empty) {
+  $('chat-view').dataset.empty=String(empty);$('welcome').hidden=$('starters').hidden=!empty;
+  if(empty) $('greeting').textContent=greeting(Number(new Intl.DateTimeFormat('en-GB',{timeZone:TIME_ZONE,hour:'2-digit',hour12:false}).format(new Date())));
+}
+function markNewChat() {
+  const current=sessionRows.find(s=>s.id===sessionId);
+  if(openedView==='chat'&&current&&untouched(current)) $('new').setAttribute('aria-current','page');
+  else $('new').removeAttribute('aria-current');
+}
 function setSession(id) {
   if(id===sessionId)return;
   if(sessionId) drafts.set(sessionId,$('input').value);
   generation++;sessionId=id;snapshot=undefined;fresh=false;sessionsSignature='';conversation.clear();
-  $('title').textContent='正在读取对话…';$('input').value=drafts.get(id)||'';
+  $('title').textContent='正在读取对话…';$('input').value=drafts.get(id)||'';fitInput();
+  const known=sessionRows.find(s=>s.id===id);setEmpty(Boolean(known&&untouched(known)));
   localStorage.setItem('pa-lab-session',id);closePanel();clearErrors();syncAvailability();
 }
 async function openSession(id) {showView('chat');setSession(id);await refresh();}
@@ -70,18 +129,118 @@ async function openTask(id,task) {
 }
 async function makeSession(resumeRecent=false) {
   const previous=generation;
-  const created=await api('/api/lab/sessions','POST',{resumeRecent});
+  // The server returns a conversation that is still unused when it has one, so repeated clicks,
+  // other tabs and a stale list cannot pile up empty conversations.
+  const created=await api('/api/lab/sessions','POST',{resumeRecent,reuseEmpty:true});
   if(previous!==generation) return;
-  await openSession(created.id);
-  if(sessionId===created.id) $('input').focus();
+  showView('chat');setSession(created.id);
+  if(!created.imported) setEmpty(true);
+  await refresh();
+  if(sessionId!==created.id) return;
+  $('input').focus();
+  if(resumeRecent&&!created.imported) showError(Error('最近没有可以接续的微信对话，已打开一个新对话。'));
 }
-function showSessions(rows) {
-  const signature=JSON.stringify([sessionId,rows]);
+async function newChat(resumeRecent=false) {
+  if(creating) return;
+  creating=true;
+  const buttons=['new','quick-new','import'].map($);
+  for(const b of buttons) b.disabled=true;
+  try{await makeSession(resumeRecent);}catch(err){showError(err);}
+  finally{creating=false;for(const b of buttons) b.disabled=false;}
+}
+const sessionCells=s=>{
+  const id=esc(s.id),title=esc(s.title);
+  return '<button class="session-open" type="button" data-session="'+id+'" aria-current="'+(s.id===sessionId)+'" title="'+title+' · '+esc(stamp(s.updated_at))+'">'+title+'</button>'
+    +'<button class="session-more" type="button" data-more="'+id+'" aria-haspopup="menu" aria-expanded="false" aria-label="更多操作：'+title+'" title="更多操作">'+icon('more')+'</button>';
+};
+const sessionRow=s=>'<div class="session" data-current="'+(s.id===sessionId)+'">'+sessionCells(s)+'</div>';
+const sessionGroup=g=>'<div role="group" aria-label="'+esc(g.label)+'"><div class="session-group" aria-hidden="true">'+esc(g.label)+'</div>'+g.rows.map(sessionRow).join('')+'</div>';
+// An open menu or title field belongs to a row; rebuilding the list would pull it out from under the person.
+const listLocked=()=>Boolean(menuFor||renaming);
+// Unused conversations stay out of the list; "新对话" reopens one instead of adding another.
+function showSessions(rows=sessionRows) {
+  sessionRows=rows;markNewChat();
+  if(listLocked()) return;
+  const groups=groupSessions(matchSessions(rows.filter(s=>!untouched(s)),query),Date.now(),TIME_ZONE);
+  const signature=JSON.stringify([sessionId,query,groups]);
   if(signature===sessionsSignature) return;
   sessionsSignature=signature;
-  const focused=document.activeElement?.dataset.session;
-  $('sessions').innerHTML=rows.map(s=>'<button data-session="'+esc(s.id)+'" aria-current="'+(s.id===sessionId)+'">'+esc(s.title)+'<small>'+esc(stamp(s.updated_at))+'</small></button>').join('');
-  if(focused) [...$('sessions').children].find(b=>b.dataset.session===focused)?.focus({preventScroll:true});
+  const active=document.activeElement,focused=active?.dataset.session,focusedMore=active?.dataset.more;
+  $('sessions').innerHTML=groups.length?groups.map(sessionGroup).join('')
+    :'<p class="session-empty">'+(query.trim()?'没有标题匹配的对话。':'还没有对话。')+'</p>';
+  const again=focused?'[data-session="'+focused+'"]':focusedMore?'[data-more="'+focusedMore+'"]':'';
+  if(again) $('sessions').querySelector(again)?.focus({preventScroll:true});
+}
+function openMenu(button) {
+  const menu=$('session-menu');
+  menuFor=button.dataset.more;menu.hidden=false;
+  const at=button.getBoundingClientRect();
+  menu.style.top=Math.max(8,Math.min(at.bottom+4,innerHeight-menu.offsetHeight-8))+'px';
+  menu.style.left=Math.max(8,Math.min(at.left,innerWidth-menu.offsetWidth-8))+'px';
+  button.setAttribute('aria-expanded','true');
+  menu.querySelector('button').focus();
+}
+function closeMenu(restoreFocus=true,render=true) {
+  if(!menuFor) return;
+  const id=menuFor;menuFor=undefined;$('session-menu').hidden=true;
+  const button=$('sessions').querySelector('[data-more="'+id+'"]');
+  button?.setAttribute('aria-expanded','false');
+  if(restoreFocus) button?.focus();
+  if(render) showSessions();
+}
+function startRename(id) {
+  const row=$('sessions').querySelector('[data-session="'+id+'"]')?.parentElement,session=sessionRows.find(s=>s.id===id);
+  if(!row||!session||renaming) return;
+  const input=document.createElement('input');
+  input.className='session-rename';input.value=session.title;input.maxLength=60;input.setAttribute('aria-label','对话标题');
+  // Afterwards only this row is put back. Rebuilding the whole list when the field loses focus
+  // would replace the very button a click is landing on.
+  const finish=async(save,refocus)=>{
+    if(renaming?.input!==input) return;
+    renaming=undefined;
+    const title=input.value.replace(/\s+/g,' ').trim();
+    if(row.isConnected) row.innerHTML=sessionCells(sessionRows.find(s=>s.id===id)||session);
+    if(refocus) row.querySelector('.session-open')?.focus();
+    if(!save||!title||title===session.title) return;
+    try{await api('/api/lab/sessions/'+encodeURIComponent(id)+'/rename','POST',{title});await refresh();}
+    catch(error){showError(error);}
+  };
+  renaming={input,cancel:()=>void finish(false,false)};
+  row.replaceChildren(input);input.focus();input.select();
+  input.onkeydown=e=>{
+    if(e.isComposing||e.keyCode===229) return;
+    if(e.key==='Enter'){e.preventDefault();void finish(true,true);}
+    else if(e.key==='Escape'){e.preventDefault();e.stopPropagation();void finish(false,true);}
+  };
+  input.onblur=()=>void finish(true,false);
+  // A field that could not take focus would never see the blur or key that ends the edit.
+  if(document.activeElement!==input) void finish(false,false);
+}
+function askDelete(id) {
+  const session=sessionRows.find(s=>s.id===id),dialog=$('confirm');
+  if(!session) return;
+  $('confirm-text').textContent='「'+session.title+'」会从工作台移除，任务轨迹仍然保留。';
+  dialog.dataset.session=id;dialog.returnValue='';dialog.showModal();
+}
+async function removeSession(id) {
+  let landed=false;
+  // Reads already under way describe a list that is about to change; polling waits until the
+  // page has settled on where it lands.
+  deleting=true;generation++;
+  try {
+    await api('/api/lab/sessions/'+encodeURIComponent(id)+'/delete','POST',{});
+    drafts.delete(id);pendingChats.delete(id);
+    sessionRows=sessionRows.filter(s=>s.id!==id);sessionsSignature='';
+    // Still looking at the conversation that is gone: land on a fresh one. Someone who has
+    // already opened another conversation while the request was out stays where they went.
+    if(sessionId===id) {
+      const next=await api('/api/lab/sessions','POST',{reuseEmpty:true});
+      if(sessionId===id){sessionId=null;showView('chat');setSession(next.id);setEmpty(true);landed=true;}
+    }
+  } catch(error){showError(error);}
+  finally{deleting=false;}
+  await refresh();
+  if(landed) $('input').focus();
 }
 async function load() {
   let version=generation;
@@ -98,13 +257,11 @@ async function load() {
     const data=await api('/api/lab/sessions/'+encodeURIComponent(sessionId)+'?view=workspace');
     if(version!==generation || data.session.id!==sessionId) return;
     snapshot=data;fresh=true;
-    if(lastConnectionError && $('error').textContent===lastConnectionError) $('error').hidden=true;
+    if(lastConnectionError) for(const id of ['error','drawer-error']) if($(id).textContent===lastConnectionError) $(id).hidden=true;
     lastConnectionError='';
-    $('title').textContent=data.session.title;
-    const inboxCount=data.inbox.length;
-    $('inbox-count').textContent=inboxCount;
-    $('open-inbox').dataset.actionable=inboxCount>0;
-    conversation.render(data);
+    $('title').textContent=data.session.title;document.title=data.session.title+' · PA';
+    syncInbox(data.inbox.length);
+    conversation.render(data);setEmpty(data.timeline.length===0);
     if(panel==='phone') renderPhone();
     if(panel==='system') renderSystem();
     if(panel==='detail') void taskDetail.refresh();
@@ -115,12 +272,13 @@ async function load() {
   } finally {if(version===generation)syncAvailability();}
 }
 function refresh() {
+  if(deleting) return polling||Promise.resolve();
   if(polling){again=true;return polling;}
   polling=(async()=>{do {again=false;await load();}while(again);})().finally(()=>{polling=undefined;});
   return polling;
 }
 function syncAvailability() {
-  $('service-status').textContent=fresh?'● 服务在线':snapshot?'连接中断 · 上次状态':'连接中';
+  $('service-status').textContent=fresh?'在线':snapshot?'连接中断 · 上次状态':'连接中';
   $('service-status').dataset.stale=!fresh;
   $('send').disabled=!fresh||Boolean($('compose').dataset.sending);
   $('open-phone').disabled=!fresh;
@@ -133,18 +291,23 @@ async function act(origin,action,body) {
   if(version===generation) await refresh();
   return result;
 }
-const drawer=$('drawer');
+function syncPanel() {
+  $('open-phone').setAttribute('aria-pressed',String(panel==='phone'));
+  $('open-system').setAttribute('aria-pressed',String(panel==='system'));
+}
+function showDrawer() {if(wide.matches)drawer.show();else drawer.showModal();}
 function openPanel(name,title,scope) {
   clearErrors();toggleNav(false);
   if(panel!==name){hideScreen('尚未取得画面');taskDetail.close();}
   panel=name;
   $('drawer-title').textContent=title;$('drawer-scope').textContent=scope;
   for(const n of ['detail','phone','system']) $(n+'-panel').hidden=n!==name;
-  if(!drawer.open)drawer.showModal();
+  if(!drawer.open)showDrawer();
+  syncPanel();
 }
 function releasePanel(){
   if(drawer.open)return;
-  panel='';taskDetail.close();hideScreen('尚未取得画面');
+  panel='';taskDetail.close();hideScreen('尚未取得画面');syncPanel();
 }
 function closePanel(){if(drawer.open)drawer.close();releasePanel();}
 function openDetails(id){openPanel('detail','执行详情','当前任务');return taskDetail.open(id);}
@@ -227,28 +390,117 @@ $('compose').onsubmit=async event=>{
   try {
     await act(origin,'chat',{text,clientId:id});
     pendingChats.delete(origin);
-    if(origin===sessionId && $('input').value.trim()===text){$('input').value='';drafts.delete(origin);$('messages').scrollTop=$('messages').scrollHeight;}
+    if(origin===sessionId && $('input').value.trim()===text){$('input').value='';fitInput();drafts.delete(origin);$('messages').scrollTop=$('messages').scrollHeight;}
     else if(drafts.get(origin)?.trim()===text)drafts.delete(origin);
   }catch(error){if(origin===sessionId)showError(error);}
   finally{if($('compose').dataset.sending===id)delete $('compose').dataset.sending;syncAvailability();}
 };
-$('input').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();$('compose').requestSubmit();}};
-for(const [id,imported] of [['new',false],['import',true]])$(id).onclick=async()=>{
-  $(id).disabled=true;try{await makeSession(imported);}catch(err){showError(err);}finally{$(id).disabled=false;}
+$('input').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing&&e.keyCode!==229){e.preventDefault();$('compose').requestSubmit();}};
+$('input').addEventListener('input',fitInput);
+addEventListener('resize',fitInput);
+$('new').onclick=$('quick-new').onclick=()=>void newChat();
+$('import').onclick=()=>void newChat(true);
+$('starters').onclick=e=>{
+  const b=e.target.closest('button');
+  if(!b) return;
+  $('input').value=b.textContent;fitInput();$('input').focus();
 };
-$('sessions').onclick=e=>{const b=e.target.closest('[data-session]');if(b)void openSession(b.dataset.session);};
-$('toggle-nav').onclick=()=>toggleNav(!$('sidebar').classList.contains('open'));
-document.addEventListener('keydown',e=>{if(e.key==='Escape' && $('sidebar').classList.contains('open')){toggleNav(false);$('toggle-nav').focus();}});
-$('open-inbox').onclick=()=>{showView('inbox');void refresh();};
+$('sessions').onclick=e=>{
+  const more=e.target.closest('[data-more]'),open=e.target.closest('[data-session]');
+  if(more) {
+    const id=more.dataset.more,same=menuFor===id;
+    closeMenu(false);
+    if(!same) openMenu($('sessions').querySelector('[data-more="'+id+'"]'));
+  } else if(open) void openSession(open.dataset.session);
+};
+$('session-search').oninput=e=>{query=e.target.value;showSessions();};
+$('session-menu').onclick=e=>{
+  const act=e.target.closest('[data-act]')?.dataset.act,id=menuFor;
+  if(!act||!id) return;
+  closeMenu(false);
+  if(act==='rename') startRename(id);else askDelete(id);
+};
+$('session-menu').onkeydown=e=>{
+  const items=[...$('session-menu').querySelectorAll('button')],at=items.indexOf(document.activeElement);
+  if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();items[(at+(e.key==='ArrowDown'?1:-1)+items.length)%items.length].focus();}
+  else if(e.key==='Home'||e.key==='End'){e.preventDefault();items.at(e.key==='Home'?0:-1).focus();}
+  // Tab then carries on from the row the menu belongs to.
+  else if(e.key==='Tab') closeMenu();
+};
+// A press outside dismisses the menu. Changes that arrived while it was open are drawn only after
+// that click has landed; rebuilding the list on the press would replace the row being clicked.
+document.addEventListener('pointerdown',e=>{
+  if(!menuFor||e.target.closest('#session-menu,[data-more]')) return;
+  closeMenu(false,false);
+  document.addEventListener('click',()=>showSessions(),{once:true});
+});
+$('confirm').addEventListener('close',()=>{
+  const dialog=$('confirm'),id=dialog.dataset.session;
+  delete dialog.dataset.session;
+  if(!id) return;
+  if(dialog.returnValue==='delete') void removeSession(id);
+  else $('sessions').querySelector('[data-more="'+id+'"]')?.focus();
+});
+$('error').onclick=()=>{$('error').hidden=true;};
+$('toggle-nav').onclick=()=>toggleNav();
+$('scrim').onclick=()=>toggleNav(false);
+narrow.addEventListener('change',()=>{navSheet=false;applyNav();});
+wide.addEventListener('change',()=>{
+  if(!drawer.open) return;
+  // Re-opening in the other mode must not take the keyboard away from the conversation.
+  const active=document.activeElement;
+  drawer.close();showDrawer();
+  if(!drawer.matches(':modal')&&active&&!drawer.contains(active)) active.focus?.();
+});
+const themes={auto:'跟随系统',light:'浅色',dark:'深色'};
+let theme=root.dataset.theme||'auto';
+function applyTheme() {
+  if(theme==='auto') delete root.dataset.theme;else root.dataset.theme=theme;
+  $('theme-label').textContent='外观：'+themes[theme];
+}
+$('theme').onclick=()=>{
+  const order=Object.keys(themes);
+  theme=order[(order.indexOf(theme)+1)%order.length];
+  if(theme==='auto') localStorage.removeItem('pa-lab-theme');else localStorage.setItem('pa-lab-theme',theme);
+  applyTheme();
+};
+document.addEventListener('keydown',e=>{
+  if(e.isComposing||e.keyCode===229||$('confirm').open) return;
+  const mod=e.metaKey||e.ctrlKey;
+  if(mod&&e.shiftKey&&e.code==='KeyS'){e.preventDefault();toggleNav();}
+  else if(mod&&e.shiftKey&&e.code==='KeyO'){e.preventDefault();void newChat();}
+  else if(mod&&!e.shiftKey&&!e.altKey&&e.code==='KeyK') {
+    e.preventDefault();closeMenu(false);
+    if(!navOpen()) toggleNav(narrow.matches?true:undefined);
+    $('session-search').focus();$('session-search').select();
+  } else if(e.key==='Escape') {
+    if(menuFor) closeMenu();
+    else if(drawer.matches(':modal')) return;
+    // A docked panel closes on Escape, except when the key belongs to a text field outside it.
+    else if(drawer.open&&(drawer.contains(e.target)||!e.target.closest?.('input,textarea'))) closePanel();
+    else if(narrow.matches&&navSheet){toggleNav(false);$('toggle-nav').focus();}
+  }
+});
+$('open-inbox').onclick=$('inbox-chip').onclick=()=>{showView('inbox');void refresh();};
 $('back-chat').onclick=()=>{showView('chat');$('input').focus();};
-$('open-system').onclick=$('nav-system').onclick=()=>{openPanel('system','系统状态','所有会话');renderSystem();};
+$('open-system').onclick=()=>{if(panel==='system'){closePanel();return;}openPanel('system','系统状态','所有会话');renderSystem();};
 $('system-panel').onclick=e=>{
   const b=e.target.closest('[data-open-session]');
   if(b){if(b.dataset.task)void openTask(b.dataset.openSession,b.dataset.task);else void openSession(b.dataset.openSession);}
 };
-$('open-phone').onclick=()=>{openPanel('phone','手机画面','设备控制');renderPhone();void getScreen();};
+$('open-phone').onclick=()=>{if(panel==='phone'){closePanel();return;}openPanel('phone','手机画面','设备控制');renderPhone();void getScreen();};
 $('close-drawer').onclick=closePanel;
 drawer.addEventListener('close',releasePanel);
+// A press and release on the dimmed area around the modal sheet dismisses it. A drag that starts
+// inside the sheet, such as a text selection, does not.
+let pressedOutside=false;
+const outsideSheet=e=>{
+  if(e.target!==drawer||!drawer.matches(':modal')) return false;
+  const box=drawer.getBoundingClientRect();
+  return e.clientX<box.left||e.clientX>box.right||e.clientY<box.top||e.clientY>box.bottom;
+};
+drawer.addEventListener('pointerdown',e=>{pressedOutside=outsideSheet(e);});
+drawer.addEventListener('click',e=>{if(pressedOutside&&outsideSheet(e))closePanel();pressedOutside=false;});
 for(const action of ['pause','resume','wake']) $(action).onclick=async()=>{
   const origin=sessionId;$(action).disabled=true;clearErrors();hideScreen('等待最新设备状态');
   try{await act(origin,action,{});if(action==='wake')await getScreen();}
@@ -260,6 +512,8 @@ document.addEventListener('visibilitychange',()=>{
   if(document.hidden)hideScreen('等待读取最新画面');
   else void refresh().then(getScreen);
 });
+applyNav();applyTheme();fitInput();
+$('quick-new').title='新对话（'+keys('O')+'）';
 void refresh();
 setInterval(()=>{if(!document.hidden&&!polling)void refresh();},2000);
 setInterval(getScreen,5000);

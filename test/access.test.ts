@@ -488,3 +488,27 @@ test('访客任务里手机任务之外的提问只能由管理员回答；访�
   assert.match(f.app.store.getTask(cloud.id)!.result!,/不要登录/);assert.equal(f.app.store.getTask(phone.id)!.state,'done');
  }finally{await f.close();}
 });
+
+test('空对话的复用、改名和删除都只在本人名下',async()=>{
+ const f=await fixture();try{
+  const a=await f.login('甲'),b=await f.login('乙');
+  const own=(await f.call('/api/lab/sessions',{remote:false,data:{}})).body.id;            // owner 的空对话
+  const sa=(await f.call('/api/lab/sessions',{cookie:a.cookie,data:{reuseEmpty:true}})).body;
+  assert.notEqual(sa.id,own,'访客拿不到 owner 的空对话');assert.equal(sa.reused,undefined);
+  assert.equal((await f.call(`/api/lab/sessions/${sa.id}`,{cookie:a.cookie})).status,200);
+  const again=(await f.call('/api/lab/sessions',{cookie:a.cookie,data:{reuseEmpty:true}})).body;
+  assert.equal(again.id,sa.id);assert.equal(again.reused,true);
+  const sb=(await f.call('/api/lab/sessions',{cookie:b.cookie,data:{reuseEmpty:true}})).body;
+  assert.ok(sb.id!==sa.id&&sb.id!==own,'另一位访客也拿不到');
+  const mine=(await f.call('/api/lab/sessions',{remote:false,data:{reuseEmpty:true}})).body;
+  assert.equal(mine.id,own,'owner 复用的是自己的空对话，不是访客的');
+  for(const target of [sa.id,own]){
+   assert.equal((await f.call(`/api/lab/sessions/${target}/rename`,{cookie:b.cookie,data:{title:'改掉'}})).status,404);
+   assert.equal((await f.call(`/api/lab/sessions/${target}/delete`,{cookie:b.cookie,data:{}})).status,404);
+  }
+  assert.equal((await f.call(`/api/lab/sessions/${sa.id}/rename`,{cookie:a.cookie,data:{title:'甲的对话'}})).status,200);
+  assert.equal((await f.call(`/api/lab/sessions/${sa.id}/delete`,{cookie:a.cookie,data:{}})).status,200);
+  assert.deepEqual((await f.call('/api/lab/sessions',{cookie:a.cookie})).body.sessions,[]);
+  assert.equal((await f.call('/api/lab/sessions',{remote:false})).body.sessions.length,2);
+ }finally{await f.close();}
+});
