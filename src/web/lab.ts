@@ -254,10 +254,14 @@ export class LocalLab {
     // 访客视图：去掉 owner 的跟踪事项、设备标识、模型与渠道信息，别人的任务只留“有人在用”。
     const mine=this.guestSessions(guest);
     const mask=(p:any)=>({...p,device:'手机',privateProfile:false,busy:p.busy.map((t:any)=>this.guestOwnsTask(guest,t.id)?t:{id:'other',title:'其他人的任务',state:t.state})});
-    // “待我处理”在 owner 那里跨所有会话；访客只留自己会话里的。
+    // “待我处理”在 owner 那里跨所有会话；访客只留自己会话里的，计数也只数自己的。
+    const own=(a:any)=>a.sessionId&&mine.has(a.sessionId);
+    const ownActivity=view.system.activity.filter(own),ownInbox=(view.inbox??[]).filter(own);
+    const guestCounts={routing:ownActivity.filter((a:any)=>a.state==='routing').length,executing:ownActivity.filter((a:any)=>a.state==='running'||a.state==='stopping').length,
+      queued:ownActivity.filter((a:any)=>a.state==='queued').length,waiting:ownInbox.length,watching:ownActivity.filter((a:any)=>a.state==='waiting_event').length};
     return {...view,cases:[],inbox:(view.inbox??[]).filter((a:any)=>a.sessionId&&mine.has(a.sessionId)),phone:mask(view.phone),localOnly:false,capabilities:{...view.capabilities,privateForm:false},
       system:{...view.system,phone:mask(view.system.phone),activity:view.system.activity.filter((a:any)=>a.sessionId&&mine.has(a.sessionId)),
-        uptimeSec:0,channel:{localOnly:false,weixinEnabled:false},router:{...view.system.router,name:'PA',last:undefined},worker:{...view.system.worker,runtime:'PA',model:'PA',last:undefined},result:{last:undefined}},
+        uptimeSec:0,counts:guestCounts,channel:{localOnly:false,weixinEnabled:false},router:{...view.system.router,name:'PA',last:undefined},worker:{...view.system.worker,runtime:'PA',model:'PA',last:undefined},result:{last:undefined}},
       viewer:{role:'guest',label:guest.label,perms:guest.perms}};
   }
   async handle(req:IncomingMessage,res:ServerResponse,url:URL,principal:Principal={role:'admin'}):Promise<boolean> {
@@ -405,6 +409,8 @@ export class LocalLab {
       if(action==='answer') {
         if(!this.ownsTask(id,input.taskId)||typeof input.text!=='string'||!input.text.trim()||input.text.length>6000)throw new Error('回复目标无效');
         if(looksLikePrivateIdentity(input.text)){json(res,400,{error:privateInputNotice});return true;}
+        // 云电脑等任务在登录、提交、付款前会先“问你”；访客任务里这个“你”必须是管理员，和审批同一条规则。
+        if(guest&&this.app.store.getTask(input.taskId)?.kind!=='mobile_task')throw new Denied('这一步需要管理员来回复');
         const wait=labTaskWait(this.app,this.app.store.getTask(input.taskId)!);
         if(!wait?.canAnswer||(input.waitToken!==undefined&&wait.waitToken!==input.waitToken))throw new Error('任务的待处理请求已变化，请刷新后重试');
         json(res,200,await this.app.control.command(this.app.config.owner.id,{type:'answer',taskId:input.taskId,text:input.text,cmdId:randomUUID()}));return true;

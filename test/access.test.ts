@@ -459,3 +459,32 @@ test('应用名单只收手机端也认的包名',async()=>{
  for(const bad of ['com.1foo.bar','com._foo.bar','com.foo.2'])assert.throws(()=>parseApps(bad),/认不出的应用/,bad);
  for(const pkg of parseApps('美团,大众点评,淘宝,chrome,com.Foo_1.bar2'))assert.ok(validAndroidPackage(pkg),pkg);
 });
+
+// ---- 合并前最后一轮独立审查（b8a6d61、dcef23e）查出的问题的回归 ----
+
+test('访客任务里手机任务之外的提问只能由管理员回答；访客看到的计数只数自己的',async()=>{
+ const f=await fixture({approval:{auto:false}});try{
+  f.app.ctx.workers.set('builtin',{name:'builtin',run:async(task:any,inbox:any[])=>inbox.some(e=>e.source==='control')
+   ?{status:'done',summary:'收到回复：'+inbox.at(-1).text}:{status:'waiting_user',reason:'question',prompt:'需要登录，继续吗？',checkpoint:{}}} as any);
+  f.app.ctx.router={decide:async(e)=>({action:'new_task',kind:/手机/.test(e.text)?'mobile_task':'computer_task',title:e.text,args:{goal:e.text}})};
+  const a=await f.login('甲'),b=await f.login('乙');
+  const sa=(await f.call('/api/lab/sessions',{cookie:a.cookie,data:{}})).body.id,sb=(await f.call('/api/lab/sessions',{cookie:b.cookie,data:{}})).body.id;
+  const own=(await f.call('/api/lab/sessions',{remote:false,data:{}})).body.id;
+  await f.call(`/api/lab/sessions/${own}/chat`,{remote:false,data:{text:'owner 的云电脑任务',clientId:'answer-own-0001'}});
+  await f.call(`/api/lab/sessions/${sa}/chat`,{cookie:a.cookie,data:{text:'用云电脑查点东西',clientId:'answer-a-00001'}});await f.app.control.idle();
+  await f.call(`/api/lab/sessions/${sa}/chat`,{cookie:a.cookie,data:{text:'手机上查点东西',clientId:'answer-a-00002'}});await f.app.control.idle();
+  const view=(await f.call(`/api/lab/sessions/${sa}`,{cookie:a.cookie})).body;
+  const cloud=view.tasks.find((t:any)=>/云电脑/.test(t.title)),phone=view.tasks.find((t:any)=>/手机/.test(t.title));
+  assert.equal(cloud.state,'waiting_user');assert.equal(phone.state,'waiting_user');
+  assert.equal(view.system.counts.waiting,2,'甲只数到自己的两项');
+  assert.equal((await f.call(`/api/lab/sessions/${sb}`,{cookie:b.cookie})).body.system.counts.waiting,0,'乙一项都数不到');
+  assert.equal((await f.call(`/api/lab/sessions/${own}`,{remote:false})).body.system.counts.waiting,3,'owner 看到全部');
+  const denied=await f.call(`/api/lab/sessions/${sa}/answer`,{cookie:a.cookie,data:{taskId:cloud.id,text:'继续，登录吧'}});
+  assert.equal(denied.status,403);assert.match(denied.body.error,/管理员/);
+  await f.app.control.idle();assert.equal(f.app.store.getTask(cloud.id)!.state,'waiting_user');
+  assert.equal((await f.call(`/api/lab/sessions/${sa}/answer`,{cookie:a.cookie,data:{taskId:phone.id,text:'好的'}})).status,200);
+  assert.equal((await f.call(`/api/lab/sessions/${sa}/answer`,{remote:false,data:{taskId:cloud.id,text:'不要登录'}})).status,200);
+  await f.app.control.idle();
+  assert.match(f.app.store.getTask(cloud.id)!.result!,/不要登录/);assert.equal(f.app.store.getTask(phone.id)!.state,'done');
+ }finally{await f.close();}
+});

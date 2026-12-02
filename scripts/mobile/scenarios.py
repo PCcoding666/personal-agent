@@ -44,6 +44,12 @@ async def generic_target(driver, req):
     name = req.get('appName')
     package = req.get('expectedPackage')
     apps = [app for app in await driver.get_apps(include_system=True) if isinstance(app.get('package'), str)]
+    if isinstance(req.get('allowedPackages'), list):
+        # A guest's name is matched only against the listed apps, so an ambiguous name cannot enumerate the others.
+        listed = [app for app in apps if app['package'] in req['allowedPackages']]
+        if not listed or not (app_matches(listed, name) if not package else [a for a in listed if a['package'] == package]):
+            allowed_package(req, None)
+        apps = listed
     if package:
         matches = {app['package']: app for app in apps if app['package'] == package}
     else:

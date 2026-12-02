@@ -1183,7 +1183,7 @@ async def execute(req, trace=None):
             # mobile.vision: the model gets the screenshot with every step (private pages are blanked before capture).
             agent=AgentConfig(max_steps=req['maxSteps'], streaming=False, reasoning=False, fast_agent=FastAgentConfig(vision=vision, parallel_tools=False), app_cards=AppCardConfig(enabled=False)),
             device=DeviceConfig(serial=device, auto_setup=False, portal_mode='required'),
-            tools=ToolsConfig(disabled_tools=['click_at','click_area','long_press','long_press_at','type_text','type_secret'] + (['open_app'] if generic else [])),
+            tools=ToolsConfig(disabled_tools=['click_at','click_area','long_press','long_press_at','type_text','type_secret'] + (['open_app'] if generic or isinstance(req.get('allowedPackages'), list) else [])),
             logging=LoggingConfig(save_trajectory='none'), telemetry=TelemetryConfig(enabled=False),
         )
         from mobilerun.agent.fast_agent import fast_agent as fast_module

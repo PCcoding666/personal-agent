@@ -90,6 +90,11 @@ class AppNameTests(unittest.TestCase):
                 asyncio.run(s.generic_target(driver,{**req,'allowedPackages':allowed}))
         with self.assertRaisesRegex(ValueError,'邀请码不能使用该应用'):
             asyncio.run(s.generic_target(driver,{'appName':'美团','allowedPackages':[]}))
+        # An ambiguous name is matched only among listed apps, so it cannot enumerate what else is installed.
+        driver.apps=self.APPS+[{'label':'携程商旅','package':'ctrip.biz'}]
+        with self.assertRaises(ValueError) as ctx: asyncio.run(s.generic_target(driver,{'appName':'携程','allowedPackages':allowed}))
+        self.assertNotIn('携程',str(ctx.exception).replace('「携程」',''))
+        driver.apps=self.APPS
         # The owner's tasks carry no list and are unaffected.
         self.assertEqual(asyncio.run(s.generic_target(driver,{'appName':'携程旅行'})),'ctrip.android.view')
         self.assertEqual(asyncio.run(s.generic_target(driver,{'currentApp':True})),'com.tencent.mm')
