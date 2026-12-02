@@ -108,6 +108,8 @@ claude mcp add personal-context -- node --no-warnings ~/MyProject/personal-agent
 
     pa invite create 小林              # 生成邀请码，只显示这一次
     pa invite create 小林 --days 7     # 7 天后失效
+    pa invite create 小林 --apps 美团,chrome   # 指定手机任务可用的应用（别名或 Android 包名）
+    pa invite apps inv_xxxxxxxx 美团,淘宝      # 改已有邀请码的应用名单，下一个任务起生效
     pa invite list                     # 查看
     pa invite revoke inv_xxxxxxxx      # 吊销，对方立即掉线
 
@@ -116,7 +118,8 @@ claude mcp add personal-context -- node --no-warnings ~/MyProject/personal-agent
 - 发起对话和任务，只看得到自己的对话、任务、审批和截图。
 - 看自己的手机任务在执行期间留下的画面（`--no-screen` 可关）。访客拿不到手机主屏的实时截图，也不能暂停、恢复或点亮手机。
 - 放行自己的只读手机界面任务。打电话、在本机运行 harness 这类动作只有你能批准，`approval.auto` 对访客的这类任务不生效。
-- 访客的手机任务只读：排队只查询不取号，不能操作“手机当前应用”（必须指明应用），也不能订阅你的 harness 会话。指明应用后，PA 会以你手机上登录的账号打开那个应用并把看到的内容回给访客。
+- 访客的手机任务只读：排队只查询不取号，不能操作“手机当前应用”（必须指明应用），也不能订阅你的 harness 会话。
+- 访客的手机任务只能打开邀请码白名单里的应用，默认是美团、大众点评、淘宝。名单里的应用是以你手机上登录的账号打开的，看到的内容会回给访客，所以放开微信这类应用前想清楚。
 - 默认用不到你的 harness 会话上下文和私人档案。加 `--context` 才允许 PA 在回答这位访客时使用会话上下文；跟踪事项和私人档案始终只给你自己。
 
 付款、下单、提交、发送一类的按钮在手机执行层对所有人都不点，访客也一样。

@@ -78,6 +78,22 @@ class AppNameTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'携程商旅、携程旅行'):
             asyncio.run(s.generic_target(driver,{'appName':'携程'}))
 
+    def test_guest_allow_list_binds_only_listed_apps(self):
+        import asyncio
+        driver=type('D',(),{'get_apps':lambda self, include_system=True: asyncio.sleep(0, self.apps),
+                            'get_ui_tree':lambda self: asyncio.sleep(0, {'phone_state':{'packageName':'com.tencent.mm'}}),'apps':self.APPS})()
+        allowed=['com.sankuai.meituan']
+        # A name the phone resolves to a listed package is fine; anything else stops before the app is launched.
+        self.assertEqual(asyncio.run(s.generic_target(driver,{'appName':'美团','allowedPackages':allowed})),'com.sankuai.meituan')
+        for req in ({'appName':'携程旅行'},{'expectedPackage':'ctrip.android.view'},{'currentApp':True}):
+            with self.assertRaisesRegex(ValueError,'邀请码不能使用该应用'):
+                asyncio.run(s.generic_target(driver,{**req,'allowedPackages':allowed}))
+        with self.assertRaisesRegex(ValueError,'邀请码不能使用该应用'):
+            asyncio.run(s.generic_target(driver,{'appName':'美团','allowedPackages':[]}))
+        # The owner's tasks carry no list and are unaffected.
+        self.assertEqual(asyncio.run(s.generic_target(driver,{'appName':'携程旅行'})),'ctrip.android.view')
+        self.assertEqual(asyncio.run(s.generic_target(driver,{'currentApp':True})),'com.tencent.mm')
+
 if __name__=='__main__': unittest.main()
 
 

@@ -748,6 +748,7 @@ export class ControlService {
       },
       subscribe: (topicKey) => { if (!guest) this.store.subscribe(task.ownerId, topicKey, task.id); },
       guestTask: !!guest,
+      guestApps: guest ? guest.perms.apps : undefined,
       notify: (text) => this.send(task.ownerId, { type: 'text', text, taskId: task.id, data: quietFor(task) }),
       requestApproval: (summary, content) => this.store.createApproval(task.id, task.ownerId, summary, content, ttl),
       isApproved: (id, content) => this.store.isApprovalValid(id, content),

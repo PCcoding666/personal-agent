@@ -14,7 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { loadConfig, loadEnvFiles, type AppConfig } from './core/config.ts';
 import { createApp, type App } from './app.ts';
 import { Store } from './control/store.ts';
-import { Access } from './control/access.ts';
+import { Access, parseApps } from './control/access.ts';
 import {REVIEW_INTERVAL_MS} from './events/cases.ts';
 import { startWeb, serverInfoPath } from './web/server.ts';
 import { resolveHarnesses } from './plugins/harness/index.ts';
@@ -73,8 +73,9 @@ function HELP_CLI(): string {
   pa weixin login          扫码绑定微信 ClawBot（之后微信里发给它的消息直达本服务）
   pa weixin status|logout  查看 / 解除微信绑定
   pa events list|track|stop  查看跟踪事项，或按报名任务 ID 开始和停止跟踪
-  pa invite create <备注名> [--days N] [--context] [--no-screen]  生成访客邀请码（只显示一次）
+  pa invite create <备注名> [--days N] [--context] [--no-screen] [--apps 美团,淘宝]  生成访客邀请码（只显示一次）
   pa invite list | revoke <邀请ID>  查看 / 吊销邀请码（吊销后该访客立即掉线）
+  pa invite apps <邀请ID> <应用,应用>  改这位访客的手机任务可以打开哪些应用（默认 美团、大众点评、淘宝）
   pa mobile doctor        检查已配置的手机连接
   pa mobile watch-portal  每分钟检查无线 Portal，记录断线和恢复
   pa mobile health        检查一次手机：Portal、网络调试、无障碍服务、省电策略（常驻服务每 3 分钟自动查，出问题发微信）
@@ -97,16 +98,21 @@ async function inviteCommand(args: string[]): Promise<void> {
       const context = flag('--context'), noScreen = flag('--no-screen');
       const at = words.indexOf('--days');
       const days = at >= 0 ? Number(words.splice(at, 2)[1]) : undefined;
-      const made = access.createInvite({ label: words.join(' '), days, perms: { context, screen: !noScreen } });
-      console.log(`邀请码（只显示这一次）：${made.code}\n邀请 ID：${made.id}\n权限：发起任务、${noScreen ? '不可看画面' : '看自己任务的画面'}、${context ? '可使用你的会话上下文' : '不可使用你的会话上下文'}${days ? `\n有效期：${days} 天` : ''}`);
+      const appsAt = words.indexOf('--apps');
+      const apps = appsAt >= 0 ? parseApps(words.splice(appsAt, 2)[1] ?? '') : undefined;
+      const made = access.createInvite({ label: words.join(' '), days, perms: { context, screen: !noScreen, apps } });
+      console.log(`邀请码（只显示这一次）：${made.code}\n邀请 ID：${made.id}\n权限：发起任务、${noScreen ? '不可看画面' : '看自己任务的画面'}、${context ? '可使用你的会话上下文' : '不可使用你的会话上下文'}\n手机可用应用：${access.listInvites().find((r) => r.id === made.id)!.perms.apps.join('、') || '无'}${days ? `\n有效期：${days} 天` : ''}`);
+    } else if (action === 'apps' && words[0] && words[1]) {
+      const apps = parseApps(words.slice(1).join(','));
+      console.log(access.setApps(words[0], apps) ? `${words[0]} 现在可用：${apps.join('、')}` : `没有这个邀请：${words[0]}`);
     } else if (action === 'revoke' && words[0]) {
       console.log(access.revokeInvite(words[0]) ? `已吊销 ${words[0]}` : `没有可吊销的邀请：${words[0]}`);
     } else if (!action || action === 'list') {
       const rows = access.listInvites();
       if (!rows.length) console.log('还没有邀请码。用 pa invite create <备注名> 生成。');
-      for (const r of rows) console.log(`${r.id}  ${r.active ? '有效' : r.revokedAt ? '已吊销' : '已过期'}  ${r.label}  ${[r.perms.task && '任务', r.perms.screen && '画面', r.perms.context && '上下文'].filter(Boolean).join('/')}${r.expiresAt ? `  到期 ${r.expiresAt.slice(0, 10)}` : ''}`);
+      for (const r of rows) console.log(`${r.id}  ${r.active ? '有效' : r.revokedAt ? '已吊销' : '已过期'}  ${r.label}  ${[r.perms.task && '任务', r.perms.screen && '画面', r.perms.context && '上下文'].filter(Boolean).join('/')}  应用 ${r.perms.apps.join(',') || '无'}${r.expiresAt ? `  到期 ${r.expiresAt.slice(0, 10)}` : ''}`);
     } else {
-      console.error('用法：pa invite create <备注名> [--days N] [--context] [--no-screen] | list | revoke <邀请ID>'); process.exitCode = 2;
+      console.error('用法：pa invite create <备注名> [--days N] [--context] [--no-screen] [--apps 美团,淘宝] | list | apps <邀请ID> <应用,应用> | revoke <邀请ID>'); process.exitCode = 2;
     }
   } catch (e) { console.error((e as Error).message); process.exitCode ||= 1; }
   finally { store.close(); }

@@ -4,12 +4,24 @@ import type { WorkerTools } from '../../core/plugin.ts';
 import type { Task, WorkerOutcome } from '../../core/types.ts';
 import { runMobile, formatMobileResult, normalizeQueueTarget, normalizeBookingTarget, validAndroidPackage, validAppName, validQueueSnapshot, noWaitAnswer, publicWaimaTarget, requestsPrivateViewOnly, PRIVATE_MOBILE_WAIT, type MobileOptions, type MobileRequest, type QueueSnapshot, type QueueTarget } from '../../mobile/runtime.ts';
 
+const SCENARIO_PACKAGE:Record<string,string>={nearby_restaurants:'com.sankuai.meituan',meituan_booking:'com.sankuai.meituan',meituan_queue:'com.sankuai.meituan',meituan_waima:'com.sankuai.meituan',
+  dianping_booking:'com.dianping.v1',taobao_water:'com.taobao.taobao',event_registration:'com.android.chrome'};
+const GUEST_APP_DENIED='这个邀请码不能使用该应用。需要的话请联系邀请你的人开通。';
+
 export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: MobileOptions): Promise<WorkerOutcome> {
   if (!opts.enabled) return { status: 'failed', error: '手机工具未启用，请先配置 mobile.enabled 和 mobile.device' };
   const goal = String(cp.args?.goal ?? '').trim();
   if (!goal) return { status: 'failed', error: '缺少手机任务目标' };
   const scenario = cp.args?.scenario ?? 'meituan_booking';
-  const privateRun={privateContext:tools.mobilePrivateContext,signal:tools.mobileSignal};
+  // 访客任务只能碰邀请码白名单里的应用。固定场景和写明包名的在这里拦，只给了应用名称的由手机端解析出包名后再拦。
+  const guestApps=tools.guestTask?(tools.guestApps??[]):undefined;
+  if(guestApps){
+    const fixed=SCENARIO_PACKAGE[scenario as string];
+    const named=scenario==='generic_mobile'&&typeof cp.args?.expectedPackage==='string'?cp.args.expectedPackage:undefined;
+    const target=fixed??named;
+    if((scenario!=='generic_mobile'&&!fixed)||(target&&!guestApps.includes(target)))return {status:'failed',error:GUEST_APP_DENIED};
+  }
+  const privateRun={privateContext:tools.mobilePrivateContext,signal:tools.mobileSignal,...(guestApps?{allowedPackages:guestApps}:{})};
   if (scenario === 'event_registration') {
     const target = cp.args?.registrationTarget;
     let url: URL;
@@ -146,7 +158,7 @@ async function ticketPhase(cp: any, tools: WorkerTools, opts: MobileOptions, goa
   if (action.state === 'unknown' || action.state === 'failed') return { status: 'waiting_user', reason: 'question', prompt: '上次取号结果不明或失败。请先在美团或短信里核对是否已有排队号；不会自动再取。', checkpoint: cp };
   tools.actions.markUnknown(action.id);
   try {
-    const result = await (opts.run ?? ((r) => runMobile(r, tools.log)))({ ...opts, ...plan, privateContext:tools.mobilePrivateContext, signal:tools.mobileSignal, traceId: cp.traceId });
+    const result = await (opts.run ?? ((r) => runMobile(r, tools.log)))({ ...opts, ...plan, privateContext:tools.mobilePrivateContext, signal:tools.mobileSignal, ...(tools.guestTask?{allowedPackages:tools.guestApps??[]}:{}), traceId: cp.traceId });
     if (result.status==='device_busy') {
       tools.actions.retryUnstarted(action.id);
       return {status:'waiting_device',checkpoint:cp};

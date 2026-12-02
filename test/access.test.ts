@@ -356,3 +356,54 @@ test('登录限流只按来源计数，别人刷失败次数挡不住其他访�
   assert.equal(await attempt('192.0.2.50',good.code),200);
  }finally{await f.close();}
 });
+
+test('访客的手机任务只能打开邀请码白名单里的应用；名单可按邀请码调整',async()=>{
+ const f=await mobileFixture();try{
+  let args:any;
+  f.app.ctx.router={decide:async()=>({action:'new_task',kind:'mobile_task',title:'手机任务',args})};
+  const g=await f.guest('甲');let n=0;
+  const run=async(next:any,text='做一下')=>{args=next;const before=f.calls.length;await f.say(g,text,'apps-guest-'+String(++n).padStart(3,'0'));
+   const task:any=f.app.store.db.prepare('SELECT state,result FROM tasks ORDER BY rowid DESC LIMIT 1').get();return {task,ran:f.calls.slice(before)};};
+  assert.deepEqual(f.app.control.access.guestById(g.id).perms.apps,['com.sankuai.meituan','com.dianping.v1','com.taobao.taobao']);
+
+  // 默认名单：美团的固定场景可以跑，并把名单带给手机端
+  let r=await run({goal:'查等位',scenario:'meituan_queue',queueTarget:{restaurant:'陶陶居',partySize:4}});
+  assert.equal(r.ran.length,1);assert.deepEqual(r.ran[0].allowedPackages,['com.sankuai.meituan','com.dianping.v1','com.taobao.taobao']);
+  // 写明包名的微信：不碰手机
+  r=await run({goal:'看看聊天记录',scenario:'generic_mobile',expectedPackage:'com.tencent.mm'});
+  assert.equal(r.ran.length,0);assert.equal(r.task.state,'failed');assert.match(r.task.result,/邀请码不能使用该应用/);
+  // 浏览器报名同理（Chrome 不在默认名单）
+  r=await run({goal:'报名',scenario:'event_registration',registrationTarget:{url:'https://example.com/signup'}},'帮我报名 https://example.com/signup');
+  assert.equal(r.ran.length,0);assert.match(r.task.result,/邀请码不能使用该应用/);
+  // 只给了应用名称：包名要到手机上才知道，名单随请求下发，由手机端拦
+  r=await run({goal:'看看聊天记录',scenario:'generic_mobile',appName:'微信'});
+  assert.equal(r.ran.length,1);assert.deepEqual(r.ran[0].allowedPackages,['com.sankuai.meituan','com.dianping.v1','com.taobao.taobao']);
+
+  // 管理员放开一个应用后，下一个任务生效
+  assert.equal(f.app.control.access.setApps(g.id,['美团','com.tencent.mm']),true);
+  r=await run({goal:'看看公众号文章',scenario:'generic_mobile',expectedPackage:'com.tencent.mm'});
+  assert.equal(r.ran.length,1);assert.deepEqual(r.ran[0].allowedPackages,['com.sankuai.meituan','com.tencent.mm']);
+  r=await run({goal:'看矿泉水',scenario:'taobao_water'});
+  assert.equal(r.ran.length,0,'淘宝已不在名单里');
+
+  // owner 的任务不带名单
+  const own={session:(await f.call('/api/lab/sessions',{data:{}})).body.id as string};
+  args={goal:'看看聊天记录',scenario:'generic_mobile',expectedPackage:'com.tencent.mm'};const before=f.calls.length;
+  await f.say(own,'做一下','apps-owner-001');
+  assert.equal(f.calls.length,before+1);assert.equal(f.calls.at(-1).allowedPackages,undefined);
+ }finally{await f.close();}
+});
+
+test('应用名单的解析：别名转包名，认不出的条目报错，旧邀请码按默认名单',async()=>{
+ const {parseApps,DEFAULT_GUEST_APPS}=await import('../src/control/access.ts');
+ assert.deepEqual(parseApps('美团，大众点评, chrome com.foo.bar 美团'),['com.sankuai.meituan','com.dianping.v1','com.android.chrome','com.foo.bar']);
+ for(const bad of ['微信','*','all','com','../etc'])assert.throws(()=>parseApps(bad),/认不出的应用/,bad);
+ const store=new Store(':memory:'),access=new Access(store.db);
+ const none=access.createInvite({label:'只聊天',perms:{apps:[]}});assert.deepEqual(access.guestById(none.id).perms.apps,[]);
+ const old=access.createInvite({label:'旧邀请'});
+ store.db.prepare('UPDATE invites SET perms=? WHERE id=?').run(JSON.stringify({task:true,screen:true,context:false}),old.id);
+ assert.deepEqual(access.guestById(old.id).perms.apps,DEFAULT_GUEST_APPS);
+ assert.equal(access.setApps('inv_missing',['美团']),false);
+ assert.throws(()=>access.setApps(old.id,['微信']),/认不出的应用/);
+ store.close();
+});

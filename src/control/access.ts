@@ -11,12 +11,28 @@ export interface GuestPerms {
   screen: boolean;
   /** 让 PA 使用 owner 的 harness 会话上下文 */
   context: boolean;
+  /** 手机任务可以打开的应用（Android 包名）。不在名单里的应用，访客的任务一律不碰。 */
+  apps: string[];
 }
 export interface Guest { id: string; label: string; perms: GuestPerms; active: boolean }
 export type Principal = { role: 'admin' } | { role: 'guest'; guest: Guest };
 export interface InviteInfo { id: string; label: string; perms: GuestPerms; createdAt: string; expiresAt?: string; revokedAt?: string; active: boolean }
 
-const NO_PERMS: GuestPerms = { task: false, screen: false, context: false };
+const NO_PERMS: GuestPerms = { task: false, screen: false, context: false, apps: [] };
+/** 新邀请码默认可用的应用：现有只读场景用到的三个。 */
+export const DEFAULT_GUEST_APPS = ['com.sankuai.meituan', 'com.dianping.v1', 'com.taobao.taobao'];
+const APP_ALIASES: Record<string, string> = { 美团: 'com.sankuai.meituan', 大众点评: 'com.dianping.v1', 点评: 'com.dianping.v1', 淘宝: 'com.taobao.taobao', chrome: 'com.android.chrome', 浏览器: 'com.android.chrome' };
+const PACKAGE = /^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+$/;
+/** 把「美团,com.foo.bar」这样的名单规范成包名；认不出的条目直接报错，不猜。 */
+export function parseApps(input: string | string[]): string[] {
+  const items = (Array.isArray(input) ? input : input.split(/[,，\s]+/)).map((s) => s.trim()).filter(Boolean);
+  const out = items.map((item) => {
+    const pkg = APP_ALIASES[item.toLowerCase()] ?? item;
+    if (!PACKAGE.test(pkg) || pkg.length > 120) throw new Error(`认不出的应用：${item}。可用 美团、大众点评、淘宝、chrome，或直接写 Android 包名。`);
+    return pkg;
+  });
+  return [...new Set(out)];
+}
 const SESSION_DAYS = 30;
 const ALPHABET = 'abcdefghjkmnpqrstuvwxyz23456789'; // 去掉 i l o 0 1
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
@@ -45,7 +61,7 @@ export class Access {
   private toInfo(row: any): InviteInfo {
     const active = !row.revoked_at && (!row.expires_at || row.expires_at > this.ts());
     let perms = NO_PERMS;
-    try { const p = JSON.parse(row.perms); perms = { task: p.task === true, screen: p.screen === true, context: p.context === true }; } catch { /* 损坏的权限按无权限处理 */ }
+    try { const p = JSON.parse(row.perms); perms = { task: p.task === true, screen: p.screen === true, context: p.context === true, apps: Array.isArray(p.apps) ? p.apps.filter((a: unknown) => typeof a === 'string' && PACKAGE.test(a)) : [...DEFAULT_GUEST_APPS] }; } catch { /* 损坏的权限按无权限处理 */ }
     return { id: row.id, label: row.label, perms, createdAt: row.created_at, expiresAt: row.expires_at ?? undefined, revokedAt: row.revoked_at ?? undefined, active };
   }
 
@@ -54,7 +70,7 @@ export class Access {
     const label = input.label.trim().slice(0, 40);
     if (!label) throw new Error('邀请码需要一个备注名');
     if (input.days !== undefined && !(Number.isFinite(input.days) && input.days > 0)) throw new Error('有效天数必须大于 0');
-    const perms: GuestPerms = { task: input.perms?.task ?? true, screen: input.perms?.screen ?? true, context: input.perms?.context ?? false };
+    const perms: GuestPerms = { task: input.perms?.task ?? true, screen: input.perms?.screen ?? true, context: input.perms?.context ?? false, apps: parseApps(input.perms?.apps ?? DEFAULT_GUEST_APPS) };
     const raw = Array.from({ length: 20 }, () => ALPHABET[randomInt(ALPHABET.length)]).join('');
     const code = `pa-${raw.match(/.{5}/g)!.join('-')}`;
     const id = `inv_${randomBytes(4).toString('hex')}`;
@@ -66,6 +82,15 @@ export class Access {
 
   listInvites(): InviteInfo[] {
     return (this.db.prepare('SELECT * FROM invites ORDER BY created_at').all() as any[]).map((r) => this.toInfo(r));
+  }
+
+  /** 改一个邀请码可用的应用名单；下一个手机任务起生效。 */
+  setApps(id: string, apps: string[]): boolean {
+    const row = this.db.prepare('SELECT perms FROM invites WHERE id=?').get(id) as any;
+    if (!row) return false;
+    const info = this.toInfo({ ...row, id, label: '', created_at: '' });
+    this.db.prepare('UPDATE invites SET perms=? WHERE id=?').run(JSON.stringify({ ...info.perms, apps: parseApps(apps) }), id);
+    return true;
   }
 
   /** 吊销邀请码并让它的所有登录立即失效。 */

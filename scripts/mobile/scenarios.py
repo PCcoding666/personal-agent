@@ -25,6 +25,14 @@ def scenario_for(name):
     raise ValueError('不支持的手机场景：'+str(name))
 
 
+def allowed_package(req, package):
+    """A guest task carries `allowedPackages`; binding to any other app ends the run before it is launched."""
+    allowed = req.get('allowedPackages')
+    if allowed is not None and (not isinstance(allowed, list) or package not in allowed):
+        raise ValueError('这个邀请码不能使用该应用。需要的话请联系邀请你的人开通。')
+    return package
+
+
 async def generic_target(driver, req):
     """Bind to exactly one user-selected launcher app, or the explicitly requested foreground."""
     if req.get('currentApp') is True:
@@ -32,7 +40,7 @@ async def generic_target(driver, req):
         package = (data.get('phone_state') or {}).get('packageName')
         if not isinstance(package, str) or not re.fullmatch(r'[A-Za-z]\w*(?:\.\w+)+', package):
             raise ValueError('当前手机前台应用无法识别')
-        return package
+        return allowed_package(req, package)
     name = req.get('appName')
     package = req.get('expectedPackage')
     apps = [app for app in await driver.get_apps(include_system=True) if isinstance(app.get('package'), str)]
@@ -47,7 +55,7 @@ async def generic_target(driver, req):
             names = '、'.join(sorted(str(app.get('label')) for app in matches.values()))
             raise ValueError(f'「{name}」对应多个已安装应用：{names}。请说出完整的应用名称。')
         raise ValueError('没有找到唯一匹配的已安装应用。可打开目标 App 后让 PA 处理当前页面。')
-    return next(iter(matches))
+    return allowed_package(req, next(iter(matches)))
 
 
 def app_key(text):
