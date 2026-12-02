@@ -1,3 +1,4 @@
+import type { NearbyCard } from '../mobile/nearby.ts';
 // "Everything is a plugin"：harness 上下文接入、harness 执行器、通知渠道、模型、Worker 运行时都按插件注册，可替换。
 import type { InboundEvent, RouterDecision, Task, WorkerOutcome } from './types.ts';
 import type { ReviewEvidence } from '../events/review-sms.ts';
@@ -26,6 +27,7 @@ export interface InboundSource {
 }
 
 export interface OutboundMessage {
+  nearbyCard?: NearbyCard;
   type: 'text' | 'approval_card' | 'question';
   text: string;
   taskId?: string;

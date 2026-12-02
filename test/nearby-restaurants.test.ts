@@ -2,7 +2,9 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {KeywordRouter, LlmRouter} from '../src/router/router.ts';
 import {nearbyDecision, nearbySummary, validNearbyCandidates} from '../src/mobile/nearby.ts';
-import {dm} from './helpers.ts';
+import {DEFAULT_CONFIG} from '../src/core/config.ts';
+import {builtinWorkerPlugin} from '../src/plugins/workers/builtin.ts';
+import {dm, setup} from './helpers.ts';
 
 test('WeChat nearby dining request uses restaurant search with and without a model', async () => {
   const request = '帮我查一下我现在位置附近的粤菜聚餐地点';
@@ -54,4 +56,39 @@ test('successful nearby result requires candidate evidence and displays absent f
   const result=nearbySummary('粤菜',candidates).split('\n');
   assert.match(result[1],/300m.*¥89.*未显示/);
   assert.match(result[2],/未显示.*未显示.*4.5/);
+});
+
+test('restart replays checked cards or legacy summaries without rerunning the phone or exposing damaged snapshots', async t => {
+  const candidates = [{name:'河畔餐厅（西街店）', distance:null, price:null, rating:null}];
+  let runs = 0;
+  const app = await setup({approval:{auto:true}}, [builtinWorkerPlugin({
+    defaultCwd:'.', handoffDir:'.', mobile:{...DEFAULT_CONFIG.mobile, enabled:true, run:async () => {
+      runs++;
+      return {status:'preview_ready', device:'fixture', model:'fixture', steps:1, artifactDir:'.', submitted:false, candidates, summary:'搜索完成'};
+    }},
+  })]);
+  t.after(() => app.close());
+  const goal = '查附近的粤菜';
+  const routed = await app.control.ingest(dm(goal));
+  assert.ok(routed.outcome === 'routed' && routed.taskId);
+  const taskId = routed.taskId;
+  await app.control.idle();
+  const action = app.store.db.prepare('SELECT id, result FROM actions WHERE task_id=?').get(taskId)!;
+  const original = JSON.parse(String(action.result));
+  assert.deepEqual(original, {query:'粤菜', candidates});
+  const legacy = nearbySummary('粤菜', candidates);
+  const error = '已保存的餐厅清单无法核对，请重新查询。';
+  for (const [result, expected] of [
+    [String(action.result), legacy], [legacy, legacy], ['  {broken', error],
+    [JSON.stringify({...original, extra:'private fixture marker'}), error],
+    [JSON.stringify({...original, candidates:[{...candidates[0], extra:'private fixture marker'}]}), error],
+  ]) {
+    app.store.setActionState(String(action.id), 'committed', result);
+    app.store.updateTask(taskId, {state:'running', checkpoint:{args:{scenario:'nearby_restaurants', goal, nearbyQuery:'粤菜'}}});
+    await app.control.recover();
+    await app.control.idle();
+    assert.equal(app.store.getTask(taskId)?.result, expected);
+    assert.equal(app.store.getTask(taskId)?.state, expected === error ? 'failed' : 'done');
+    assert.equal(runs, 1);
+  }
 });

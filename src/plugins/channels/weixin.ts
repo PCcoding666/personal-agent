@@ -3,11 +3,13 @@
 //   入站：长轮询 getupdates → 只接受绑定时扫码的那个微信号 → 审批/回答/取消等命令直接处理，其余作为本人单聊事件交给控制服务
 //   出站：回复、审批卡、问题、通知 → sendmessage（必须回传该用户最近一条消息的 context_token）
 // 凭证只存在本项目的 data/weixin/account.json（0600），不读写 OpenClaw 的任何文件（tokenSource = openclaw 时只读其 token）。
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createCipheriv, createHash, randomBytes, randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ChannelProvider, InboundSource, OutboundMessage, Plugin } from '../../core/plugin.ts';
 import type { ControlService } from '../../control/service.ts';
+import { renderNearbyCard } from './weixin-card.ts';
+import { validNearbyCard } from '../../mobile/nearby.ts';
 
 export const DEFAULT_BASE_URL = 'https://ilinkai.weixin.qq.com';
 /** 服务端按客户端版本做兼容判断；这里报官方插件的协议版本（本插件实现的就是该版本的接口）。 */
@@ -16,6 +18,34 @@ const SESSION_EXPIRED = -14;
 const LONG_POLL_MS = 35_000;
 const API_TIMEOUT_MS = 15_000;
 const MAX_TEXT = 3500; // 单条微信文本上限（保守值），超过则分段发送
+const NEARBY_DELIVERY = /^pa-nearby-task_[A-Za-z0-9]+-(result|hint)$/;
+const CDN_UPLOAD = 'https://novac2c.cdn.weixin.qq.com/c2c/upload';
+
+class WeixinHttpError extends Error {
+  status: number;
+  constructor(endpoint: string, status: number) {
+    super(`${endpoint} HTTP ${status}`);
+    this.status = status;
+  }
+}
+
+export class WeixinDeliveryUnknownError extends Error {
+  readonly code = 'WEIXIN_DELIVERY_UNKNOWN';
+  constructor() { super('微信发送回执不确定，请核对聊天记录'); }
+}
+
+class WeixinAuthError extends Error {
+  constructor() { super('微信凭证无效，请检查绑定并重新登录'); }
+}
+
+interface ImageItem {
+  type: 2;
+  image_item: {
+    media: { encrypt_query_param: string; aes_key: string; encrypt_type: 1 };
+    mid_size: number;
+  };
+}
+type SendItem = ImageItem | { type: 1; text_item: { text: string } };
 
 export interface WeixinAccount {
   token: string;
@@ -88,7 +118,7 @@ export class WeixinApi {
       if (!res.ok) throw new Error(`getupdates HTTP ${res.status}`);
       try { return JSON.parse(raw) as T; } catch { throw new Error('getupdates 返回格式错误'); }
     }
-    if (!res.ok) throw new Error(`${endpoint} HTTP ${res.status}: ${raw.slice(0, 200)}`);
+    if (!res.ok) throw new WeixinHttpError(endpoint, res.status);
     return JSON.parse(raw) as T;
   }
 
@@ -110,22 +140,79 @@ export class WeixinApi {
   }
 
   async sendText(to: string, text: string, contextToken?: string, clientId?:string): Promise<void> {
-    const receipt=await this.post<{ret?:number;errcode?:number;errmsg?:string}>('sendmessage', {
-      msg: {
-        from_user_id: '',
-        to_user_id: to,
-        client_id: clientId??`pa-${randomUUID()}`,
-        message_type: 2,
-        message_state: 2,
-        item_list: [{ type: 1, text_item: { text } }],
-        context_token: contextToken,
-      },
-    });
+    return this.sendItem(to, { type: 1, text_item: { text } }, contextToken, clientId);
+  }
+
+  async sendItem(to: string, item: SendItem, contextToken?: string, clientId?: string): Promise<void> {
+    const cardDelivery = !!clientId && NEARBY_DELIVERY.test(clientId);
+    let receipt: { ret?: number; errcode?: number; errmsg?: string; message_id?: unknown };
+    try {
+      receipt = await this.post('sendmessage', {
+        msg: {
+          from_user_id: '',
+          to_user_id: to,
+          client_id: clientId ?? `pa-${randomUUID()}`,
+          message_type: 2,
+          message_state: 2,
+          item_list: [item],
+          context_token: contextToken,
+        },
+      });
+    } catch (err) {
+      if (!cardDelivery) throw err;
+      if (err instanceof WeixinHttpError && err.status >= 400 && err.status < 500 && err.status !== 408) {
+        if (err.status === 401 || err.status === 403) throw new WeixinAuthError();
+        throw err;
+      }
+      throw new WeixinDeliveryUnknownError();
+    }
+    // Protobuf JSON can omit all default-valued success fields ({}).
+    if (cardDelivery && (!receipt || typeof receipt !== 'object' || Array.isArray(receipt) ||
+        (receipt.ret !== undefined && typeof receipt.ret !== 'number') ||
+        (receipt.errcode !== undefined && typeof receipt.errcode !== 'number') ||
+        (Object.keys(receipt).length > 0 && receipt.ret === undefined && receipt.errcode === undefined && !receipt.message_id))) {
+      throw new WeixinDeliveryUnknownError();
+    }
     if ((receipt.ret !== undefined && receipt.ret !== 0) || (receipt.errcode !== undefined && receipt.errcode !== 0)) {
+      if (cardDelivery && (receipt.ret === SESSION_EXPIRED || receipt.errcode === SESSION_EXPIRED)) throw new WeixinAuthError();
       // 带上 ret、errcode 和接口说明，排查时能分清配额、令牌过期还是内容问题。
-      const detail = [receipt.ret !== undefined ? `ret=${receipt.ret}` : '', receipt.errcode !== undefined ? `errcode=${receipt.errcode}` : '', typeof receipt.errmsg === 'string' ? receipt.errmsg.slice(0, 120) : ''].filter(Boolean).join(' ');
+      const detail = [receipt.ret !== undefined ? `ret=${receipt.ret}` : '', receipt.errcode !== undefined ? `errcode=${receipt.errcode}` : '', !cardDelivery && typeof receipt.errmsg === 'string' ? receipt.errmsg.slice(0, 120) : ''].filter(Boolean).join(' ');
       throw new Error(`微信发送被拒绝：${detail}`);
     }
+  }
+
+  /** Tencent iLink 2.1.8 uses AES-128-ECB/PKCS7, MD5 of the plaintext and base64 of the ASCII hex key. */
+  async uploadImage(to: string, bytes: Buffer): Promise<ImageItem> {
+    const key = randomBytes(16);
+    const filekey = randomBytes(16).toString('hex');
+    const cipher = createCipheriv('aes-128-ecb', key, null);
+    const encrypted = Buffer.concat([cipher.update(bytes), cipher.final()]);
+    const result = await this.post<{ upload_full_url?: string; upload_param?: string; ret?: number; errcode?: number }>('getuploadurl', {
+      filekey, media_type: 1, to_user_id: to, rawsize: bytes.length,
+      rawfilemd5: createHash('md5').update(bytes).digest('hex'), filesize: encrypted.length,
+      no_need_thumb: true, aeskey: key.toString('hex'),
+    });
+    if (result.ret === SESSION_EXPIRED || result.errcode === SESSION_EXPIRED) throw new WeixinAuthError();
+    if (result.ret || result.errcode) throw new Error('微信图片上传申请被拒绝');
+    let url: URL;
+    if (result.upload_full_url?.trim()) {
+      url = new URL(result.upload_full_url);
+    } else if (result.upload_param) {
+      url = new URL(CDN_UPLOAD);
+      url.searchParams.set('encrypted_query_param', result.upload_param);
+      url.searchParams.set('filekey', filekey);
+    } else {
+      throw new Error('未取得微信图片上传地址');
+    }
+    if (url.protocol !== 'https:' || url.username || url.password) throw new Error('微信图片上传地址无效');
+    const response = await this.fetchFn(url, {
+      method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: new Uint8Array(encrypted),
+      signal: AbortSignal.timeout(API_TIMEOUT_MS), redirect: 'error',
+    });
+    const param = response.headers.get('x-encrypted-param');
+    await response.body?.cancel();
+    if (response.status !== 200 || !param) throw new Error('未取得微信图片上传回执');
+    return { type: 2, image_item: { media: { encrypt_query_param: param, aes_key: Buffer.from(key.toString('hex')).toString('base64'), encrypt_type: 1 }, mid_size: encrypted.length } };
   }
 
   // ---------- 扫码登录 ----------
@@ -356,6 +443,8 @@ export interface WeixinOptions {
   openclawDir?: string;
   openclawAccount?: string;
   fetch?: Fetch;
+  cardPython?: string;
+  renderCard?: typeof renderNearbyCard;
   log?: (msg: string) => void;
   sleep?: (ms: number) => Promise<void>;
 }
@@ -409,16 +498,41 @@ export class WeixinChannel implements ChannelProvider, InboundSource {
     const token = to ? this.contextTokens[to] : undefined;
     if (!this.api || !to || !token) {
       // Correlated task replies remain in the durable outbox until API acceptance.
-      if((msg.data as any)?.durableDelivery) return {status:'deferred'};
+      if(msg.nearbyCard || msg.data?.durableDelivery) return {status:'deferred'};
       this.pending.push({ text, keep: msg.type !== 'text' });
       const plain = this.pending.filter((p) => !p.keep);
       if (plain.length > 3) this.pending = this.pending.filter((p) => p.keep || plain.indexOf(p) >= plain.length - 3);
       this.log(`微信：还没有会话令牌（请先在微信里给 ClawBot 发一条消息），消息暂存 ${this.pending.length} 条`);
       return {status:'deferred'};
     }
-    const parts=splitText(text);
     const id=msg.data?.deliveryId;
-    const stableId=parts.length===1&&typeof id==='string'&&/^pa-review-task_[a-zA-Z0-9]+-(approved|rejected)$/.test(id)?id:undefined;
+    if (msg.nearbyCard) {
+      const card = msg.nearbyCard;
+      if (typeof id !== 'string' || !NEARBY_DELIVERY.test(id) || !id.endsWith('-result') || !validNearbyCard(card)) {
+        throw new Error('微信餐厅卡片缺少有效候选或投递编号');
+      }
+      const api = this.api;
+      let item: SendItem;
+      try {
+        const bytes = await (this.opts.renderCard ?? renderNearbyCard)(card, this.opts.cardPython ?? 'python3');
+        item = await api.uploadImage(to, bytes);
+      } catch (err) {
+        if (err instanceof WeixinAuthError || (err instanceof WeixinHttpError && (err.status === 401 || err.status === 403))) throw new WeixinAuthError();
+        // No sendmessage was attempted: publishing the same ordered list as text is safe.
+        // Keep each restaurant on one line even if the source's display name wrapped.
+        const rows = card.candidates.map((v, i) => {
+          const fields = [v.name, v.distance, v.price && '人均 ' + v.price, v.rating && '评分 ' + v.rating];
+          return `${i + 1}. ${fields.filter(Boolean).join(' · ').replace(/\s+/gu, ' ')}`;
+        });
+        item = { type: 1, text_item: { text: [`附近的${card.query}（美团）`, ...rows].join('\n') } };
+        this.log('微信餐厅结果图生成或上传失败，改用编号文字清单');
+      }
+      if (api !== this.api) throw new Error('微信绑定已更改，餐厅结果尚未发送');
+      await api.sendItem(to, item, token, id);
+      return {status:'accepted'};
+    }
+    const parts=splitText(text);
+    const stableId=parts.length===1&&typeof id==='string'&&(/^pa-review-task_[a-zA-Z0-9]+-(approved|rejected)$/.test(id) || NEARBY_DELIVERY.test(id))?id:undefined;
     for (const part of parts) await this.api.sendText(to, part, token,stableId);
     return {status:'accepted'};
   }
@@ -528,7 +642,8 @@ export class WeixinChannel implements ChannelProvider, InboundSource {
     if (!text) return;
     const cmd = parseCommand(text);
     if (!cmd) {
-      await control.ingest({ source: 'weixin', externalId: String(m.message_id ?? m.seq ?? randomUUID()), ownerId: owner, kind: 'dm', senderId: owner, text, occurredAt: m.create_time_ms ? new Date(m.create_time_ms).toISOString() : undefined });
+      const nearbyScope = this.account?.botId && from ? control.profiles.scope(this.account.botId, from) : undefined;
+      await control.ingest({ source: 'weixin', externalId: String(m.message_id ?? m.seq ?? randomUUID()), ownerId: owner, kind: 'dm', senderId: owner, text, ...(nearbyScope ? {payload: {nearbyScope}} : {}), occurredAt: m.create_time_ms ? new Date(m.create_time_ms).toISOString() : undefined });
       await this.flushPending();
       return;
     }

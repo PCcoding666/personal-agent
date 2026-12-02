@@ -12,6 +12,8 @@ import { ProfileInbox, looksLikePrivateIdentity, privateInputNotice } from '../p
 import { holdPath } from '../private/broker.ts';
 import { CaseManager } from '../events/cases.ts';
 import { ExecutionTrace } from './trace.ts';
+import { NEARBY_SELECTION_TTL_MS, nearbySelectionDecision } from './nearby-selection.ts';
+import type { NearbyCard } from '../mobile/nearby.ts';
 import { ContextStore, renderBundle } from '../context/store.ts';
 import { normalizeBookingTarget, type MobileRequest } from '../mobile/runtime.ts';
 
@@ -112,29 +114,32 @@ export class ControlService {
   }
 
   routerContext(event?: StoredEvent): RouterContext {
+    const weixinScope = event?.source === 'weixin' ? (event.payload as {nearbyScope?:string} | undefined)?.nearbyScope : undefined;
+    const sameBinding = !weixinScope || weixinScope === this.weixinBinding();
     return {
       trackedCases:()=>this.cases.list(),
       runtimeState:()=>({observedAt:this.now().toISOString(),routerModel:this.config.router.model,mobileModel:this.config.mobile.model||this.config.worker.model,mobileEnabled:this.config.mobile.enabled,
         activeMobileTasks:[...this.running].map(id=>this.store.getTask(id)!).filter(t=>t.kind==='mobile_task').map(t=>({id:t.id,title:t.title,state:t.state}))}),
       recentRegistrationPage: () => {
-        if (!event || event.kind !== 'dm') return undefined;
+        if (!event || event.kind !== 'dm' || !sameBinding) return undefined;
         const row = this.store.db.prepare(`SELECT t.result FROM tasks t JOIN task_inbox i ON i.task_id=t.id
           JOIN events e ON e.id=i.event_id WHERE t.owner_id=? AND e.source=? AND e.id<? AND t.kind='public_lookup'
-          AND t.state='done' AND e.received_at>=? ORDER BY e.id DESC LIMIT 1`).get(event.ownerId, event.source, event.id,
-            new Date(this.now().getTime() - 2 * 3600_000).toISOString()) as {result:string} | undefined;
+          AND t.state='done' AND e.received_at>=? AND (? IS NULL OR json_extract(e.body,'$.payload.nearbyScope')=?) ORDER BY e.id DESC LIMIT 1`).get(event.ownerId, event.source, event.id,
+            new Date(this.now().getTime() - 2 * 3600_000).toISOString(), weixinScope ?? null, weixinScope ?? null) as {result:string} | undefined;
         if (!row || !/报名|购票/.test(row.result)) return undefined;
         return row.result.match(/https:\/\/[^\s<>()\[\]，。；、！？“”【】]+/i)?.[0];
       },
       recentDialogue: () => {
-        if(!event || event.kind!=='dm') return [];
+        if(!event || event.kind!=='dm' || !sameBinding) return [];
         const cutoff=new Date(this.now().getTime()-2*60*60_000).toISOString();
-        const previous=this.store.db.prepare("SELECT id,body,received_at FROM events WHERE owner_id=? AND source=? AND id<? AND received_at>=? AND json_extract(body,'$.kind')='dm' ORDER BY id DESC LIMIT 8").all(event.ownerId,event.source,event.id,cutoff) as any[];
+        const previous=this.store.db.prepare("SELECT id,body,received_at FROM events WHERE owner_id=? AND source=? AND id<? AND received_at>=? AND json_extract(body,'$.kind')='dm' AND (? IS NULL OR json_extract(body,'$.payload.nearbyScope')=?) ORDER BY id DESC LIMIT 8").all(event.ownerId,event.source,event.id,cutoff,weixinScope ?? null,weixinScope ?? null) as any[];
         const seed=event.source.startsWith('lab:') ? (event.payload as any)?.conversationContext : undefined;
         const dialogue: {role:'user'|'assistant';content:string}[]=Array.isArray(seed) ? seed.slice(-20).filter(m=>['user','assistant'].includes(m?.role) && typeof m?.content==='string').map(m=>({role:m.role,content:m.content.slice(0,1500)})) : [];
         for(const row of previous.reverse()) {
           dialogue.push({role:'user',content:String(JSON.parse(row.body).text).slice(0,1500)});
           const next=this.store.db.prepare("SELECT received_at FROM events WHERE owner_id=? AND source=? AND id>? AND id<=? ORDER BY id LIMIT 1").get(event.ownerId,event.source,row.id,event.id) as any;
-          const replies=this.store.db.prepare(`SELECT m.body FROM messages m LEFT JOIN execution_trace_messages em ON em.message_id=m.id JOIN execution_trace_links l ON l.key='message:'||m.id WHERE m.sent!=${MESSAGE_DISCARDED} AND m.created_at<=? AND (em.event_id=? OR (em.event_id IS NULL AND l.trace_id=(SELECT trace_id FROM execution_trace_links WHERE key=?) AND m.created_at>=? AND m.created_at<?)) ORDER BY m.id DESC LIMIT 2`).all(event.receivedAt,row.id,`event:${row.id}`,row.received_at,next?.received_at ?? event.receivedAt) as any[];
+          const replies=this.store.db.prepare(`SELECT m.body FROM messages m LEFT JOIN execution_trace_messages em ON em.message_id=m.id JOIN execution_trace_links l ON l.key='message:'||m.id WHERE m.sent IN (0,1) AND
+            (m.sent=1 OR (json_type(m.body,'$.nearbyCard') IS NULL AND json_type(m.body,'$.data.nearbyResultId') IS NULL)) AND m.created_at<=? AND (em.event_id=? OR (em.event_id IS NULL AND l.trace_id=(SELECT trace_id FROM execution_trace_links WHERE key=?) AND m.created_at>=? AND m.created_at<?)) ORDER BY m.id DESC LIMIT 2`).all(event.receivedAt,row.id,`event:${row.id}`,row.received_at,next?.received_at ?? event.receivedAt) as any[];
           for(const reply of replies.reverse()) dialogue.push({role:'assistant',content:String(JSON.parse(reply.body).text).slice(0,1200)});
         }
         return dialogue;
@@ -234,7 +239,12 @@ export class ControlService {
   private tasksForEvent(ev: StoredEvent): Task[] {
     return this.store.activeTasks(ev.ownerId).filter(task=>{
       const local=this.store.db.prepare("SELECT e.source FROM task_inbox i JOIN events e ON e.id=i.event_id WHERE i.task_id=? AND e.source LIKE 'lab:%' LIMIT 1").get(task.id) as any;
-      return ev.source.startsWith('lab:') ? local?.source===ev.source : !local;
+      if (ev.source.startsWith('lab:')) return local?.source === ev.source;
+      if (local) return false;
+      const scope = ev.source === 'weixin' ? (ev.payload as {nearbyScope?:string} | undefined)?.nearbyScope : undefined;
+      if (!scope) return true;
+      const origin = this.messageOrigin(task.id);
+      return origin?.source !== 'weixin' || origin.binding === scope;
     });
   }
 
@@ -279,8 +289,10 @@ export class ControlService {
     }
     for (const t of this.store.activeTasks()) {
       if (this.running.has(t.id)) continue; // Processing a pending event above may already have started this task.
-      if (t.state === 'running') this.store.updateTask(t.id, { state: 'queued' });
-      if (t.state === 'queued') this.dispatch(t.id);
+      if (t.state === 'running' || t.state === 'queued') {
+        if (t.state === 'running') this.store.updateTask(t.id, { state: 'queued' });
+        this.dispatch(t.id);
+      }
     }
     this.pendingDelivery();
   }
@@ -294,6 +306,12 @@ export class ControlService {
     if (ev.ownerId !== this.config.owner.id) {
       this.store.setEventStatus(ev.id, 'filtered_out');
       return { outcome: 'filtered_out', reason: 'unknown_owner' };
+    }
+
+    const sourceBinding = ev.source === 'weixin' ? (ev.payload as {nearbyScope?:string} | undefined)?.nearbyScope : undefined;
+    if (sourceBinding && sourceBinding !== this.weixinBinding()) {
+      this.store.setEventStatus(ev.id, 'filtered_out');
+      return {outcome:'filtered_out', reason:'weixin_binding_changed'};
     }
 
     // 订阅直通：有话题 ID 且已有任务订阅，直接投给对应 Worker，不经过 Router（也不受信号类型过滤）
@@ -351,7 +369,8 @@ export class ControlService {
     const routeSpan=traceId ? this.trace.start(traceId,'route') : undefined;
     let decision: RouterDecision;
     try {
-      decision = await router.decide(ev, this.tasksForEvent(ev), this.routerContext(ev));
+      const selection = ev.kind === 'dm' ? nearbySelectionDecision(this.store.db, ev, this.now(), this.weixinBinding()) : undefined;
+      decision = selection ?? await router.decide(ev, this.tasksForEvent(ev), this.routerContext(ev));
       if (decision.action === 'new_task' && decision.args?.scenario === 'event_registration') {
         const url = String((decision.args.registrationTarget as {url?:string})?.url ?? '');
         const explicit: string[] = ev.text.match(/https:\/\/[^\s<>()\[\]，。；、！？“”【】]+/gi) ?? [];
@@ -646,6 +665,7 @@ export class ControlService {
         break;
       }
       case 'done':
+        if (o.nearbyCard && await this.finishNearbyTask(task, o.summary, o.nearbyCard)) break;
         this.store.updateTask(task.id, { state: 'done', result: o.summary, checkpoint: undefined }, true);
         this.store.unsubscribeTask(task.id);
         await this.send(task.ownerId, { type: 'text', text: o.summary, taskId: task.id, data: quietFor(task) });
@@ -842,12 +862,62 @@ export class ControlService {
     return this.waitingReminder(task);
   }
 
+  private weixinBinding(): string | undefined {
+    const channel = this.ctx.sources.get('weixin') as {botId?:string; userId?:string} | undefined;
+    return channel?.botId && channel.userId ? this.profiles.scope(channel.botId, channel.userId) : undefined;
+  }
+
+  private messageOrigin(taskId: string) {
+    return this.store.db.prepare(`SELECT e.source, json_extract(e.body,'$.payload.nearbyScope') AS binding
+      FROM task_inbox i JOIN events e ON e.id=i.event_id WHERE i.task_id=? ORDER BY i.event_id LIMIT 1`).get(taskId) as
+      {source:string; binding:string|null} | undefined;
+  }
+
+  private async finishNearbyTask(task: Task, summary: string, card: NearbyCard): Promise<boolean> {
+    const origin = this.messageOrigin(task.id);
+    if (!origin || !(origin.source === 'weixin' || origin.source.startsWith('lab:'))) return false;
+
+    const local = origin.source.startsWith('lab:');
+    const data = local ? {localOnly:true, localSession:origin.source.slice(4)}
+      : {nearbyScope:origin.binding ?? '', deliveryId:`pa-nearby-${task.id}-result`};
+    const result: OutboundMessage = {type:'text', taskId:task.id, text:summary, nearbyCard:card, data};
+    const queued = [result];
+    this.store.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.store.updateTask(task.id, {state:'done', result:summary, checkpoint:undefined}, true);
+      this.store.unsubscribeTask(task.id);
+      const parent = this.recordMessage(task.ownerId, result);
+      if (!local) {
+        const index = Math.min(2, card.candidates.length);
+        const hint: OutboundMessage = {type:'text', taskId:task.id,
+          text:`想看哪家的排队情况？可以回复「查第 ${index} 家排队」。`,
+          data:{nearbyScope:origin.binding ?? '', nearbyResultId:parent, deliveryId:`pa-nearby-${task.id}-hint`}};
+        this.recordMessage(task.ownerId, hint);
+        queued.push(hint);
+      }
+      this.store.db.exec('COMMIT');
+    } catch (error) {
+      this.store.db.exec('ROLLBACK');
+      throw error;
+    }
+    for (const message of queued) this.publishMessage(task.ownerId, message);
+    await this.flushMessages();
+    return true;
+  }
+
   // ---------------- 消息发送（先落库，后发送，失败可重试） ----------------
   async send(ownerId: string, msg: OutboundMessage, requestTraceId?: string, requestEventId?: number): Promise<void> {
-    const source=requestEventId ? (this.store.db.prepare('SELECT source FROM events WHERE id=?').get(requestEventId) as any)?.source : undefined;
+    const request = requestEventId ? this.store.db.prepare("SELECT source,json_extract(body,'$.payload.nearbyScope') AS binding FROM events WHERE id=?").get(requestEventId) : undefined;
+    const source = typeof request?.source === 'string' ? request.source : undefined;
     const taskSource=msg.taskId ? (this.store.db.prepare("SELECT e.source FROM task_inbox i JOIN events e ON e.id=i.event_id WHERE i.task_id=? AND e.source LIKE 'lab:%' LIMIT 1").get(msg.taskId) as any)?.source : undefined;
     const local=source?.startsWith('lab:') ? source : taskSource;
     if(local) msg={...msg,data:{...msg.data,localOnly:true,localSession:local.slice(4)}};
+    else {
+      const origin = request ?? (msg.taskId ? this.messageOrigin(msg.taskId) : undefined);
+      if (origin?.source === 'weixin' && typeof origin.binding === 'string' && origin.binding) {
+        msg = {...msg, data:{...msg.data, nearbyScope:origin.binding}};
+      }
+    }
     if (msg.waitReminder && this.store.unsentMessages().some(pending =>
       pending.ownerId === ownerId && pending.body.taskId === msg.taskId
       && this.currentWaitReminder(pending)
@@ -855,11 +925,21 @@ export class ControlService {
       await this.flushMessages();
       return;
     }
+    this.recordMessage(ownerId, msg, requestTraceId, requestEventId);
+    this.publishMessage(ownerId, msg);
+    await this.flushMessages();
+  }
+
+  private recordMessage(ownerId: string, msg: OutboundMessage, requestTraceId?: string, requestEventId?: number): number {
     const messageId=this.store.queueMessage(ownerId, msg);
     const traceId=requestTraceId ?? (msg.taskId ? this.trace.lookup(`task:${msg.taskId}`) : undefined);
     if(traceId) this.trace.link(`message:${messageId}`,traceId);
     const replyEvent=requestEventId ?? (msg.taskId ? (this.store.db.prepare('SELECT MAX(event_id) AS id FROM task_inbox WHERE task_id=?').get(msg.taskId) as any)?.id : undefined);
     if(replyEvent) this.store.db.prepare('INSERT INTO execution_trace_messages(message_id,event_id) VALUES (?,?)').run(messageId,replyEvent);
+    return messageId;
+  }
+
+  private publishMessage(ownerId: string, msg: OutboundMessage): void {
     for (const fn of this.listeners) {
       try {
         fn(ownerId, msg);
@@ -867,7 +947,6 @@ export class ControlService {
         /* 界面监听出错不影响主流程 */
       }
     }
-    await this.flushMessages();
   }
 
   async withInboundReply(ownerId: string, respond: () => Promise<void>): Promise<void> {
@@ -968,19 +1047,59 @@ export class ControlService {
         if (this.sendingUnlockNotice.has(message.id) || !this.store.unsentMessages().some(p=>p.id===message.id)) continue;
         this.sendingUnlockNotice.add(message.id);
       }
+      const cardDelivery = !body.data?.localOnly && (body.nearbyCard !== undefined || typeof body.data?.nearbyResultId === 'number');
+      if (cardDelivery || (!body.data?.localOnly && body.data?.nearbyScope)) {
+        const binding = this.weixinBinding();
+        if (typeof body.data?.nearbyScope !== 'string' || !body.data.nearbyScope || !this.config.channel.split('+').some(name => name.trim() === 'weixin')
+          || (binding && binding !== body.data.nearbyScope)) {
+          this.store.discardMessage(message.id);
+          continue;
+        }
+        if (!binding) continue;
+      }
+      if (cardDelivery) {
+        // Backlogged searches must not invite a reply after the selection window has closed.
+        if (nowMs - Date.parse(message.createdAt) >= NEARBY_SELECTION_TTL_MS) {
+          this.store.discardMessage(message.id);
+          continue;
+        }
+        if (typeof body.data?.nearbyResultId === 'number') {
+          const parent = this.store.db.prepare('SELECT sent FROM messages WHERE id=? AND owner_id=?').get(body.data.nearbyResultId, message.ownerId);
+          if (parent?.sent !== 1) {
+            // A parked parent can still be awaiting its response in another process.
+            if (!parent || parent.sent === MESSAGE_DISCARDED) this.store.discardMessage(message.id);
+            continue;
+          }
+        }
+        // A process crash between sendmessage and its acknowledgement must not send a second card on restart.
+        if (!this.store.parkUnknownMessage(message.id, message.attempts)) continue;
+      }
       const traceId = this.trace.lookup(`message:${message.id}`);
       const span = traceId ? this.trace.start(traceId, 'result_send', message.attempts > 0 ? 'retry' : 'execution') : undefined;
       try {
-        const durable = !!(traceId || body.waitReminder);
+        const durable = !!(traceId || body.waitReminder || cardDelivery);
         const outbound = durable ? { ...body, data: { ...body.data, durableDelivery: true } } : body;
-        const receipt = outbound.data?.localOnly ? { status: 'accepted' as const } : await channel.send(message.ownerId, outbound);
+        const destination = cardDelivery ? this.ctx.require(this.ctx.channels, 'weixin', '微信结果卡') : channel;
+        const receipt = outbound.data?.localOnly ? { status: 'accepted' as const } : await destination.send(message.ownerId, outbound);
+        if (cardDelivery && !receipt) throw Object.assign(new Error('微信投递回执未知'), {code:'WEIXIN_DELIVERY_UNKNOWN'});
+        if (cardDelivery && receipt?.status === 'skipped') {
+          this.store.discardMessage(message.id);
+          if (span) this.trace.end(span, 'cancelled', 'channel_skipped');
+          continue;
+        }
         if (span) this.trace.end(span, receipt?.status === 'deferred' ? 'waiting_user' : 'success', receipt?.status === 'deferred' ? 'channel_buffered' : 'channel_accepted');
-        if (!durable || receipt?.status !== 'deferred') this.store.markMessage(message.id, true);
+        if (body.nearbyCard && receipt?.status === 'accepted') this.store.acceptNearbyCard(message.id);
+        else if (!durable || receipt?.status !== 'deferred') this.store.markMessage(message.id, true);
         else {
           this.store.markMessage(message.id, false, { error: '渠道暂存：还没有可用的会话令牌', retryAt: this.outboxRetryAt(message.attempts + 1) });
           if (!body.waitReminder) blockedOwners.add(message.ownerId);
         }
       } catch (err) {
+        if (cardDelivery && (err as {code?:string})?.code === 'WEIXIN_DELIVERY_UNKNOWN') {
+          if (span) this.trace.end(span, 'error', 'channel_delivery_unknown');
+          this.warn(`微信消息 #${message.id} 回执未知，已保留记录。`);
+          continue;
+        }
         if (span) this.trace.end(span, 'error', 'channel_send_failed');
         const error = (err as Error)?.message || String(err);
         const retryAt = this.outboxRetryAt(message.attempts + 1);
