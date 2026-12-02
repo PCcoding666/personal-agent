@@ -216,7 +216,7 @@ export function createConversation({messages, inbox, onOpenTask, onDetails, onAc
       return;
     }
     syncRows(container, items, task => task.id, () => element('article', 'inbox-item'), (row, task) => {
-      const origin = task.sessionId ? '工作台对话' : {weixin:'微信', cli:'命令行'}[task.source] || '其他来源';
+      const origin = task.sessionId ? '工作台对话' : {weixin:'微信', cli:'命令行', lab:'已移除的对话'}[task.source] || '其他来源';
       const prompt = task.waitPrompt || why[task.waitReason] || '查看任务的待处理事项';
       const when = timestamp(task.waitingSince || task.updatedAt);
       updateSlot(row, JSON.stringify([task.title, task.sessionId, origin, prompt, when]), () => {

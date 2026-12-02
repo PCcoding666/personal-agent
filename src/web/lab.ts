@@ -18,10 +18,12 @@ const HTML=readFileSync(new URL('./lab.html',import.meta.url),'utf8');
 const assets = new Map([
   ['workspace.js', 'lab-workspace.js'], ['conversation.js', 'lab-conversation.js'],
   ['detail.js', 'lab-detail.js'], ['workspace.css', 'lab-workspace.css'],
+  ['sessions.js', 'lab-sessions.js'], ['boot.js', 'lab-boot.js'],
 ].map(([path, file]) => [`/lab/${path}`, {
   type: file.endsWith('.css') ? 'text/css' : 'text/javascript',
   content: readFileSync(new URL(file, import.meta.url), 'utf8'),
 }]));
+const NEW_TITLE='新对话';
 const RUN=/^\d{4}-\d{2}-\d{2}T[\dTZ.-]+-[a-f0-9]{8}$/;
 const FRAME=/^(?:final|\d{3}-[a-z-]+)\.png$/;
 const protectedText=safeLabText;
@@ -114,6 +116,17 @@ export class LocalLab {
   }
   private ownsTask(id:string,taskId:string):boolean {
     return typeof taskId==='string' && labTaskOrigin(this.app,taskId)?.source===`lab:${id}`;
+  }
+  private unsettled(id:string):boolean {
+    const owner=this.app.config.owner.id;
+    // Only messages that are being routed right now count. One left over from a failed routing
+    // attempt is not in flight, and nothing in the conversation could ever settle it.
+    const routing=this.app.control.activeRequests().map(request=>request.eventId);
+    const inFlight=routing.length>0 && this.app.store.db.prepare(
+      'SELECT 1 FROM events WHERE source=? AND owner_id=? AND id IN (SELECT value FROM json_each(?)) LIMIT 1')
+      .get(`lab:${id}`,owner,JSON.stringify(routing));
+    const tasks=new Set([...this.app.store.activeTasks(owner).map(t=>t.id),...this.app.control.activeWorkerTaskIds()]);
+    return Boolean(inFlight) || [...tasks].some(taskId=>this.ownsTask(id,taskId));
   }
   private phoneState():any {
     const paused=this.manuallyPaused();
@@ -246,7 +259,13 @@ export class LocalLab {
       if(path==='/api/lab/sessions' && req.method==='POST') {
         const input=await body(req),id=randomUUID(),now=this.app.now().toISOString();
         const seed=input.resumeRecent===true ? (this.app.store.db.prepare("SELECT id FROM events WHERE source='weixin' AND owner_id=? AND json_extract(body,'$.kind')='dm' AND received_at>=? ORDER BY id DESC LIMIT 12").all(this.app.config.owner.id,new Date(this.app.now().getTime()-4*3600_000).toISOString()) as any[]).reverse().map(r=>r.id) : [];
-        this.app.store.db.prepare('INSERT INTO lab_sessions VALUES (?,?,?,?,?)').run(id,seed.length?'继续餐厅任务':'新对话',now,now,JSON.stringify(seed));json(res,201,{id});return true;
+        if(!seed.length && input.reuseEmpty===true) {
+          // The page asks for a conversation to start in; one that was never used serves as well as a new row.
+          const spare=this.app.store.db.prepare(`SELECT s.id FROM lab_sessions s WHERE s.title=? AND s.seed_events='[]'
+            AND NOT EXISTS (SELECT 1 FROM events e WHERE e.source='lab:'||s.id) ORDER BY s.created_at DESC LIMIT 1`).get(NEW_TITLE) as {id:string}|undefined;
+          if(spare){json(res,200,{id:spare.id,reused:true,imported:0});return true;}
+        }
+        this.app.store.db.prepare('INSERT INTO lab_sessions VALUES (?,?,?,?,?)').run(id,seed.length?'继续餐厅任务':NEW_TITLE,now,now,JSON.stringify(seed));json(res,201,{id,imported:seed.length});return true;
       }
       if(path==='/api/lab/private-profile/request' && req.method==='POST'){
         const input=await body(req);
@@ -287,12 +306,32 @@ export class LocalLab {
         if(this.protectedRun(join(this.artifactRoot,run))){json(res,423,{error:'私密流程的画面受到保护'});return true;}
         res.writeHead(200,{'content-type':'image/png','cache-control':'no-store'});res.end(bytes);return true;
       }
-      const m=path.match(/^\/api\/lab\/sessions\/([a-f0-9-]+)(?:\/(chat|pause|resume|approval|answer|cancel|wake))?$/);
+      const m=path.match(/^\/api\/lab\/sessions\/([a-f0-9-]+)(?:\/(chat|pause|resume|approval|answer|cancel|wake|rename|delete))?$/);
       if(!m){json(res,404,{error:'接口不存在'});return true;}
       const [,id,action]=m;this.session(id);
       if(!action && req.method==='GET'){json(res,200,this.snapshot(id,url.searchParams.get('view')==='workspace'));return true;}
       if(req.method!=='POST'){json(res,405,{error:'方法不支持'});return true;}
       const input=await body(req);
+      if(action==='rename') {
+        const title=typeof input.title==='string'?input.title.replace(/\s+/g,' ').trim():'';
+        if(!title||title.length>60)throw new Error('标题需要 1 到 60 个字');
+        // That title marks a conversation nobody has named yet; the first message would replace it.
+        if(title===NEW_TITLE)throw new Error('这个标题留给还没命名的对话，换一个吧');
+        if(looksLikePrivateIdentity(title)){json(res,400,{error:privateInputNotice});return true;}
+        this.app.store.db.prepare('UPDATE lab_sessions SET title=? WHERE id=?').run(title,id);
+        json(res,200,{id,title:protectedText(title)});return true;
+      }
+      if(action==='delete') {
+        // Only the workbench entry goes away. Events, tasks and their traces stay, so a
+        // conversation with work still in flight must be settled first.
+        if(this.unsettled(id)){json(res,409,{error:'这个对话里还有没结束的任务，先取消或等它结束。'});return true;}
+        // A message whose routing failed stays 'new' so the next start retries it. With its
+        // conversation gone that retry would only create work nobody can reach.
+        for(const stale of this.app.store.db.prepare("SELECT id FROM events WHERE source=? AND owner_id=? AND status='new'")
+          .all(`lab:${id}`,this.app.config.owner.id) as {id:number}[]) this.app.store.setEventStatus(stale.id,'ignored');
+        this.app.store.db.prepare('DELETE FROM lab_sessions WHERE id=?').run(id);
+        json(res,200,{deleted:true});return true;
+      }
       if(action==='wake') {
         const device=this.app.config.mobile.adbSerial||this.app.config.mobile.device;
         if(!/^[a-zA-Z0-9._:-]+$/.test(device)||device.startsWith('-'))throw new Error('当前设备不支持点亮');
@@ -316,7 +355,7 @@ export class LocalLab {
         if (looksLikePrivateIdentity(text)) { json(res,400,{error:privateInputNotice});return true; }
         const context=messages.filter(m=>m.imported).slice(-20).map(m=>({role:m.role,content:m.text}));
         const pending=this.app.control.ingest({source:`lab:${id}`,externalId:input.clientId,ownerId:this.app.config.owner.id,senderId:this.app.config.owner.id,kind:'dm',text:text.trim(),payload:{conversationContext:context,...(nearbySelection?{nearbySelection}:{})}});
-        this.app.store.db.prepare("UPDATE lab_sessions SET updated_at=?,title=CASE WHEN title='新对话' THEN ? ELSE title END WHERE id=?").run(this.app.now().toISOString(),text.trim().slice(0,32),id);
+        this.app.store.db.prepare("UPDATE lab_sessions SET updated_at=?,title=CASE WHEN title=? THEN ? ELSE title END WHERE id=?").run(this.app.now().toISOString(),NEW_TITLE,text.trim().slice(0,32),id);
         void pending.catch(e=>this.app.control.log(`工作台路由失败：${e.message}`));json(res,202,{accepted:true});return true;
       }
       if(action==='pause'){this.setPause(true);json(res,200,this.phoneState());return true;}

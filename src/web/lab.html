@@ -3,59 +3,108 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light dark">
   <title>PA · 工作台</title>
+  <script src="/lab/boot.js"></script>
   <link rel="stylesheet" href="/lab/workspace.css">
   <script type="module" src="/lab/workspace.js"></script>
 </head>
 <body>
-  <header class="topbar">
-    <div class="brand"><span class="monogram" aria-hidden="true">PA</span>工作台</div>
-    <button id="toggle-nav" aria-expanded="false" aria-controls="sidebar">会话</button>
-    <span id="service-status" role="status">连接中</span>
-    <button id="open-inbox" aria-controls="inbox-view">待我处理 <b id="inbox-count">—</b></button>
-    <button id="open-phone">手机画面</button>
-    <button id="open-system">系统状态</button>
-  </header>
-  <div class="workspace">
+  <svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" style="position:absolute" aria-hidden="true">
+    <defs>
+      <symbol id="i-sidebar" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/></symbol>
+      <symbol id="i-compose" viewBox="0 0 24 24"><path d="M11.5 4.5H7a3 3 0 0 0-3 3V17a3 3 0 0 0 3 3h9.5a3 3 0 0 0 3-3v-4.5"/><path d="M17.6 3.6a2 2 0 0 1 2.8 2.8L12.2 14.6l-3.7.9.9-3.7z"/></symbol>
+      <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.3-4.3"/></symbol>
+      <symbol id="i-inbox" viewBox="0 0 24 24"><path d="M4 13 6.3 5.9a2 2 0 0 1 1.9-1.4h7.6a2 2 0 0 1 1.9 1.4L20 13v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"/><path d="M4 13h4.6a1 1 0 0 1 .9.7 2.6 2.6 0 0 0 5 0 1 1 0 0 1 .9-.7H20"/></symbol>
+      <symbol id="i-phone" viewBox="0 0 24 24"><rect x="7" y="2.5" width="10" height="19" rx="2.5"/><path d="M11 18.3h2"/></symbol>
+      <symbol id="i-monitor" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8.5 20h7M12 16v4"/></symbol>
+      <symbol id="i-route" viewBox="0 0 24 24"><circle cx="6" cy="6" r="1.8"/><circle cx="6" cy="18" r="1.8"/><path d="M6 7.8v8.4M11 6h9M11 12h6M11 18h9"/></symbol>
+      <symbol id="i-pulse" viewBox="0 0 24 24"><path d="M3 12h4l2.5-6 4.5 12 2.5-6H21"/></symbol>
+      <symbol id="i-more" viewBox="0 0 24 24"><g fill="currentColor" stroke="none"><circle cx="6" cy="12" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="18" cy="12" r="1.5"/></g></symbol>
+      <symbol id="i-send" viewBox="0 0 24 24"><path d="M12 19V6M6.5 11.5 12 6l5.5 5.5"/></symbol>
+      <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+      <symbol id="i-theme" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 0 0 16z" fill="currentColor" stroke="none"/></symbol>
+      <symbol id="i-history" viewBox="0 0 24 24"><path d="M4.5 12a7.5 7.5 0 1 0 2.4-5.5"/><path d="M4.5 4.5v3.8h3.8"/><path d="M12 8.2v4.1l2.8 1.6"/></symbol>
+      <symbol id="i-back" viewBox="0 0 24 24"><path d="M14.5 6 8.5 12l6 6"/></symbol>
+    </defs>
+  </svg>
+  <div class="app" id="app">
+    <button id="toggle-nav" class="icon-button" type="button" aria-controls="sidebar" aria-expanded="true" aria-label="收起侧栏"><svg class="i" aria-hidden="true"><use href="#i-sidebar"/></svg></button>
+    <button id="quick-new" class="icon-button" type="button" aria-label="新对话"><svg class="i" aria-hidden="true"><use href="#i-compose"/></svg></button>
+    <div id="scrim" hidden></div>
     <nav class="sidebar" id="sidebar" aria-label="会话导航">
-      <button class="new-session" id="new">＋ 新对话</button>
-      <h2>我的对话</h2>
-      <div id="sessions"></div>
-      <div class="sidebar-foot">
-        <button id="nav-system">系统状态</button>
-        <button id="import">接续最近微信对话</button>
-        <a href="/computer">云电脑 ↗</a>
-        <a href="/tasks">全部任务轨迹 ↗</a>
+      <div class="side-inner">
+        <div class="side-head"><span class="brand"><span class="monogram" aria-hidden="true">PA</span>工作台</span></div>
+        <div class="side-nav">
+          <button class="nav-item" id="new" type="button"><svg class="i" aria-hidden="true"><use href="#i-compose"/></svg>新对话</button>
+          <button class="nav-item" id="open-inbox" type="button" aria-pressed="false"><svg class="i" aria-hidden="true"><use href="#i-inbox"/></svg>待我处理<b id="inbox-count">—</b></button>
+          <a class="nav-item" href="/computer"><svg class="i" aria-hidden="true"><use href="#i-monitor"/></svg>云电脑</a>
+          <a class="nav-item" href="/tasks"><svg class="i" aria-hidden="true"><use href="#i-route"/></svg>任务轨迹</a>
+          <button class="nav-item" id="open-system" type="button" aria-pressed="false"><svg class="i" aria-hidden="true"><use href="#i-pulse"/></svg>系统状态</button>
+        </div>
+        <label class="side-search"><svg class="i" aria-hidden="true"><use href="#i-search"/></svg><input id="session-search" type="search" placeholder="搜索对话" aria-label="搜索对话" autocomplete="off" spellcheck="false"></label>
+        <div id="sessions" role="group" aria-label="我的对话"></div>
+        <div class="side-foot">
+          <button class="nav-item" id="import" type="button"><svg class="i" aria-hidden="true"><use href="#i-history"/></svg>接续最近微信对话</button>
+          <button class="nav-item" id="theme" type="button"><svg class="i" aria-hidden="true"><use href="#i-theme"/></svg><span id="theme-label">外观：跟随系统</span></button>
+        </div>
       </div>
     </nav>
     <main>
+      <header class="main-head">
+        <button id="back-chat" class="icon-button" type="button" aria-label="返回对话" hidden><svg class="i" aria-hidden="true"><use href="#i-back"/></svg></button>
+        <h1 id="title">工作台</h1>
+        <h1 id="inbox-title" tabindex="-1" hidden>待我处理</h1>
+        <span id="service-status" role="status">连接中</span>
+        <button id="inbox-chip" class="head-button" type="button" hidden>待处理 <b id="inbox-chip-count"></b></button>
+        <button id="open-phone" class="head-button" type="button" aria-pressed="false"><svg class="i" aria-hidden="true"><use href="#i-phone"/></svg><span>手机画面</span></button>
+      </header>
       <section id="chat-view" aria-labelledby="title">
-        <header class="view-head"><div class="eyebrow">当前对话</div><h1 id="title">工作台</h1></header>
+        <div id="welcome" hidden>
+          <h2 id="greeting">想让我办点什么？</h2>
+          <p>查信息、在手机 App 里办事，或者交给云电脑的浏览器。</p>
+        </div>
         <div id="messages" aria-label="对话与任务"></div>
         <footer class="composer">
-          <form id="compose"><textarea id="input" rows="2" maxlength="6000" aria-label="给 PA 的指示" placeholder="告诉 PA 要做什么，或继续刚才的任务…" required></textarea>
-            <div class="input-bottom"><span>Enter 发送 · Shift + Enter 换行</span><button id="send" class="primary">发送 ↑</button></div>
+          <form id="compose">
+            <textarea id="input" rows="1" maxlength="6000" aria-label="给 PA 的指示" placeholder="告诉 PA 要做什么…" required></textarea>
+            <div class="input-bottom"><span class="hint">Enter 发送 · Shift + Enter 换行</span><button id="send" class="send" aria-label="发送" title="发送"><svg class="i" aria-hidden="true"><use href="#i-send"/></svg></button></div>
           </form>
+          <div id="starters" role="group" aria-label="示例指示" hidden>
+            <button type="button">查一下附近的粤菜</button>
+            <button type="button">用携程搜这周三深圳飞杭州最便宜的机票</button>
+            <button type="button">今晚 12306 广州东到深圳还有哪些车次</button>
+          </div>
         </footer>
       </section>
       <section id="inbox-view" hidden aria-labelledby="inbox-title">
-        <header class="view-head with-action"><div><div class="eyebrow">所有会话</div><h1 id="inbox-title" tabindex="-1">待我处理</h1></div><button id="back-chat">返回对话</button></header>
         <div id="inbox-list"></div>
       </section>
       <p id="error" role="alert" hidden></p>
     </main>
+    <dialog id="drawer" aria-labelledby="drawer-title">
+      <header class="drawer-head"><div><div class="eyebrow" id="drawer-scope"></div><h2 id="drawer-title"></h2></div><button id="close-drawer" class="icon-button" type="button" aria-label="关闭面板"><svg class="i" aria-hidden="true"><use href="#i-close"/></svg></button></header>
+      <section id="detail-panel" hidden></section>
+      <section id="phone-panel" hidden>
+        <div class="panel-heading"><h3>Redmi</h3><button id="wake" type="button">点亮</button><button id="refresh-screen" type="button">刷新画面</button></div>
+        <div id="phone-wrap"><span id="phone-empty">尚未取得画面</span><img id="screen" alt="Redmi 手机画面" hidden></div>
+        <p class="sub" id="screen-time"></p><p id="phone-state"></p>
+        <div class="action-row"><button id="pause" type="button">暂停，手动接管</button><button class="primary" id="resume" type="button" disabled>继续执行</button></div>
+      </section>
+      <section id="system-panel" hidden></section>
+      <p id="drawer-error" role="alert" hidden></p>
+    </dialog>
   </div>
-  <dialog id="drawer" aria-labelledby="drawer-title">
-    <header class="drawer-head"><div><div class="eyebrow" id="drawer-scope"></div><h2 id="drawer-title"></h2></div><button id="close-drawer" aria-label="关闭面板">关闭</button></header>
-    <section id="detail-panel" hidden></section>
-    <section id="phone-panel" hidden>
-      <div class="panel-heading"><h3>Redmi</h3><button id="wake">点亮</button><button id="refresh-screen">刷新画面</button></div>
-      <div id="phone-wrap"><span id="phone-empty">尚未取得画面</span><img id="screen" alt="Redmi 手机画面" hidden></div>
-      <p class="sub" id="screen-time"></p><p id="phone-state"></p>
-      <div class="action-row"><button id="pause">暂停，手动接管</button><button class="primary" id="resume" disabled>继续执行</button></div>
-    </section>
-    <section id="system-panel" hidden></section>
-    <p id="drawer-error" role="alert" hidden></p>
+  <div id="session-menu" role="menu" aria-label="对话操作" hidden>
+    <button type="button" role="menuitem" data-act="rename">改名</button>
+    <button type="button" role="menuitem" data-act="delete">删除</button>
+  </div>
+  <dialog id="confirm" aria-labelledby="confirm-title">
+    <form method="dialog">
+      <h2 id="confirm-title">删除这个对话？</h2>
+      <p id="confirm-text"></p>
+      <div class="action-row"><button value="cancel">取消</button><button class="danger" value="delete">删除</button></div>
+    </form>
   </dialog>
 </body>
 </html>
