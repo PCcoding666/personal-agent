@@ -236,6 +236,7 @@ async function removeSession(id) {
   } catch(error){showError(error);}
   finally{deleting=false;}
   await refresh();
+  if(current&&sessionId!==id) $('input').focus();
 }
 async function load() {
   let version=generation;
