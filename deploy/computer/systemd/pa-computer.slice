@@ -1,0 +1,8 @@
+[Unit]
+Description=PA 云电脑（桌面、浏览器、常驻服务）的资源上限
+
+[Slice]
+MemoryHigh=@MEMORY_HIGH@
+MemoryMax=@MEMORY_MAX@
+CPUWeight=50
+TasksMax=800

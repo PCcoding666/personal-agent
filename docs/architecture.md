@@ -130,3 +130,5 @@ sequenceDiagram
 ## 与公司版（v2 工程架构）的关系
 
 2026-10-31 起本仓库只做本人专用版：去掉钉钉、公司邮箱、云电脑、审批流等公司侧来源与执行环境，用本机 harness 的会话数据和本机执行器替代。控制服务、Router、任务编排、审批与操作记录、Watchdog 的设计与公司版一致，后续若回到公司版，只需把来源 / 渠道 / 执行器换成相应插件。公司版的完整文档见 [Personal Agent v2 工程架构](https://claude.ai/artifact/8DHwP52sqGyeeVQZ2W5M1S)。
+
+2026-12 起加入本人专用的云电脑：一台云端 Linux 桌面，Agent 在上面用浏览器、终端和文件执行 `computer_task`，本机经 SSH 隧道提交和回查。它是个人的执行环境，和上面说的公司侧云电脑无关，见 [云电脑](computer.md)。

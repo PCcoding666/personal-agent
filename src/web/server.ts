@@ -8,6 +8,7 @@ import { looksLikePrivateIdentity, privateInputNotice } from '../private/inbox.t
 import type { OutboundMessage } from '../core/plugin.ts';
 import { LocalLab } from './lab.ts';
 import { TaskTraces } from './tasks.ts';
+import { ComputerPage } from './computer.ts';
 
 const HTML = readFileSync(new URL('./index.html', import.meta.url), 'utf8');
 
@@ -24,6 +25,12 @@ export function startWeb(app: App, port: number, opts: {captureScreen?:()=>Promi
   const { control, store } = app;
   const lab=new LocalLab(app,opts.captureScreen,opts.deviceBusy);
   const taskTraces=new TaskTraces(app);
+  const computerPage = new ComputerPage(app.computer, {
+    ownerId: app.config.owner.id,
+    activeTasks: (ownerId) => store.activeTasks(ownerId),
+    command: (ownerId, cmd) => control.command(ownerId, cmd),
+    idle: () => control.idle(),
+  });
   const clients = new Set<ServerResponse>();
   const history: { at: string; from: 'me' | 'agent'; msg: OutboundMessage | { type: 'text'; text: string } }[] = [];
   const push = (from: 'me' | 'agent', msg: any) => {
@@ -52,10 +59,20 @@ export function startWeb(app: App, port: number, opts: {captureScreen?:()=>Promi
     });
 
   const server = createServer(async (req, res) => {
-    const url = new URL(req.url ?? '/', 'http://localhost');
     try {
+      // 地址解析放在 try 里：畸形的请求行（例如 "//["）不能让整个 PA 进程退出。
+      let url: URL;
+      try {
+        url = new URL(req.url ?? '/', 'http://localhost');
+      } catch {
+        return json(res, 400, { error: 'bad request' });
+      }
+      // 会改变状态的请求只接受本页面自己发出的：别的网站（或工作台里嵌的页面）即使能打到本机端口，Origin 也对不上。
+      // 命令行不带 Origin，不受影响。
+      if (req.method !== 'GET' && req.headers.origin && req.headers.origin !== `http://${req.headers.host}`) return json(res, 403, { error: '仅允许本机同源访问' });
       if(await taskTraces.handle(req,res,url))return;
       if(await lab.handle(req,res,url))return;
+      if (await computerPage.handle(req, res, url)) return;
       if (req.method === 'GET' && url.pathname === '/') {
         res.writeHead(302,{location:'/lab'});res.end();return;
       }
@@ -143,6 +160,7 @@ export function startWeb(app: App, port: number, opts: {captureScreen?:()=>Promi
     server.once('error', reject);
     server.listen(port, '127.0.0.1', () => {
       const url = `http://127.0.0.1:${(server.address() as {port:number}).port}`;
+      app.workbench.url = url;
       // 把实际地址写下来，pa ask / pa status 据此找到运行中的服务
       try {
         if (app.config.dbPath !== ':memory:') {

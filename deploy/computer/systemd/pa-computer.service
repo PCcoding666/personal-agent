@@ -1,0 +1,27 @@
+[Unit]
+Description=PA 云电脑：常驻服务（Agent 循环、任务和控制权）
+After=network-online.target pa-desk-helper.service pa-chrome.service
+Wants=network-online.target
+
+[Service]
+User=pa-ctl
+SupplementaryGroups=pa-computer
+Slice=pa-computer.slice
+# 令牌和模型密钥由 systemd 以 root 读入，文件本身只有 root 可读。
+EnvironmentFile=/etc/pa-computer/env
+Environment=TZ=Asia/Shanghai
+StateDirectory=pa-computer
+StateDirectoryMode=0700
+# 服务接口是这个目录里的 Unix 套接字。目录只有 pa-ctl 能进，桌面用户没法顶替它来骗取访问令牌。
+RuntimeDirectory=pa-computer-ctl
+RuntimeDirectoryMode=0700
+ExecStart=/opt/pa-computer/node/bin/node --no-warnings /opt/pa-computer/app/src/computer/main.ts daemon --config /etc/pa-computer/config.json
+Restart=always
+RestartSec=2
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=pa-computer.target

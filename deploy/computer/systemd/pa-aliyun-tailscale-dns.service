@@ -1,0 +1,11 @@
+[Unit]
+Description=阿里云内网回包放行（排在 Tailscale 的 ts-input 之前）
+After=tailscaled.service network-online.target
+PartOf=tailscaled.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/pa-aliyun-tailscale-dns --wait
+
+[Install]
+WantedBy=multi-user.target tailscaled.service

@@ -4,6 +4,7 @@
 //   pa status          显示已接入的 harness、会话数、可用执行器
 //   pa approve <审批ID> / pa reject <审批ID>
 //   pa weixin login    扫码把「微信 ClawBot」绑定到本服务（凭证存 data/weixin/）；weixin status / logout
+//   pa computer …      云电脑：在云端 Linux 桌面执行任务、看实时画面、手动接管（见 docs/computer.md）
 // 可选参数：--config <路径>（默认 config/config.json，不存在则用内置默认值）
 import { createInterface } from 'node:readline';
 import { randomUUID } from 'node:crypto';
@@ -25,6 +26,8 @@ import { lastMacWake, reconnectAdb, watchMacWake } from './mobile/mac-power.ts';
 import { HEALTH_INTERVAL_MS, describeHealth, healthStateFile, probePhone, watchPhoneHealth } from './mobile/phone-health.ts';
 import { runMobile, formatMobileResult, parseQueueArgs, MEITUAN_PREVIEW_GOAL, TAOBAO_WATER_GOAL } from './mobile/runtime.ts';
 import { benchCommand } from './bench/cli.ts';
+import { computerCommand } from './computer/cli.ts';
+import { wakeAnsweredComputerTasks } from './plugins/workers/computer.ts';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 process.chdir(ROOT);
@@ -52,6 +55,7 @@ else if (sub === 'events'){
 else if (sub === 'mobile' && rest[0] === 'watch-portal') watchPortal(config.mobile);
 else if (sub === 'mobile' && rest[0] === 'health') await healthCommand();
 else if (sub === 'mobile') await mobileCommand(rest);
+else if (sub === 'computer') await computerCommand(rest, config.computer, { serverUrl: findServer });
 else if (sub === 'bench') {
   try { await benchCommand(rest, config); }
   catch (e) { console.error((e as Error).message); process.exitCode ||= 1; }
@@ -79,6 +83,7 @@ function HELP_CLI(): string {
   pa mobile form           填写手机当前表单；可用 --app "<应用名称>" 指定 App
   pa mobile run "<目标>"   默认使用美团；加 --app "<应用名称>" 或 --current 可操作其他 App
   pa bench run|pending|grade|report|import|list  手机评测：跑题、评分、对照（pa bench help 查看参数）
+  pa computer status|run|show|open|takeover|handback|stop  云电脑：在云端桌面执行任务、看画面、接管（pa computer help 查看参数）
   --config <路径>           指定配置文件`;
 }
 
@@ -343,6 +348,11 @@ async function serve(): Promise<void> {
   runHealth();
   const healthTimer = healthTick ? setInterval(runHealth, HEALTH_INTERVAL_MS) : undefined;
   const wdTimer = setInterval(() => void watchdog.check().catch(() => {}), config.watchdog.intervalSec * 1000);
+  // 云电脑上的提问可能在别处被回答（命令行直连、别的设备）：定期看一眼，把还停在「等你回答」的本机任务唤醒。
+  const computer = app.computer;
+  const computerTimer = computer
+    ? setInterval(() => void wakeAnsweredComputerTasks(store.activeTasks(owner.id), { computer }, (id) => control.resumeTask(id)).catch(() => {}), 30_000)
+    : undefined;
   const checkCases=()=>void control.cases.tick().catch(()=>control.log('跟踪事项检查暂时失败，将在下一轮重试'));
   checkCases();
   const caseTimer=setInterval(checkCases,REVIEW_INTERVAL_MS);
@@ -432,6 +442,7 @@ async function serve(): Promise<void> {
   async function shutdown(): Promise<void> {
     clearInterval(scanTimer);
     clearInterval(wdTimer);
+    if (computerTimer) clearInterval(computerTimer);
     clearInterval(unlockTimer);
     if (wakeTimer) clearInterval(wakeTimer);
     if (healthTimer) clearInterval(healthTimer);
