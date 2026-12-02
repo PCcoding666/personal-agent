@@ -1,24 +1,26 @@
-/* Tokens. light-dark() follows color-scheme, which the theme switch overrides on :root. */
+/* Tokens. Where supported, light-dark() follows color-scheme, which the theme switch overrides on :root. */
 :root {
-  color-scheme: light dark;
-  --bg: light-dark(#ffffff, #121513);
-  --side: light-dark(#f4f6f2, #181c19);
-  --raise: light-dark(#ffffff, #1d221f);
-  --hover: light-dark(#e9ede6, #252b27);
-  --active: light-dark(#dde5da, #2d3530);
-  --ink: light-dark(#1b241f, #e8ede9);
-  --muted: light-dark(#5f6c64, #9ca9a1);
-  --line: light-dark(#e1e6de, #2a322d);
-  --line-strong: light-dark(#c6d0c3, #3b453f);
-  --accent: light-dark(#236747, #7ad3a4);
-  --accent-solid: light-dark(#236747, #2e7c57);
-  --accent-wash: light-dark(#e4f0e8, #1d3026);
-  --bubble: light-dark(#edf1ea, #262d28);
-  --amber: light-dark(#85540f, #e3b56b);
-  --amber-wash: light-dark(#f8ebd5, #372c16);
-  --red: light-dark(#a23a2f, #f1907f);
-  --red-wash: light-dark(#fdf0ec, #3a211d);
-  --shadow: light-dark(#1b241f14, #00000066);
+  /* Light values first: a browser without light-dark() keeps these and stays light. */
+  color-scheme: light;
+  --bg: #ffffff;
+  --side: #f4f6f2;
+  --raise: #ffffff;
+  --hover: #e9ede6;
+  --active: #dde5da;
+  --ink: #1b241f;
+  --muted: #5f6c64;
+  --line: #e1e6de;
+  --line-strong: #c6d0c3;
+  --accent: #236747;
+  --accent-solid: #236747;
+  --accent-wash: #e4f0e8;
+  --bubble: #edf1ea;
+  --amber: #85540f;
+  --amber-wash: #f8ebd5;
+  --red: #a23a2f;
+  --red-wash: #fdf0ec;
+  --shadow: #1b241f14;
+  --danger: #a23a2f;
   --scrim: #0b140f66;
   --side-w: 272px;
   --panel-w: min(440px, 38vw);
@@ -28,8 +30,32 @@
   color: var(--ink);
   background: var(--bg);
 }
-:root[data-theme=light] { color-scheme: light; }
-:root[data-theme=dark] { color-scheme: dark; }
+@supports (color: light-dark(#000, #fff)) {
+  :root {
+    color-scheme: light dark;
+    --bg: light-dark(#ffffff, #121513);
+    --side: light-dark(#f4f6f2, #181c19);
+    --raise: light-dark(#ffffff, #1d221f);
+    --hover: light-dark(#e9ede6, #252b27);
+    --active: light-dark(#dde5da, #2d3530);
+    --ink: light-dark(#1b241f, #e8ede9);
+    --muted: light-dark(#5f6c64, #9ca9a1);
+    --line: light-dark(#e1e6de, #2a322d);
+    --line-strong: light-dark(#c6d0c3, #3b453f);
+    --accent: light-dark(#236747, #7ad3a4);
+    --accent-solid: light-dark(#236747, #2e7c57);
+    --accent-wash: light-dark(#e4f0e8, #1d3026);
+    --bubble: light-dark(#edf1ea, #262d28);
+    --amber: light-dark(#85540f, #e3b56b);
+    --amber-wash: light-dark(#f8ebd5, #372c16);
+    --red: light-dark(#a23a2f, #f1907f);
+    --red-wash: light-dark(#fdf0ec, #3a211d);
+    --shadow: light-dark(#1b241f14, #00000066);
+    --danger: light-dark(#a23a2f, #b5473b);
+  }
+  :root[data-theme=light] { color-scheme: light; }
+  :root[data-theme=dark] { color-scheme: dark; }
+}
 
 * { box-sizing: border-box; scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
 body { margin: 0; height: 100dvh; overflow: hidden; }
@@ -47,7 +73,7 @@ h2 { font-size: 18px; }
 h3 { font-size: 15px; }
 button.primary { color: #fff; background: var(--accent-solid); border-color: var(--accent-solid); }
 button.primary:hover { filter: brightness(1.08); }
-button.danger { color: #fff; background: light-dark(#a23a2f, #b5473b); border-color: transparent; }
+button.danger { color: #fff; background: var(--danger); border-color: transparent; }
 .i { width: 18px; height: 18px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 .icon-button { display: grid; place-items: center; width: 36px; height: 36px; padding: 0; border-color: transparent; background: none; border-radius: 10px; color: var(--muted); }
 .icon-button:hover { color: var(--ink); }
@@ -78,7 +104,7 @@ button.danger { color: #fff; background: light-dark(#a23a2f, #b5473b); border-co
 .side-search:focus-within { border-color: var(--accent); }
 .side-search input, .side-search input:focus-visible { flex: 1; min-width: 0; border: 0; outline: 0; background: none; color: var(--ink); font-size: 14px; }
 #sessions { flex: 1; min-height: 0; overflow-y: auto; padding: 0 8px 10px; }
-.session-group { margin: 0; padding: 14px 12px 4px; color: var(--muted); font-size: 12px; font-weight: 500; }
+.session-group { padding: 14px 12px 4px; color: var(--muted); font-size: 12px; font-weight: 500; }
 .session { display: flex; align-items: center; border-radius: 10px; }
 .session:hover { background: var(--hover); }
 .session[data-current=true] { background: var(--active); }
@@ -198,7 +224,9 @@ main { position: relative; display: flex; flex-direction: column; min-width: 0; 
   .side-inner { width: 100%; }
   .main-head, :root[data-nav=closed] .main-head { padding: 0 10px 0 96px; }
   .head-button span, .hint { display: none; }
-  #service-status:not([data-stale=true]) { font-size: 0; }
+  /* The dot alone: with a reminder and a long status there is no room left for the title. */
+  #service-status { font-size: 0; }
+  .main-head { gap: 6px; }
   #compose { display: flex; align-items: flex-end; gap: 8px; padding: 8px 8px 8px 16px; }
   #input { flex: 1; margin-bottom: 5px; }
   .input-bottom { margin: 0; }

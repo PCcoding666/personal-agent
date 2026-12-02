@@ -43,7 +43,7 @@
           <button class="nav-item" id="open-system" type="button" aria-pressed="false"><svg class="i" aria-hidden="true"><use href="#i-pulse"/></svg>系统状态</button>
         </div>
         <label class="side-search"><svg class="i" aria-hidden="true"><use href="#i-search"/></svg><input id="session-search" type="search" placeholder="搜索对话" aria-label="搜索对话" autocomplete="off" spellcheck="false"></label>
-        <div id="sessions" aria-label="我的对话"></div>
+        <div id="sessions" role="group" aria-label="我的对话"></div>
         <div class="side-foot">
           <button class="nav-item" id="import" type="button"><svg class="i" aria-hidden="true"><use href="#i-history"/></svg>接续最近微信对话</button>
           <button class="nav-item" id="theme" type="button"><svg class="i" aria-hidden="true"><use href="#i-theme"/></svg><span id="theme-label">外观：跟随系统</span></button>
@@ -70,7 +70,7 @@
             <textarea id="input" rows="1" maxlength="6000" aria-label="给 PA 的指示" placeholder="告诉 PA 要做什么…" required></textarea>
             <div class="input-bottom"><span class="hint">Enter 发送 · Shift + Enter 换行</span><button id="send" class="send" aria-label="发送" title="发送"><svg class="i" aria-hidden="true"><use href="#i-send"/></svg></button></div>
           </form>
-          <div id="starters" aria-label="示例指示" hidden>
+          <div id="starters" role="group" aria-label="示例指示" hidden>
             <button type="button">查一下附近的粤菜</button>
             <button type="button">用携程搜这周三深圳飞杭州最便宜的机票</button>
             <button type="button">今晚 12306 广州东到深圳还有哪些车次</button>

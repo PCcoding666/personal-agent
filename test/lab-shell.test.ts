@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {test, type TestContext} from 'node:test';
 import {readFileSync} from 'node:fs';
+import {join} from 'node:path';
 import {setup} from './helpers.ts';
 import {startWeb} from '../src/web/server.ts';
 
@@ -19,11 +20,13 @@ const helpers = await import(web('lab-sessions.js').href) as SessionHelpers;
 
 async function fixture(t: TestContext) {
   const app = await setup();
+  // Keep the pause switch and screenshots of this run away from the working directory.
+  app.config.mobile.artifactsDir = join(app.fx.root, 'mobile', 'runs');
   const server = await startWeb(app, 0, {deviceBusy: () => false, captureScreen: async () => { throw new Error('No test device'); }});
   t.after(async () => { server.close(); await app.control.idle(); await app.close(); });
-  const request = async (path: string, body?: object) => {
-    const response = await fetch(server.url + path, body === undefined ? {} : {
-      method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify(body),
+  const request = async (path: string, body?: object, headers: Record<string, string> = {}) => {
+    const response = await fetch(server.url + path, body === undefined ? {headers} : {
+      method: 'POST', headers: {'content-type': 'application/json', ...headers}, body: JSON.stringify(body),
     });
     return {status: response.status, body: await response.json() as JsonRow};
   };
@@ -51,9 +54,17 @@ test('a conversation can be renamed, and a later message keeps the chosen title'
   await f.app.control.idle();
   assert.equal((await f.list()).find(s => s.id === id)?.title, '周末 出行 计划');
 
-  for (const title of ['', '   ', 'x'.repeat(61), 42, undefined]) {
+  assert.equal((await f.request(f.url(id, 'rename'), {title: '长'.repeat(60)})).status, 200);
+  assert.equal((await f.request(f.url(id, 'rename'), {title: '周末 出行 计划'})).status, 200);
+  // "新对话" marks a conversation nobody has named; taking it would let the next message rename it again.
+  for (const title of ['', '   ', 'x'.repeat(61), 42, undefined, '新对话', ' 新对话 ']) {
     assert.equal((await f.request(f.url(id, 'rename'), {title})).status, 400, `title ${JSON.stringify(title)}`);
   }
+  assert.equal((await f.request(f.url(id, 'rename'), {title: '别的站点'}, {origin: 'https://example.com'})).status, 403);
+  assert.equal((await f.request(f.url(id, 'delete'), {}, {origin: 'https://example.com'})).status, 403);
+  assert.equal((await f.request(f.url(id, 'rename'))).status, 405);
+  assert.equal((await f.request(f.url(id, 'delete'))).status, 405);
+  assert.ok((await f.list()).some(s => s.id === id));
   const privateTitle = await f.request(f.url(id, 'rename'), {title: '手机号：13900000000'});
   assert.equal(privateTitle.status, 400);
   assert.doesNotMatch(JSON.stringify(privateTitle.body), /13900000000/);
@@ -139,9 +150,11 @@ test('the page, its scripts and its stylesheet are served, and nothing else unde
   assert.equal(page.status, 200);
   assert.equal(page.headers.get('x-frame-options'), 'DENY');
   const html = await page.text();
+  for (const path of ['boot.js', 'workspace.js', 'workspace.css']) assert.ok(html.includes(`"/lab/${path}"`), path);
+  const script = readFileSync(web('lab-workspace.js'), 'utf8');
+  for (const path of ['sessions.js', 'conversation.js', 'detail.js']) assert.ok(script.includes(`from './${path}'`), path);
   for (const [path, type] of [['boot.js', 'text/javascript'], ['workspace.js', 'text/javascript'], ['sessions.js', 'text/javascript'],
     ['conversation.js', 'text/javascript'], ['detail.js', 'text/javascript'], ['workspace.css', 'text/css']]) {
-    assert.ok(html.includes('/lab/' + path) || path !== 'boot.js' && path !== 'workspace.js' && path !== 'workspace.css', path);
     const asset = await fetch(f.server.url + '/lab/' + path);
     assert.equal(asset.status, 200, path);
     assert.match(asset.headers.get('content-type') ?? '', new RegExp('^' + type));
@@ -165,6 +178,11 @@ test('every element the page script looks up exists in the page, exactly once', 
     const found = html.split(`id="${id}"`).length - 1;
     assert.equal(found, 1, `#${id} appears ${found} times in lab.html`);
   }
+  for (const [, attribute, id] of html.matchAll(/(aria-controls|aria-labelledby)="([^"]+)"/g)) {
+    assert.equal(html.split(`id="${id}"`).length - 1, 1, `${attribute} points at #${id}`);
+  }
+  assert.deepEqual([...html.matchAll(/data-act="([a-z]+)"/g)].map(m => m[1]), ['rename', 'delete']);
+  assert.match(script, /act==='rename'\) startRename\(id\);else askDelete\(id\)/);
   // Controls another branch hides for guests keep the selectors it relies on.
   assert.match(html, /<a class="nav-item" href="\/tasks">/);
   for (const symbol of new Set([...(html + script).matchAll(/#i-([a-z]+)/g)].map(m => m[1]))) {
@@ -212,4 +230,84 @@ test('conversation list helpers: unused conversations, title search and calendar
   assert.match(helpers.greeting(15), /^下午好/);
   assert.match(helpers.greeting(21), /^晚上好/);
   assert.match(helpers.greeting(2), /^夜深了/);
+});
+
+test('a message whose routing failed does not pin its conversation, and is not retried after the conversation is gone', async t => {
+  const f = await fixture(t);
+  const id = await f.session();
+  f.app.ctx.router = {decide: async () => { throw new Error('模型限流'); }};
+  await f.request(f.url(id, 'chat'), {text: '这条消息分派失败', clientId: 'router-failed-1'});
+  await f.app.control.idle();
+  const stuck = f.app.store.db.prepare("SELECT id,status FROM events WHERE source=?").all('lab:' + id) as JsonRow[];
+  assert.deepEqual(stuck.map(e => e.status), ['new']);
+  assert.deepEqual(f.app.control.activeRequests(), []);
+
+  assert.equal((await f.request(f.url(id, 'delete'), {})).status, 200);
+  assert.deepEqual((await f.list()).map(s => s.id), []);
+  assert.equal(f.app.store.db.prepare('SELECT status FROM events WHERE id=?').get(stuck[0].id)?.status, 'ignored');
+  // The next start would otherwise route it and create a task for a conversation that no longer exists.
+  f.app.ctx.router = {decide: async () => ({action: 'new_task', kind: 'generic', title: '不该出现的任务'})};
+  await f.app.control.recover();
+  await f.app.control.idle();
+  assert.equal(f.app.store.db.prepare("SELECT count(*) AS n FROM tasks WHERE title='不该出现的任务'").get()?.n, 0);
+});
+
+test('a cancelled task whose worker has not stopped yet still blocks deletion', async t => {
+  const f = await fixture(t);
+  const id = await f.session();
+  const entered = gate(), allowFinish = gate();
+  f.app.ctx.router = {decide: async () => ({action: 'new_task', kind: 'generic', title: '停得慢的任务'})};
+  f.app.ctx.workers.set('builtin', {name: 'builtin', run: async () => {
+    entered.release();
+    await allowFinish.wait;
+    return {status: 'done', summary: '晚到的结果'};
+  }});
+  try {
+    await f.request(f.url(id, 'chat'), {text: '开始', clientId: 'stopping-1'});
+    await entered.wait;
+    const [task] = (await f.request(f.url(id))).body.tasks;
+    assert.equal((await f.request(f.url(id, 'delete'), {})).status, 409);
+    assert.equal((await f.request(f.url(id, 'cancel'), {taskId: task.id})).status, 200);
+    assert.equal(f.app.store.getTask(task.id)?.state, 'cancelled');
+    assert.ok(f.app.control.activeWorkerTaskIds().includes(task.id));
+    assert.equal((await f.request(f.url(id, 'delete'), {})).status, 409);
+    allowFinish.release();
+    await f.app.control.idle();
+    assert.equal((await f.request(f.url(id, 'delete'), {})).status, 200);
+  } finally { allowFinish.release(); }
+});
+
+test('starting a conversation reuses one that was never used, and the list helper agrees with the server about which that is', async t => {
+  const f = await fixture(t);
+  f.app.ctx.router = {decide: async () => ({action: 'reply', text: '好的。'})};
+  const start = (body: object = {}) => f.request('/api/lab/sessions', {reuseEmpty: true, ...body});
+
+  const first = await start();
+  assert.equal(first.status, 201);
+  const again = await start();
+  assert.deepEqual([again.status, again.body.id, again.body.reused], [200, first.body.id, true]);
+  // Nothing to import: no extra hidden conversation, and the page is told so.
+  const nothing = await start({resumeRecent: true});
+  assert.deepEqual([nothing.body.id, nothing.body.imported], [first.body.id, 0]);
+  assert.equal((await f.list()).length, 1);
+  assert.equal(helpers.untouched((await f.list())[0]), true);
+  // Without the flag every call still creates its own conversation.
+  const separate = await f.session();
+  assert.notEqual(separate, first.body.id);
+  assert.equal((await f.list()).length, 2);
+
+  f.app.advance(1);
+  await f.request(f.url(first.body.id, 'chat'), {text: '第一条消息', clientId: 'reuse-empty-1'});
+  await f.request(f.url(separate, 'chat'), {text: '新对话', clientId: 'reuse-empty-2'});
+  await f.app.control.idle();
+  const used = await f.list();
+  // The second conversation keeps the default title, yet it has been used and must stay listed.
+  assert.deepEqual(used.map(s => [s.title, helpers.untouched(s)]).sort(), [['新对话', false], ['第一条消息', false]]);
+  const fresh = await start();
+  assert.equal(fresh.status, 201);
+  assert.ok(![first.body.id, separate].includes(fresh.body.id));
+
+  // A conversation that was named but never used is the person's own; it is not handed out again.
+  assert.equal((await f.request(f.url(fresh.body.id, 'rename'), {title: '留着以后用'})).status, 200);
+  assert.notEqual((await start()).body.id, fresh.body.id);
 });

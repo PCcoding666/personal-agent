@@ -29,7 +29,7 @@ const pendingChats=new Map();
 let sessionId=localStorage.getItem('pa-lab-session'), generation=0, snapshot, fresh=false;
 let screenUrl, screenEpoch=0, screenBusy=false, panel='', openedView='chat', sessionsSignature='';
 let polling, again=false, lastConnectionError='';
-let sessionRows=[], query='', listLock=0, menuFor, creating=false;
+let sessionRows=[], query='', menuFor, renaming, creating=false, deleting=false;
 const root=document.documentElement, drawer=$('drawer');
 const narrow=matchMedia('(max-width:760px)'), wide=matchMedia('(min-width:1100px)');
 const mac=/Mac|iPhone|iPad/.test(navigator.platform);
@@ -47,14 +47,15 @@ async function api(path,method='GET',body) {
   if(!response.ok||result.outcome==='error') throw Error(result.error||'请求未成功');
   return result;
 }
-let errorTimer;
+const errorTimers={};
+// The panel's own notice is only in view while the panel covers the page as a sheet. Docked beside
+// the conversation it can sit below the fold, so everything goes to the notice over the conversation.
 function showError(error) {
-  const node=$(panel?'drawer-error':'error'),text=error.message||String(error);
+  const node=$(drawer.matches(':modal')?'drawer-error':'error'),text=error.message||String(error);
   node.textContent=text;node.hidden=false;
-  if(node.id!=='error') return;
   // A lost connection keeps its notice until the next successful read; anything else fades by itself.
-  clearTimeout(errorTimer);
-  errorTimer=setTimeout(()=>{if(node.textContent===text&&text!==lastConnectionError)node.hidden=true;},8000);
+  clearTimeout(errorTimers[node.id]);
+  errorTimers[node.id]=setTimeout(()=>{if(node.textContent===text&&text!==lastConnectionError)node.hidden=true;},8000);
 }
 function clearErrors() {for(const id of ['error','drawer-error']){$(id).hidden=true;$(id).textContent='';}}
 function hideScreen(text) {
@@ -76,6 +77,11 @@ let navPinned=localStorage.getItem('pa-lab-nav')!=='closed', navSheet=false;
 const navOpen=()=>narrow.matches?navSheet:navPinned;
 function applyNav() {
   const open=navOpen(),label=open?'收起侧栏':'展开侧栏';
+  if(!open) {
+    // Nothing inside a hidden sidebar may keep the list locked or hold the keyboard focus.
+    closeMenu(false);renaming?.cancel();
+    if($('sidebar').contains(document.activeElement)) $('toggle-nav').focus();
+  }
   root.dataset.nav=open?'open':'closed';
   $('sidebar').inert=!open;$('scrim').hidden=!(open&&narrow.matches);
   $('toggle-nav').setAttribute('aria-expanded',String(open));
@@ -85,7 +91,6 @@ function applyNav() {
 function toggleNav(open) {
   if(narrow.matches) navSheet=open??!navSheet;
   else if(open===undefined){navPinned=!navPinned;localStorage.setItem('pa-lab-nav',navPinned?'open':'closed');}
-  if(!navOpen()) closeMenu(false);
   applyNav();
 }
 // The header reminder only matters while the list itself is out of sight.
@@ -122,11 +127,16 @@ async function openTask(id,task) {
 }
 async function makeSession(resumeRecent=false) {
   const previous=generation;
-  const spare=!resumeRecent&&sessionRows.find(untouched);
-  const created=spare||await api('/api/lab/sessions','POST',{resumeRecent});
+  // The server returns a conversation that is still unused when it has one, so repeated clicks,
+  // other tabs and a stale list cannot pile up empty conversations.
+  const created=await api('/api/lab/sessions','POST',{resumeRecent,reuseEmpty:true});
   if(previous!==generation) return;
-  await openSession(created.id);
-  if(sessionId===created.id) $('input').focus();
+  showView('chat');setSession(created.id);
+  if(!created.imported) setEmpty(true);
+  await refresh();
+  if(sessionId!==created.id) return;
+  $('input').focus();
+  if(resumeRecent&&!created.imported) showError(Error('最近没有可以接续的微信对话，已打开一个新对话。'));
 }
 async function newChat(resumeRecent=false) {
   if(creating) return;
@@ -136,30 +146,32 @@ async function newChat(resumeRecent=false) {
   try{await makeSession(resumeRecent);}catch(err){showError(err);}
   finally{creating=false;for(const b of buttons) b.disabled=false;}
 }
-const sessionRow=s=>{
-  const id=esc(s.id),title=esc(s.title),current=s.id===sessionId;
-  return '<div class="session" data-current="'+current+'">'
-    +'<button class="session-open" type="button" data-session="'+id+'" aria-current="'+current+'" title="'+title+' · '+esc(stamp(s.updated_at))+'">'+title+'</button>'
-    +'<button class="session-more" type="button" data-more="'+id+'" aria-haspopup="menu" aria-expanded="false" aria-label="更多操作：'+title+'" title="更多操作">'+icon('more')+'</button></div>';
+const sessionCells=s=>{
+  const id=esc(s.id),title=esc(s.title);
+  return '<button class="session-open" type="button" data-session="'+id+'" aria-current="'+(s.id===sessionId)+'" title="'+title+' · '+esc(stamp(s.updated_at))+'">'+title+'</button>'
+    +'<button class="session-more" type="button" data-more="'+id+'" aria-haspopup="menu" aria-expanded="false" aria-label="更多操作：'+title+'" title="更多操作">'+icon('more')+'</button>';
 };
+const sessionRow=s=>'<div class="session" data-current="'+(s.id===sessionId)+'">'+sessionCells(s)+'</div>';
+const sessionGroup=g=>'<div role="group" aria-label="'+esc(g.label)+'"><div class="session-group" aria-hidden="true">'+esc(g.label)+'</div>'+g.rows.map(sessionRow).join('')+'</div>';
+// An open menu or title field belongs to a row; rebuilding the list would pull it out from under the person.
+const listLocked=()=>Boolean(menuFor||renaming);
 // Unused conversations stay out of the list; "新对话" reopens one instead of adding another.
 function showSessions(rows=sessionRows) {
   sessionRows=rows;markNewChat();
-  if(listLock) return;
+  if(listLocked()) return;
   const groups=groupSessions(matchSessions(rows.filter(s=>!untouched(s)),query),Date.now(),TIME_ZONE);
   const signature=JSON.stringify([sessionId,query,groups]);
   if(signature===sessionsSignature) return;
   sessionsSignature=signature;
   const active=document.activeElement,focused=active?.dataset.session,focusedMore=active?.dataset.more;
-  $('sessions').innerHTML=groups.length
-    ?groups.map(g=>'<h2 class="session-group">'+esc(g.label)+'</h2>'+g.rows.map(sessionRow).join('')).join('')
+  $('sessions').innerHTML=groups.length?groups.map(sessionGroup).join('')
     :'<p class="session-empty">'+(query.trim()?'没有标题匹配的对话。':'还没有对话。')+'</p>';
   const again=focused?'[data-session="'+focused+'"]':focusedMore?'[data-more="'+focusedMore+'"]':'';
   if(again) $('sessions').querySelector(again)?.focus({preventScroll:true});
 }
 function openMenu(button) {
   const menu=$('session-menu');
-  menuFor=button.dataset.more;listLock++;menu.hidden=false;
+  menuFor=button.dataset.more;menu.hidden=false;
   const at=button.getBoundingClientRect();
   menu.style.top=Math.max(8,Math.min(at.bottom+4,innerHeight-menu.offsetHeight-8))+'px';
   menu.style.left=Math.max(8,Math.min(at.left,innerWidth-menu.offsetWidth-8))+'px';
@@ -168,7 +180,7 @@ function openMenu(button) {
 }
 function closeMenu(restoreFocus=true) {
   if(!menuFor) return;
-  const id=menuFor;menuFor=undefined;listLock--;$('session-menu').hidden=true;
+  const id=menuFor;menuFor=undefined;$('session-menu').hidden=true;
   const button=$('sessions').querySelector('[data-more="'+id+'"]');
   button?.setAttribute('aria-expanded','false');
   if(restoreFocus) button?.focus();
@@ -176,35 +188,54 @@ function closeMenu(restoreFocus=true) {
 }
 function startRename(id) {
   const row=$('sessions').querySelector('[data-session="'+id+'"]')?.parentElement,session=sessionRows.find(s=>s.id===id);
-  if(!row||!session) return;
-  listLock++;
+  if(!row||!session||renaming) return;
   const input=document.createElement('input');
   input.className='session-rename';input.value=session.title;input.maxLength=60;input.setAttribute('aria-label','对话标题');
-  row.replaceChildren(input);input.focus();input.select();
-  let finished=false;
+  // Afterwards only this row is put back. Rebuilding the whole list when the field loses focus
+  // would replace the very button a click is landing on.
   const finish=async(save,refocus)=>{
-    if(finished) return;
-    finished=true;listLock--;sessionsSignature='';
+    if(renaming?.input!==input) return;
+    renaming=undefined;
     const title=input.value.replace(/\s+/g,' ').trim();
-    if(save&&title&&title!==session.title) {
-      try{await api('/api/lab/sessions/'+encodeURIComponent(id)+'/rename','POST',{title});await refresh();}
-      catch(error){showError(error);}
-    }
-    showSessions();
-    if(refocus) $('sessions').querySelector('[data-session="'+id+'"]')?.focus();
+    if(row.isConnected) row.innerHTML=sessionCells(sessionRows.find(s=>s.id===id)||session);
+    if(refocus) row.querySelector('.session-open')?.focus();
+    if(!save||!title||title===session.title) return;
+    try{await api('/api/lab/sessions/'+encodeURIComponent(id)+'/rename','POST',{title});await refresh();}
+    catch(error){showError(error);}
   };
+  renaming={input,cancel:()=>void finish(false,false)};
+  row.replaceChildren(input);input.focus();input.select();
   input.onkeydown=e=>{
-    if(e.isComposing) return;
+    if(e.isComposing||e.keyCode===229) return;
     if(e.key==='Enter'){e.preventDefault();void finish(true,true);}
     else if(e.key==='Escape'){e.preventDefault();e.stopPropagation();void finish(false,true);}
   };
   input.onblur=()=>void finish(true,false);
+  // A field that could not take focus would never see the blur or key that ends the edit.
+  if(document.activeElement!==input) void finish(false,false);
 }
 function askDelete(id) {
   const session=sessionRows.find(s=>s.id===id),dialog=$('confirm');
   if(!session) return;
   $('confirm-text').textContent='「'+session.title+'」会从工作台移除，任务轨迹仍然保留。';
   dialog.dataset.session=id;dialog.returnValue='';dialog.showModal();
+}
+async function removeSession(id) {
+  const current=id===sessionId;
+  // Reads already under way describe a list that is about to change; polling waits until the
+  // page has settled on where it lands.
+  deleting=true;generation++;
+  try {
+    await api('/api/lab/sessions/'+encodeURIComponent(id)+'/delete','POST',{});
+    drafts.delete(id);pendingChats.delete(id);
+    sessionRows=sessionRows.filter(s=>s.id!==id);sessionsSignature='';
+    if(current) {
+      const next=await api('/api/lab/sessions','POST',{reuseEmpty:true});
+      sessionId=null;showView('chat');setSession(next.id);setEmpty(true);
+    }
+  } catch(error){showError(error);}
+  finally{deleting=false;}
+  await refresh();
 }
 async function load() {
   let version=generation;
@@ -220,7 +251,7 @@ async function load() {
     const data=await api('/api/lab/sessions/'+encodeURIComponent(sessionId)+'?view=workspace');
     if(version!==generation || data.session.id!==sessionId) return;
     snapshot=data;fresh=true;
-    if(lastConnectionError && $('error').textContent===lastConnectionError) $('error').hidden=true;
+    if(lastConnectionError) for(const id of ['error','drawer-error']) if($(id).textContent===lastConnectionError) $(id).hidden=true;
     lastConnectionError='';
     $('title').textContent=data.session.title;document.title=data.session.title+' · PA';
     syncInbox(data.inbox.length);
@@ -235,6 +266,7 @@ async function load() {
   } finally {if(version===generation)syncAvailability();}
 }
 function refresh() {
+  if(deleting) return polling||Promise.resolve();
   if(polling){again=true;return polling;}
   polling=(async()=>{do {again=false;await load();}while(again);})().finally(()=>{polling=undefined;});
   return polling;
@@ -357,7 +389,7 @@ $('compose').onsubmit=async event=>{
   }catch(error){if(origin===sessionId)showError(error);}
   finally{if($('compose').dataset.sending===id)delete $('compose').dataset.sending;syncAvailability();}
 };
-$('input').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();$('compose').requestSubmit();}};
+$('input').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing&&e.keyCode!==229){e.preventDefault();$('compose').requestSubmit();}};
 $('input').addEventListener('input',fitInput);
 addEventListener('resize',fitInput);
 $('new').onclick=$('quick-new').onclick=()=>void newChat();
@@ -386,25 +418,28 @@ $('session-menu').onkeydown=e=>{
   const items=[...$('session-menu').querySelectorAll('button')],at=items.indexOf(document.activeElement);
   if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();items[(at+(e.key==='ArrowDown'?1:-1)+items.length)%items.length].focus();}
   else if(e.key==='Home'||e.key==='End'){e.preventDefault();items.at(e.key==='Home'?0:-1).focus();}
-  else if(e.key==='Tab') closeMenu(false);
+  // Tab then carries on from the row the menu belongs to.
+  else if(e.key==='Tab') closeMenu();
 };
 document.addEventListener('pointerdown',e=>{if(menuFor&&!e.target.closest('#session-menu,[data-more]'))closeMenu(false);});
-$('confirm').addEventListener('close',async()=>{
+$('confirm').addEventListener('close',()=>{
   const dialog=$('confirm'),id=dialog.dataset.session;
   delete dialog.dataset.session;
-  if(dialog.returnValue!=='delete'||!id) return;
-  try {
-    await api('/api/lab/sessions/'+encodeURIComponent(id)+'/delete','POST',{});
-    sessionRows=sessionRows.filter(s=>s.id!==id);sessionsSignature='';
-    if(id===sessionId) await makeSession();else await refresh();
-    drafts.delete(id);pendingChats.delete(id);
-  } catch(error){showError(error);}
+  if(!id) return;
+  if(dialog.returnValue==='delete') void removeSession(id);
+  else $('sessions').querySelector('[data-more="'+id+'"]')?.focus();
 });
 $('error').onclick=()=>{$('error').hidden=true;};
 $('toggle-nav').onclick=()=>toggleNav();
 $('scrim').onclick=()=>toggleNav(false);
 narrow.addEventListener('change',()=>{navSheet=false;applyNav();});
-wide.addEventListener('change',()=>{if(drawer.open){drawer.close();showDrawer();}});
+wide.addEventListener('change',()=>{
+  if(!drawer.open) return;
+  // Re-opening in the other mode must not take the keyboard away from the conversation.
+  const active=document.activeElement;
+  drawer.close();showDrawer();
+  if(!drawer.matches(':modal')&&active&&!drawer.contains(active)) active.focus?.();
+});
 const themes={auto:'跟随系统',light:'浅色',dark:'深色'};
 let theme=root.dataset.theme||'auto';
 function applyTheme() {
@@ -418,18 +453,19 @@ $('theme').onclick=()=>{
   applyTheme();
 };
 document.addEventListener('keydown',e=>{
-  if(e.isComposing) return;
+  if(e.isComposing||e.keyCode===229||$('confirm').open) return;
   const mod=e.metaKey||e.ctrlKey;
   if(mod&&e.shiftKey&&e.code==='KeyS'){e.preventDefault();toggleNav();}
   else if(mod&&e.shiftKey&&e.code==='KeyO'){e.preventDefault();void newChat();}
   else if(mod&&!e.shiftKey&&!e.altKey&&e.code==='KeyK') {
-    e.preventDefault();
+    e.preventDefault();closeMenu(false);
     if(!navOpen()) toggleNav(narrow.matches?true:undefined);
     $('session-search').focus();$('session-search').select();
   } else if(e.key==='Escape') {
     if(menuFor) closeMenu();
-    else if($('confirm').open||drawer.matches(':modal')) return;
-    else if(drawer.open) closePanel();
+    else if(drawer.matches(':modal')) return;
+    // A docked panel closes on Escape, except when the key belongs to a text field outside it.
+    else if(drawer.open&&(drawer.contains(e.target)||!e.target.closest?.('input,textarea'))) closePanel();
     else if(narrow.matches&&navSheet){toggleNav(false);$('toggle-nav').focus();}
   }
 });
@@ -443,12 +479,16 @@ $('system-panel').onclick=e=>{
 $('open-phone').onclick=()=>{if(panel==='phone'){closePanel();return;}openPanel('phone','手机画面','设备控制');renderPhone();void getScreen();};
 $('close-drawer').onclick=closePanel;
 drawer.addEventListener('close',releasePanel);
-// A click on the dimmed area around the modal sheet dismisses it.
-drawer.addEventListener('click',e=>{
-  if(e.target!==drawer||!drawer.matches(':modal')) return;
+// A press and release on the dimmed area around the modal sheet dismisses it. A drag that starts
+// inside the sheet, such as a text selection, does not.
+let pressedOutside=false;
+const outsideSheet=e=>{
+  if(e.target!==drawer||!drawer.matches(':modal')) return false;
   const box=drawer.getBoundingClientRect();
-  if(e.clientX<box.left||e.clientX>box.right||e.clientY<box.top||e.clientY>box.bottom) closePanel();
-});
+  return e.clientX<box.left||e.clientX>box.right||e.clientY<box.top||e.clientY>box.bottom;
+};
+drawer.addEventListener('pointerdown',e=>{pressedOutside=outsideSheet(e);});
+drawer.addEventListener('click',e=>{if(pressedOutside&&outsideSheet(e))closePanel();pressedOutside=false;});
 for(const action of ['pause','resume','wake']) $(action).onclick=async()=>{
   const origin=sessionId;$(action).disabled=true;clearErrors();hideScreen('等待最新设备状态');
   try{await act(origin,action,{});if(action==='wake')await getScreen();}

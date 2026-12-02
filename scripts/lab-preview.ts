@@ -1,10 +1,13 @@
 // 用测试数据起一个只含工作台的本地服务，方便在浏览器里看界面。不连手机、微信和模型。
 // 用法：node --no-warnings scripts/lab-preview.ts [端口]
+import { join } from 'node:path';
 import { setup } from '../test/helpers.ts';
 import { startWeb } from '../src/web/server.ts';
 
 const port = Number(process.argv[2] ?? 8799);
 const app = await setup();
+// 手机的暂停开关和截图目录默认在当前目录的 data/ 下。指到临时目录，预览里点「暂停」才不会碰到正在运行的服务。
+app.config.mobile.artifactsDir = join(app.fx.root, 'mobile', 'runs');
 const owner = app.config.owner.id;
 
 app.ctx.router = {decide: async event => {
