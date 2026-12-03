@@ -112,7 +112,8 @@ test('工作台云电脑页：读接口也校验 Host，别的域名解析到本
     const port = new URL(p.server.url).port;
     for (const path of ['/api/computer/state', `/api/computer/runs/${RUN_ID}`, '/computer']) {
       const evil = await p.withHost(path, `evil.example:${port}`);
-      assert.equal(evil.status, 403, path);
+      // 非本机 Host 不算管理员：没有登录，接口 401，页面跳登录页，同样拿不到内容。
+      assert.equal(evil.status, path.startsWith('/api/') ? 401 : 302, path);
       assert.ok(!evil.body.includes('s3cretPw') && !evil.body.includes('查答案'), path);
     }
     assert.equal((await p.withHost('/api/computer/state', `localhost:${port}`)).status, 200);

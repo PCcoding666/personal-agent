@@ -306,6 +306,35 @@ class ScreenLockTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError) as ctx: await main.get_state()
         self.assertIn('锁屏',str(ctx.exception))
 
+    async def test_guest_run_stops_without_reading_once_outside_the_allow_list(self):
+        import tempfile
+        from pathlib import Path
+        class Driver:
+            display_id=80
+            def __init__(self,package): self.package=package
+            async def get_ui_tree(self):
+                return {'a11y_tree':{},'phone_state':{'packageName':self.package},'device_context':{'screen_bounds':{'width':100,'height':200}}}
+        formatted=[]
+        def state(data):
+            formatted.append(data['phone_state']['packageName'])
+            return SimpleNamespace(formatted_text='聊天记录',elements=[],phone_state=data['phone_state'])
+        with tempfile.TemporaryDirectory() as tmp:
+            trace=run.Trajectory(Path(tmp),'guest-run')
+            for package in ('com.tencent.mm','com.miui.home'):
+                latch=run.SafetyLatch(trace)
+                provider=run.RestrictedProvider(Driver(package), SimpleNamespace(_state_from_data=state), latch, 'com.sankuai.meituan')
+                provider.private_input=None; provider.allowed={'com.sankuai.meituan','com.taobao.taobao'}
+                with self.assertRaises(run.PolicyRejection) as ctx: await provider.get_state()
+                self.assertIn('离开了这个邀请码可以使用的应用',str(ctx.exception))
+                with self.assertRaises(run.PolicyRejection): latch.ensure()      # every later tool call fails too
+            self.assertEqual(formatted,[])                                        # the foreign page was never formatted for the model
+            self.assertTrue((Path(tmp)/'private-evidence').exists())              # its frames are withheld from the guest
+            # Inside the list (the bound app or another listed one) the run reads normally; the owner's runs have no list.
+            for package,allowed in (('com.sankuai.meituan',{'com.sankuai.meituan'}),('com.taobao.taobao',{'com.sankuai.meituan','com.taobao.taobao'}),('com.tencent.mm',None)):
+                provider=run.RestrictedProvider(Driver(package), SimpleNamespace(_state_from_data=state), run.SafetyLatch(), 'com.sankuai.meituan')
+                provider.private_input=None; provider.allowed=allowed
+                self.assertEqual((await provider.get_state()).phone_state['packageName'],package)
+
     def test_screen_locked_has_its_own_trace_reason(self):
         err=run.DeviceConnectionError('screen_locked',run.SCREEN_LOCKED_MESSAGE)
         self.assertEqual(run.reason_code(err),'screen_locked')

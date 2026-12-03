@@ -48,9 +48,9 @@ export function formatRun(run: Run): string {
  * 经本机 PA 服务的工作台接口转交（它知道哪个本机任务拥有这个云端任务）。
  * 服务没在运行、或者那个服务没有启用云电脑时返回 undefined，调用方改为直接找云端。
  */
-async function viaServer(server: string | undefined, path: string, body: unknown): Promise<unknown> {
+async function viaServer(server: string | undefined, path: string, body: unknown, headers: Record<string, string> = {}): Promise<unknown> {
   if (!server) return undefined;
-  const res = await fetch(`${server}/api/computer/${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(60_000) });
+  const res = await fetch(`${server}/api/computer/${path}`, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body), signal: AbortSignal.timeout(60_000) });
   const data = (await res.json().catch(() => ({}))) as { error?: string; enabled?: boolean };
   if (res.status === 404 || data.enabled === false) return undefined;
   if (!res.ok || data.error) throw new Error(data.error ?? `PA 服务返回 HTTP ${res.status}`);
@@ -127,8 +127,13 @@ async function follow(computer: Computer, id: string, out: (line: string) => voi
   }
 }
 
-export async function computerCommand(args: string[], opts: ComputerOptions, extra: { serverUrl?: () => Promise<string | undefined> } = {}): Promise<void> {
+export async function computerCommand(args: string[], opts: ComputerOptions, extra: { serverUrl?: () => Promise<string | undefined>; serverHeaders?: (server?: string) => Record<string, string> } = {}): Promise<void> {
   const [action, ...rest] = args;
+  // 经本机 PA 服务转交；web.localAdmin 关掉时带上服务写在 server.json 里的令牌。
+  const viaLocal = async (path: string, body: unknown) => {
+    const server = await extra.serverUrl?.();
+    return viaServer(server, path, body, extra.serverHeaders?.(server));
+  };
   const out = (line: string) => console.log(line);
   if (!action || action === 'help') return void out(COMPUTER_HELP);
   const computer = new Computer(opts, (m) => console.error(m));
@@ -188,14 +193,14 @@ export async function computerCommand(args: string[], opts: ComputerOptions, ext
         const [id, ...words] = rest;
         if (!id || !words.length) throw new Error('用法：pa computer answer <任务ID> <内容>');
         // PA 常驻服务在运行时经它转交：这个云端任务如果是本机任务提交的，直接答云端会让本机任务一直停在「等你回答」。
-        if ((await viaServer(await extra.serverUrl?.(), `runs/${id}/answer`, { text: words.join(' ') })) === undefined) await client.answer(id, words.join(' '));
+        if ((await viaLocal(`runs/${id}/answer`, { text: words.join(' ') })) === undefined) await client.answer(id, words.join(' '));
         out('已回答，Agent 继续。');
         break;
       }
       case 'stop': {
         const id = rest[0] ?? (await client.health()).activeRun?.id;
         if (!id) return void out('现在没有正在执行的任务。');
-        const r = ((await viaServer(await extra.serverUrl?.(), `runs/${id}/stop`, {})) as { run: Run; confirmed: boolean } | undefined) ?? (await client.stop(id));
+        const r = ((await viaLocal(`runs/${id}/stop`, {})) as { run: Run; confirmed: boolean } | undefined) ?? (await client.stop(id));
         out(r.confirmed ? `${id} 已停止（云端已确认）。` : `${id} 已请求停止，云端还没有确认停下，当前状态：${STATUS[r.run.status] ?? r.run.status}。`);
         break;
       }

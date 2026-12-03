@@ -245,7 +245,8 @@ async function removeSession(id) {
 async function load() {
   let version=generation;
   try {
-    const {sessions}=await api('/api/lab/sessions');
+    const {sessions,viewer}=await api('/api/lab/sessions');
+    document.body.classList.toggle('guest',viewer?.role==='guest'); // 访客看不到只给管理员的入口
     if(version!==generation) return;
     if(!sessionId || !sessions.some(s=>s.id===sessionId)) {
       const id=sessions[0]?.id || (await api('/api/lab/sessions','POST',{})).id;
