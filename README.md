@@ -131,10 +131,10 @@ claude mcp add personal-context -- node --no-warnings ~/MyProject/personal-agent
 
 ### 公网入口
 
-访客经一台公网服务器上的网关访问，网关通过 Tailscale 把请求转到这台 Mac。部署和排查见 [deploy/gateway/README.md](deploy/gateway/README.md)。
+访客经一台公网服务器上的 Caddy 访问，Caddy 通过 Tailscale 把请求转到这台 Mac。部署和排查见 [deploy/gateway/README.md](deploy/gateway/README.md)。
 
 ```
-访客浏览器 ──HTTPS──▶ 网关（服务器上 Docker 里的 Caddy）──tailnet──▶ Mac 上 PA 的公网入口监听
+访客浏览器 ──HTTPS──▶ 公网服务器上的 Caddy ──tailnet──▶ Mac 上 PA 的公网入口监听
 ```
 
 在配置里打开公网入口：
