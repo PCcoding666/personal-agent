@@ -216,7 +216,7 @@ function startGatewayListener(app: App, handler: (req: IncomingMessage, res: Ser
   // 配置写错时只是不开公网入口，本机界面照常；绝不因为它让整个 PA 退出。
   const c = cfg as { host?: unknown; port?: unknown; allowFrom?: unknown };
   const problem = typeof c.host !== 'string' || !c.host.trim() || ['0.0.0.0', '::'].includes(c.host.trim()) ? 'host 要写成本机的一个具体地址（通常是 tailnet 地址）'
-    : !Number.isInteger(c.port) || (c.port as number) < 0 || (c.port as number) > 65535 ? 'port 要写成 1–65535 的整数'
+    : !Number.isInteger(c.port) || (c.port as number) < 0 || (c.port as number) > 65535 ? 'port 要写成 1–65535 的整数（0 表示随机端口，只用于测试）'
     : !Array.isArray(c.allowFrom) || !c.allowFrom.every((a) => typeof a === 'string') ? 'allowFrom 要写成地址列表'
     : undefined;
   if (problem) { app.control.warn(`web.public 配置有误，公网入口不开：${problem}`); return off; }
@@ -254,7 +254,7 @@ function startGatewayListener(app: App, handler: (req: IncomingMessage, res: Ser
     };
     server.once('error', onError);
     server.once('listening', onListening);
-    try { server.listen(port, host); } catch (err) { onError(err as Error); }
+    try { server.listen(port, host); } catch (err) { server.off('error', onError); onError(err as Error); }
   };
   try { attempt(); } catch (err) { app.control.warn(`公网入口没有打开：${(err as Error).message}`); return off; }
   return { ready, close() { closed = true; if (timer) clearTimeout(timer); server.closeAllConnections(); server.close(); } };

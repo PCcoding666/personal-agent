@@ -20,13 +20,16 @@ PA 的公网站点接在一台已有的 Caddy 上（SEL 服务器上的 `super-e
 deploy/gateway/deploy.sh --domain <域名> --upstream <Mac 的 tailnet 地址>:8790 -- <ssh 参数…>
 ```
 
-脚本把 `pa.caddy` 填好后写到服务器的 `/etc/super-error-log/sites.d/pa.caddy`，然后：
+脚本把 `pa.caddy` 填好后送到服务器，由 `remote.sh`：
 
-1. 用 SEL 的 Caddy、以服务自己的用户和环境检查整份配置。
-2. 重启 `super-error-log-caddy`，确认 SEL 自己的域名仍有应答。
-3. 等 Let's Encrypt 签好 PA 域名的证书（走 443 上的 TLS-ALPN 质询，80 归服务器上另一个网站），访问一次登录页。
+1. 在临时副本里用 SEL 的 Caddy（caddy 用户、服务进程的环境）检查“SEL 配置 + 新站点”。没通过就停下，服务器上什么都没改。
+2. 站点文件和服务器上的一样时直接结束，不重启 SEL。
+3. 写入 `/etc/super-error-log/sites.d/pa.caddy`，重启 `super-error-log-caddy`，确认 SEL 的域名入口有应答、IP 入口（不带 SNI）出示的仍是 App 固定的那张证书。
+4. 等 Let's Encrypt 签好 PA 域名的证书（走 443 上的 TLS-ALPN 质询，80 归服务器上另一个网站），访问一次登录页。
 
-第 1、2 步任何一处失败，都会换回原来的站点文件并重启，SEL 的入口不会因为 PA 而一直中断（重启本身会让 SEL 断几秒）。重新运行就是更新。
+第 3 步任何一处失败，或脚本被中途打断（包括 SSH 断开），都会换回原来的站点文件并重启。重启本身会让 SEL 断几秒。
+
+注意：SEL 的自动发布不重启 Caddy，所以 PA 部署时的这次重启，会让 SEL 上次重启以来发布的 Caddyfile 改动一起生效。上面第 3 步的检查对这些改动同样适用。另外，SEL 回滚到没有导入行的版本后，PA 站点会在 SEL 下次重启时消失（SEL 自己不受影响）。
 
 ## 站点做了什么
 
