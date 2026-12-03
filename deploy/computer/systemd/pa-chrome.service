@@ -1,0 +1,19 @@
+[Unit]
+Description=PA 云电脑：Chrome
+After=pa-desktop.service
+BindsTo=pa-desktop.service
+
+[Service]
+User=pa-desk
+Slice=pa-computer.slice
+# 不让桌面用户碰 tailscaled 的本地接口：经它发起的连接由 root 的进程发出，按用户匹配的防火墙规则管不到。
+InaccessiblePaths=-/run/tailscale
+WorkingDirectory=/home/pa-desk
+Environment=TZ=Asia/Shanghai
+ExecStartPre=/bin/sh -c 'for i in $(seq 100); do [ -S /tmp/.X11-unix/X1 ] && exit 0; sleep 0.2; done; exit 1'
+ExecStart=/opt/pa-computer/app/deploy/computer/chrome.sh
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=pa-computer.target

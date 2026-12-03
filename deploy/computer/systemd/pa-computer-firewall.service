@@ -1,0 +1,13 @@
+[Unit]
+Description=PA 云电脑：桌面用户的出站限制
+After=network-online.target tailscaled.service
+Wants=network-online.target
+Before=pa-desktop.service pa-chrome.service pa-desk-helper.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/pa-computer-firewall
+
+[Install]
+WantedBy=multi-user.target

@@ -3,6 +3,7 @@
 //   handoff   —— 把某个 harness 会话的上下文整理成接续说明，可选交给另一个 harness 继续
 //   follow_up —— 跟进空闲但仍有错误的会话，会话恢复并正常结束后关闭
 //   phone_call —— 审批后调用 voice-bot 的电话工具打电话（见 phone.ts）
+//   computer_task —— 审批后交给云电脑执行，定时回查结果（见 computer.ts）
 import { createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -12,6 +13,7 @@ import { publicLookupTask, type PublicLookup } from './public-lookup.ts';
 import { phoneCall, type PhoneOptions } from './phone.ts';
 import { mobileTask } from './mobile.ts';
 import type { MobileOptions } from '../../mobile/runtime.ts';
+import { cancelComputerTask, computerTask, type ComputerWorkerOptions } from './computer.ts';
 
 interface RunArgs {
   harness: string;
@@ -36,6 +38,7 @@ export interface BuiltinWorkerOptions {
   publicLookup?: PublicLookup;
   phone?: PhoneOptions;
   mobile?: MobileOptions;
+  computer?: ComputerWorkerOptions;
 }
 
 export class BuiltinWorker implements WorkerRuntime {
@@ -56,6 +59,9 @@ export class BuiltinWorker implements WorkerRuntime {
       case 'mobile_task':
         if (!this.opts.mobile) return { status: 'failed', error: '没有配置手机工具（config.mobile）' };
         return mobileTask(task, cp, tools, this.opts.mobile);
+      case 'computer_task':
+        if (!this.opts.computer) return { status: 'failed', error: '云电脑没有启用。在 config/config.json 里配置 computer.enabled 和 computer.ssh.target（见 docs/computer.md）。' };
+        return computerTask(task, cp as any, cmds.filter((c) => c?.type === 'answer' && c.text).map((c) => String(c.text)), tools, this.opts.computer);
       case 'run':
         return this.runTask(task, cp, tools);
       case 'handoff':
@@ -68,6 +74,11 @@ export class BuiltinWorker implements WorkerRuntime {
       default:
         return { status: 'done', summary: `「${task.title}」已记录。` };
     }
+  }
+
+  async cancel(task: Task): Promise<string | undefined> {
+    if (task.kind === 'computer_task' && this.opts.computer) return cancelComputerTask(task, task.checkpoint as any, this.opts.computer);
+    return undefined;
   }
 
   // ---------- run ----------

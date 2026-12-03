@@ -1,0 +1,6 @@
+[Unit]
+Description=PA 云电脑
+Wants=pa-computer-firewall.service pa-desktop.service pa-chrome.service pa-desk-helper.service pa-novnc.service pa-computer.service
+
+[Install]
+WantedBy=multi-user.target

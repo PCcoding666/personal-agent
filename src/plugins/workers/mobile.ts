@@ -1,15 +1,27 @@
-import { validNearbyCandidates, validNearbyQuery } from '../../mobile/nearby.ts';
+import { nearbySummary, validNearbyCard, validNearbyQuery } from '../../mobile/nearby.ts';
 import { createHash } from 'node:crypto';
 import type { WorkerTools } from '../../core/plugin.ts';
 import type { Task, WorkerOutcome } from '../../core/types.ts';
 import { runMobile, formatMobileResult, normalizeQueueTarget, normalizeBookingTarget, validAndroidPackage, validAppName, validQueueSnapshot, noWaitAnswer, publicWaimaTarget, requestsPrivateViewOnly, PRIVATE_MOBILE_WAIT, type MobileOptions, type MobileRequest, type QueueSnapshot, type QueueTarget } from '../../mobile/runtime.ts';
+
+const SCENARIO_PACKAGE:Record<string,string>={nearby_restaurants:'com.sankuai.meituan',meituan_booking:'com.sankuai.meituan',meituan_queue:'com.sankuai.meituan',meituan_waima:'com.sankuai.meituan',
+  dianping_booking:'com.dianping.v1',taobao_water:'com.taobao.taobao',event_registration:'com.android.chrome'};
+const GUEST_APP_DENIED='这个邀请码不能使用该应用。需要的话请联系邀请你的人开通。';
 
 export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: MobileOptions): Promise<WorkerOutcome> {
   if (!opts.enabled) return { status: 'failed', error: '手机工具未启用，请先配置 mobile.enabled 和 mobile.device' };
   const goal = String(cp.args?.goal ?? '').trim();
   if (!goal) return { status: 'failed', error: '缺少手机任务目标' };
   const scenario = cp.args?.scenario ?? 'meituan_booking';
-  const privateRun={privateContext:tools.mobilePrivateContext,signal:tools.mobileSignal};
+  // 访客任务只能碰邀请码白名单里的应用。固定场景和写明包名的在这里拦，只给了应用名称的由手机端解析出包名后再拦。
+  const guestApps=tools.guestTask?(tools.guestApps??[]):undefined;
+  if(guestApps){
+    const fixed=SCENARIO_PACKAGE[scenario as string];
+    const named=scenario==='generic_mobile'&&typeof cp.args?.expectedPackage==='string'?cp.args.expectedPackage:undefined;
+    const target=fixed??named;
+    if((scenario!=='generic_mobile'&&!fixed)||(target&&!guestApps.includes(target)))return {status:'failed',error:GUEST_APP_DENIED};
+  }
+  const privateRun={privateContext:tools.mobilePrivateContext,signal:tools.mobileSignal,...(guestApps?{allowedPackages:guestApps}:{})};
   if (scenario === 'event_registration') {
     const target = cp.args?.registrationTarget;
     let url: URL;
@@ -36,6 +48,8 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
   let genericTarget: Pick<MobileRequest,'expectedPackage'|'currentApp'|'appName'|'privateFormOnly'>={};
   if(scenario==='generic_mobile'){
     const {expectedPackage,currentApp}=cp.args;
+    // “当前应用”是 owner 手机上此刻开着的界面，访客必须指明要用的应用。
+    if(tools.guestTask&&currentApp===true)return {status:'failed',error:'请指定要操作的应用。'};
     const appName=typeof cp.args.appName==='string'?cp.args.appName.trim():undefined;
     if(expectedPackage!==undefined&&!validAndroidPackage(expectedPackage))return {status:'failed',error:'目标应用包名无效。'};
     if(appName!==undefined&&!validAppName(appName))return {status:'failed',error:'目标应用名称无效。'};
@@ -53,7 +67,9 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
   }
   let bookingTarget;
   try{bookingTarget=normalizeBookingTarget(cp.args?.bookingTarget,goal,task.createdAt);}catch(e){return {status:'failed',error:(e as Error).message};}
-  const takeTicket = scenario === 'meituan_queue' && cp.args?.takeTicket === true;
+  // 取号会在 owner 的账号上留下真实排队记录，访客任务只做只读查询。
+  const guestTicket = scenario === 'meituan_queue' && cp.args?.takeTicket === true && tools.guestTask === true;
+  const takeTicket = scenario === 'meituan_queue' && cp.args?.takeTicket === true && !tools.guestTask;
   // Phase 2 of a ticket request: the read-only check already passed.
   if (takeTicket && cp.queuePreview) return ticketPhase(cp, tools, opts, goal, queueTarget!);
   const plan = { goal:scenario==='meituan_waima'?'为歪马送酒准备购物车，结算前停止。':goal, device: opts.device, mode: 'preview' as const, scenario: scenario as MobileRequest['scenario'], ...genericTarget,
@@ -62,7 +78,7 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
     ...(scenario === 'nearby_restaurants' ? {nearbyQuery:cp.args.nearbyQuery.trim()} : {}), ...(queueTarget ? {queueTarget} : {}), ...(['meituan_booking','dianping_booking'].includes(scenario) ? {bookingTarget,verifyRestaurant:true}: {}) };
   if (!tools.autoApprove('mobile_task', plan) && (!cp.approvalId || !tools.isApproved(cp.approvalId, plan))) {
     cp.approvalId = tools.requestApproval('手机界面测试（不提交订单或预订）', plan);
-    return { status: 'waiting_user', reason: 'approval', approvalId: cp.approvalId, prompt: `在 ${opts.device} 测试手机界面，不提交订单或预订：\n${plan.goal}`, checkpoint: cp };
+    return { status: 'waiting_user', reason: 'approval', approvalId: cp.approvalId, prompt: `在 ${tools.guestTask?'手机':opts.device} 测试手机界面，不提交订单或预订：\n${plan.goal}`, checkpoint: cp };
   }
   if(cp.humanVerification) {
     // Only an explicit user answer can resume this paused, read-only action.
@@ -73,7 +89,16 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
     : cp.humanResumeAttempt ? [plan,cp.humanResumeAttempt] : plan;
   const key = createHash('sha256').update(JSON.stringify(attempt)).digest('hex');
   const action = tools.actions.prepare('mobile_task', key, plan);
-  if (action.state === 'committed') return { status: 'done', summary: action.result ?? '已执行，请查看先前记录' };
+  if (action.state === 'committed') {
+    // Historical actions stored just the human-readable summary.
+    if (scenario === 'nearby_restaurants' && action.result && /^[\s]*[\[{]/u.test(action.result)) {
+      let stored: unknown;
+      try { stored = JSON.parse(action.result); } catch { /* A damaged structured snapshot cannot be shown. */ }
+      if (validNearbyCard(stored)) return { status:'done', summary:nearbySummary(stored.query, stored.candidates), nearbyCard:stored };
+      return { status:'failed', error:'已保存的餐厅清单无法核对，请重新查询。' };
+    }
+    return { status:'done', summary:action.result ?? '已执行，请查看先前记录' };
+  }
   if (action.state === 'unknown' || action.state === 'failed') return { status: 'waiting_user', reason: 'question', prompt: '上次手机任务结果不明或失败，请先核对手机页面；不会自动重跑。', checkpoint: cp };
   tools.actions.markUnknown(action.id);
   try {
@@ -85,7 +110,12 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
       return {status:'waiting_device',checkpoint:cp};
     }
     if (queueTarget && result.status === 'preview_ready' && !validQueueSnapshot(result.queue,queueTarget) && !noWaitAnswer(result.queue,queueTarget)) throw new Error('等位结果缺少对应门店及桌型证据');
-    if (scenario === 'nearby_restaurants' && result.status === 'preview_ready' && !validNearbyCandidates(result.candidates)) throw new Error('尚未从手机页面核对到门店候选');
+    if (scenario === 'nearby_restaurants' && result.status === 'preview_ready') {
+      const card = {query:cp.args.nearbyQuery.trim(), candidates:result.candidates};
+      if (result.submitted !== false || !validNearbyCard(card)) throw new Error('尚未取得可展示的门店候选');
+      tools.actions.commit(action.id, JSON.stringify(card));
+      return {status:'done', summary:nearbySummary(card.query, card.candidates), nearbyCard:card};
+    }
     result.scenario=scenario;
     if(result.status==='waiting_user') {
       if (scenario==='nearby_restaurants' && result.waitReason==='screen_unlock' && !result.submitted) {
@@ -113,6 +143,7 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
       return { status: 'failed', error: summary, traceStatus:result.status==='blocked'?'blocked':result.status==='incomplete'?'incomplete':'error' };
     }
     tools.actions.commit(action.id, summary);
+    if (guestTicket) return {status:'done',summary:summary+'\n这是访客发起的任务，只查询等位，没有取号。'};
     if (takeTicket) {
       const q=result.queue!;
       if (q.ticketAvailability==='distance_limited') return {status:'done',summary:summary+'\n美团提示距离太远，现在不能取号，未取号。'};
@@ -141,7 +172,7 @@ async function ticketPhase(cp: any, tools: WorkerTools, opts: MobileOptions, goa
   if (action.state === 'unknown' || action.state === 'failed') return { status: 'waiting_user', reason: 'question', prompt: '上次取号结果不明或失败。请先在美团或短信里核对是否已有排队号；不会自动再取。', checkpoint: cp };
   tools.actions.markUnknown(action.id);
   try {
-    const result = await (opts.run ?? ((r) => runMobile(r, tools.log)))({ ...opts, ...plan, privateContext:tools.mobilePrivateContext, signal:tools.mobileSignal, traceId: cp.traceId });
+    const result = await (opts.run ?? ((r) => runMobile(r, tools.log)))({ ...opts, ...plan, privateContext:tools.mobilePrivateContext, signal:tools.mobileSignal, ...(tools.guestTask?{allowedPackages:tools.guestApps??[]}:{}), traceId: cp.traceId });
     if (result.status==='device_busy') {
       tools.actions.retryUnstarted(action.id);
       return {status:'waiting_device',checkpoint:cp};

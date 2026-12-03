@@ -1,12 +1,91 @@
 import type { App } from '../app.ts';
-import {looksLikePrivateIdentity,privateInputNotice} from '../private/inbox.ts';
+import type { Task } from '../core/types.ts';
+import { redact } from '../context/redact.ts';
+import { looksLikePrivateIdentity, privateInputNotice } from '../private/inbox.ts';
 
-const safeText=(text:unknown)=>typeof text==='string'?(looksLikePrivateIdentity(text)?privateInputNotice:text):undefined;
+export const safeLabText = (text: unknown) => typeof text === 'string'
+  ? (looksLikePrivateIdentity(text) ? privateInputNotice : redact(text)) : undefined;
+
+export function labTaskOrigin(app: App, taskId: string) {
+  return app.store.db.prepare(`SELECT e.id,e.source FROM task_inbox i JOIN events e ON e.id=i.event_id
+    JOIN tasks t ON t.id=i.task_id AND t.owner_id=e.owner_id
+    WHERE i.task_id=? AND t.owner_id=? ORDER BY e.id LIMIT 1`).get(taskId, app.config.owner.id) as
+    {id:number; source:string} | undefined;
+}
+
+// Recomputed immediately before an answer too. Two successive questions can share a millisecond.
+export function labTaskWait(app: App, task: Task) {
+  if (task.state !== 'waiting_user') return;
+  const cp = task.checkpoint as {waitReason?:string; waitPrompt?:string} | undefined;
+  const reason = cp?.waitReason ?? task.waitingFor;
+  const approvalId = task.waitingFor?.startsWith('approval:') ? task.waitingFor.slice('approval:'.length) : undefined;
+  const approval = approvalId ? app.store.getApproval(approvalId) : undefined;
+  const validApproval = approval?.owner_id === task.ownerId && approval.task_id === task.id && approval.state === 'pending'
+    && approval.expires_at >= app.now().toISOString();
+  const needsPrivate = ['private_input','private_review','private_fill','manual_profile'].includes(reason ?? '');
+  const traceId=app.control.trace.lookup('task:'+task.id);
+  const span=traceId ? app.store.db.prepare(`SELECT step_id,started_at FROM execution_trace
+    WHERE trace_id=? AND category='user_wait' AND ended_at IS NULL ORDER BY rowid DESC LIMIT 1`).get(traceId):undefined;
+  // Only use a prompt issued for this stage. A later question can follow an approval on the same task.
+  const match=approvalId ? "json_extract(body,'$.approvalId')=? AND json_extract(body,'$.type')='approval_card'"
+    : reason==='screen_unlock' ? "json_extract(body,'$.data.screenUnlockNotice')=1" : "json_extract(body,'$.type')='question'";
+  const latest=needsPrivate?undefined:app.store.db.prepare(`SELECT id, json_extract(body,'$.text') AS text FROM messages
+    WHERE owner_id=? AND created_at>=? AND json_valid(body) AND json_extract(body,'$.taskId')=?
+    AND json_type(body,'$.waitReminder') IS NULL AND ${match} ORDER BY id DESC LIMIT 1`)
+    .get(task.ownerId,span?.started_at??task.updatedAt,task.id,...(approvalId?[approvalId]:[]));
+  const waitPrompt = needsPrivate ? (reason==='private_review'?'请在手机上核对资料。':privateInputNotice)
+    : safeLabText(latest?.text ?? (approvalId ? approval?.summary : cp?.waitPrompt));
+  const canAnswer=task.waitingFor==='question' && !needsPrivate && reason!=='screen_unlock';
+  return {
+    waitPrompt, waitReason:reason, approvalId:validApproval ? approvalId : undefined,
+    canAnswer, waitToken:canAnswer ? (span?.step_id ?? (latest ? 'message:'+latest.id : task.updatedAt)) : undefined,
+  };
+}
+
+const ACTIVE = new Set(['queued','running','waiting_user','waiting_event']);
+
+type ChatEntry = {
+  id:string; at:string; role:string; text?:string; status?:string; imported:boolean; taskId?:string;
+};
+type WorkItem = {
+  id:string; kind:string; state:string; sessionId?:string; originEventId?:number; canAnswer?:boolean; canCancel?:boolean;
+};
+
+// Anchor the card immediately after the initiating message. Later user follow-ups keep their own
+// position, while acknowledgements, prompts and structured results remain attached to the same task.
+function makeTimeline(messages: ChatEntry[], tasks: WorkItem[], requests: WorkItem[], sessionId: string) {
+  const tasksById=new Map(tasks.map(t=>[t.id,t]));
+  const requestsByEvent=new Map(requests.map(r=>[r.originEventId,r]));
+  const taskReplies=new Map<string,ChatEntry[]>();
+  const anchors=new Map<string,ChatEntry>();
+  for(const message of messages){
+    if(!message.taskId || !tasksById.has(message.taskId))continue;
+    if(message.role==='user'){
+      if(!anchors.has(message.taskId))anchors.set(message.taskId,message);
+    } else {
+      const replies=taskReplies.get(message.taskId)??[];
+      replies.push(message);taskReplies.set(message.taskId,replies);
+    }
+  }
+  const timeline=[];
+  for(const message of messages){
+    if(message.role==='assistant' && message.taskId && anchors.has(message.taskId))continue;
+    timeline.push({kind:'message',key:message.id,message});
+    if(message.role!=='user')continue;
+    const eventId=Number(message.id.slice(1));
+    const task=message.taskId && anchors.get(message.taskId)===message ? tasksById.get(message.taskId) : undefined;
+    const work=task??requestsByEvent.get(eventId);
+    if(!work)continue;
+    const imported=message.imported||work.sessionId!==sessionId;
+    timeline.push({kind:work.kind,key:'work:e'+(work.originEventId??eventId),task:work,imported,
+      messages:task ? taskReplies.get(task.id)??[] : [],canCancel:!imported&&!!work.canCancel,canAnswer:!imported&&!!work.canAnswer});
+  }
+  return timeline;
+}
 
 // State is grounded in live controller ownership, not unfinished historical spans.
-// No model probe, device action, credentials or request payloads are exposed here.
-export function labStatus(app:App, sessionId:string, sessionTaskIds:Set<string>, phone:any, runs:any[]) {
-  const db=app.store.db, now=new Date().toISOString();
+export function labStatus(app:App, sessionId:string, sessionTaskIds:Set<string>, phone:any, runs:any[], messages: ChatEntry[] = []) {
+  const db=app.store.db, now=app.now().toISOString(), owner=app.config.owner.id;
   const workers=new Set(app.control.activeWorkerTaskIds());
   const mobileQueue=app.control.mobileQueuePositions();
   const steps=new Map<string,any[]>();
@@ -16,50 +95,66 @@ export function labStatus(app:App, sessionId:string, sessionTaskIds:Set<string>,
     if(!steps.has(traceId))steps.set(traceId,(db.prepare('SELECT * FROM execution_trace WHERE trace_id=? ORDER BY started_at,rowid').all(traceId) as any[]).map(mapStep));
     return steps.get(traceId)!;
   };
-  const owner=app.config.owner.id;
-  const rows=db.prepare('SELECT id FROM tasks WHERE owner_id=? ORDER BY created_at,rowid').all(owner) as any[];
-  const tasks=rows.map(r=>app.store.getTask(r.id)!);
-  const describeTask=(t:typeof tasks[number])=>{
-    const traceId=app.control.trace.lookup(`task:${t.id}`), trace=getSteps(traceId), live=workers.has(t.id);
-    const worker=trace.findLast(r=>r.name==='worker');
+  const describeTask=(t:Task)=>{
+    const traceId=app.control.trace.lookup(`task:${t.id}`), live=workers.has(t.id);
+    const needsStep=live || ['waiting_user','queued'].includes(t.state);
+    const trace=needsStep?getSteps(traceId):[];
+    const worker=needsStep?trace.findLast(r=>r.name==='worker'):traceId?mapStep(db.prepare(
+      "SELECT * FROM execution_trace WHERE trace_id=? AND name='worker' ORDER BY started_at DESC,rowid DESC LIMIT 1"
+    ).get(traceId)):undefined;
     const wait=trace.findLast(r=>r.phase==='user_wait'&&!r.endedAt);
     const queue=t.state==='queued' ? trace.findLast(r=>r.name==='device_queue'&&!r.endedAt) : undefined;
     const currentRun=live&&worker ? runs.findLast(r=>r.traceId===traceId&&Date.parse(r.startedAt)>=Date.parse(worker.at)) : undefined;
     const child=currentRun?.status==='running' ? currentRun.steps.findLast((r:any)=>r.status==='running'&&!['execute','agent_run'].includes(r.name)) : undefined;
     const lookupStep=live&&worker ? trace.findLast(r=>r.phase==='public_lookup'&&!r.endedAt&&r.at>=worker.at) : undefined;
-    const source=(db.prepare("SELECT e.source FROM task_inbox i JOIN events e ON e.id=i.event_id WHERE i.task_id=? ORDER BY e.id LIMIT 1").get(t.id) as any)?.source;
-    const local=source?.startsWith('lab:')?source.slice(4):undefined;
-    // A persisted cancellation is not proof that the worker has exited.
-    const state=live?(t.state==='cancelled'?'stopping':'running'):t.state==='running'?'interrupted':t.state==='failed'&&['blocked','incomplete'].includes(worker?.status)?worker.status:t.state;
-    return {id:t.id,kind:'task',title:safeText(t.title),state,sessionId:local,source:local?'lab':source??'system',traceId,
-      startedAt:t.createdAt,updatedAt:t.updatedAt,step:live?(child??lookupStep??worker):t.state==='waiting_user'?wait:queue,
-      queuePosition:mobileQueue.get(t.id),
-      waitingSince:t.state==='waiting_user'&&!live?(wait?.at??t.updatedAt):undefined,
-      waitReason:queue?t.waitingFor:(t.checkpoint as any)?.waitReason??t.waitingFor,waitPrompt:safeText((t.checkpoint as any)?.waitPrompt),reason:worker?.reason,result:safeText(t.result)};
+    const origin=labTaskOrigin(app,t.id), source=origin?.source;
+    // A removed conversation no longer accepts answers; its task is reached through the trace page.
+    const session=source?.startsWith('lab:')?source.slice(4):undefined;
+    const local=session&&db.prepare('SELECT 1 FROM lab_sessions WHERE id=?').get(session)?session:undefined;
+    const waiting=labTaskWait(app,t);
+    // A terminal outcome can already be persisted while its worker awaits delivery.
+    const state=t.state==='cancelled'&&live?'stopping':t.state==='running'&&!live?'interrupted':
+      t.state==='failed'&&['blocked','incomplete'].includes(worker?.status)?worker.status:t.state;
+    return {id:t.id,kind:'task',title:safeLabText(t.title),state,sessionId:local,source:session?'lab':source??'system',
+      originEventId:origin?.id,traceId,startedAt:t.createdAt,updatedAt:t.updatedAt,
+      step:state==='running'?(child??lookupStep??worker):t.state==='waiting_user'?wait:queue,
+      queuePosition:mobileQueue.get(t.id),waitingSince:t.state==='waiting_user'?(wait?.at??t.updatedAt):undefined,
+      ...waiting,waitingFor:t.waitingFor,waitReason:waiting?.waitReason??t.waitingFor,canAnswer:!!local&&!!waiting?.canAnswer,
+      canCancel:!!local&&ACTIVE.has(t.state),reason:worker?.reason,result:safeLabText(t.result)};
   };
-  const activity:any[]=tasks.filter(t=>workers.has(t.id)||['queued','running','waiting_user','waiting_event'].includes(t.state)).map(describeTask);
+  // Global badges only need active work. Terminal history is read for the selected session.
+  const tasks=new Map(app.store.activeTasks(owner).map(t=>[t.id,t]));
+  for(const id of new Set([...workers,...sessionTaskIds]))if(!tasks.has(id)){
+    const t=app.store.getTask(id);
+    if(t?.ownerId===owner)tasks.set(id,t);
+  }
+  const described=[...tasks.values()].map(describeTask);
+  const activity:any[]=described.filter(t=>ACTIVE.has(t.state)||t.state==='stopping'||t.state==='interrupted');
+  const requests=[];
   for(const active of app.control.activeRequests()) {
     const e=db.prepare('SELECT * FROM events WHERE id=? AND owner_id=?').get(active.eventId,owner) as any;
     if(!e||e.task_id)continue;
     const traceId=app.control.trace.lookup(`event:${e.id}`),trace=getSteps(traceId);
     const step=trace.findLast(r=>!r.endedAt&&r.status==='running');
-    activity.push({id:`event:${e.id}`,kind:'request',title:String(JSON.parse(e.body).text).slice(0,120),state:active.state,
+    const request={id:`event:${e.id}`,originEventId:Number(e.id),kind:'request',title:safeLabText(JSON.parse(e.body).text)?.slice(0,120),state:active.state,
       sessionId:e.source.startsWith('lab:')?e.source.slice(4):undefined,source:e.source.startsWith('lab:')?'lab':e.source,
-      traceId,startedAt:e.received_at,updatedAt:step?.at??e.received_at,step});
+      traceId,startedAt:e.received_at,updatedAt:step?.at??e.received_at,step};
+    requests.push(request);activity.push(request);
   }
   const rank=(state:string)=>({running:0,stopping:0,routing:1,queued:2,waiting_user:3,interrupted:3,waiting_event:4}[state]??5);
   activity.sort((a,b)=>rank(a.state)-rank(b.state)||a.startedAt.localeCompare(b.startedAt));
   const latest=(name:string)=>mapStep(db.prepare('SELECT * FROM execution_trace WHERE name=? AND ended_at IS NOT NULL ORDER BY ended_at DESC,rowid DESC LIMIT 1').get(name));
   const lastRoute=latest('route');
-  const ownTasks=tasks.filter(t=>sessionTaskIds.has(t.id));
-  const latestTask=ownTasks.length?describeTask(ownTasks.at(-1)!):undefined;
-  const counts={routing:activity.filter(a=>a.state==='routing').length,executing:workers.size,
-    queued:activity.filter(a=>a.state==='queued').length,waiting:activity.filter(a=>['waiting_user','interrupted'].includes(a.state)).length,
-    watching:activity.filter(a=>a.state==='waiting_event').length};
-  return {activity:activity.filter(a=>a.sessionId===sessionId),latestTask,system:{at:now,uptimeSec:Math.floor(process.uptime()),
+  const ownTasks=described.filter(t=>sessionTaskIds.has(t.id)).sort((a,b)=>a.startedAt.localeCompare(b.startedAt)||(a.originEventId??0)-(b.originEventId??0));
+  const inbox=described.filter(t=>t.state==='waiting_user' && (!t.waitingFor?.startsWith('approval:') || t.approvalId))
+    .sort((a,b)=>(a.waitingSince??a.updatedAt).localeCompare(b.waitingSince??b.updatedAt));
+  const counts={routing:activity.filter(a=>a.state==='routing').length,executing:activity.filter(a=>a.state==='running'||a.state==='stopping').length,
+    queued:activity.filter(a=>a.state==='queued').length,waiting:inbox.length,watching:activity.filter(a=>a.state==='waiting_event').length};
+  return {timeline:makeTimeline(messages,ownTasks,requests,sessionId),inbox,activity:activity.filter(a=>a.sessionId===sessionId),
+    latestTask:ownTasks.at(-1),system:{at:now,uptimeSec:Math.floor(process.uptime()),
     channel:{localOnly:true,weixinEnabled:app.ctx.sources.has('weixin')},counts,activity,
     router:{name:app.routerName,state:counts.routing?'running':lastRoute?.status==='error'?'error':'idle',last:lastRoute},
     worker:{runtime:app.config.worker.runtime,model:app.config.mobile.model||app.config.worker.model,mobileEnabled:app.config.mobile.enabled,
-      state:workers.size?'running':'idle',last:latest('worker')},
+      state:counts.executing?'running':'idle',last:latest('worker')},
     result:{last:latest('result_send')},phone}};
 }

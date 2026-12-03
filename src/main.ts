@@ -4,6 +4,7 @@
 //   pa status          显示已接入的 harness、会话数、可用执行器
 //   pa approve <审批ID> / pa reject <审批ID>
 //   pa weixin login    扫码把「微信 ClawBot」绑定到本服务（凭证存 data/weixin/）；weixin status / logout
+//   pa computer …      云电脑：在云端 Linux 桌面执行任务、看实时画面、手动接管（见 docs/computer.md）
 // 可选参数：--config <路径>（默认 config/config.json，不存在则用内置默认值）
 import { createInterface } from 'node:readline';
 import { randomUUID } from 'node:crypto';
@@ -13,6 +14,8 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadConfig, loadEnvFiles, type AppConfig } from './core/config.ts';
 import { createApp, type App } from './app.ts';
+import { Store } from './control/store.ts';
+import { Access, parseApps } from './control/access.ts';
 import {REVIEW_INTERVAL_MS} from './events/cases.ts';
 import { startWeb, serverInfoPath } from './web/server.ts';
 import { resolveHarnesses } from './plugins/harness/index.ts';
@@ -25,6 +28,8 @@ import { lastMacWake, reconnectAdb, watchMacWake } from './mobile/mac-power.ts';
 import { HEALTH_INTERVAL_MS, describeHealth, healthStateFile, probePhone, watchPhoneHealth } from './mobile/phone-health.ts';
 import { runMobile, formatMobileResult, parseQueueArgs, MEITUAN_PREVIEW_GOAL, TAOBAO_WATER_GOAL } from './mobile/runtime.ts';
 import { benchCommand } from './bench/cli.ts';
+import { computerCommand } from './computer/cli.ts';
+import { wakeAnsweredComputerTasks } from './plugins/workers/computer.ts';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 process.chdir(ROOT);
@@ -49,9 +54,11 @@ else if (sub === 'events'){
     console.log(JSON.stringify(app.control.cases.list(),null,2));
   }finally{await app.close();}
 }
+else if (sub === 'invite') await inviteCommand(rest);
 else if (sub === 'mobile' && rest[0] === 'watch-portal') watchPortal(config.mobile);
 else if (sub === 'mobile' && rest[0] === 'health') await healthCommand();
 else if (sub === 'mobile') await mobileCommand(rest);
+else if (sub === 'computer') await computerCommand(rest, config.computer, { serverUrl: findServer, serverHeaders: adminHeaders });
 else if (sub === 'bench') {
   try { await benchCommand(rest, config); }
   catch (e) { console.error((e as Error).message); process.exitCode ||= 1; }
@@ -70,6 +77,9 @@ function HELP_CLI(): string {
   pa weixin login          扫码绑定微信 ClawBot（之后微信里发给它的消息直达本服务）
   pa weixin status|logout  查看 / 解除微信绑定
   pa events list|track|stop  查看跟踪事项，或按报名任务 ID 开始和停止跟踪
+  pa invite create <备注名> [--days N] [--context] [--no-screen] [--apps 美团,淘宝]  生成访客邀请码（只显示一次）
+  pa invite list | revoke <邀请ID>  查看 / 吊销邀请码（吊销后该访客立即掉线）
+  pa invite apps <邀请ID> <应用,应用>  改这位访客的手机任务可以打开哪些应用（默认 美团、大众点评、淘宝）
   pa mobile doctor        检查已配置的手机连接
   pa mobile watch-portal  每分钟检查无线 Portal，记录断线和恢复
   pa mobile health        检查一次手机：Portal、网络调试、无障碍服务、省电策略（常驻服务每 3 分钟自动查，出问题发微信）
@@ -79,7 +89,44 @@ function HELP_CLI(): string {
   pa mobile form           填写手机当前表单；可用 --app "<应用名称>" 指定 App
   pa mobile run "<目标>"   默认使用美团；加 --app "<应用名称>" 或 --current 可操作其他 App
   pa bench run|pending|grade|report|import|list  手机评测：跑题、评分、对照（pa bench help 查看参数）
+  pa computer status|run|show|open|takeover|handback|stop  云电脑：在云端桌面执行任务、看画面、接管（pa computer help 查看参数）
   --config <路径>           指定配置文件`;
+}
+
+/** 命令行里的应用名单：none 表示一个都不给；漏写名单直接报错，不当成空名单。 */
+function appList(value: string | undefined): string[] {
+  if (!value?.trim() || value.startsWith('--')) throw new Error('--apps 后面要写应用名单，例如 美团,淘宝；一个都不给写 none');
+  return value.trim() === 'none' ? [] : parseApps(value);
+}
+
+async function inviteCommand(args: string[]): Promise<void> {
+  const [action, ...words] = args;
+  const store = new Store(config.dbPath);
+  try {
+    const access = new Access(store.db);
+    if (action === 'create') {
+      const flag = (name: string) => { const i = words.indexOf(name); if (i < 0) return false; words.splice(i, 1); return true; };
+      const context = flag('--context'), noScreen = flag('--no-screen');
+      const at = words.indexOf('--days');
+      const days = at >= 0 ? Number(words.splice(at, 2)[1]) : undefined;
+      const appsAt = words.indexOf('--apps');
+      const apps = appsAt >= 0 ? appList(words.splice(appsAt, 2)[1]) : undefined;
+      const made = access.createInvite({ label: words.join(' '), days, perms: { context, screen: !noScreen, apps } });
+      console.log(`邀请码（只显示这一次）：${made.code}\n邀请 ID：${made.id}\n权限：发起任务、${noScreen ? '不可看画面' : '看自己任务的画面'}、${context ? '可使用你的会话上下文' : '不可使用你的会话上下文'}\n手机可用应用：${access.listInvites().find((r) => r.id === made.id)!.perms.apps.join('、') || '无'}${days ? `\n有效期：${days} 天` : ''}`);
+    } else if (action === 'apps' && words[0] && words[1]) {
+      const apps = appList(words.slice(1).join(','));
+      console.log(access.setApps(words[0], apps) ? `${words[0]} 现在可用：${apps.join('、')}` : `没有这个邀请：${words[0]}`);
+    } else if (action === 'revoke' && words[0]) {
+      console.log(access.revokeInvite(words[0]) ? `已吊销 ${words[0]}` : `没有可吊销的邀请：${words[0]}`);
+    } else if (!action || action === 'list') {
+      const rows = access.listInvites();
+      if (!rows.length) console.log('还没有邀请码。用 pa invite create <备注名> 生成。');
+      for (const r of rows) console.log(`${r.id}  ${r.active ? '有效' : r.revokedAt ? '已吊销' : '已过期'}  ${r.label}  ${[r.perms.task && '任务', r.perms.screen && '画面', r.perms.context && '上下文'].filter(Boolean).join('/')}  应用 ${r.perms.apps.join(',') || '无'}${r.expiresAt ? `  到期 ${r.expiresAt.slice(0, 10)}` : ''}`);
+    } else {
+      console.error('用法：pa invite create <备注名> [--days N] [--context] [--no-screen] [--apps 美团,淘宝] | list | apps <邀请ID> <应用,应用> | revoke <邀请ID>'); process.exitCode = 2;
+    }
+  } catch (e) { console.error((e as Error).message); process.exitCode ||= 1; }
+  finally { store.close(); }
 }
 
 function phoneHealthEnabled(): boolean {
@@ -150,12 +197,21 @@ async function mobileCommand(args: string[]): Promise<void> {
   }
 }
 
+/** 服务每次启动写进 data/server.json 的本机管理令牌；web.localAdmin 关掉后命令行靠它访问服务。 */
+function adminHeaders(server?: string): Record<string, string> {
+  try {
+    const info = JSON.parse(readFileSync(serverInfoPath(config.dbPath), 'utf8'));
+    // 令牌只发给写下它的那个地址；探测相邻端口时不带，免得交给恰好监听在那里的别的程序。
+    return typeof info.adminToken === 'string' && info.url === server ? { 'x-pa-admin': info.adminToken } : {};
+  } catch { return {}; }
+}
+
 /** 找到正在运行的服务地址：先看服务写下的 data/server.json，再并行探测端口。 */
 async function findServer(): Promise<string | undefined> {
   // 服务首次回灌大量历史时事件循环会被占住几秒，对记录在册的地址放宽超时
   const probe = async (url: string, timeoutMs = 1500) => {
     try {
-      const r = await fetch(`${url}/api/state`, { signal: AbortSignal.timeout(timeoutMs) });
+      const r = await fetch(`${url}/api/state`, { signal: AbortSignal.timeout(timeoutMs), headers: adminHeaders(url) });
       const j = r.ok ? await r.json() : undefined;
       return j && typeof j.router === 'string' ? url : undefined;
     } catch {
@@ -186,7 +242,7 @@ async function askCommand(text: string): Promise<void> {
   }
   const server = await findServer();
   if (server) {
-    const r = await fetch(`${server}/api/ask`, { method: 'POST', body: JSON.stringify({ text }) });
+    const r = await fetch(`${server}/api/ask`, { method: 'POST', headers: adminHeaders(server), body: JSON.stringify({ text }) });
     if (!r.ok) {
       const body = await r.json().catch(() => ({})) as {error?:string};
       console.error(body.error ?? 'PA 请求失败');
@@ -213,7 +269,7 @@ async function askCommand(text: string): Promise<void> {
 async function statusCommand(): Promise<void> {
   const server = await findServer();
   if (server) {
-    const s = (await (await fetch(`${server}/api/state`)).json()) as any;
+    const s = (await (await fetch(`${server}/api/state`, { headers: adminHeaders(server) })).json()) as any;
     console.log(`服务：${server}\nRouter：${s.router}\n可执行 harness：${(s.runnerLabels ?? s.runners).join(', ') || '无'}`);
     printStats(s.harnesses);
     if (s.active?.length) console.log(`活跃会话：${s.active.map((a: any) => `${a.harness}:${a.sessionId.slice(0, 8)}`).join(', ')}`);
@@ -240,7 +296,7 @@ async function approveCommand(approve: boolean, id?: string): Promise<void> {
     console.error('服务未在运行，审批需要在运行中的服务里处理（先执行 pa）。');
     process.exit(1);
   }
-  const r = await fetch(`${server}/api/approval`, { method: 'POST', body: JSON.stringify({ approvalId: id, approve }) });
+  const r = await fetch(`${server}/api/approval`, { method: 'POST', headers: adminHeaders(server), body: JSON.stringify({ approvalId: id, approve }) });
   console.log(await r.json());
 }
 
@@ -256,7 +312,7 @@ async function weixinCommand(action?: string): Promise<void> {
     console.log(`微信：已绑定（${a.savedAt.slice(0, 16).replace('T', ' ')}）\n  机器人 ${a.botId ?? '?'}\n  微信用户 ${a.userId ?? '?'}\n  凭证文件 ${join(weixinStateDir(), 'account.json')}`);
     const server = await findServer();
     if (server) {
-      const s = (await (await fetch(`${server}/api/state`)).json()) as any;
+      const s = (await (await fetch(`${server}/api/state`, { headers: adminHeaders(server) })).json()) as any;
       if (s.weixin) console.log(`  服务状态 ${s.weixin.status}${s.weixin.lastPollAt ? `，最近轮询 ${s.weixin.lastPollAt.slice(11, 19)}` : ''}${s.weixin.lastError ? `，错误：${s.weixin.lastError}` : ''}`);
     } else console.log('  服务未运行：启动 pa 后才会收微信消息');
     return;
@@ -343,6 +399,11 @@ async function serve(): Promise<void> {
   runHealth();
   const healthTimer = healthTick ? setInterval(runHealth, HEALTH_INTERVAL_MS) : undefined;
   const wdTimer = setInterval(() => void watchdog.check().catch(() => {}), config.watchdog.intervalSec * 1000);
+  // 云电脑上的提问可能在别处被回答（命令行直连、别的设备）：定期看一眼，把还停在「等你回答」的本机任务唤醒。
+  const computer = app.computer;
+  const computerTimer = computer
+    ? setInterval(() => void wakeAnsweredComputerTasks(store.activeTasks(owner.id), { computer }, (id) => control.resumeTask(id)).catch(() => {}), 30_000)
+    : undefined;
   const checkCases=()=>void control.cases.tick().catch(()=>control.log('跟踪事项检查暂时失败，将在下一轮重试'));
   checkCases();
   const caseTimer=setInterval(checkCases,REVIEW_INTERVAL_MS);
@@ -432,6 +493,7 @@ async function serve(): Promise<void> {
   async function shutdown(): Promise<void> {
     clearInterval(scanTimer);
     clearInterval(wdTimer);
+    if (computerTimer) clearInterval(computerTimer);
     clearInterval(unlockTimer);
     if (wakeTimer) clearInterval(wakeTimer);
     if (healthTimer) clearInterval(healthTimer);

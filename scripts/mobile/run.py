@@ -768,6 +768,9 @@ def make_formatter():
     return SafetyFormatter()
 
 
+OUTSIDE_ALLOWED = '任务离开了这个邀请码可以使用的应用，已停止，没有读取那个页面。'
+
+
 class RestrictedProvider:
     """Validate the package before formatting data for any model observation.
 
@@ -777,6 +780,8 @@ class RestrictedProvider:
         self.driver, self.provider, self.latch, self.package = driver, provider, latch, package
         # Packages a cross-app task may switch to: being in front of one of them is not a sign of a lock screen.
         self.expected = {package, *switch_apps}
+        # Guest runs carry an allow-list: once the foreground app is outside it, nothing is read, returned or tapped.
+        self.allowed = None
         self.recent = []  # the last few pages read in this run, newest last
         self.verification = None
         self.private_input = None
@@ -803,7 +808,8 @@ class RestrictedProvider:
             try:
                 data = await read_ui(self.driver, self.latch.trace, stale_reads=BLIND_STALE_READS if self.blind else None, **options)
             except PortalReadFailure as exc:
-                if not (self.blind_ok and exc.phase == 'stale' and self.blind < BLIND_STEPS_MAX):
+                # Guest runs (an allow-list) get no screenshot-only step: which app is in front is unknown then.
+                if not (self.blind_ok and self.allowed is None and exc.phase == 'stale' and self.blind < BLIND_STEPS_MAX):
                     raise
                 self.blind += 1
                 print(f'PA_PROGRESS 界面元素一直读不到（第 {self.blind} 次），这一步只给模型截图', file=sys.stderr, flush=True)
@@ -811,6 +817,10 @@ class RestrictedProvider:
                 ui.formatted_text = UNREADABLE_NOTE + '\n\n' + ui.formatted_text
                 return ui
             self.blind = 0
+            if self.allowed is not None and data['phone_state'].get('packageName') not in self.allowed:
+                # Mark the run private first: its remaining frames (the final screenshot too) show another app.
+                if self.latch.trace: (self.latch.trace.root / 'private-evidence').touch(mode=0o600, exist_ok=True)
+                raise PolicyRejection(OUTSIDE_ALLOWED)
             # Cross-app work is allowed; only a locked screen stops the run, and only on the main screen. The hidden
             # display keeps running while the phone is locked, so there leaving the task's apps (Back to the empty
             # launcher, another app) is not a lock screen: the model reads that page and can switch_app back.
@@ -895,6 +905,8 @@ async def execute(req, trace=None):
     if req.get('mode') == 'take_ticket' and not ticket: raise ValueError('只有美团排队场景可以取号')
     trace = trace or Trajectory(root,req.get("runId"))
     latch = SafetyLatch(trace,req.get('controlFile'),(req.get('privateContext') or {}).get('cancelFile'),open_rules=generic)
+    if isinstance(req.get('allowedPackages'), list) and isinstance(req.get('registrationTarget'), dict):
+        req['registrationTarget'] = {**req['registrationTarget'], 'allowedPackages': req['allowedPackages']}
     latch.ensure()
     if req.get('scenario') == 'event_registration' and not device.startswith(('http://', 'https://')):
         from chrome_registration import usb_registration
@@ -992,9 +1004,12 @@ async def execute(req, trace=None):
         # A single-app task may still switch back to its own app after leaving it (the hidden display has no launcher).
         switch_apps = [p for p in (req.get('switchApps') or []) if isinstance(p, str) and re.fullmatch(r'[A-Za-z]\w*(?:\.\w+)+', p)] or [package]
         provider = RestrictedProvider(driver, AndroidStateProvider(driver, DetailedFilter(), make_formatter()), latch, package, switch_apps)
+        if isinstance(req.get('allowedPackages'), list):
+            provider.allowed = set(req['allowedPackages'])
         install_guarded_http_reader(driver, trace)
         provider.private_input = PrivateInput(req, driver, package, latch)
-        if generic and req.get('vision') is True:
+        if generic and req.get('vision') is True and provider.allowed is None:
+            # Not for guest runs: an unchecked screenshot or a screenshot-only step could show an app off their list.
             provider.blind_ok = True
 
             async def screen_check(image):
@@ -1144,6 +1159,8 @@ async def execute(req, trace=None):
 
         async def guarded_button(button, *, ctx):
             ui = await snapshot(ctx, 'before-button')
+            if provider.allowed is not None and str(button).lower() == 'home':
+                raise RecoverableObservation('这个任务不能回到桌面；未按键。请留在当前应用里完成，或用返回键。')
             if provider.private_input.protected and str(button).lower() not in ('back', 'home'):
                 raise PrivateHandoff('请在手机上核对该步骤。')
             ctx.ui = ui
@@ -1321,7 +1338,7 @@ async def execute(req, trace=None):
             # mobile.vision: the model gets the screenshot with every step (private pages are blanked before capture).
             agent=AgentConfig(max_steps=req['maxSteps'], streaming=False, reasoning=False, fast_agent=FastAgentConfig(vision=vision, parallel_tools=False), app_cards=AppCardConfig(enabled=False)),
             device=DeviceConfig(serial=device, auto_setup=False, portal_mode='required'),
-            tools=ToolsConfig(disabled_tools=['click_at','click_area','long_press','long_press_at','type_text','type_secret'] + (['open_app'] if generic else [])),
+            tools=ToolsConfig(disabled_tools=['click_at','click_area','long_press','long_press_at','type_text','type_secret'] + (['open_app'] if generic or isinstance(req.get('allowedPackages'), list) else [])),
             logging=LoggingConfig(save_trajectory='none'), telemetry=TelemetryConfig(enabled=False),
         )
         from mobilerun.agent.fast_agent import fast_agent as fast_module
@@ -1548,7 +1565,7 @@ def main():
             except OSError: pass
         for k, v in os.environ.items():
             if re.search('KEY|TOKEN|SECRET|PASSWORD',k,re.I) and len(v)>=8: message=message.replace(v,'[REDACTED]')
-        if (root / 'private-evidence').exists() and not isinstance(exc, (PrivateHandoff, ManualTakeover)):
+        if (root / 'private-evidence').exists() and not isinstance(exc, (PrivateHandoff, ManualTakeover)) and OUTSIDE_ALLOWED not in message:
             message = '私密页面上的手机操作已停止，请在手机上核对当前状态。'
         observed_steps=0
         if (root/'events.jsonl').exists():

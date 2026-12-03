@@ -38,6 +38,8 @@ export interface MobileRequest extends Omit<MobileOptions, 'run'> {
   expectedPackage?: string;
   /** Packages a cross-app generic task may switch between (the worker exposes switch_app when there are two or more). */
   switchApps?: string[];
+  /** 访客任务的应用白名单：设了以后，手机端只允许绑定名单里的包。 */
+  allowedPackages?: string[];
   currentApp?: true;
   appName?: string;
   privateFormOnly?: true;
@@ -147,6 +149,8 @@ export async function runMobile(request: MobileRequest, progress?: (text: string
   if (request.scenario === 'nearby_restaurants' && !validNearbyQuery(request.nearbyQuery)) throw new Error('缺少有效的附近餐厅搜索关键词');
   if (request.scenario && !['nearby_restaurants', 'meituan_booking', 'dianping_booking', 'taobao_water', 'meituan_queue', 'meituan_waima', 'event_registration', 'generic_mobile'].includes(request.scenario)) throw new Error('不支持的手机测试场景');
   if(request.expectedPackage!==undefined&&!validAndroidPackage(request.expectedPackage))throw new Error('手机目标应用包名无效');
+  if(request.allowedPackages!==undefined&&(!Array.isArray(request.allowedPackages)||!request.allowedPackages.every(validAndroidPackage)))throw new Error('应用白名单无效');
+  if(request.allowedPackages&&request.switchApps?.some(p=>!request.allowedPackages!.includes(p)))throw new Error('这个邀请码不能使用该应用。');
   if(request.switchApps!==undefined&&(!Array.isArray(request.switchApps)||!request.switchApps.every(validAndroidPackage)))throw new Error('可切换的应用包名无效');
   if(request.appName!==undefined&&!validAppName(request.appName))throw new Error('目标应用名称无效');
   if(request.scenario==='generic_mobile'&&((!request.expectedPackage&&!request.appName&&request.currentApp!==true)||
