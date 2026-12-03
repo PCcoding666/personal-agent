@@ -46,8 +46,10 @@ export class WebAuth {
   private fails = new Map<string, number[]>();
   private localAdmin: boolean;
   private adminToken?: Buffer;
-  constructor(access: Access, opts: { localAdmin?: unknown; adminToken?: string; now?: () => number } = {}) {
+  private viaGateway: (req: IncomingMessage) => boolean;
+  constructor(access: Access, opts: { localAdmin?: unknown; adminToken?: string; now?: () => number; viaGateway?: (req: IncomingMessage) => boolean } = {}) {
     this.access = access;
+    this.viaGateway = opts.viaGateway ?? (() => false);
     // 只有没配置或明确为 true 才信任回环直连；写成 "false"、0 之类也按关闭处理。
     this.localAdmin = opts.localAdmin === undefined || opts.localAdmin === true;
     this.adminToken = opts.adminToken ? createHash('sha256').update(opts.adminToken).digest() : undefined;
@@ -61,6 +63,7 @@ export class WebAuth {
    * 本机地址就被当成本机。本机上有这类转发时，必须把 web.localAdmin 设为 false。
    */
   isLocal(req: IncomingMessage): boolean {
+    if (this.viaGateway(req)) return false;
     if (!this.localAdmin || !LOOPBACK.has(req.socket.remoteAddress ?? '')) return false;
     if (Object.keys(req.headers).some((h) => PROXY_HEADER.test(h))) return false;
     const hosts = req.headersDistinct.host ?? [];
@@ -70,6 +73,8 @@ export class WebAuth {
 
   principal(req: IncomingMessage): Principal | undefined {
     if (this.isLocal(req)) return { role: 'admin' };
+    // 公网入口上只认访客：管理员令牌、本机判定都不适用。
+    if (this.viaGateway(req)) { const t = cookie(req), g = t ? this.access.guestByToken(t) : undefined; return g ? { role: 'guest', guest: g } : undefined; }
     // 本机命令行（pa ask / approve / status）带着服务写在 data/server.json 里的令牌来，localAdmin 关掉后也认。
     const presented = req.headers['x-pa-admin'];
     if (this.adminToken && typeof presented === 'string' && timingSafeEqual(createHash('sha256').update(presented).digest(), this.adminToken)) return { role: 'admin' };
@@ -87,6 +92,8 @@ export class WebAuth {
   }
 
   private client(req: IncomingMessage): string {
+    // 公网入口只有网关连得进来，网关把 X-Forwarded-For 改写成真实来源，可以直接按它限流。
+    if (this.viaGateway(req)) return `gw|${String(req.headers['x-forwarded-for'] ?? '').split(',')[0].trim()}`;
     return `${req.socket.remoteAddress ?? ''}|${String(req.headers['x-forwarded-for'] ?? '').split(',')[0].trim()}`;
   }
 
@@ -139,7 +146,7 @@ export class WebAuth {
       try { code = JSON.parse(text || '{}').code; } catch { /* 按无效邀请码处理 */ }
       const session = typeof code === 'string' ? this.access.login(code) : undefined;
       if (!session) { this.failed(req); json(res, 401, { error: '邀请码无效或已过期' }); return true; }
-      const secure = String(req.headers['x-forwarded-proto'] ?? '').split(',')[0].trim() === 'https' ? '; Secure' : '';
+      const secure = this.viaGateway(req) || String(req.headers['x-forwarded-proto'] ?? '').split(',')[0].trim() === 'https' ? '; Secure' : '';
       json(res, 200, { role: 'guest', label: session.guest.label, perms: session.guest.perms },
         { 'set-cookie': `${COOKIE}=${session.token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${session.maxAgeSec}${secure}` });
       return true;

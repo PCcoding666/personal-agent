@@ -125,9 +125,31 @@ claude mcp add personal-context -- node --no-warnings ~/MyProject/personal-agent
 
 付款、下单、提交、发送一类的按钮在手机执行层对所有人都不点，访客也一样。
 
-本机直连（`127.0.0.1`，不经过任何代理）仍然是管理员，不用登录，能看到所有访客的会话。服务目前仍只监听 `127.0.0.1`；公网入口见 Issue #24 的后续阶段。
+本机直连（`127.0.0.1`，不经过任何代理）仍然是管理员，不用登录，能看到所有访客的会话。访客从公网进来的方式见下一节。
 
 如果这台 Mac 上有任何东西把外部流量转到这个端口（反向代理、`ssh -R`、frp、socat 等），必须在配置里设 `"web": {"localAdmin": false}`：服务只监听回环地址，经转发进来的请求看起来也来自本机，不加转发头的转发器会让对方被当成管理员。关掉以后，`pa ask`、`pa approve`、`pa status`、`pa computer answer|stop` 这些命令行照常可用（凭服务写在 `data/server.json` 里的令牌），但网页上不再有管理员入口：任务轨迹、控制台和访客会话的总览都打不开，访客任务里需要你批准的动作只能用 `pa approve <审批ID>`。
+
+### 公网入口
+
+访客经一台公网服务器上的网关访问，网关通过 Tailscale 把请求转到这台 Mac。部署和排查见 [deploy/gateway/README.md](deploy/gateway/README.md)。
+
+```
+访客浏览器 ──HTTPS──▶ 网关（服务器上 Docker 里的 Caddy）──tailnet──▶ Mac 上 PA 的公网入口监听
+```
+
+在配置里打开公网入口：
+
+```json
+"web": {
+  "port": 8788,
+  "public": { "host": "<本机 tailnet 地址>", "port": 8790, "allowFrom": ["<网关的 tailnet 地址>"] }
+}
+```
+
+- 这是和本机界面分开的另一个监听，只接受 `allowFrom` 里的地址连进来，其他来源（包括 tailnet 里的其他设备和本机自己）连上就被断开。
+- 从这里进来的请求一律不当管理员，带什么头都一样；访客必须凭邀请码登录。
+- Tailscale 没连上时监听会失败，本机界面不受影响，每分钟自动重试。
+- Mac 休眠或断网时，网关给访客显示「PA 暂时不可用」。
 
 ### 从微信操作（微信 ClawBot）
 

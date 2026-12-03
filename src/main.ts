@@ -410,7 +410,7 @@ async function serve(): Promise<void> {
   // 发件箱重试：没送达的消息按退避自行补发，不再依赖下一条新消息来触发。
   const outboxTimer = setInterval(() => void control.flushMessages().catch((err) => control.warn(`发件箱重试失败：${(err as Error).message}`)), 30_000);
 
-  let web: { url: string; close(): void } | undefined;
+  let web: { url: string; publicUrl?: string; close(): void } | undefined;
   const occupied: number[] = [];
   for (let p = config.web.port; p < config.web.port + 10 && !web; p++) {
     try {
@@ -421,6 +421,7 @@ async function serve(): Promise<void> {
     }
   }
   console.log(`\n✅ 已就绪。网页界面：${web?.url ?? '（端口均被占用，未启动）'}${occupied.length ? `（端口 ${occupied.join(', ')} 被其他程序占用，已顺延）` : ''}`);
+  if (config.web.public) console.log(web?.publicUrl ? `   公网入口：${web.publicUrl}（只接受网关连接，访客凭邀请码登录）` : '   公网入口：暂未监听，稍后自动重试（见日志）');
   console.log('   命令行：直接输入问题或任务；/help 查看命令\n');
 
   const HELP = `命令：

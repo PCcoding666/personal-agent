@@ -52,7 +52,15 @@ export interface AppConfig {
   runners: Record<string, RunnerConfig | false>; // 覆盖或新增 harness 执行器；false 表示禁用
   defaultCwd: string; // 未指定目录时 harness 在这里执行
   /** localAdmin：回环直连是否免登录当管理员（默认 true）。本机有反向代理或隧道转发到这个端口时设为 false。 */
-  web: { port: number; localAdmin?: boolean };
+  web: {
+    port: number;
+    localAdmin?: boolean;
+    /**
+     * 公网入口：另开一个监听，只接受网关（allowFrom 里的地址）连进来，供受邀访客使用。
+     * 从这里进来的请求一律不当管理员，客户端地址取网关写的 X-Forwarded-For。不配置就不开。
+     */
+    public?: { host: string; port: number; allowFrom: string[] };
+  };
   envFiles: string[]; // 启动时按顺序读取的 .env（已存在的环境变量不覆盖）
 }
 
