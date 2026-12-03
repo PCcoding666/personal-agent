@@ -242,25 +242,39 @@ test('私密收件立即屏蔽已缓存的画面与迟到的手机截图',async(
  }finally{release();server.close();await app.close();}
 });
 
-test('空闲时截屏用 adb 能认的设备名：无线模式下取网络调试地址，而不是 Portal 的地址',async()=>{
+test('空闲时截屏用 adb 能认的设备名：无线模式下取网络调试地址，USB 模式下用序列号',async()=>{
  const {adbTarget,phoneScreen}=await import('../src/web/lab.ts');
- const {mkdtempSync,chmodSync}=await import('node:fs');const {tmpdir}=await import('node:os');
+ const {mkdtempSync,chmodSync,rmSync}=await import('node:fs');const {tmpdir}=await import('node:os');const {execFileSync}=await import('node:child_process');
  assert.equal(adbTarget({device:'http://100.64.0.9:8080',adbSerial:'100.64.0.9:5555'}),'100.64.0.9:5555');
  assert.equal(adbTarget({device:'74061835'}),'74061835');
- assert.equal(adbTarget({device:'74061835',adbSerial:''}),'74061835');
+ // device 是 USB 序列号时，留在配置里的网络调试地址不该抢先
+ assert.equal(adbTarget({device:'74061835',adbSerial:'100.64.0.9:5555'}),'74061835');
+ assert.equal(adbTarget({device:'http://100.64.0.9:8080'}),'');
  // 假的 adb：把收到的参数记下来，回一张 PNG
  const bin=mkdtempSync(join(tmpdir(),'pa-adb-')),log=join(bin,'args.txt');
- writeFileSync(join(bin,'adb'),`#!/bin/sh\necho "$@" > "${log}"\nprintf '\\211PNG\\r\\n\\032\\nfake'\n`);chmodSync(join(bin,'adb'),0o755);
- const path=process.env.PATH;process.env.PATH=bin+':'+path;
+ writeFileSync(join(bin,'adb'),`#!/bin/sh\necho "$@" >> "${log}"\nprintf '\\211PNG\\r\\n\\032\\nfake'\n`);chmodSync(join(bin,'adb'),0o755);
+ const saved={PATH:process.env.PATH,HOME:process.env.HOME};
+ process.env.PATH=bin+':'+saved.PATH;process.env.HOME=bin; // 截屏用的设备锁文件建在 HOME 下，不碰真实的
+ const app=await setup({},[]);
  try{
-  const wireless={device:'http://100.64.0.9:8080',adbSerial:'100.64.0.9:5555'};
-  const shot=await phoneScreen(adbTarget(wireless));
-  assert.equal(shot.subarray(1,4).toString(),'PNG');
-  assert.equal(readFileSync(log,'utf8').trim(),'-s 100.64.0.9:5555 exec-out screencap -p');
-  // 只有 Portal 地址、没有网络调试地址时，仍然明确说不支持，不把 URL 交给 adb
+  // 走工作台真正的截屏入口：不注入 captureScreen，由 LocalLab 自己按配置取设备名
+  Object.assign(app.config.mobile,{device:'http://100.64.0.9:8080',adbSerial:'100.64.0.9:5555',python:execFileSync('/bin/sh',['-c','command -v python3']).toString().trim(),
+   artifactsDir:join(app.fx.root,'mobile','runs')});
+  const server=await startWeb(app,0,{deviceBusy:()=>false});
+  try{
+   const shot=await fetch(server.url+'/api/lab/screen');
+   assert.equal(shot.status,200);assert.equal(shot.headers.get('x-screen-source'),'device');
+   assert.equal(Buffer.from(await shot.arrayBuffer()).subarray(1,4).toString(),'PNG');
+   assert.equal(readFileSync(log,'utf8').trim(),'-s 100.64.0.9:5555 exec-out screencap -p');
+   // 「点亮」用同一个设备名
+   const id=(await (await fetch(server.url+'/api/lab/sessions',{method:'POST',headers:{'content-type':'application/json'},body:'{}'})).json() as any).id;
+   assert.equal((await fetch(`${server.url}/api/lab/sessions/${id}/wake`,{method:'POST',headers:{'content-type':'application/json'},body:'{}'})).status,200);
+   assert.equal(readFileSync(log,'utf8').trim().split('\n').at(-1),'-s 100.64.0.9:5555 shell input keyevent KEYCODE_WAKEUP');
+  }finally{server.close();}
+  // 只有 Portal 地址、没有网络调试地址时，明确说不支持，不把 URL 交给 adb
   writeFileSync(log,'');
   await assert.rejects(phoneScreen(adbTarget({device:'http://100.64.0.9:8080'})),/不支持本地画面读取/);
-  await assert.rejects(phoneScreen(adbTarget({device:'',adbSerial:'-s'})),/不支持本地画面读取/);
+  await assert.rejects(phoneScreen('-s'),/不支持本地画面读取/);
   assert.equal(readFileSync(log,'utf8'),'');
- }finally{process.env.PATH=path;}
+ }finally{process.env.PATH=saved.PATH;process.env.HOME=saved.HOME;await app.close();rmSync(bin,{recursive:true,force:true});}
 });

@@ -50,7 +50,8 @@ with (root/"mobile-device.lock").open("a") as lock:
 `;
 /** 本机用 adb 直接操作手机（截屏、点亮）时的设备名。无线模式下 mobile.device 是 Portal 的地址，要用网络调试地址。 */
 export function adbTarget(mobile:{device:string;adbSerial?:string}):string {
-  return mobile.adbSerial||mobile.device;
+  // 和手机执行端同一条规则：adbSerial 只在 device 是 Portal 地址时才用；device 本身是 USB 序列号就用它。
+  return /^https?:\/\//i.test(mobile.device)?(mobile.adbSerial??''):mobile.device;
 }
 export async function phoneScreen(device:string,guard?:{python:string;holdFile:string;controlFile:string}):Promise<Buffer> {
   if(!device || !/^[a-zA-Z0-9._:-]+$/.test(device) || device.startsWith('-'))throw new Error('当前设备不支持本地画面读取');
