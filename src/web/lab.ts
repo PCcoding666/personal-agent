@@ -48,6 +48,10 @@ with (root/"mobile-device.lock").open("a") as lock:
         sys.exit(1)
     subprocess.run(["adb","-s",device,"exec-out","screencap","-p"], check=True, timeout=7)
 `;
+/** 本机用 adb 直接操作手机（截屏、点亮）时的设备名。无线模式下 mobile.device 是 Portal 的地址，要用网络调试地址。 */
+export function adbTarget(mobile:{device:string;adbSerial?:string}):string {
+  return mobile.adbSerial||mobile.device;
+}
 export async function phoneScreen(device:string,guard?:{python:string;holdFile:string;controlFile:string}):Promise<Buffer> {
   if(!device || !/^[a-zA-Z0-9._:-]+$/.test(device) || device.startsWith('-'))throw new Error('当前设备不支持本地画面读取');
   const [command,args]=guard
@@ -77,7 +81,7 @@ export class LocalLab {
     });
     this.artifactRoot=resolve(app.config.mobile.artifactsDir);
     this.controlFile=resolve(app.config.mobile.controlFile??join(this.artifactRoot,'..','control.json'));
-    this.capture=capture??(()=>phoneScreen(app.config.mobile.device,{python:app.config.mobile.python,
+    this.capture=capture??(()=>phoneScreen(adbTarget(app.config.mobile),{python:app.config.mobile.python,
       holdFile:holdPath(app.config.mobile),controlFile:this.controlFile}));
   }
   private session(id:string):any {
@@ -401,7 +405,7 @@ export class LocalLab {
         json(res,200,{deleted:true});return true;
       }
       if(action==='wake') {
-        const device=this.app.config.mobile.adbSerial||this.app.config.mobile.device;
+        const device=adbTarget(this.app.config.mobile);
         if(!/^[a-zA-Z0-9._:-]+$/.test(device)||device.startsWith('-'))throw new Error('当前设备不支持点亮');
         await exec('adb',['-s',device,'shell','input','keyevent','KEYCODE_WAKEUP'],{timeout:5000});this.invalidateScreen();
         json(res,200,{awakeRequested:true});return true;
