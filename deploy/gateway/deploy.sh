@@ -21,6 +21,7 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$SITE" ] && [ -n "$UPSTREAM" ] && [ $# -gt 0 ] || { echo "用法见脚本开头" >&2; exit 2; }
 [[ "$SITE" =~ ^https://[0-9.]+(:[0-9]+)?$ ]] || { echo "--site 写成 https://<公网 IPv4>[:端口]" >&2; exit 2; }
+case "$TLS" in acme|internal) ;; *) echo "--tls 只能是 acme 或 internal" >&2; exit 2 ;; esac
 [[ "$UPSTREAM" =~ ^100\.[0-9.]+:[0-9]+$ ]] || { echo "--upstream 写成 <tailnet 地址>:<端口>，例如 100.64.0.5:8790" >&2; exit 2; }
 SSH=(ssh -o BatchMode=yes -o ConnectTimeout=20 "$@")
 

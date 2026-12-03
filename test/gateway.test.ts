@@ -58,3 +58,24 @@ test('不在 allowFrom 里的来源连不上；没配置 allowFrom 或地址不�
   assert.equal((await raw(f.server.url,'/api/state')).status,200);
  }finally{await f.close();}
 });
+
+test('web.public 写错时只是不开公网入口，PA 不会退出',async()=>{
+ for(const pub of [{port:0,allowFrom:['127.0.0.1']},{host:'',port:0,allowFrom:['127.0.0.1']},{host:'0.0.0.0',port:0,allowFrom:['127.0.0.1']},
+   {host:'127.0.0.1',port:70000,allowFrom:['127.0.0.1']},{host:'127.0.0.1',allowFrom:['127.0.0.1']},{host:'127.0.0.1',port:0,allowFrom:'127.0.0.1'}]){
+  const f=await fixture(pub);try{
+   assert.equal(f.server.publicUrl,undefined,JSON.stringify(pub));
+   assert.ok(f.warnings.some(w=>/web\.public 配置有误/.test(w)),JSON.stringify(pub));
+   assert.equal((await raw(f.server.url,'/api/state')).status,200);
+  }finally{await f.close();}
+ }
+});
+
+test('本机界面的 cookie 不带 Secure；公网入口上没有 X-Forwarded-For 也能登录',async()=>{
+ const g=await fixture({host:'127.0.0.1',port:0,allowFrom:['127.0.0.1']});try{
+  const invite=g.app.control.access.createInvite({label:'本机'});
+  const login=await raw(g.server.url,'/api/auth/login',{method:'POST',headers:{'content-type':'application/json','x-forwarded-for':'198.51.100.9'},body:JSON.stringify({code:invite.code})});
+  assert.equal(login.status,200);assert.doesNotMatch(login.headers['set-cookie'][0],/Secure/);
+  const viaGw=await raw(g.server.publicUrl!,'/api/auth/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({code:invite.code})});
+  assert.equal(viaGw.status,200,'没有 X-Forwarded-For 也能登录');assert.match(viaGw.headers['set-cookie'][0],/Secure/);
+ }finally{await g.close();}
+});

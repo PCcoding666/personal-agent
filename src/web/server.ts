@@ -210,14 +210,25 @@ const GATEWAY_RETRY_MS = 60_000;
  * - 监听地址暂时不可用（例如 Tailscale 还没连上）时不影响本机服务，每分钟重试。
  */
 function startGatewayListener(app: App, handler: (req: IncomingMessage, res: ServerResponse) => unknown, sockets: WeakSet<Socket>) {
-  const cfg = app.config.web.public;
-  if (!cfg) return { ready: Promise.resolve(undefined), close() {} };
-  const allow = new Set((cfg.allowFrom ?? []).map((a) => a.trim()).filter(Boolean));
+  const cfg = app.config.web.public as unknown;
+  const off = { ready: Promise.resolve(undefined), close() {} };
+  if (cfg === undefined) return off;
+  // 配置写错时只是不开公网入口，本机界面照常；绝不因为它让整个 PA 退出。
+  const c = cfg as { host?: unknown; port?: unknown; allowFrom?: unknown };
+  const problem = typeof c.host !== 'string' || !c.host.trim() || ['0.0.0.0', '::'].includes(c.host.trim()) ? 'host 要写成本机的一个具体地址（通常是 tailnet 地址）'
+    : !Number.isInteger(c.port) || (c.port as number) < 0 || (c.port as number) > 65535 ? 'port 要写成 1–65535 的整数'
+    : !Array.isArray(c.allowFrom) || !c.allowFrom.every((a) => typeof a === 'string') ? 'allowFrom 要写成地址列表'
+    : undefined;
+  if (problem) { app.control.warn(`web.public 配置有误，公网入口不开：${problem}`); return off; }
+  const host = (c.host as string).trim(), port = c.port as number;
+  const allow = new Set((c.allowFrom as string[]).map((a) => a.trim()).filter(Boolean));
   if (!allow.size) {
     app.control.warn('web.public 没有配置 allowFrom，公网入口不开');
-    return { ready: Promise.resolve(undefined), close() {} };
+    return off;
   }
   const server = createServer(handler);
+  // 监听之后的错误（例如文件句柄用尽）只记日志，不让进程退出。
+  const runtimeError = (err: Error) => app.control.warn(`公网入口出错：${(err as NodeJS.ErrnoException).code ?? err.message}`);
   server.on('connection', (socket: Socket) => {
     const from = (socket.remoteAddress ?? '').replace(/^::ffff:/, '');
     if (!allow.has(from)) { socket.destroy(); return; }
@@ -230,20 +241,21 @@ function startGatewayListener(app: App, handler: (req: IncomingMessage, res: Ser
     if (closed) return;
     const onError = (err: Error) => {
       server.off('listening', onListening);
-      app.control.warn(`公网入口监听 ${cfg.host}:${cfg.port} 失败（${(err as NodeJS.ErrnoException).code ?? err.message}），${GATEWAY_RETRY_MS / 1000} 秒后重试`);
+      app.control.warn(`公网入口监听 ${host}:${port} 失败（${(err as NodeJS.ErrnoException).code ?? err.message}），${GATEWAY_RETRY_MS / 1000} 秒后重试`);
       if (first) { first = false; settle(undefined); }
       timer = setTimeout(attempt, GATEWAY_RETRY_MS);
     };
     const onListening = () => {
       server.off('error', onError);
-      const url = `http://${cfg.host.includes(':') ? `[${cfg.host}]` : cfg.host}:${(server.address() as { port: number }).port}`;
+      server.on('error', runtimeError);
+      const url = `http://${host.includes(':') ? `[${host}]` : host}:${(server.address() as { port: number }).port}`;
       app.control.log(`公网入口已监听 ${url}，只接受 ${[...allow].join('、')}`);
       if (first) { first = false; settle(url); }
     };
     server.once('error', onError);
     server.once('listening', onListening);
-    server.listen(cfg.port, cfg.host);
+    try { server.listen(port, host); } catch (err) { onError(err as Error); }
   };
-  attempt();
+  try { attempt(); } catch (err) { app.control.warn(`公网入口没有打开：${(err as Error).message}`); return off; }
   return { ready, close() { closed = true; if (timer) clearTimeout(timer); server.closeAllConnections(); server.close(); } };
 }
