@@ -23,7 +23,7 @@ IP_CERT=$(grep -oE '^\s*tls (/[^ ]+\.pem)' "$CONF" | head -1 | awk '{print $2}' 
 [ -n "$SEL_HOST" ] && [ -n "$IP_CERT" ] && [ -f "$IP_CERT" ] || { echo "读不出 SEL 的域名或 IP 入口证书，停止" >&2; exit 1; }
 
 if [ -f "$FILE" ] && cmp -s "$SITE_NEW" "$FILE"; then
-  say "站点文件没有变化，不重启 $UNIT"; exit 0
+  echo "站点文件没有变化，不重启 $UNIT"; rm -f "$LOG"; exit 0
 fi
 
 # 服务的环境原样带进检查（证书存储位置等）。服务没在运行时退回读单元里的 Environment。
@@ -56,14 +56,20 @@ if [ -f "$FILE" ]; then BACKUP=$(mktemp /tmp/pa-gateway-backup.XXXXXX); cp -p "$
 done_ok=0
 rollback() {
   [ "$done_ok" = 1 ] && return
-  trap '' PIPE HUP
+  # 换回的过程不能再被信号或失败打断。
+  set +e
+  trap '' PIPE HUP INT TERM
   {
     echo "== 换回原来的站点文件并重启 $UNIT"
     if [ -n "$BACKUP" ]; then cp -p "$BACKUP" "$FILE"; else rm -f "$FILE"; fi
-    systemctl restart "$UNIT" || true
-    sleep 2; systemctl is-active "$UNIT" || true
+    systemctl restart "$UNIT"
+    sleep 2
   } >>"$LOG" 2>&1
-  echo "已换回原来的站点文件（日志 $LOG）" >&2 || true
+  if systemctl is-active --quiet "$UNIT"; then
+    echo "已换回原来的站点文件（日志 $LOG）" >&2
+  else
+    echo "已换回原来的站点文件，但 $UNIT 没有起来，SEL 此刻不可用，请立即处理（日志 $LOG）" >&2
+  fi
 }
 # 从这里起任何失败、被打断（SSH 断开会带来 HUP/PIPE）都先换回再退出。
 trap rollback EXIT
@@ -78,7 +84,7 @@ systemctl is-active --quiet "$UNIT" || { echo "$UNIT 没有起来" >&2; journalc
 sel=$(curl -s -o /dev/null -m 10 -w '%{http_code}' --resolve "$SEL_HOST:443:127.0.0.1" "https://$SEL_HOST/" </dev/null || true)
 [ "$sel" != 000 ] || { echo "SEL 域名入口没有应答（$SEL_HOST）" >&2; exit 1; }
 want=$(openssl x509 -in "$IP_CERT" -noout -fingerprint -sha256 | cut -d= -f2)
-got=$(openssl s_client -connect 127.0.0.1:443 </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2 || true)
+got=$(timeout 10 openssl s_client -noservername -connect 127.0.0.1:443 </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2 || true)
 [ -n "$got" ] && [ "$got" = "$want" ] || { echo "SEL 的 IP 入口（不带 SNI）出示的证书变了或没有应答" >&2; exit 1; }
 say "SEL：$SEL_HOST → $sel；IP 入口证书未变"
 

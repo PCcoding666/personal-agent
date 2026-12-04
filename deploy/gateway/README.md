@@ -22,8 +22,8 @@ deploy/gateway/deploy.sh --domain <域名> --upstream <Mac 的 tailnet 地址>:8
 
 脚本把 `pa.caddy` 填好后送到服务器，由 `remote.sh`：
 
-1. 在临时副本里用 SEL 的 Caddy（caddy 用户、服务进程的环境）检查“SEL 配置 + 新站点”。没通过就停下，服务器上什么都没改。
-2. 站点文件和服务器上的一样时直接结束，不重启 SEL。
+1. 站点文件和服务器上的一样时直接结束，不重启 SEL。
+2. 在临时副本里用 SEL 的 Caddy（caddy 用户、服务进程的环境）检查“SEL 配置 + 新站点”。没通过就停下，服务器上什么都没改。
 3. 写入 `/etc/super-error-log/sites.d/pa.caddy`，重启 `super-error-log-caddy`，确认 SEL 的域名入口有应答、IP 入口（不带 SNI）出示的仍是 App 固定的那张证书。
 4. 等 Let's Encrypt 签好 PA 域名的证书（走 443 上的 TLS-ALPN 质询，80 归服务器上另一个网站），访问一次登录页。
 
