@@ -1,0 +1,41 @@
+# PA 公网入口。由 personal-agent 仓库的 deploy/gateway/deploy.sh 写到服务器的
+# /etc/super-error-log/sites.d/pa.caddy，SEL 的 Caddyfile 用 import 加载这个目录。
+# __DOMAIN__、__UPSTREAM__ 由 deploy.sh 替换。SEL 的全局选项（admin off、关闭 HTTP 跳转、default_sni）对这里同样生效。
+__DOMAIN__ {
+	# 80 端口归服务器上的另一个网站，签证书只走 443 上的 TLS-ALPN 质询（和 SEL 的域名一样）。
+	tls {
+		issuer acme {
+			disable_http_challenge
+		}
+	}
+
+	request_body {
+		max_size 2MB
+	}
+
+	header {
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+		-Server
+	}
+
+	# 只给本机管理员的入口在这一层直接拒绝（PA 自己也会拒绝，这里多一道）。
+	@adminOnly path /console /tasks /computer /api/state /api/stream /api/session /api/chat /api/ask /api/approval /api/answer /api/cancel /api/tasks /api/tasks/* /api/computer/* /api/lab/private-profile/*
+	respond @adminOnly 404
+
+	reverse_proxy __UPSTREAM__ {
+		# 覆盖访客自带的转发头：PA 按这个地址给登录限流。去掉访客自带的管理令牌头。
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Real-IP {remote_host}
+		header_up -X-PA-Admin
+		transport http {
+			dial_timeout 5s
+			response_header_timeout 180s
+		}
+	}
+
+	handle_errors 502 503 504 {
+		header Content-Type "text/plain; charset=utf-8"
+		respond "PA 暂时不可用：主机可能在休眠或网络中断，请稍后再试。" 503
+	}
+}

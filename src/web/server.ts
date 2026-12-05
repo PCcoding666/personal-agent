@@ -1,6 +1,7 @@
 // 网页界面：聊天（向 Router 提问）、待审批事项、任务、已接入的 harness 会话。只监听 127.0.0.1。
 // 本机直连是管理员；其余请求凭邀请码登录后按访客处理，只能进自己的工作台会话（见 auth.ts）。
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import type { Socket } from 'node:net';
 import { readFileSync, writeFileSync, mkdirSync, chmodSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { randomUUID, randomBytes } from 'node:crypto';
@@ -23,12 +24,13 @@ function weixinStatus(app: App): { bound: boolean; status?: string; lastPollAt?:
   return w ? { bound: !!w.bound, status: w.status, lastPollAt: w.lastPollAt, lastError: w.lastError } : { bound: false };
 }
 
-export function startWeb(app: App, port: number, opts: {captureScreen?:()=>Promise<Buffer>;deviceBusy?:()=>boolean} = {}): Promise<{ url: string; adminToken: string; close(): void }> {
+export function startWeb(app: App, port: number, opts: {captureScreen?:()=>Promise<Buffer>;deviceBusy?:()=>boolean} = {}): Promise<{ url: string; adminToken: string; publicUrl?: string; close(): void }> {
   const { control, store } = app;
   const lab=new LocalLab(app,opts.captureScreen,opts.deviceBusy);
   const taskTraces=new TaskTraces(app);
   const adminToken=randomBytes(32).toString('base64url'); // 每次启动换一个，只写进 0600 的 data/server.json 给本机命令行用
-  const auth=new WebAuth(control.access,{localAdmin:app.config.web.localAdmin,adminToken});
+  const gatewaySockets=new WeakSet<Socket>(); // 公网入口上的连接：只来自网关
+  const auth=new WebAuth(control.access,{localAdmin:app.config.web.localAdmin,adminToken,viaGateway:(req)=>gatewaySockets.has(req.socket)});
   const computerPage = new ComputerPage(app.computer, {
     ownerId: app.config.owner.id,
     activeTasks: (ownerId) => store.activeTasks(ownerId),
@@ -62,7 +64,7 @@ export function startWeb(app: App, port: number, opts: {captureScreen?:()=>Promi
       });
     });
 
-  const server = createServer(async (req, res) => {
+  const handler = async (req: IncomingMessage, res: ServerResponse) => {
     try {
       // 地址解析放在 try 里：畸形的请求行（例如 "//["）不能让整个 PA 进程退出。
       let url: URL;
@@ -174,7 +176,8 @@ export function startWeb(app: App, port: number, opts: {captureScreen?:()=>Promi
     } catch (err) {
       if (!res.headersSent) json(res, 500, { error: (err as Error).message });
     }
-  });
+  };
+  const server = createServer(handler);
 
   return new Promise((done, reject) => {
     server.once('error', reject);
@@ -192,7 +195,67 @@ export function startWeb(app: App, port: number, opts: {captureScreen?:()=>Promi
       } catch {
         /* 写不了也不影响服务 */
       }
-      done({ url, adminToken, close: () => {server.closeAllConnections();server.close();} });
+      const gateway=startGatewayListener(app,handler,gatewaySockets);
+      void gateway.ready.then((publicUrl)=>done({ url, adminToken, publicUrl, close: () => {gateway.close();server.closeAllConnections();server.close();} }));
     });
   });
+}
+
+const GATEWAY_RETRY_MS = 60_000;
+
+/**
+ * 公网入口（web.public）：只给网关用的第二个监听，通常绑在本机的 tailnet 地址上。
+ * - 连接来源不在 allowFrom 里就直接断开，不读请求。
+ * - 从这里进来的请求永远不是管理员（见 WebAuth.viaGateway）。
+ * - 监听地址暂时不可用（例如 Tailscale 还没连上）时不影响本机服务，每分钟重试。
+ */
+function startGatewayListener(app: App, handler: (req: IncomingMessage, res: ServerResponse) => unknown, sockets: WeakSet<Socket>) {
+  const cfg = app.config.web.public as unknown;
+  const off = { ready: Promise.resolve(undefined), close() {} };
+  if (cfg === undefined) return off;
+  // 配置写错时只是不开公网入口，本机界面照常；绝不因为它让整个 PA 退出。
+  const c = cfg as { host?: unknown; port?: unknown; allowFrom?: unknown };
+  const problem = typeof c.host !== 'string' || !c.host.trim() || ['0.0.0.0', '::'].includes(c.host.trim()) ? 'host 要写成本机的一个具体地址（通常是 tailnet 地址）'
+    : !Number.isInteger(c.port) || (c.port as number) < 0 || (c.port as number) > 65535 ? 'port 要写成 1–65535 的整数（0 表示随机端口，只用于测试）'
+    : !Array.isArray(c.allowFrom) || !c.allowFrom.every((a) => typeof a === 'string') ? 'allowFrom 要写成地址列表'
+    : undefined;
+  if (problem) { app.control.warn(`web.public 配置有误，公网入口不开：${problem}`); return off; }
+  const host = (c.host as string).trim(), port = c.port as number;
+  const allow = new Set((c.allowFrom as string[]).map((a) => a.trim()).filter(Boolean));
+  if (!allow.size) {
+    app.control.warn('web.public 没有配置 allowFrom，公网入口不开');
+    return off;
+  }
+  const server = createServer(handler);
+  // 监听之后的错误（例如文件句柄用尽）只记日志，不让进程退出。
+  const runtimeError = (err: Error) => app.control.warn(`公网入口出错：${(err as NodeJS.ErrnoException).code ?? err.message}`);
+  server.on('connection', (socket: Socket) => {
+    const from = (socket.remoteAddress ?? '').replace(/^::ffff:/, '');
+    if (!allow.has(from)) { socket.destroy(); return; }
+    sockets.add(socket);
+  });
+  let closed = false, timer: NodeJS.Timeout | undefined, first = true;
+  let settle!: (url: string | undefined) => void;
+  const ready = new Promise<string | undefined>((r) => (settle = r));
+  const attempt = () => {
+    if (closed) return;
+    const onError = (err: Error) => {
+      server.off('listening', onListening);
+      app.control.warn(`公网入口监听 ${host}:${port} 失败（${(err as NodeJS.ErrnoException).code ?? err.message}），${GATEWAY_RETRY_MS / 1000} 秒后重试`);
+      if (first) { first = false; settle(undefined); }
+      timer = setTimeout(attempt, GATEWAY_RETRY_MS);
+    };
+    const onListening = () => {
+      server.off('error', onError);
+      server.on('error', runtimeError);
+      const url = `http://${host.includes(':') ? `[${host}]` : host}:${(server.address() as { port: number }).port}`;
+      app.control.log(`公网入口已监听 ${url}，只接受 ${[...allow].join('、')}`);
+      if (first) { first = false; settle(url); }
+    };
+    server.once('error', onError);
+    server.once('listening', onListening);
+    try { server.listen(port, host); } catch (err) { server.off('error', onError); onError(err as Error); }
+  };
+  try { attempt(); } catch (err) { app.control.warn(`公网入口没有打开：${(err as Error).message}`); return off; }
+  return { ready, close() { closed = true; if (timer) clearTimeout(timer); server.closeAllConnections(); server.close(); } };
 }
