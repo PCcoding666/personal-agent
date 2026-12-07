@@ -792,3 +792,44 @@ class VisionInputTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(RuntimeError):
                 await run.traced_inference_call(original, trace, 'llm', [])
         self.assertEqual(len(calls), 2)
+
+
+class CrossAppAndTwoPhaseRunTests(unittest.IsolatedAsyncioTestCase):
+    async def test_resolve_switch_apps_supports_names_and_enforces_guest_allowlist(self):
+        class Driver:
+            async def get_apps(self, include_system=True):
+                return [
+                    {'package': 'com.sankuai.meituan', 'label': '美团'},
+                    {'package': 'com.taobao.taobao', 'label': '淘宝'},
+                    {'package': 'com.tencent.mm', 'label': '微信'},
+                ]
+
+        pkgs = await run.resolve_switch_apps(
+            Driver(),
+            {'switchAppNames': ['淘宝']},
+            'com.sankuai.meituan',
+        )
+        self.assertEqual(pkgs, ['com.sankuai.meituan', 'com.taobao.taobao'])
+
+        with self.assertRaisesRegex(ValueError, '邀请码不能使用该应用'):
+            await run.resolve_switch_apps(
+                Driver(),
+                {'switchAppNames': ['淘宝'], 'allowedPackages': ['com.sankuai.meituan']},
+                'com.sankuai.meituan',
+            )
+
+    async def test_commit_action_validates_write_action_and_ocr_gate(self):
+        with TemporaryDirectory() as root:
+            with self.assertRaisesRegex(ValueError, 'writeAction'):
+                await run.execute({
+                    'artifactDir': root,
+                    'device': 'http://fixture.invalid:8080',
+                    'scenario': 'generic_mobile',
+                    'appName': '美团',
+                    'mode': 'commit_action',
+                })
+
+        row = {'text': '加入购物车', 'confidence': 0.99, 'box': [100, 100, 300, 160]}
+        self.assertEqual(run.check_ocr_tap(row, [row], [], write_action='add_to_cart'), (200, 130))
+        with self.assertRaises(run.PolicyRejection):
+            run.check_ocr_tap({'text': '立即支付', 'confidence': 0.99, 'box': [100, 100, 300, 160]}, [], [], write_action='checkout_preview')

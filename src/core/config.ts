@@ -16,6 +16,7 @@ export interface HarnessConfig {
 
 export interface AppConfig {
   dbPath: string;
+  preferencesFile?: string;
   owner: { id: string; name: string };
   context: {
     harnesses: Record<string, HarnessConfig>; // claude-code / codex / dsh ...
@@ -97,7 +98,7 @@ export const DEFAULT_CONFIG: AppConfig = {
   channel: 'auto',
   weixin: { enabled: 'auto', tokenSource: 'own' },
   phone: { baseUrl: 'http://127.0.0.1:8765', pollSec: 15, maxMinutes: 12 },
-  mobile: { enabled: false, device: '', python: 'data/mobile/venv/bin/python', model: '', apiBase: 'https://dashscope.aliyuncs.com/compatible-mode/v1', apiKeyEnv: 'DASHSCOPE_API_KEY', maxSteps: 35, timeoutSec: 600, artifactsDir: 'data/mobile/runs' },
+  mobile: { enabled: false, device: '', python: 'data/mobile/venv/bin/python', model: '', apiBase: 'https://dashscope.aliyuncs.com/compatible-mode/v1', apiKeyEnv: 'DASHSCOPE_API_KEY', vision: true, maxSteps: 35, timeoutSec: 600, artifactsDir: 'data/mobile/runs' },
   computer: structuredClone(DEFAULT_COMPUTER_OPTIONS),
   approvalTtlMinutes: 30,
   approval: { auto: false },

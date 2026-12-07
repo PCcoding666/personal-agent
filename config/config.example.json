@@ -28,6 +28,7 @@
   "approvalTtlMinutes": 30,
   "watchdog": { "intervalSec": 60, "stallMinutes": 30, "remindMinutes": 120 },
   "computer": { "enabled": false, "name": "云电脑", "ssh": { "target": "", "args": [] } },
+  "mobile": { "enabled": false, "vision": true },
   "web": { "port": 8787 },
   "envFiles": [".env", "../voice-bot/.env"]
 }

@@ -14,6 +14,7 @@ import { WeixinChannel, weixinChannelPlugin } from './plugins/channels/weixin.ts
 import { harnessPlugin } from './plugins/harness/index.ts';
 import { runnersPlugin } from './plugins/runners/index.ts';
 import { builtinWorkerPlugin } from './plugins/workers/builtin.ts';
+import type { OrchestratePlanner } from './plugins/workers/orchestrate.ts';
 import type { PublicLookup } from './plugins/workers/public-lookup.ts';
 import { qwenRunnerPlugin } from './plugins/runners/qwen.ts';
 import { Computer, type ComputerLike } from './computer/remote.ts';
@@ -41,6 +42,43 @@ export async function createApp(config: AppConfig, opts: { plugins?: Plugin[]; n
   if (config.dbPath !== ':memory:') mkdirSync(dirname(resolve(config.dbPath)), { recursive: true });
 
   const ctx = new PluginContext();
+  let getRuntimeHealth: () => unknown = () => undefined;
+  const orchestratePlanner: OrchestratePlanner = {
+    async replan(input) {
+      const modelName = config.router.provider === 'auto' ? 'dashscope' : config.router.provider;
+      const model = ctx.models.get(modelName) ?? ctx.models.get('dashscope') ?? ctx.models.get('deepseek');
+      if (!model) return { action: 'continue' };
+      const raw = await model.chat(
+        config.router.model,
+        [
+          {
+            role: 'system',
+            content:
+              '你是跨应用任务编排的异常处理决策器。严格输出 JSON：{"action":"fallback","step":{"title":"...","tool":"computer_task|public_lookup|mobile_task","args":{...}},"note":"一句给用户的换路说明"} 或 {"action":"continue"} 或 {"action":"finish","summary":"..."}。绝不替写入/取号/电话步骤改换未授权操作。',
+          },
+          { role: 'user', content: JSON.stringify(input) },
+        ],
+        { json: true, timeoutMs: 25_000 },
+      );
+      return JSON.parse(raw);
+    },
+    async synthesize(input) {
+      const modelName = config.router.provider === 'auto' ? 'dashscope' : config.router.provider;
+      const model = ctx.models.get(modelName) ?? ctx.models.get('dashscope') ?? ctx.models.get('deepseek');
+      if (!model) return '';
+      return model.chat(
+        config.router.model,
+        [
+          {
+            role: 'system',
+            content: '请将多步跨应用执行结果用简洁中文汇总给用户，严格基于已完成步骤的事实，不编造价格、时间或下单状态。',
+          },
+          { role: 'user', content: JSON.stringify(input) },
+        ],
+        { timeoutMs: 25_000 },
+      );
+    },
+  };
   const defaults: Plugin[] = [
     dashscopePlugin(),
     deepseekPlugin(),
@@ -86,6 +124,8 @@ export async function createApp(config: AppConfig, opts: { plugins?: Plugin[]; n
       phone: config.phone,
       mobile: { ...config.mobile, model: config.mobile.model || config.worker.model },
       ...(computer ? { computer: { computer, workbenchUrl: () => (workbench.url ? `${workbench.url}/computer` : undefined) } } : {}),
+      orchestratePlanner,
+      getRuntimeHealth: () => getRuntimeHealth(),
     }),
   ];
   // 后注册的同名插件覆盖先注册的，测试可以传入自己的 mock
@@ -126,6 +166,7 @@ export async function createApp(config: AppConfig, opts: { plugins?: Plugin[]; n
 
   const store = new Store(config.dbPath, now);
   const control = new ControlService(ctx, store, config, now);
+  getRuntimeHealth = () => control.health.snapshotForRouter({ mobileEnabled: config.mobile.enabled, computerEnabled: config.computer.enabled });
   logSink = (m) => control.log(m);
   const ingestor = new Ingestor([...ctx.harnesses.values()], control.context, (e) => control.ingest(e), {
     ownerId: config.owner.id,

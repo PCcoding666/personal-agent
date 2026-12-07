@@ -13,6 +13,7 @@ import { spawn } from 'node:child_process';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadConfig, loadEnvFiles, type AppConfig } from './core/config.ts';
+import { PreferencesStore, defaultPreferencesPath } from './core/preferences.ts';
 import { createApp, type App } from './app.ts';
 import { Store } from './control/store.ts';
 import { Access, parseApps } from './control/access.ts';
@@ -25,7 +26,7 @@ import { createStandaloneMobilePrivateContext, looksLikePrivateIdentity, private
 import { reconcileStandaloneGenericHold } from './private/broker.ts';
 import { watchPortal } from './mobile/portal-watch.ts';
 import { lastMacWake, reconnectAdb, watchMacWake } from './mobile/mac-power.ts';
-import { HEALTH_INTERVAL_MS, describeHealth, healthStateFile, probePhone, watchPhoneHealth } from './mobile/phone-health.ts';
+import { HEALTH_INTERVAL_MS, describeHealth, healthStateFile, probePhone, probePhoneSnapshot, watchPhoneHealth } from './mobile/phone-health.ts';
 import { runMobile, formatMobileResult, parseQueueArgs, MEITUAN_PREVIEW_GOAL, TAOBAO_WATER_GOAL } from './mobile/runtime.ts';
 import { benchCommand } from './bench/cli.ts';
 import { computerCommand } from './computer/cli.ts';
@@ -55,6 +56,7 @@ else if (sub === 'events'){
   }finally{await app.close();}
 }
 else if (sub === 'invite') await inviteCommand(rest);
+else if (sub === 'prefs') await prefsCommand(rest);
 else if (sub === 'mobile' && rest[0] === 'watch-portal') watchPortal(config.mobile);
 else if (sub === 'mobile' && rest[0] === 'health') await healthCommand();
 else if (sub === 'mobile') await mobileCommand(rest);
@@ -77,6 +79,7 @@ function HELP_CLI(): string {
   pa weixin login          扫码绑定微信 ClawBot（之后微信里发给它的消息直达本服务）
   pa weixin status|logout  查看 / 解除微信绑定
   pa events list|track|stop  查看跟踪事项，或按报名任务 ID 开始和停止跟踪
+  pa prefs [show|init|path|add <内容>|set <全文>]  查看或编辑个人生活与工具偏好（与私密凭据隔离）
   pa invite create <备注名> [--days N] [--context] [--no-screen] [--apps 美团,淘宝]  生成访客邀请码（只显示一次）
   pa invite list | revoke <邀请ID>  查看 / 吊销邀请码（吊销后该访客立即掉线）
   pa invite apps <邀请ID> <应用,应用>  改这位访客的手机任务可以打开哪些应用（默认 美团、大众点评、淘宝）
@@ -97,6 +100,44 @@ function HELP_CLI(): string {
 function appList(value: string | undefined): string[] {
   if (!value?.trim() || value.startsWith('--')) throw new Error('--apps 后面要写应用名单，例如 美团,淘宝；一个都不给写 none');
   return value.trim() === 'none' ? [] : parseApps(value);
+}
+
+async function prefsCommand(args: string[]): Promise<void> {
+  const [action, ...words] = args;
+  const prefs = new PreferencesStore(defaultPreferencesPath(config.dbPath, config.preferencesFile));
+  try {
+    if (!action || action === 'show') {
+      const raw = prefs.loadRaw();
+      console.log(raw || `还没有偏好文件（${prefs.path ?? '未配置路径'}）。可用 pa prefs init 初始化。`);
+      return;
+    }
+    if (action === 'path') {
+      console.log(prefs.path ?? '（内存模式，未配置 preferencesFile）');
+      return;
+    }
+    if (action === 'init') {
+      const res = prefs.initIfMissing();
+      console.log(`${res.created ? '已初始化' : '已存在'}：${res.path}\n${res.content}`);
+      return;
+    }
+    if (action === 'add') {
+      const updated = prefs.append(words.join(' '));
+      console.log(`已追加到 ${prefs.path}：\n${updated}`);
+      return;
+    }
+    if (action === 'set') {
+      const text = words.join(' ');
+      if (!text.trim()) throw new Error('用法：pa prefs set <全文>');
+      const updated = prefs.save(text);
+      console.log(`已保存 ${prefs.path}：\n${updated}`);
+      return;
+    }
+    console.error('用法：pa prefs [show|init|path|add <偏好>|set <全文>]');
+    process.exitCode = 2;
+  } catch (e) {
+    console.error((e as Error).message);
+    process.exitCode ||= 1;
+  }
 }
 
 async function inviteCommand(args: string[]): Promise<void> {
@@ -387,13 +428,14 @@ async function serve(): Promise<void> {
   const wakeTimer = wakeTick ? setInterval(() => void wakeTick().catch(() => {}), 20_000) : undefined;
   // Phone health: tell the owner on WeChat when Portal, network adb, accessibility or a battery setting breaks.
   const healthTick = phoneHealthEnabled() ? watchPhoneHealth({
-    probe: () => probePhone(config.mobile),
+    probe: () => probePhoneSnapshot(config.mobile, { now: app.now }),
     busy: () => control.mobileTaskRunning(),
     notify: text => control.send(owner.id, { type: 'text', text }),
     log: m => control.warn(m),
     intervalMs: HEALTH_INTERVAL_MS,
     serial: config.mobile.adbSerial,
     state: healthStateFile(join(dirname(resolve(config.dbPath)), 'phone-health.json')),
+    onSample: (snapshot) => control.health.recordPhone(snapshot),
   }) : undefined;
   const runHealth = () => void healthTick?.().catch(err => control.warn(`手机巡检出错：${(err as Error).message}`));
   runHealth();
@@ -401,6 +443,15 @@ async function serve(): Promise<void> {
   const wdTimer = setInterval(() => void watchdog.check().catch(() => {}), config.watchdog.intervalSec * 1000);
   // 云电脑上的提问可能在别处被回答（命令行直连、别的设备）：定期看一眼，把还停在「等你回答」的本机任务唤醒。
   const computer = app.computer;
+  const probeComputerHealth = () => {
+    if (!computer) return;
+    void computer.client()
+      .then(c => c.health())
+      .then(h => control.health.recordComputer(h.ok, h.ok ? undefined : '云电脑健康检查未就绪'))
+      .catch(err => control.health.recordComputer(false, (err as Error).message));
+  };
+  probeComputerHealth();
+  const computerHealthTimer = computer ? setInterval(probeComputerHealth, HEALTH_INTERVAL_MS) : undefined;
   const computerTimer = computer
     ? setInterval(() => void wakeAnsweredComputerTasks(store.activeTasks(owner.id), { computer }, (id) => control.resumeTask(id)).catch(() => {}), 30_000)
     : undefined;
@@ -495,6 +546,7 @@ async function serve(): Promise<void> {
     clearInterval(scanTimer);
     clearInterval(wdTimer);
     if (computerTimer) clearInterval(computerTimer);
+    if (computerHealthTimer) clearInterval(computerHealthTimer);
     clearInterval(unlockTimer);
     if (wakeTimer) clearInterval(wakeTimer);
     if (healthTimer) clearInterval(healthTimer);

@@ -22,6 +22,38 @@ export const TASK_APPS: Record<string, string> = {
   [PORTAL_PACKAGE]: 'Mobilerun Portal',
 };
 
+/** 常见生活/工具应用包名映射，用于在 runtimeState 中向规划层提供手机端实际已安装的 App 列表。 */
+export const KNOWN_APPS: Record<string, string> = {
+  'com.sankuai.meituan': '美团',
+  'com.meituan.retail.v.android': '小象超市',
+  'com.dianping.v1': '大众点评',
+  'com.taobao.taobao': '淘宝',
+  'com.jingdong.app.mall': '京东',
+  'com.xunmeng.pinduoduo': '拼多多',
+  'com.wudaokou.hippo': '盒马',
+  'com.yaya.zone': '叮咚买菜',
+  'me.ele': '饿了么',
+  'ctrip.android.view': '携程旅行',
+  'com.autonavi.minimap': '高德地图',
+  'com.baidu.BaiduMap': '百度地图',
+  'com.MobileTicket': '12306',
+  'com.ss.android.ugc.aweme': '抖音',
+  'com.xingin.xhs': '小红书',
+  'com.taobao.idlefish': '闲鱼',
+  'com.eg.android.AlipayGphone': '支付宝',
+  'com.tencent.mm': '微信',
+  'com.android.chrome': 'Chrome',
+  'com.sdu.didi.psnger': '滴滴出行',
+  'com.taobao.trip': '飞猪',
+  'tv.danmaku.bili': '哔哩哔哩',
+  'com.tencent.qqlive': '腾讯视频',
+};
+
+export interface InstalledAppInfo {
+  package: string;
+  name: string;
+}
+
 export interface PhoneHealth {
   portal: 'ok' | 'unreachable';
   portalReason?: string;
@@ -30,6 +62,11 @@ export interface PhoneHealth {
   accessibility?: 'on' | 'off' | 'crashed';
   /** Installed task apps not on the battery whitelist; absent when adb is unavailable. */
   restricted?: string[];
+}
+
+export interface PhoneHealthSnapshot extends PhoneHealth {
+  checkedAt: string;
+  installedApps?: InstalledAppInfo[];
 }
 
 const MARK = '@@PA_HEALTH@@';
@@ -59,6 +96,27 @@ export function parsePhoneState(out: string): { accessibility: 'on' | 'off' | 'c
     .filter(f => f.length >= 2 && (f[0] === 'user' || f[0] === 'system')).map(f => f[1]));
   const restricted = Object.entries(TASK_APPS).filter(([pkg]) => installed.has(pkg) && !unrestricted.has(pkg)).map(([, label]) => label);
   return { accessibility: !enabled ? 'off' : crashedNow ? 'crashed' : 'on', restricted };
+}
+
+/** 从 PHONE_SCRIPT（或纯 `pm list packages`）输出中提取已知已安装应用。 */
+export function parseInstalledKnownApps(out: string): InstalledAppInfo[] {
+  const parts = out.split(MARK);
+  const pkgSection = parts.length === 5 ? parts[4] : out;
+  const installed = new Set(
+    pkgSection
+      .split('\n')
+      .map(l => l.trim().replace(/^package:/, ''))
+      .filter(Boolean),
+  );
+  if (parts.length === 5 && !installed.has(PORTAL_PACKAGE)) return [];
+  const seen = new Set<string>();
+  const apps: InstalledAppInfo[] = [];
+  for (const [pkg, name] of Object.entries(KNOWN_APPS)) {
+    if (!installed.has(pkg) || seen.has(name)) continue;
+    seen.add(name);
+    apps.push({ package: pkg, name });
+  }
+  return apps.sort((a, b) => a.package.localeCompare(b.package));
 }
 
 interface Run { ok: boolean; stdout: string; code?: string }
@@ -104,6 +162,40 @@ export async function probePhone(config: MobileOptions, deps: ProbeDeps = {}): P
     ...(portal.ok ? {} : { portalReason: portal.code ?? (/^\w{1,50}$/.test(detail) ? detail : undefined) }),
     adb: !serial ? 'not_configured' : phone ? 'ok' : 'unreachable',
     ...(phone ?? {}),
+  };
+}
+
+export async function probePhoneSnapshot(
+  config: MobileOptions,
+  deps: ProbeDeps & { now?: () => Date } = {},
+): Promise<PhoneHealthSnapshot> {
+  const exec = deps.run ?? run;
+  const portalRun = exec(resolve(config.python), ['scripts/mobile/portal_connection.py'], 25_000,
+    JSON.stringify({ device: config.device, tokenFile: config.tokenFile }));
+  const serial = config.adbSerial;
+  let rawOut = '';
+  let phone: ReturnType<typeof parsePhoneState>;
+  if (serial) {
+    const read = async () => {
+      rawOut = (await exec('adb', ['-s', serial, 'shell', PHONE_SCRIPT], 15_000)).stdout;
+      return parsePhoneState(rawOut);
+    };
+    phone = await read();
+    if (!phone) {
+      await (deps.reconnect ?? reconnectAdb)(serial);
+      phone = await read();
+    }
+  }
+  const portal = await portalRun;
+  const detail = portal.stdout.trim();
+  const installedApps = phone ? parseInstalledKnownApps(rawOut) : undefined;
+  return {
+    checkedAt: (deps.now ?? (() => new Date()))().toISOString(),
+    portal: portal.ok ? 'ok' : 'unreachable',
+    ...(portal.ok ? {} : { portalReason: portal.code ?? (/^\w{1,50}$/.test(detail) ? detail : undefined) }),
+    adb: !serial ? 'not_configured' : phone ? 'ok' : 'unreachable',
+    ...(phone ?? {}),
+    ...(installedApps?.length ? { installedApps } : {}),
   };
 }
 
@@ -162,21 +254,37 @@ function issues(h: PhoneHealth, misses: { portal: number; adb: number }, serial?
 export interface HealthStateFile {
   load(): Record<string, string>;
   save(active: Record<string, string>): void;
+  loadSnapshot?(): PhoneHealthSnapshot | undefined;
+  saveSnapshot?(snapshot: PhoneHealthSnapshot): void;
 }
 
 export function healthStateFile(path: string): HealthStateFile {
+  const readAll = (): { active?: Record<string, string>; snapshot?: PhoneHealthSnapshot } => {
+    try { return existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : {}; } catch { return {}; }
+  };
+  const writeAll = (data: { active: Record<string, string>; snapshot?: PhoneHealthSnapshot }) => {
+    try { writeFileSync(path, JSON.stringify(data, null, 2) + '\n'); } catch { /* best effort: worst case one repeat alert after a restart */ }
+  };
   return {
     load() {
-      try { return existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')).active ?? {} : {}; } catch { return {}; }
+      return readAll().active ?? {};
     },
     save(active) {
-      try { writeFileSync(path, JSON.stringify({ active }, null, 2) + '\n'); } catch { /* best effort: worst case one repeat alert after a restart */ }
+      const existing = readAll();
+      writeAll({ ...(existing.snapshot ? { snapshot: existing.snapshot } : {}), active });
+    },
+    loadSnapshot() {
+      return readAll().snapshot;
+    },
+    saveSnapshot(snapshot) {
+      const existing = readAll();
+      writeAll({ active: existing.active ?? {}, snapshot });
     },
   };
 }
 
 export interface HealthWatch {
-  probe: () => Promise<PhoneHealth>;
+  probe: () => Promise<PhoneHealth | PhoneHealthSnapshot>;
   /** A running phone task reports its own failures; never probe under it. */
   busy: () => boolean;
   notify: (text: string) => Promise<void>;
@@ -185,6 +293,7 @@ export interface HealthWatch {
   serial?: string;
   state?: HealthStateFile;
   now?: () => number;
+  onSample?: (snapshot: PhoneHealthSnapshot) => void;
 }
 
 /**
@@ -206,6 +315,9 @@ export function watchPhoneHealth(w: HealthWatch): () => Promise<void> {
       if (last !== undefined && t - last > 2 * w.intervalMs) misses.portal = misses.adb = 0;
       last = t;
       const h = await w.probe();
+      const snapshot: PhoneHealthSnapshot = 'checkedAt' in h ? h : { ...h, checkedAt: new Date(t).toISOString() };
+      w.state?.saveSnapshot?.(snapshot);
+      w.onSample?.(snapshot);
       misses.portal = h.portal === 'ok' ? 0 : misses.portal + 1;
       misses.adb = h.adb === 'unreachable' ? misses.adb + 1 : 0;
       const lines: string[] = [];

@@ -14,6 +14,7 @@ import { phoneCall, type PhoneOptions } from './phone.ts';
 import { mobileTask } from './mobile.ts';
 import type { MobileOptions } from '../../mobile/runtime.ts';
 import { cancelComputerTask, computerTask, type ComputerWorkerOptions } from './computer.ts';
+import { cancelOrchestrateTask, orchestrateTask, type OrchestratePlanner } from './orchestrate.ts';
 
 interface RunArgs {
   harness: string;
@@ -39,6 +40,8 @@ export interface BuiltinWorkerOptions {
   phone?: PhoneOptions;
   mobile?: MobileOptions;
   computer?: ComputerWorkerOptions;
+  orchestratePlanner?: OrchestratePlanner;
+  getRuntimeHealth?: () => unknown;
 }
 
 export class BuiltinWorker implements WorkerRuntime {
@@ -71,6 +74,15 @@ export class BuiltinWorker implements WorkerRuntime {
       case 'phone_call':
         if (!this.opts.phone) return { status: 'failed', error: '没有配置电话工具（config.phone）' };
         return phoneCall(task, cp as any, cmds.filter((c) => c?.type === 'answer' && c.text).map((c) => String(c.text)), tools, this.opts.phone);
+      case 'orchestrate':
+        return orchestrateTask(task, cp as any, inbox, tools, {
+          mobile: this.opts.mobile,
+          computer: this.opts.computer,
+          publicLookup: this.opts.publicLookup,
+          phone: this.opts.phone,
+          planner: this.opts.orchestratePlanner,
+          getRuntimeHealth: this.opts.getRuntimeHealth,
+        });
       default:
         return { status: 'done', summary: `「${task.title}」已记录。` };
     }
@@ -78,6 +90,7 @@ export class BuiltinWorker implements WorkerRuntime {
 
   async cancel(task: Task): Promise<string | undefined> {
     if (task.kind === 'computer_task' && this.opts.computer) return cancelComputerTask(task, task.checkpoint as any, this.opts.computer);
+    if (task.kind === 'orchestrate') return cancelOrchestrateTask(task, task.checkpoint as any, { computer: this.opts.computer });
     return undefined;
   }
 

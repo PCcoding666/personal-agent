@@ -92,7 +92,10 @@ export async function computerTask(task: Task, cp: Checkpoint, answers: string[]
       cp.unreachableSince = undefined;
       tools.log(`已提交到${name}：${run.id}`);
     } catch (e) {
-      if (e instanceof ComputerUnreachable) return unreachable(e);
+      if (e instanceof ComputerUnreachable) {
+        tools.reportHealth?.('computer', false, e.message);
+        return unreachable(e);
+      }
       tools.actions.fail(action.id, (e as Error).message);
       return { status: 'failed', error: `没能提交到${name}：${(e as Error).message}` };
     }
@@ -112,6 +115,7 @@ export async function computerTask(task: Task, cp: Checkpoint, answers: string[]
       cp.question = undefined;
     }
     const page = await client.events(cp.runId, cp.cursor ?? 0);
+    tools.reportHealth?.('computer', true);
     run = page.run;
     cp.cursor = page.events.at(-1)?.seq ?? cp.cursor;
     for (const e of page.events) if (e.type === 'step') tools.log(`${name} ${e.step}. ${e.text}`);
@@ -120,7 +124,10 @@ export async function computerTask(task: Task, cp: Checkpoint, answers: string[]
       tools.log(`已重新连上${name}`);
     }
   } catch (e) {
-    if (e instanceof ComputerUnreachable) return unreachable(e);
+    if (e instanceof ComputerUnreachable) {
+      tools.reportHealth?.('computer', false, e.message);
+      return unreachable(e);
+    }
     return { status: 'failed', error: `查询${name}上的任务失败：${(e as Error).message}` };
   }
 
