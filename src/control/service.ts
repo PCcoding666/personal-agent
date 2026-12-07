@@ -126,6 +126,7 @@ export class ControlService {
     return {
       trackedCases:()=>guest?[]:this.cases.list(),
       runtimeState:()=>({observedAt:this.now().toISOString(),routerModel:guest?'PA':this.config.router.model,mobileModel:guest?'PA':this.config.mobile.model||this.config.worker.model,mobileEnabled:this.config.mobile.enabled,
+        computerEnabled:!guest&&this.config.computer.enabled,...(guest?{allowedMobileApps:guest.perms.apps}:{}),
         activeMobileTasks:[...this.running].map(id=>this.store.getTask(id)!).filter(t=>t.kind==='mobile_task').map(t=>ownTask(t.id)?{id:t.id,title:t.title,state:t.state}:{id:'other',title:'其他人的手机任务',state:t.state})}),
       recentRegistrationPage: () => {
         if (!event || event.kind !== 'dm' || !sameBinding) return undefined;
@@ -393,10 +394,13 @@ export class ControlService {
       const selection = ev.kind === 'dm' ? nearbySelectionDecision(this.store.db, ev, this.now(), this.weixinBinding()) : undefined;
       decision = followUp?.decision ?? selection ?? await router.decide(ev, this.tasksForEvent(ev), this.routerContext(ev));
       // 重试沿用的是当初已经核对过的报名入口，不再按这次的显示文字重新核对。
-      if (!followUp && decision.action === 'new_task' && decision.args?.scenario === 'event_registration') {
-        const url = String((decision.args.registrationTarget as {url?:string})?.url ?? '');
+      if (!followUp && (decision.action === 'new_task' || decision.action === 'append') && decision.args?.scenario === 'event_registration') {
+        const prevUrl = decision.action === 'append'
+          ? String(((this.store.getTask(decision.taskId)?.checkpoint as any)?.args?.registrationTarget as {url?:string}|undefined)?.url ?? '')
+          : '';
+        const url = String((decision.args.registrationTarget as {url?:string})?.url ?? prevUrl);
         const explicit: string[] = ev.text.match(/https:\/\/[^\s<>()\[\]，。；、！？“”【】]+/gi) ?? [];
-        if (!url || (!explicit.includes(url) && this.routerContext(ev).recentRegistrationPage?.() !== url)) {
+        if (!url || (!explicit.includes(url) && this.routerContext(ev).recentRegistrationPage?.() !== url && (!prevUrl || url !== prevUrl))) {
           decision = { action: 'new_task', kind: 'public_lookup', title: '核对官方报名入口', args: { query: ev.text }, ack: '我先核对这次报名的官方网站。' };
         }
       }
@@ -456,7 +460,18 @@ export class ControlService {
         if(traceId && taskTrace) this.trace.merge(traceId,taskTrace);
         if(task.kind==='mobile_task' && decision.args) {
           const cp=(task.checkpoint ?? {}) as any;
-          const updated={...cp,args:{...cp.args,...decision.args}};
+          const nextArgs={...cp.args,...decision.args};
+          if ('expectedPackage' in decision.args || 'appName' in decision.args || 'currentApp' in decision.args) {
+            for (const key of ['expectedPackage', 'appName', 'currentApp']) {
+              if (decision.args[key] === undefined) delete nextArgs[key];
+            }
+          }
+          if (decision.args.scenario && decision.args.scenario !== cp.args?.scenario) {
+            for (const key of ['bookingTarget', 'queueTarget', 'nearbyQuery', 'registrationTarget', 'orderTarget']) {
+              if (decision.args[key] === undefined) delete nextArgs[key];
+            }
+          }
+          const updated={...cp,args:nextArgs};
           this.store.updateTask(task.id,{checkpoint:updated});
           if (task.waitingFor==='screen_unlock' && updated.args.scenario!=='nearby_restaurants') {
             if (taskTrace) this.trace.finishWait(taskTrace,'cancelled','scenario_changed');
