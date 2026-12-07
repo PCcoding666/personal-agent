@@ -392,7 +392,8 @@ export class ControlService {
     try {
       const selection = ev.kind === 'dm' ? nearbySelectionDecision(this.store.db, ev, this.now(), this.weixinBinding()) : undefined;
       decision = followUp?.decision ?? selection ?? await router.decide(ev, this.tasksForEvent(ev), this.routerContext(ev));
-      if (decision.action === 'new_task' && decision.args?.scenario === 'event_registration') {
+      // 重试沿用的是当初已经核对过的报名入口，不再按这次的显示文字重新核对。
+      if (!followUp && decision.action === 'new_task' && decision.args?.scenario === 'event_registration') {
         const url = String((decision.args.registrationTarget as {url?:string})?.url ?? '');
         const explicit: string[] = ev.text.match(/https:\/\/[^\s<>()\[\]，。；、！？“”【】]+/gi) ?? [];
         if (!url || (!explicit.includes(url) && this.routerContext(ev).recentRegistrationPage?.() !== url)) {

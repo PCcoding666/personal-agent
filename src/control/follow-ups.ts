@@ -106,7 +106,7 @@ export function followUpDecision(path: FollowUpPath, task: FollowUpTask, instruc
       const app = phoneAppFor(text);
       if (!app) throw new Error('原指令里没有可用的 App');
       return { action: 'new_task', kind: 'mobile_task', title: `手机：${app.name} · ${short}`.slice(0, 40),
-        args: { goal: text, scenario: 'generic_mobile', appName: app.name }, ack: `好的，改在手机上用${app.name}查，不会下单或提交。` };
+        args: { goal: text, scenario: 'generic_mobile', appName: app.name, expectedPackage: app.pkg }, ack: `好的，改在手机上用${app.name}查，不会下单或提交。` };
     }
     case 'lookup':
       return { action: 'new_task', kind: 'public_lookup', title: `查询${short}`, args: { query: text }, ack: '好的，改用公开网页检索。' };

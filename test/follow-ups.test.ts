@@ -101,7 +101,7 @@ test('重试：新建同类型、同参数的任务，原任务和记录不变�
     await f.app.control.idle();
     const phone=f.app.store.getTask((await f.tasksOf(s)).find((id:string)=>![first,retry.id].includes(id)))!;
     assert.equal(phone.kind,'mobile_task');
-    assert.deepEqual((phone.checkpoint as any).args,{goal:LOOKUP,scenario:'generic_mobile',appName:'12306'});
+    assert.deepEqual((phone.checkpoint as any).args,{goal:LOOKUP,scenario:'generic_mobile',appName:'12306',expectedPackage:'com.MobileTicket'});
     // 第三次之后不再给选项
     assert.equal((await f.call(`/api/lab/sessions/${s}/followup`,{data:{taskId:phone.id,path:'retry'}})).status,202);
     await f.app.control.idle();
@@ -134,6 +134,10 @@ test('访客：只看到权限内的路径，碰不到别人的任务',async()=>
     assert.equal((await f.call(`/api/lab/sessions/${sa}/followup`,{cookie:a,data:{taskId,path:'retry'}})).status,202);
     await f.app.control.idle();
     assert.equal((await f.tasksOf(sa,a)).length,2);
+    // 管理员打开甲的对话，看到的也只是甲权限内的路径
+    const [,second]=await f.tasksOf(sa,a);
+    assert.deepEqual(paths((await f.entry(sa,second)).followUps),['retry']);
+    assert.equal((await f.call(`/api/lab/sessions/${sa}/followup`,{data:{taskId:second,path:'computer'}})).status,400);
     // 没有任务权限的访客不能用
     const c=await f.login('丙',{task:false});
     assert.equal((await f.call(`/api/lab/sessions/${sa}/followup`,{cookie:c,data:{taskId,path:'retry'}})).status,404);

@@ -155,8 +155,12 @@ export class LocalLab {
     const origin=labTaskOrigin(this.app,taskId);
     if(!t||!origin)return undefined;
     const body=JSON.parse((this.app.store.db.prepare('SELECT body FROM events WHERE id=?').get(origin.id) as {body:string}).body);
+    // 从门店清单里点选出来的任务，指令是“查第 N 家排队”这类拼出来的话，离开那张清单就没有意义，不提供跟进。
+    if(body.payload?.nearbySelection)return undefined;
     // 重试出来的任务，指令是当初那条，不是“重试：……”这行显示文字。
     const instruction=String(body.payload?.followUp?.instruction ?? body.text ?? '');
+    // 路径按会话的主人算，不按谁在看：管理员打开访客的对话，也只能给访客权限内的路径。
+    guest=guest??this.app.control.access.guestOfSource(`lab:${id}`);
     let depth=0;
     for(let cp=t.checkpoint as any;cp?.followUpOf&&depth<=FOLLOW_UP_LIMIT;depth++)cp=this.app.store.getTask(cp.followUpOf)?.checkpoint;
     const followedUp=!!this.app.store.db.prepare("SELECT 1 FROM events WHERE owner_id=? AND source=? AND external_id=?")
