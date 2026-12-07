@@ -167,7 +167,8 @@ export class LlmRouter implements RouterProvider {
     if (computer) return computer;
     const nearby = event.kind === 'dm' ? nearbyDecision(event.text.trim()) : undefined;
     if (nearby) return nearby;
-    const shopping = event.kind === 'dm' ? shoppingDecision(event.text.trim()) : undefined;
+    // 有任务在等用户回答时（「要哪种？」→「买两包纸巾」），交给模型去接到那个任务上。
+    const shopping = event.kind === 'dm' && !tasks.some(t => t.state === 'waiting_user') ? shoppingDecision(event.text.trim()) : undefined;
     if (shopping) return shopping;
     const runtime=ctx.runtimeState?.();
     if(event.kind==='dm'&&runtime&&/(?:用|使用|当前|现在).{0,15}(?:什么|哪个|哪种).{0,5}模型/.test(event.text)&&!/(?:更换|换成|推荐|对比)/.test(event.text)) {

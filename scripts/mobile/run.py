@@ -957,6 +957,8 @@ async def execute(req, trace=None):
                                 is_app_privacy_consent(after, ui, package) and
                                 ctx.ui.phone_state.get('packageName') == ui.phone_state.get('packageName')):
                 reject_policy(trace, '当前按钮未核实为目标应用自身的隐私政策或用户服务协议。')
+            if grocery and not consent:
+                traced_policy(trace, check_grocery_target, after, labels(after or {}), ui.formatted_text, ui.elements)
             if generic:
                 # Generic tasks: only payment, order, submit and send buttons are refused; icons and cards are fine.
                 label = protected_control(after)
@@ -967,8 +969,6 @@ async def execute(req, trace=None):
             # Only the global order/payment block and target visibility remain.
             # Input boxes may have no text; in 歪马送酒, icon-only buttons are fine unless they overlap checkout/payment.
             elif not consent and not (editable_node(after) and after.get('visible') is not False):
-                if grocery:
-                    traced_policy(trace, check_grocery_target, after, labels(after or {}))
                 if not (req.get('scenario') == 'meituan_waima' and after and not PROTECTED.search(labels(after)) and unlabeled_click_ok(after, ui.elements, PROTECTED)):
                     traced_policy(trace, check_target, after, ui.formatted_text)
             ctx.ui = ui
@@ -1007,6 +1007,7 @@ async def execute(req, trace=None):
             if not editable_node(node):
                 with trace.span('verification','tool_policy') as span: span.finish('blocked','policy_rejected',rule_code='search_only')
                 raise RecoverableObservation('目标不是可编辑输入框；未输入。请先点击输入框或地址搜索栏，等它变成可编辑后再输入。')
+            if grocery: traced_policy(trace, check_grocery_target, node, labels(node), ui.formatted_text, ui.elements)
             ctx.ui = ui
             # Input may now be personal data: log only its length.
             print(f'PA_PROGRESS 输入文字：{len(text)}字', file=sys.stderr, flush=True)
@@ -1187,7 +1188,7 @@ async def execute(req, trace=None):
             # mobile.vision: the model gets the screenshot with every step (private pages are blanked before capture).
             agent=AgentConfig(max_steps=req['maxSteps'], streaming=False, reasoning=False, fast_agent=FastAgentConfig(vision=vision, parallel_tools=False), app_cards=AppCardConfig(enabled=False)),
             device=DeviceConfig(serial=device, auto_setup=False, portal_mode='required'),
-            tools=ToolsConfig(disabled_tools=['click_at','click_area','long_press','long_press_at','type_text','type_secret'] + (['open_app'] if generic or isinstance(req.get('allowedPackages'), list) else [])),
+            tools=ToolsConfig(disabled_tools=['click_at','click_area','long_press','long_press_at','type_text','type_secret'] + (['open_app'] if generic or grocery or isinstance(req.get('allowedPackages'), list) else [])),
             logging=LoggingConfig(save_trajectory='none'), telemetry=TelemetryConfig(enabled=False),
         )
         from mobilerun.agent.fast_agent import fast_agent as fast_module
@@ -1255,7 +1256,7 @@ async def execute(req, trace=None):
             priced = result.success and grocery_answer_ok(answer)
             save(root / 'evidence.json', {'agent_success':result.success, 'agent_reason':result.reason, 'priced':priced})
             error = diagnostic_error(result.reason)
-            summary = (error or answer[:GENERIC_ANSWER_MAX] or '没有读到商品价格。') + ('' if priced else '（没有读到商品价格）')
+            summary = error or (answer[:GENERIC_ANSWER_MAX] + ('' if priced else '（没有读到商品价格）') if answer else '没有读到商品价格。')
             if '没有加购' not in summary: summary += '\n只查看了价格，没有加购或下单。'
             return dict(status='preview_ready' if priced and not error else 'incomplete', summary=summary, steps=result.steps)
         if ticket:
