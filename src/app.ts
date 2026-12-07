@@ -78,7 +78,9 @@ export async function createApp(config: AppConfig, opts: { plugins?: Plugin[]; n
         publicLookup: (async (query, date, homepage, trace) => {
           const model = ctx.models.get('dashscope');
           if (!(model instanceof OpenAICompatibleModel)) throw new Error('当前执行模型没有配置公开网页检索。');
-          return model.publicLookup(config.worker.model, query, date, homepage, trace);
+          return model.publicLookup(config.worker.model, query, date, homepage, trace, {
+            fallbackModel: config.worker.searchFallbackModel ?? 'qwen3.8-flash', timeoutMs: config.worker.searchTimeoutMs,
+          });
         }) satisfies PublicLookup,
       } : {}),
       phone: config.phone,
