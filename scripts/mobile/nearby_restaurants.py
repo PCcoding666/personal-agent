@@ -304,9 +304,14 @@ def save_frame(screenshot, path, stage, node, nodes, size):
         return True
 
 
-async def recognize(path):
+class OcrUnavailable(RuntimeError):
+    """Local OCR did not run or did not finish: not the same as a screen without text."""
+
+
+async def recognize_checked(path):
+    """macOS Vision rows for a screenshot, or OcrUnavailable. A privacy check must not read a failure as 'no text'."""
     if sys.platform != 'darwin':
-        return []
+        raise OcrUnavailable('本机文字识别只在 macOS 上可用')
     # Do not transmit store listings or other screen contents to an OCR provider.
     proc = await asyncio.create_subprocess_exec('/usr/bin/swift',str(Path(__file__).with_name('nearby_ocr.swift')),
                                                str(path),stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.DEVNULL)
@@ -315,12 +320,25 @@ async def recognize(path):
     except TimeoutError:
         if proc.returncode is None: proc.kill()
         await proc.wait()
-        return []
+        raise OcrUnavailable('本机文字识别超时') from None
     except asyncio.CancelledError:
         if proc.returncode is None: proc.kill()
         await proc.wait()
         raise
-    return json.loads(out) if proc.returncode == 0 and out else []
+    if proc.returncode != 0 or not out:
+        raise OcrUnavailable('本机文字识别失败')
+    rows = json.loads(out)
+    if not isinstance(rows, list):
+        raise OcrUnavailable('本机文字识别结果无效')
+    return rows
+
+
+async def recognize(path):
+    """Best-effort OCR for reading a screen: a failure gives no rows."""
+    try:
+        return await recognize_checked(path)
+    except OcrUnavailable:
+        return []
 
 
 async def search_nearby(driver, req, trace, latch):

@@ -259,6 +259,15 @@ class AdbReadTests(unittest.IsolatedAsyncioTestCase):
                 await availability.read_ui(d, None, PACKAGE, True)
         self.assertFalse(caught.exception.retryable)
         self.assertEqual(caught.exception.phase, 'stale')
+        self.assertEqual(caught.exception.snapshot['device_context'], TREE['device_context'])
+
+    async def test_a_screenshot_only_step_asks_only_briefly_before_giving_up(self):
+        old = dict(TREE, degraded=True, degradedReason='a11y_timeout', snapshotAgeMs=1)
+        d = self.driver(old, old, TREE)
+        with patch.object(availability.asyncio, 'sleep', AsyncMock()):
+            with self.assertRaises(availability.PortalReadFailure):
+                await availability.read_ui(d, None, PACKAGE, True, stale_reads=2)
+        self.assertEqual(d.get_ui_tree.await_count, 2)
 
     async def test_hidden_display_wrong_app_is_not_a_lock(self):
         d = self.driver(dict(TREE, phone_state={'packageName': 'com.miui.home'}))

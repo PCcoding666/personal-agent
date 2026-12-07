@@ -58,7 +58,8 @@ class StaleSnapshot(ValueError):
     pass
 
 
-ADB_STALE_READS = 6
+# ~30 s: reads of a heavy page (携程 flight list, 腾讯视频 rankings) took 5–12 s and then came back (2026-11-29).
+ADB_STALE_READS = 10
 
 
 class TransitionalTree(ValueError):
@@ -248,7 +249,7 @@ def install_guarded_http_reader(driver, trace):
     driver._pa_read_options = options
 
 
-async def read_ui(driver, trace, expected_package=None, allow_unlock_wait=False, **kwargs):
+async def read_ui(driver, trace, expected_package=None, allow_unlock_wait=False, stale_reads=None, **kwargs):
     """Return a validated tree; retry transient wireless GETs once, never gestures."""
     if wireless_driver(driver):
         artifacts = _previous_evidence(trace) if allow_unlock_wait else ()
@@ -271,16 +272,20 @@ async def read_ui(driver, trace, expected_package=None, allow_unlock_wait=False,
         await check()  # The screen may have locked during tree collection.
     else:
         transitional = 0
-        for attempt in range(1, ADB_STALE_READS + 1):
+        reads = stale_reads or ADB_STALE_READS
+        for attempt in range(1, reads + 1):
             data = await driver.get_ui_tree(**kwargs)
             try:
                 # The Portal bounds each read to 2 s and otherwise serves its last snapshot, which can
                 # be a minute (or a run) old. The read keeps going and refreshes the cache: ask again.
                 _require_fresh(data)
             except StaleSnapshot:
-                if attempt == ADB_STALE_READS:
+                if attempt == reads:
                     # Already retried here; the app has stopped answering accessibility reads.
-                    raise PortalReadFailure('/state_full', 'stale') from None
+                    failure = PortalReadFailure('/state_full', 'stale')
+                    # The old snapshot's screen size and app, for a screenshot-only step; never its elements.
+                    failure.snapshot = data if isinstance(data, dict) else None
+                    raise failure from None
                 await asyncio.sleep(1)
                 continue
             validate_tree(data)
@@ -290,7 +295,7 @@ async def read_ui(driver, trace, expected_package=None, allow_unlock_wait=False,
                 break
             except TransitionalTree:
                 transitional += 1
-                if transitional == 2 or attempt == ADB_STALE_READS:
+                if transitional == 2 or attempt == reads:
                     raise
                 await asyncio.sleep(0.5)
         # A hidden display keeps running behind the lock screen; only the main screen needs unlocking.

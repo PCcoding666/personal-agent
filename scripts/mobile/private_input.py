@@ -197,6 +197,46 @@ def scrub_screen(data, fields):
                 device_context={'screen_bounds': {k: bounds[k] for k in ('width', 'height') if k in bounds}})
 
 
+HINT_TEXT = re.compile(r'^(?:请输入|请填写|Enter (?:your|the) )', re.I)
+
+
+def blank_field(node):
+    """An input box that holds nothing yet: its hint, or no text at all."""
+    if not editable(node):
+        return False
+    text = str(node.get('text') or '').strip()
+    return (not text or node.get('isShowingHintText') is True or text == str(node.get('hint') or '').strip()
+            or bool(HINT_TEXT.match(text)))
+
+
+def password_field(node, key):
+    input_type = node.get('inputType')
+    input_type = input_type if type(input_type) is int else 0
+    return key == 'app_password' or bool(node.get('isPassword')) or input_type & 0xfff in (0x81, 0x91, 0xe1, 0x12)
+
+
+def lock_blank_fields(fields):
+    """Keep a read-only page readable while its empty sign-in or contact boxes cannot be typed into."""
+    for node, key, _ in fields:
+        node.update(text='', hint=f'[{key} 输入框：只读任务不填写]', paPrivate=True,
+                    isEditable=False, editable=False, isClickable=False, isFocusable=False)
+
+
+def trigger_summary(fields):
+    """What made a page private, without any value: the field kind and its static metadata only."""
+    out = []
+    for node, key, web in fields[:8]:
+        resource = node.get('resourceId')
+        cls = node.get('className')
+        input_type = node.get('inputType')
+        out.append(dict(key=key, web=web, editable=editable(node),
+                        className=cls if isinstance(cls, str) and IDENTIFIER.fullmatch(cls) else '',
+                        resourceId=resource if isinstance(resource, str) and RESOURCE.fullmatch(resource) else '',
+                        inputType=input_type if type(input_type) is int else None,
+                        hint=str(node.get('hint') or '')[:30]))
+    return out
+
+
 class PrivateInput:
     def __init__(self, req, driver, package, latch):
         self.context = req.get('privateContext') or {}
@@ -211,6 +251,11 @@ class PrivateInput:
         self.completed = set()
         self.notified = False
         self.screenshot_changed = False
+        self.last_trigger = None
+        # Set by generic vision runs: may a screenshot go out when there is no fresh tree to check it with?
+        self.screen_check = None
+        # What the agent typed in this run: text from the task itself, not personal data read off the phone.
+        self.typed = set()
 
     @property
     def display_id(self):
@@ -238,6 +283,10 @@ class PrivateInput:
     def mark(self, phone, items=(), phase='possible_write'):
         self.protected = True
         self.hide_evidence()
+        trace = self.latch.trace
+        if trace and self.last_trigger is not None:
+            (trace.root / 'private-trigger.json').write_text(json.dumps(
+                dict(package=str(phone.get('packageName') or ''), fields=self.last_trigger), ensure_ascii=False))
         ctx = self.context
         if not ctx.get('holdFile') or not ctx.get('owner') or not ctx.get('taskId'):
             raise PrivateHandoff('检测到私密输入，请在手机上接管。')
@@ -274,10 +323,23 @@ class PrivateInput:
         finally:
             Path(tmp).unlink(missing_ok=True)
 
+    def blank_only(self, fields):
+        # View-only tasks never type. An empty box (汽车之家's sign-in sheet, OL-10 2026-11-29) holds no data, so the
+        # page stays readable with the box locked; a filled box, any password box or a payment gate still hands off.
+        return bool(fields) and self.view_only and not self.protected and all(
+            (blank_field(node) or self.agent_typed(node)) and not password_field(node, key) for node, key, _ in fields)
+
+    def agent_typed(self, node):
+        # 美团外卖's address search held 「良渚洲际酒店」, typed from the task, and the run stopped (MQ-03, 2026-12-02).
+        return editable(node) and str(node.get('text') or '').strip() in self.typed
+
     async def observe(self, data):
         self.latch.ensure()
         phone = data['phone_state']
         fields = self.fields(data)
+        if self.blank_only(fields):
+            lock_blank_fields(fields)
+            return data
         if fields:
             current = phone['packageName']
             if self.view_only:
@@ -325,10 +387,12 @@ class PrivateInput:
         root = data['a11y_tree']
         fields = private_fields(root)
         if fields:
+            self.last_trigger = trigger_summary(fields)
             return fields
         phone = data['phone_state']
         focused = phone.get('focusedElement') or {}
         if isinstance(focused, dict) and field_kind({**focused, 'isEditable': phone.get('isEditable')}):
+            self.last_trigger = [dict(trigger_summary([(focused, 'manual', False)])[0], focused=True)]
             return [(focused, 'manual', False)]
         if self.fill_only:
             def visible_edits(node):
@@ -431,8 +495,9 @@ class PrivateInput:
             for before in (True, False):
                 data = await self.driver.get_ui_tree(filter=False)
                 if not isinstance(data, dict) or data.get('degraded') is True or not isinstance(data.get('a11y_tree'), dict) or not (data.get('phone_state') or {}).get('packageName'):
-                    return PRIVATE_IMAGE
-                if self.fields(data):
+                    return await self.unchecked_screenshot(original, args, kwargs)
+                fields = self.fields(data)
+                if fields and not self.blank_only(fields):
                     self.mark(data['phone_state'])
                     self.screenshot_changed = True
                     return PRIVATE_IMAGE
@@ -442,3 +507,11 @@ class PrivateInput:
             return image
 
         self.driver.screenshot = screenshot
+
+    async def unchecked_screenshot(self, original, args, kwargs):
+        """No fresh tree to check the page with: only `screen_check` (OCR on this Mac) may let the screenshot out."""
+        if not self.screen_check or self.protected:
+            return PRIVATE_IMAGE
+        image = await original(*args, **kwargs)
+        self.latch.ensure()
+        return image if await self.screen_check(image) else PRIVATE_IMAGE

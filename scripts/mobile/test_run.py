@@ -792,3 +792,152 @@ class VisionInputTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(RuntimeError):
                 await run.traced_inference_call(original, trace, 'llm', [])
         self.assertEqual(len(calls), 2)
+
+
+class UnreadablePageTests(unittest.IsolatedAsyncioTestCase):
+    # 腾讯视频 after a fullscreen ad, 小米商城's home page and 闲鱼's first screen never answered an accessibility read
+    # on the hidden display; every rerun ended with "Portal 只返回了旧画面" (2026-11-29).
+    def provider(self, failures):
+        from portal_availability import PortalReadFailure
+        calls = []
+        def stale():
+            exc = PortalReadFailure('/state_full', 'stale')
+            exc.snapshot = {'phone_state': {'packageName': 'com.xiaomi.shop'},
+                            'device_context': {'screen_bounds': {'width': 1220, 'height': 2712}}}
+            return exc
+        page = SimpleNamespace(formatted_text='小米商城首页', elements=[{'index': 1}], phone_state={'packageName': 'com.xiaomi.shop'})
+        async def read(driver, trace, stale_reads=None, **kwargs):
+            calls.append(stale_reads)
+            if len(calls) <= failures:
+                raise stale()
+            return {'a11y_tree': {}, 'phone_state': {'packageName': 'com.xiaomi.shop'}, 'device_context': {}}
+        built = []
+        def state_from_data(data):
+            built.append(data)
+            return page if data['a11y_tree'].get('children') is None else SimpleNamespace(
+                formatted_text='（无元素）', elements=[], phone_state=data['phone_state'], screen_width=1220, screen_height=2712)
+        provider = run.RestrictedProvider(SimpleNamespace(display_id=7), SimpleNamespace(_state_from_data=state_from_data),
+                                          run.SafetyLatch(), 'com.xiaomi.shop')
+        provider.private_input = None
+        return provider, calls, built, read
+
+    async def test_an_unreadable_page_becomes_a_screenshot_only_step_and_reading_resumes(self):
+        provider, calls, built, read = self.provider(failures=2)
+        provider.blind_ok = True
+        with patch.object(run, 'read_ui', read):
+            first = await provider.get_state()
+            self.assertTrue(first.formatted_text.startswith('界面元素读取超时'))
+            self.assertEqual(first.elements, [])
+            self.assertEqual(built[0]['device_context']['screen_bounds'], {'width': 1220, 'height': 2712})
+            self.assertEqual(built[0]['a11y_tree']['children'], [])
+            await provider.get_state()
+            self.assertEqual(provider.blind, 2)
+            await provider.get_state()
+        self.assertEqual(provider.blind, 0)
+        self.assertEqual(calls, [None, run.BLIND_STALE_READS, run.BLIND_STALE_READS])
+
+    async def test_without_vision_or_after_too_many_blind_steps_the_run_stops(self):
+        provider, _, _, read = self.provider(failures=99)
+        with patch.object(run, 'read_ui', read):
+            with self.assertRaisesRegex(RuntimeError, '旧画面'):
+                await provider.get_state()
+        provider, _, _, read = self.provider(failures=99)
+        provider.blind_ok = True
+        with patch.object(run, 'read_ui', read):
+            for _ in range(run.BLIND_STEPS_MAX):
+                await provider.get_state()
+            with self.assertRaisesRegex(RuntimeError, '旧画面'):
+                await provider.get_state()
+
+    async def test_guest_runs_never_get_a_screenshot_only_step(self):
+        # A guest's allow-list must hold even when the app in front cannot be read (#24 with #13).
+        provider, _, _, read = self.provider(failures=1)
+        provider.blind_ok = True
+        provider.allowed = {'com.xiaomi.shop'}
+        with patch.object(run, 'read_ui', read):
+            with self.assertRaisesRegex(RuntimeError, '旧画面'):
+                await provider.get_state()
+        self.assertEqual(provider.blind, 0)
+
+    def test_personal_data_on_the_screenshot_keeps_it_from_the_model(self):
+        rows = lambda *texts: [{'text': t, 'confidence': .9, 'box': [0, 0, 10, 10]} for t in texts]
+        self.assertTrue(run.ocr_private(rows('登录', '13800138000')))
+        self.assertTrue(run.ocr_private(rows('请输入验证码')))
+        self.assertTrue(run.ocr_private(rows('身份证号')))
+        self.assertFalse(run.ocr_private(rows('小米空调 1.5匹 新一级能效', '¥2,599', '138****1234')))
+
+    def test_a_coordinate_tap_near_a_payment_label_is_refused_on_an_unreadable_page(self):
+        rows = [{'text': '立即购买', 'confidence': .9, 'box': [800, 2500, 1000, 2560]},
+                {'text': '小米空调 1.5匹', 'confidence': .9, 'box': [40, 600, 600, 660]}]
+        self.assertEqual(run.blind_tap_label(rows, 900, 2580), '立即购买')
+        self.assertEqual(run.blind_tap_label(rows, 300, 630), '')
+
+
+class UnreadableScreenCheckTests(unittest.IsolatedAsyncioTestCase):
+    # Review on #14: OCR that times out, fails or cannot run returned no rows, which read as a clean screen.
+    def png(self, size=(64, 128)):
+        import io
+        from PIL import Image
+        out = io.BytesIO()
+        Image.new('RGB', size).save(out, format='PNG')
+        return out.getvalue()
+
+    async def test_ocr_that_did_not_run_keeps_the_screenshot_back_and_leaves_no_rows(self):
+        import nearby_restaurants
+        with TemporaryDirectory() as folder:
+            for failure in (nearby_restaurants.OcrUnavailable('超时'), RuntimeError('swift crashed')):
+                with self.subTest(failure=failure), patch.object(nearby_restaurants, 'recognize_checked', AsyncMock(side_effect=failure)):
+                    self.assertEqual(await run.check_unreadable_screen(self.png(), folder), (False, None))
+            self.assertEqual(await run.check_unreadable_screen(self.png((1, 1)), folder), (False, None))
+
+    async def test_a_clean_screen_goes_out_with_its_rows_and_personal_data_does_not(self):
+        import nearby_restaurants
+        row = lambda text: {'text': text, 'confidence': .9, 'bounds': [.1, .1, .5, .2]}
+        with TemporaryDirectory() as folder:
+            with patch.object(nearby_restaurants, 'recognize_checked', AsyncMock(return_value=[row('小米空调 1.5匹')])):
+                ok, rows = await run.check_unreadable_screen(self.png(), folder)
+            self.assertTrue(ok)
+            self.assertEqual(rows[0]['text'], '小米空调 1.5匹')
+            with patch.object(nearby_restaurants, 'recognize_checked', AsyncMock(return_value=[row('请输入验证码')])):
+                self.assertEqual(await run.check_unreadable_screen(self.png(), folder), (False, None))
+            with patch.object(nearby_restaurants, 'recognize_checked', AsyncMock(return_value=[])):
+                self.assertEqual(await run.check_unreadable_screen(self.png(), folder), (True, []))
+
+    async def test_best_effort_reading_still_gives_no_rows_on_failure(self):
+        import nearby_restaurants
+        with patch.object(nearby_restaurants.sys, 'platform', 'linux'):
+            self.assertEqual(await nearby_restaurants.recognize('x.png'), [])
+            with self.assertRaises(nearby_restaurants.OcrUnavailable):
+                await nearby_restaurants.recognize_checked('x.png')
+
+
+class HiddenDisplayTypingTests(unittest.IsolatedAsyncioTestCase):
+    # VB-039 typed 「新疆旅游攻略」 14 times into 钉钉 on the main screen while the owner used it (2026-12-02).
+    async def test_the_keyboard_client_is_read_from_the_input_method_service(self):
+        line = '    mCurClient=ClientState{49ab852 mUid=10308 mPid=24339 mSelfReportedDisplayId=0}\n'
+        with patch.object(run, 'adb_text', AsyncMock(return_value=line)) as adb:
+            self.assertEqual(await run.ime_target('74061835'), (0, 10308))
+        self.assertIn('dumpsys input_method', adb.await_args.args[-1])
+        with patch.object(run, 'adb_text', AsyncMock(return_value='    mCurClient=ClientState{1 mUid=10290 mPid=1 mSelfReportedDisplayId=361}\n')):
+            self.assertEqual(await run.ime_target('74061835'), (361, 10290))
+        # No client: Portal's text would go nowhere (抖音's box on the hidden display never took the keyboard).
+        for out in ('    mCurClient=null\n', ''):
+            with patch.object(run, 'adb_text', AsyncMock(return_value=out)):
+                self.assertIsNone(await run.ime_target('74061835'))
+        with patch.object(run, 'adb_text', AsyncMock(side_effect=OSError('no adb'))):
+            self.assertIsNone(await run.ime_target('74061835'))
+
+    def test_typed_text_must_show_up_in_an_input_box(self):
+        box = {'className': 'EditText', 'editable': True, 'text': '新疆 旅游攻略'}
+        hint = {'className': 'EditText', 'editable': True, 'text': 'ted演讲书籍'}
+        label = {'className': 'TextView', 'text': '新疆旅游攻略'}
+        self.assertTrue(run.typed_into([box], '新疆旅游攻略'))
+        self.assertFalse(run.typed_into([hint, label], '新疆旅游攻略'))
+        self.assertFalse(run.typed_into([dict(box, paPrivate=True)], '新疆旅游攻略'))
+        self.assertFalse(run.typed_into([box], '  '))
+
+    def test_action_results_and_failure_tuples_are_read_alike(self):
+        self.assertTrue(run.action_succeeded(SimpleNamespace(success=True)))
+        self.assertFalse(run.action_succeeded(SimpleNamespace(success=False)))
+        self.assertFalse(run.action_succeeded((False, '动作执行失败')))
+        self.assertFalse(run.action_succeeded(None))
