@@ -34,7 +34,10 @@ export interface MobileRequest extends Omit<MobileOptions, 'run'> {
   goal: string;
   mode: 'preview' | 'doctor' | 'take_ticket';
   nearbyQuery?: string;
-  scenario?: 'nearby_restaurants' | 'meituan_booking' | 'dianping_booking' | 'taobao_water' | 'meituan_queue' | 'meituan_waima' | 'event_registration' | 'generic_mobile';
+  scenario?: 'nearby_restaurants' | 'meituan_booking' | 'dianping_booking' | 'taobao_water' | 'meituan_queue' | 'meituan_waima' | 'meituan_shopping' | 'event_registration' | 'generic_mobile';
+  /** meituan_shopping：要查的商品和想买的数量（数量只用来估算总价）。 */
+  productQuery?: string;
+  quantity?: string;
   expectedPackage?: string;
   /** Packages a cross-app generic task may switch between (the worker exposes switch_app when there are two or more). */
   switchApps?: string[];
@@ -147,7 +150,7 @@ export async function runMobile(request: MobileRequest, progress?: (text: string
   if (!Number.isInteger(request.maxSteps) || request.maxSteps < 1 || request.maxSteps > 80) throw new Error('mobile.maxSteps 必须为 1–80');
   if (!Number.isFinite(request.timeoutSec) || request.timeoutSec < 10 || request.timeoutSec > 1800) throw new Error('mobile.timeoutSec 必须为 10–1800');
   if (request.scenario === 'nearby_restaurants' && !validNearbyQuery(request.nearbyQuery)) throw new Error('缺少有效的附近餐厅搜索关键词');
-  if (request.scenario && !['nearby_restaurants', 'meituan_booking', 'dianping_booking', 'taobao_water', 'meituan_queue', 'meituan_waima', 'event_registration', 'generic_mobile'].includes(request.scenario)) throw new Error('不支持的手机测试场景');
+  if (request.scenario && !['nearby_restaurants', 'meituan_booking', 'dianping_booking', 'taobao_water', 'meituan_queue', 'meituan_waima', 'meituan_shopping', 'event_registration', 'generic_mobile'].includes(request.scenario)) throw new Error('不支持的手机测试场景');
   if(request.expectedPackage!==undefined&&!validAndroidPackage(request.expectedPackage))throw new Error('手机目标应用包名无效');
   if(request.allowedPackages!==undefined&&(!Array.isArray(request.allowedPackages)||!request.allowedPackages.every(validAndroidPackage)))throw new Error('应用白名单无效');
   if(request.allowedPackages&&request.switchApps?.some(p=>!request.allowedPackages!.includes(p)))throw new Error('这个邀请码不能使用该应用。');
@@ -289,6 +292,7 @@ export function formatMobileResult(result: MobileResult, detailed = true): strin
     const details=q?.ready ? `${q.restaurant}｜${q.partySize}人｜${q.tableType}（${q.peopleRange?.join('-')}人）｜前面${q.ahead}桌｜预计等待${q.eta ?? '未知'}${q.ticketAvailability==='distance_limited'?'；美团提示距离门店太远，须到店附近才能取号':''}` : result.summary;
     return `${result.status === 'preview_ready' ? '美团排队情况' : '美团排队情况没查全'}：\n${details}${diagnostics}`;
   }
+  if (result.scenario === 'meituan_shopping') return `${result.status === 'preview_ready' ? '美团超市的价格' : '美团超市的价格没查全'}：\n${result.summary}${diagnostics}`;
   const shopping = result.scenario === 'taobao_water';
   const app=result.scenario==='dianping_booking'?'大众点评':'美团';
   const label = result.status === 'preview_ready' ? (shopping ? '淘宝矿泉水预览已验证' : `${app}订位页面已打开`) : result.status === 'ready' ? '手机连接检查通过' : `${app}查询尚未完成`;

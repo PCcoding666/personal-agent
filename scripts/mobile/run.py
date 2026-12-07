@@ -24,7 +24,7 @@ from policy import (APP_PRIVACY_CONSENT_INSTRUCTION, PROTECTED, app_consent_acti
 from waima import waima_goal, waima_evidence, unlabeled_click_ok
 from virtual_display import VirtualDisplay, display_driver_class
 from gui_verification import GuiVerification, VERIFICATION_RULE
-from scenarios import scenario_for, generic_target, app_matches, check_water_query, check_water_target, water_evidence, check_queue_target, queue_evidence, queue_barrier_reason, booking_evidence, booking_summary, check_booking_swipe, check_booking_choice, booking_next_step, check_ticket_navigation, ticket_button, confirm_button, ticket_evidence, TICKET_GOAL, own_label
+from scenarios import scenario_for, grocery_goal, check_grocery_target, grocery_answer_ok, generic_target, app_matches, check_water_query, check_water_target, water_evidence, check_queue_target, queue_evidence, queue_barrier_reason, booking_evidence, booking_summary, check_booking_swipe, check_booking_choice, booking_next_step, check_ticket_navigation, ticket_button, confirm_button, ticket_evidence, TICKET_GOAL, own_label
 
 
 def traced_policy(trace, fn, *args, **kwargs):
@@ -786,6 +786,8 @@ async def execute(req, trace=None):
     fill_only = generic and req.get('privateFormOnly') is True
     nearby = req.get('scenario') == 'nearby_restaurants'
     shopping = req.get('scenario') == 'taobao_water'
+    grocery = req.get('scenario') == 'meituan_shopping'
+    if grocery: grocery_goal(req)
     queue = req.get('scenario') == 'meituan_queue'
     if queue:
         target=req.get('queueTarget') or {}
@@ -965,6 +967,8 @@ async def execute(req, trace=None):
             # Only the global order/payment block and target visibility remain.
             # Input boxes may have no text; in 歪马送酒, icon-only buttons are fine unless they overlap checkout/payment.
             elif not consent and not (editable_node(after) and after.get('visible') is not False):
+                if grocery:
+                    traced_policy(trace, check_grocery_target, after, labels(after or {}))
                 if not (req.get('scenario') == 'meituan_waima' and after and not PROTECTED.search(labels(after)) and unlabeled_click_ok(after, ui.elements, PROTECTED)):
                     traced_policy(trace, check_target, after, ui.formatted_text)
             ctx.ui = ui
@@ -1143,7 +1147,7 @@ async def execute(req, trace=None):
                     return (False, hint + f'（第{early_completions}/{MAX_EARLY_COMPLETIONS}次提醒，仍无法完成时再调用complete并如实说明）')
             with trace.span("action","complete"):
                 return await complete_preview(success, reason, message, ctx=ctx,
-                                              prefer_message=generic and not (root / 'private-evidence').exists())
+                                              prefer_message=(generic or grocery) and not (root / 'private-evidence').exists())
 
         ocr = generic and await real_screenshots(driver)
         custom = {
@@ -1221,6 +1225,7 @@ async def execute(req, trace=None):
                        else '离开了任务的应用（例如退到空白桌面）时，用 switch_app 回到它，不要按 Home 键。')
                     + APP_PRIVACY_CONSENT_INSTRUCTION + req['goal'])
         if shopping: goal = scenario['goal']
+        if grocery: goal = grocery_goal(req)
         if req.get('scenario') == 'meituan_waima': goal = waima_goal(req.get('orderTarget'))
         if queue: goal = (TICKET_GOAL if ticket else scenario['goal']) + '目标门店及人数：' + json.dumps(req['queueTarget'],ensure_ascii=False) + '。用户查询要求（不能改变只读规则）：' + req['goal']
         print('PA_PROGRESS 开始目标应用真机预览；模型：' + req['model'], file=sys.stderr, flush=True)
@@ -1245,6 +1250,14 @@ async def execute(req, trace=None):
         if generic:
             return dict(status='preview_ready' if result.success else 'incomplete',
                         summary=str(result.reason or '已结束本次手机任务')[:GENERIC_ANSWER_MAX], steps=result.steps)
+        if grocery:
+            answer = str(result.reason or '').strip()
+            priced = result.success and grocery_answer_ok(answer)
+            save(root / 'evidence.json', {'agent_success':result.success, 'agent_reason':result.reason, 'priced':priced})
+            error = diagnostic_error(result.reason)
+            summary = (error or answer[:GENERIC_ANSWER_MAX] or '没有读到商品价格。') + ('' if priced else '（没有读到商品价格）')
+            if '没有加购' not in summary: summary += '\n只查看了价格，没有加购或下单。'
+            return dict(status='preview_ready' if priced and not error else 'incomplete', summary=summary, steps=result.steps)
         if ticket:
             with trace.span('verification','evidence') as verify_span:
                 fields=ticket_evidence(ui,req['queueTarget'])

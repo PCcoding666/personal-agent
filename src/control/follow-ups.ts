@@ -43,7 +43,7 @@ export function phoneAppFor(text: string): { name: string; pkg: string } | undef
 }
 
 // 只读的手机场景，换成网页检索或云电脑查不会少做什么。取号、报名、填表、通用操作不在内。
-const READ_ONLY_MOBILE = new Set(['nearby_restaurants', 'meituan_booking', 'dianping_booking', 'meituan_queue']);
+const READ_ONLY_MOBILE = new Set(['nearby_restaurants', 'meituan_booking', 'dianping_booking', 'meituan_queue', 'meituan_shopping']);
 const readOnlyMobile = (args?: Record<string, unknown>) =>
   READ_ONLY_MOBILE.has(String(args?.scenario ?? '')) && args?.takeTicket !== true;
 

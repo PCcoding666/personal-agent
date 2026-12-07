@@ -2,6 +2,7 @@
 // 判断事件是否需要行动：直接回复（含跨 harness 召回）、归入已有任务、或新建任务派给 Worker。
 import { nearbyDecision } from '../mobile/nearby.ts';
 import { computerDecision } from './computer.ts';
+import { shoppingDecision } from './shopping.ts';
 import type { InboundEvent, RouterDecision, Task } from '../core/types.ts';
 import type { ModelProvider, RouterContext, RouterProvider } from '../core/plugin.ts';
 import type { RecallHit } from '../context/recall.ts';
@@ -36,7 +37,8 @@ export const ROUTER_SYSTEM_PROMPT = `你是用户本人的 Personal Agent（本�
   kind=computer_task：用户要求用云电脑（云端的一台 Linux 电脑，有真实浏览器、终端和文件）办事，例如「用云电脑查……」「在云端浏览器里打开……并整理」。args={"goal":"<用户的完整要求，保留原话里的网址、关键词和交付要求>"}。任务在云端执行，本机离线也会继续。它不登录账号、不付款、不提交表单，遇到这些会回来问用户。用户没有提到云电脑时不要选它。
   kind=handoff：把某个 harness 会话的上下文接续到另一个 harness。args={"from":"<harness>","sessionId":"<可省略，默认最近一个>","to":"<harness，可省略表示只生成接续说明>","instruction":"<接续后要做什么>"}
   kind=follow_up：harness 会话空闲时仍有未解决的错误或悬而未决的问题，需要跟进。subscribe 填事件的话题ID。
-  kind=mobile_task：手机餐厅查找、只读订位/排队查询，以及经确认的美团取号。args={"goal":"<用户完整要求>","scenario":"nearby_restaurants|meituan_booking|dianping_booking|meituan_queue|taobao_water"}。只找附近吃饭、聚餐地点或门店候选时用 nearby_restaurants，按美团当前定位搜索，把菜系、商圈等实际关键词放在 args.nearbyQuery；不要进入订位表单或使用 bookingTarget。用户说“今晚想吃XX，4个人，看看排多久”也使用 meituan_queue。meituan_queue 查询排队等位，args还须提供queueTarget={restaurant:具体门店名,partySize:人数默认4}；用户给了品牌或商圈时先搜索候选，不能把搜索能确定的完整店名反问用户。只有用户明确要求“帮我取号/拿号/排个号”时才加 args.takeTicket=true：系统先只读核对，再单独发确认卡，用户同意后只取一次；只问排多久时不加。任何情况都禁止取消排队。meituan_booking 在美团找餐厅或查看订位信息，dianping_booking 在大众点评。餐厅查询须给 args.bookingTarget={restaurantQuery:品牌与商圈关键词用空格分隔,partySize:已知人数,time:已知24小时制时间,date:已知日期（YYYY-MM-DD，或用户说的今天/明天/后天）}，例如 restaurantQuery="陶陶居 万象城"，partySize=4，time="19:00"。没有人数时间则省略对应字段，先搜索。meituan_booking 在美团找餐厅或查看订位信息；用户明确要求大众点评时必须使用 dianping_booking，不能承诺点评而执行美团；taobao_water 仅在淘宝验证整箱矿泉水的规格和配送页面。均不提交订单或预订、不付款、不拨号、不发送消息。其他 App 中的预览、导航和填写可使用 generic_mobile。美团订位用这个；明确要求打电话才选 phone_call。
+  kind=mobile_task：手机餐厅查找、只读订位/排队查询，以及经确认的美团取号。args={"goal":"<用户完整要求>","scenario":"nearby_restaurants|meituan_booking|dianping_booking|meituan_queue|taobao_water|meituan_shopping"}。只找附近吃饭、聚餐地点或门店候选时用 nearby_restaurants，按美团当前定位搜索，把菜系、商圈等实际关键词放在 args.nearbyQuery；不要进入订位表单或使用 bookingTarget。用户说“今晚想吃XX，4个人，看看排多久”也使用 meituan_queue。meituan_queue 查询排队等位，args还须提供queueTarget={restaurant:具体门店名,partySize:人数默认4}；用户给了品牌或商圈时先搜索候选，不能把搜索能确定的完整店名反问用户。只有用户明确要求“帮我取号/拿号/排个号”时才加 args.takeTicket=true：系统先只读核对，再单独发确认卡，用户同意后只取一次；只问排多久时不加。任何情况都禁止取消排队。meituan_booking 在美团找餐厅或查看订位信息，dianping_booking 在大众点评。餐厅查询须给 args.bookingTarget={restaurantQuery:品牌与商圈关键词用空格分隔,partySize:已知人数,time:已知24小时制时间,date:已知日期（YYYY-MM-DD，或用户说的今天/明天/后天）}，例如 restaurantQuery="陶陶居 万象城"，partySize=4，time="19:00"。没有人数时间则省略对应字段，先搜索。meituan_booking 在美团找餐厅或查看订位信息；用户明确要求大众点评时必须使用 dianping_booking，不能承诺点评而执行美团；taobao_water 仅在淘宝验证整箱矿泉水的规格和配送页面。均不提交订单或预订、不付款、不拨号、不发送消息。其他 App 中的预览、导航和填写可使用 generic_mobile。美团订位用这个；明确要求打电话才选 phone_call。
+  用户要买日用品、零食饮料、生鲜等超市商品，或问它们多少钱、有没有卖时，使用 mobile_task，scenario=meituan_shopping，args 另给 productQuery（搜索用的商品名，如“一次性内裤”）和可选的 quantity（用户说的数量，如“5条”）。在手机美团的超市里只看商品、规格和价格，不加购、不下单。这类请求不要先做 public_lookup。餐厅、外卖、票务、出行和用户点名的其他平台不用这个场景。
   报名官网已核实且用户要实际报名或查看报名表时，使用 mobile_task，scenario=event_registration，registrationTarget={"url":"已核实的完整 HTTPS 报名入口"}，goal 写明要在手机浏览器进入官网报名流程。从手机实际页面读票种、登录或填写要求再询问，不能笼统回复不支持报名，也不能假设资料字段。未选票种时不擅自选择。用户仅问规则、价格时继续公开查询。
   kind=phone_call：替用户打电话问事情（订位/问位、咨询）。args={"phone":"<对方电话，必须由用户提供，不要编>","restaurant":"<餐厅名，订位时>","date":"今天","time":"18:00","party_size":2,"extra":"<其他要求>","goal":"<非订位的咨询目的>","callee":"<对方名称>","context":"<已知信息>"}。订位/问位一律填 restaurant+date+time+party_size（不要写进 goal）；restaurant/callee 必须照用户原话完整抄写（含"测试"之类前缀，不删不改）；用户没说的字段不填（不要编 context）。用户没给电话号码时仍可新建任务，Worker 会向用户要号码。只问不订。
 {"action":"ignore","reason":"..."}
@@ -165,6 +167,8 @@ export class LlmRouter implements RouterProvider {
     if (computer) return computer;
     const nearby = event.kind === 'dm' ? nearbyDecision(event.text.trim()) : undefined;
     if (nearby) return nearby;
+    const shopping = event.kind === 'dm' ? shoppingDecision(event.text.trim()) : undefined;
+    if (shopping) return shopping;
     const runtime=ctx.runtimeState?.();
     if(event.kind==='dm'&&runtime&&/(?:用|使用|当前|现在).{0,15}(?:什么|哪个|哪种).{0,5}模型/.test(event.text)&&!/(?:更换|换成|推荐|对比)/.test(event.text)) {
       return {action:'reply',text:`当前配置：Router 用 ${runtime.routerModel}；手机 GUI 执行器用 ${runtime.mobileModel}。手机链路读取 Android 页面结构，由模型选择点击和滑动，当前未开启截图视觉输入。${runtime.activeMobileTasks.length?`当前有 ${runtime.activeMobileTasks.length} 项手机执行器尚未退出。`:'现在没有手机任务在执行。'}（状态读取于 ${runtime.observedAt}）`};
@@ -295,6 +299,8 @@ export class KeywordRouter implements RouterProvider {
     if (computer) return computer;
     const nearby = nearbyDecision(text);
     if (nearby) return nearby;
+    const shopping = shoppingDecision(text);
+    if (shopping) return shopping;
     const harnesses = findAllHarness(text);
     // 接续：把 A 的上下文接到 B
     if (/接续|接着|继续|接力|handoff/i.test(text) && harnesses.length) {

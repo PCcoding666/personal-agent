@@ -44,7 +44,7 @@ function legacyWaitReason(message: OutboundMessage): string | undefined {
 }
 
 function bookingWindowEnded(task: Task, args: Pick<MobileRequest, 'scenario' | 'goal' | 'bookingTarget'> | undefined, now: Date): boolean {
-  if (task.kind !== 'mobile_task' || args?.scenario === 'taobao_water') return false;
+  if (task.kind !== 'mobile_task' || args?.scenario === 'taobao_water' || args?.scenario === 'meituan_shopping') return false;
   try {
     const goal = args?.goal ?? task.title;
     const dates = [...new Set(goal.match(/\b\d{4}-\d{2}-\d{2}\b|后天|明天|明晚|今天|今晚/g))];

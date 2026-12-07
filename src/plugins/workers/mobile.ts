@@ -4,7 +4,7 @@ import type { WorkerTools } from '../../core/plugin.ts';
 import type { Task, WorkerOutcome } from '../../core/types.ts';
 import { runMobile, formatMobileResult, normalizeQueueTarget, normalizeBookingTarget, validAndroidPackage, validAppName, validQueueSnapshot, noWaitAnswer, publicWaimaTarget, requestsPrivateViewOnly, PRIVATE_MOBILE_WAIT, type MobileOptions, type MobileRequest, type QueueSnapshot, type QueueTarget } from '../../mobile/runtime.ts';
 
-const SCENARIO_PACKAGE:Record<string,string>={nearby_restaurants:'com.sankuai.meituan',meituan_booking:'com.sankuai.meituan',meituan_queue:'com.sankuai.meituan',meituan_waima:'com.sankuai.meituan',
+const SCENARIO_PACKAGE:Record<string,string>={nearby_restaurants:'com.sankuai.meituan',meituan_booking:'com.sankuai.meituan',meituan_queue:'com.sankuai.meituan',meituan_waima:'com.sankuai.meituan',meituan_shopping:'com.sankuai.meituan',
   dianping_booking:'com.dianping.v1',taobao_water:'com.taobao.taobao',event_registration:'com.android.chrome'};
 const GUEST_APP_DENIED='这个邀请码不能使用该应用。需要的话请联系邀请你的人开通。';
 
@@ -44,7 +44,12 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
     } catch (error) { return { status: 'failed', error: (error as Error).message }; }
   }
   if (scenario === 'nearby_restaurants' && !validNearbyQuery(cp.args?.nearbyQuery)) return {status:'failed',error:'缺少有效的附近餐厅搜索关键词'};
-  if (!['nearby_restaurants','meituan_booking','dianping_booking','taobao_water','meituan_queue','meituan_waima','generic_mobile'].includes(scenario)) return {status:'failed',error:'不支持的手机测试场景'};
+  if (!['nearby_restaurants','meituan_booking','dianping_booking','taobao_water','meituan_queue','meituan_waima','meituan_shopping','generic_mobile'].includes(scenario)) return {status:'failed',error:'不支持的手机测试场景'};
+  let groceryTarget: Pick<MobileRequest,'productQuery'|'quantity'>|undefined;
+  if (scenario === 'meituan_shopping') {
+    groceryTarget = groceryTargetOf(cp.args);
+    if (!groceryTarget) return {status:'failed',error:'缺少要查的商品名称'};
+  }
   let genericTarget: Pick<MobileRequest,'expectedPackage'|'currentApp'|'appName'|'privateFormOnly'>={};
   if(scenario==='generic_mobile'){
     const {expectedPackage,currentApp}=cp.args;
@@ -75,7 +80,7 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
   const plan = { goal:scenario==='meituan_waima'?'为歪马送酒准备购物车，结算前停止。':goal, device: opts.device, mode: 'preview' as const, scenario: scenario as MobileRequest['scenario'], ...genericTarget,
     privateViewOnly:cp.args?.privateViewOnly===true||requestsPrivateViewOnly(goal)?true as const:undefined,
     ...(scenario==='meituan_waima'?{orderTarget:publicWaimaTarget(cp.args?.orderTarget)}:{}),
-    ...(scenario === 'nearby_restaurants' ? {nearbyQuery:cp.args.nearbyQuery.trim()} : {}), ...(queueTarget ? {queueTarget} : {}), ...(['meituan_booking','dianping_booking'].includes(scenario) ? {bookingTarget,verifyRestaurant:true}: {}) };
+    ...(scenario === 'nearby_restaurants' ? {nearbyQuery:cp.args.nearbyQuery.trim()} : {}), ...(queueTarget ? {queueTarget} : {}), ...(groceryTarget ?? {}), ...(['meituan_booking','dianping_booking'].includes(scenario) ? {bookingTarget,verifyRestaurant:true}: {}) };
   if (!tools.autoApprove('mobile_task', plan) && (!cp.approvalId || !tools.isApproved(cp.approvalId, plan))) {
     cp.approvalId = tools.requestApproval('手机界面测试（不提交订单或预订）', plan);
     return { status: 'waiting_user', reason: 'approval', approvalId: cp.approvalId, prompt: `在 ${tools.guestTask?'手机':opts.device} 测试手机界面，不提交订单或预订：\n${plan.goal}`, checkpoint: cp };
@@ -187,4 +192,12 @@ async function ticketPhase(cp: any, tools: WorkerTools, opts: MobileOptions, goa
     tools.log((e as Error).message);
     return { status: 'failed', error: ('取号过程出错，结果不明，请查看美团短信或App里的排队记录；不会自动重试或取消。' + (e as Error).message).slice(0,300) };
   }
+}
+
+/** 美团超市只读查价：商品名必填，数量只是给模型估算总价用的文字（如「5条」）。 */
+function groceryTargetOf(args: any): Pick<MobileRequest,'productQuery'|'quantity'>|undefined {
+  const productQuery = typeof args?.productQuery === 'string' ? args.productQuery.trim() : '';
+  if (!productQuery || productQuery.length > 40) return undefined;
+  const quantity = typeof args?.quantity === 'string' && args.quantity.trim() && args.quantity.trim().length <= 20 ? args.quantity.trim() : undefined;
+  return { productQuery, ...(quantity ? { quantity } : {}) };
 }
