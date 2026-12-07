@@ -24,7 +24,7 @@ const badge=state=>`<span class="state ${esc(state)}">${esc(labels[state]||state
 Object.assign(names,{
  public_homepage_model:'模型识别官网',public_homepage_parse:'读取官网判断',public_homepage_check:'检查官网地址',
  public_page_read:'抓取公开网页',public_link_selection:'筛选同站链接',public_summary_model:'模型核对网页',
- public_search_request:'请求公开检索服务',public_provider_search:'服务回执 · 网页搜索',
+ public_search_request:'请求公开检索服务',public_search_fallback:'改用备用模型检索',public_provider_search:'服务回执 · 网页搜索',
  public_provider_extract:'服务回执 · 网页读取',public_retry_wait:'等待限流重试',
  public_response_check:'核对模型响应',public_result_check:'核验结论与来源',
 });

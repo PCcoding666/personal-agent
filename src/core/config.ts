@@ -34,6 +34,8 @@ export interface AppConfig {
     model: string;
     maxConcurrent: number;
     defaultHarness?: string; // 用户没说用哪个 harness 时的默认选择；留空按 claude-code → codex → dsh → qwen 顺序取第一个可用的
+    searchFallbackModel?: string; // 公开检索里联网搜索失败（限流、超时、服务出错）时改用的模型；写 "" 关闭。默认 qwen3.8-flash
+    searchTimeoutMs?: number; // 工作模型联网搜索的等待上限，默认 90 秒；降级模型固定 120 秒
   };
   channel: string; // console / weixin / console+weixin；auto：有微信凭证时 console+weixin，否则 console
   weixin: {

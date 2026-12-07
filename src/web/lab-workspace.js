@@ -10,7 +10,7 @@ Object.assign(names,{
  private_intake:'等待私密填写',private_fill:'填写并核对私密资料',registration_review:'在手机上复核报名',
  public_homepage_model:'模型识别官网',public_homepage_parse:'读取官网判断',public_homepage_check:'检查官网地址',
  public_page_read:'抓取公开网页',public_link_selection:'筛选同站链接',public_summary_model:'模型核对网页',
- public_search_request:'等待公开检索服务',public_retry_wait:'等待限流重试',
+ public_search_request:'等待公开检索服务',public_search_fallback:'改用备用模型检索',public_retry_wait:'等待限流重试',
  public_response_check:'核对模型响应',public_result_check:'核验结论与来源',
 });
 
