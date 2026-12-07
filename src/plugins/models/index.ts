@@ -87,7 +87,7 @@ export class OpenAICompatibleModel implements ModelProvider {
 
   /** 先用工作模型联网搜索；限流、超时、服务出错时换降级模型再搜一次，只换一次。 */
   private async searchWithFallback(model: string, query: string, date: string, trace: PublicLookupTrace | undefined, search: SearchOptions) {
-    const fallback = search.fallbackModel?.trim();
+    const fallback = typeof search.fallbackModel === 'string' ? search.fallbackModel.trim() : undefined;
     try {
       const timeoutMs = Number.isFinite(search.timeoutMs) && search.timeoutMs! >= 1000 ? search.timeoutMs! : 90_000;
       return await this.searchWeb(model, query, date, trace, timeoutMs, 'public_search_request');
@@ -96,8 +96,8 @@ export class OpenAICompatibleModel implements ModelProvider {
       try {
         return await this.searchWeb(fallback, query, date, trace, 120_000, 'public_search_fallback');
       } catch (second) {
-        throw new PublicLookupError(`${describeSearchError(error)}；改用 ${fallback} 后仍未完成：${describeSearchError(second)}`,
-          second instanceof PublicLookupError ? second.reason : 'public_request_failed');
+        const reason = second instanceof PublicLookupError ? second.reason : isTimeout(second) ? 'timeout' : 'public_request_failed';
+        throw new PublicLookupError(`${describeSearchError(error).replace(/。$/, '')}；改用 ${fallback} 后仍未完成：${describeSearchError(second)}`, reason);
       }
     }
   }
@@ -147,12 +147,16 @@ export class OpenAICompatibleModel implements ModelProvider {
 export interface SearchOptions { fallbackModel?: string; timeoutMs?: number }
 
 // 限流、服务端出错、超时和网络错误换模型可能有用；请求本身不对（4xx）或结果核对没过，换模型也一样。
+// 403 只在服务方说是这个模型的额度问题时才换（额度按模型算）；鉴权失败换模型也一样。
 function shouldFallBack(error: unknown): boolean {
-  if (error instanceof PublicLookupError) return error.httpStatus === 429 || (error.httpStatus ?? 0) >= 500;
-  return error instanceof Error && (['TimeoutError', 'AbortError'].includes(error.name) || error instanceof TypeError);
+  if (error instanceof PublicLookupError) return error.httpStatus === 429 || (error.httpStatus ?? 0) >= 500
+    || (error.httpStatus === 403 && /quota|FreeTier/i.test(error.detail ?? ''));
+  // fetch 连不上时抛 TypeError('fetch failed')；响应内容不对引起的 TypeError 不算。
+  return isTimeout(error) || (error instanceof TypeError && /fetch failed|network/i.test(error.message));
 }
+const isTimeout = (error: unknown) => error instanceof Error && ['TimeoutError', 'AbortError'].includes(error.name);
 function describeSearchError(error: unknown): string {
-  if (error instanceof Error && ['TimeoutError', 'AbortError'].includes(error.name)) return '等待检索服务响应超时。';
+  if (isTimeout(error)) return '等待检索服务响应超时。';
   return error instanceof Error ? error.message : '检索服务不可用。';
 }
 // 服务方的错误码和说明：判断是限流还是额度用完靠它。截断，去掉密钥。

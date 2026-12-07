@@ -61,9 +61,14 @@ test('联网搜索限流或超时时改用备用模型；记下模型、服务�
     const both = await run({ 'kimi-k3.1-pro': timeout, 'qwen3.8-flash': () => new Response('busy', { status: 503 }) });
     assert.deepEqual(searched, ['kimi-k3.1-pro', 'qwen3.8-flash']);
     assert.equal(both.task.state, 'failed');
-    assert.match(both.task.result, /超时.*改用 qwen3\.8-flash 后仍未完成.*HTTP 503/);
+    assert.match(both.task.result, /超时；改用 qwen3\.8-flash 后仍未完成.*HTTP 503/);
     assert.equal(step(both, 'public_search_request').reason, 'timeout');
     assert.equal(step(both, 'public_search_fallback').evidence.httpStatus, 503);
+
+    // 按模型算的额度用完（403）也降级
+    const quota = await run({ 'kimi-k3.1-pro': () => Response.json({ code: 'AllocationQuota.FreeTierOnly', message: 'free tier used up' }, { status: 403 }), 'qwen3.8-flash': ok });
+    assert.deepEqual(searched, ['kimi-k3.1-pro', 'qwen3.8-flash']);
+    assert.equal(quota.task.state, 'done');
 
     // 请求本身不对（4xx）不降级
     const bad = await run({ 'kimi-k3.1-pro': () => new Response('bad', { status: 400 }) });
