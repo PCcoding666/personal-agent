@@ -128,7 +128,19 @@ function taskNode() {
   return row;
 }
 
-export function createConversation({messages, inbox, onOpenTask, onDetails, onAction, onError, status, names, why}) {
+// 失败、未完成的任务可以重试或换一种方式；被拦下的只能改了指令再发。选项由服务端按规则和权限给出。
+export function followUpButtons(entry, send, onEdit) {
+  const buttons = (entry.followUps || []).map(option => {
+    const b = button(option.label, control => send(control, 'followup', {taskId: entry.task.id, path: option.path}),
+      option.path === 'retry' ? 'task-retry primary' : 'task-alt');
+    if (option.slower) b.title = '比原来的方式慢一些';
+    return b;
+  });
+  if (entry.instruction) buttons.push(button('改一下再发', () => onEdit(entry.instruction), 'task-edit'));
+  return buttons;
+}
+
+export function createConversation({messages, inbox, onOpenTask, onDetails, onAction, onEdit, onError, status, names, why}) {
   let sessionId;
   const busy = new Set();
 
@@ -202,9 +214,12 @@ export function createConversation({messages, inbox, onOpenTask, onDetails, onAc
       return canAnswer ? [answerForm(task, send)] : [];
     });
     const canCancel = local && !!entry.canCancel;
-    updateSlot(parts.actions, JSON.stringify([hasTask && task.id, canCancel]), () => {
+    const followUps = local ? entry.followUps || [] : [];
+    const instruction = local ? entry.instruction : undefined;
+    updateSlot(parts.actions, JSON.stringify([hasTask && task.id, canCancel, followUps, instruction]), () => {
       if (!hasTask) return [];
-      const actions = [button('执行详情', () => onDetails(task.id), 'task-detail')];
+      const actions = [...followUpButtons({task, followUps, instruction}, send, onEdit),
+        button('执行详情', () => onDetails(task.id), 'task-detail')];
       if (canCancel) actions.push(button('取消任务', b => send(b, 'cancel', {taskId:task.id}), 'task-cancel'));
       return actions;
     });
@@ -242,6 +257,8 @@ export function createConversation({messages, inbox, onOpenTask, onDetails, onAc
 
   return {
     clear,
+    /** 执行详情面板里的同一组按钮，经由当前会话发出。 */
+    followUpButtons(entry) { return followUpButtons(entry, scopedSend(sessionId), onEdit); },
     render(snapshot) {
       const changed = sessionId !== snapshot.session.id;
       if (changed) clear();

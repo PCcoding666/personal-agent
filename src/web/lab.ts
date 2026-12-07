@@ -11,7 +11,8 @@ import { validNearbyCard } from '../mobile/nearby.ts';
 import { looksLikePrivateIdentity, privateInputNotice } from '../private/inbox.ts';
 import { holdPath } from '../private/broker.ts';
 import { PRIVATE_MOBILE_EVIDENCE, PRIVATE_MOBILE_FILLED, PRIVATE_MOBILE_WAIT } from '../mobile/runtime.ts';
-import { labStatus, labTaskOrigin, labTaskWait, safeLabText } from './lab-status.ts';
+import { labEndState, labStatus, labTaskOrigin, labTaskWait, safeLabText } from './lab-status.ts';
+import { FOLLOW_UP_LIMIT, followUpDecision, followUpOptions, followUpText, type FollowUpOption, type FollowUpTask } from '../control/follow-ups.ts';
 import type { Guest, Principal } from '../control/access.ts';
 
 const exec=promisify(execFile);
@@ -147,6 +148,27 @@ export class LocalLab {
     if(recent.length>=CHAT_LIMIT)throw new Denied('发送太频繁，请稍后再试',429);
     this.guestChats.set(guest.id,[...recent,now]);
   }
+  /** 失败或未完成的任务之后能做什么，以及当初的那条指令。只给本会话里的任务。 */
+  private followUps(id:string,taskId:string,guest?:Guest):{task:FollowUpTask;instruction:string;options:FollowUpOption[]}|undefined {
+    if(!this.ownsTask(id,taskId))return undefined;
+    const t=this.app.store.getTask(taskId);
+    const origin=labTaskOrigin(this.app,taskId);
+    if(!t||!origin)return undefined;
+    const body=JSON.parse((this.app.store.db.prepare('SELECT body FROM events WHERE id=?').get(origin.id) as {body:string}).body);
+    // 重试出来的任务，指令是当初那条，不是“重试：……”这行显示文字。
+    const instruction=String(body.payload?.followUp?.instruction ?? body.text ?? '');
+    let depth=0;
+    for(let cp=t.checkpoint as any;cp?.followUpOf&&depth<=FOLLOW_UP_LIMIT;depth++)cp=this.app.store.getTask(cp.followUpOf)?.checkpoint;
+    const followedUp=!!this.app.store.db.prepare("SELECT 1 FROM events WHERE owner_id=? AND source=? AND external_id=?")
+      .get(this.app.config.owner.id,`lab:${id}`,`followup-${taskId}`);
+    const task:FollowUpTask={kind:t.kind,state:labEndState(this.app,t),title:t.title,args:(t.checkpoint as any)?.args};
+    const options=followUpOptions(task,instruction,{
+      computer:!!this.app.config.computer?.enabled,mobile:!!this.app.config.mobile.enabled,
+      harness:this.app.control.runnerOrder().length>0,followedUp,depth,
+      guest:guest?{task:guest.active&&guest.perms.task,apps:guest.perms.apps}:undefined,
+    });
+    return {task,instruction,options};
+  }
   private unsettled(id:string):boolean {
     const owner=this.app.config.owner.id;
     // Only messages that are being routed right now count. One left over from a failed routing
@@ -268,6 +290,12 @@ export class LocalLab {
     const messages=this.sessionMessages(id,events);
     const view:any={session:{id:session.id,title:protectedText(session.title),created_at:session.created_at,updated_at:session.updated_at},messages,cases:this.app.control.cases.list(),tasks:tasks.map(t=>({id:t!.id,title:protectedText(t!.title),state:t!.state,waitingFor:t!.waitingFor,result:protectedText(t!.result),waitReason:(t!.checkpoint as any)?.waitReason,canCancel:this.ownsTask(id,t!.id)&&!['done','failed','cancelled'].includes(t!.state)})),trace,runs:runs.filter(r=>traceIds.has(r.traceId)),approvals,phone,
       ...labStatus(this.app,id,new Set(tasks.map(t=>t!.id)),phone,runs,messages),capabilities:{query:true,privateForm:true,submitBooking:false,queueTicket:false,cancelTicket:false},localOnly:true};
+    // 失败或未完成的任务卡片上的「重试」「换一种方式」「改一下再发」。
+    view.timeline=view.timeline.map((entry:any)=>{
+      if(entry.kind!=='task'||entry.imported||entry.task.sessionId!==id||!['failed','incomplete','blocked'].includes(entry.task.state))return entry;
+      const offer=this.followUps(id,entry.task.id,guest);
+      return offer?{...entry,followUps:offer.options,instruction:protectedText(offer.instruction)}:entry;
+    });
     if(!guest)return {...view,viewer:{role:'admin'}};
     // 访客视图：去掉 owner 的跟踪事项、设备标识、模型与渠道信息，别人的任务只留“有人在用”。
     const mine=this.guestSessions(guest);
@@ -376,7 +404,7 @@ export class LocalLab {
         if(this.protectedRun(join(this.artifactRoot,run))){json(res,423,{error:'私密流程的画面受到保护'});return true;}
         res.writeHead(200,{'content-type':'image/png','cache-control':'no-store'});res.end(bytes);return true;
       }
-      const m=path.match(/^\/api\/lab\/sessions\/([a-f0-9-]+)(?:\/(chat|pause|resume|approval|answer|cancel|wake|rename|delete))?$/);
+      const m=path.match(/^\/api\/lab\/sessions\/([a-f0-9-]+)(?:\/(chat|pause|resume|approval|answer|cancel|wake|rename|delete|followup))?$/);
       if(!m){json(res,404,{error:'接口不存在'});return true;}
       const [,id,action]=m;
       if(this.session(id).principal!==(guest?.id??null) && guest)throw new Denied('会话不存在',404);
@@ -430,6 +458,21 @@ export class LocalLab {
         const context=messages.filter(m=>m.imported).slice(-20).map(m=>({role:m.role,content:m.text}));
         const pending=this.app.control.ingest({source:`lab:${id}`,externalId:input.clientId,ownerId:this.app.config.owner.id,senderId:this.app.config.owner.id,kind:'dm',text:text.trim(),payload:{conversationContext:context,...(nearbySelection?{nearbySelection}:{})}});
         this.app.store.db.prepare("UPDATE lab_sessions SET updated_at=?,title=CASE WHEN title=? THEN ? ELSE title END WHERE id=?").run(this.app.now().toISOString(),NEW_TITLE,text.trim().slice(0,32),id);
+        void pending.catch(e=>this.app.control.log(`工作台路由失败：${e.message}`));json(res,202,{accepted:true});return true;
+      }
+      if(action==='followup') {
+        if(typeof input.taskId!=='string'||typeof input.path!=='string')throw new Error('需要任务和处理方式');
+        const offer=this.followUps(id,input.taskId,guest);
+        if(!offer)throw new Error('本会话没有此任务');
+        const option=offer.options.find(o=>o.path===input.path);
+        if(!option)throw new Error('这个任务现在不能这样处理，请刷新后再看');
+        const text=followUpText(option,offer.instruction);
+        if(guest)this.countChat(guest);
+        const decision=followUpDecision(option.path,offer.task,offer.instruction);
+        // 外部 ID 固定为来源任务：同一个任务只能重试或换路径一次，重复点击会被去重。
+        const pending=this.app.control.ingest({source:`lab:${id}`,externalId:`followup-${input.taskId}`,ownerId:this.app.config.owner.id,
+          senderId:this.app.config.owner.id,kind:'dm',text,payload:{followUp:{from:input.taskId,path:option.path,instruction:offer.instruction,decision}}});
+        this.app.store.db.prepare('UPDATE lab_sessions SET updated_at=? WHERE id=?').run(this.app.now().toISOString(),id);
         void pending.catch(e=>this.app.control.log(`工作台路由失败：${e.message}`));json(res,202,{accepted:true});return true;
       }
       if(action==='pause'){this.setPause(true);json(res,200,this.phoneState());return true;}

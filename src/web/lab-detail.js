@@ -1,5 +1,5 @@
 // /api/tasks/:id already verifies ownership of traces and images, including historical records.
-export function createTaskDetail({panel, api, status, names, why, esc, stamp, duration, liveState}) {
+export function createTaskDetail({panel, api, status, names, why, esc, stamp, duration, liveState, followUps}) {
   let selected, sequence = 0, inFlight = false, signature = '', nextRead = 0;
 
   function heading(text) { return '<h3>' + esc(text) + '</h3>'; }
@@ -24,7 +24,7 @@ export function createTaskDetail({panel, api, status, names, why, esc, stamp, du
     const full='/tasks#'+encodeURIComponent(t.id);
     const receipts=data.records.filter(r=>r.name==='message_record' && r.destination!=='internal');
     const parts=['<div class="detail-group">'+heading(t.title)+'<p>'+recordedStatus(current)+'</p><div class="detail-meta">创建于 '
-      +esc(stamp(t.createdAt))+' · 更新于 '+esc(stamp(t.updatedAt))+'</div></div>'];
+      +esc(stamp(t.createdAt))+' · 更新于 '+esc(stamp(t.updatedAt))+'</div><div class="detail-actions" hidden></div></div>'];
     if(data.trace.length) parts.push(section('control','执行步骤 · '+data.trace.length,'<ol>'+data.trace.map(step).join('')+'</ol>',true));
     for(const run of data.runs) {
       const prefix='/api/tasks/'+encodeURIComponent(t.id)+'/evidence/'+encodeURIComponent(run.id)+'/';
@@ -65,14 +65,29 @@ export function createTaskDetail({panel, api, status, names, why, esc, stamp, du
         (link || group?.querySelector('summary'))?.focus({preventScroll:true});
         panel.closest('dialog').scrollTop=scroll;
         signature=html;
+        actionsSignature='';
       }
+      showActions(id);
     } catch(error) {
       if(request===sequence) {panel.textContent='无法读取此任务的详情。'+error.message;signature='';}
     } finally {if(request===sequence) inFlight=false;}
   }
-  function close() {sequence++;selected=undefined;signature='';inFlight=false;nextRead=0;panel.replaceChildren();}
+  // 重试、换一种方式：取自对话里同一个任务卡片的选项，按钮由对话模块生成，经当前会话发出。
+  let actionsSignature='';
+  function showActions(id) {
+    const box=panel.querySelector('.detail-actions');
+    if(!box||!followUps) return;
+    const offer=followUps(id);
+    const sig=JSON.stringify(offer ? [offer.followUps, offer.instruction] : null);
+    if(sig===actionsSignature) return;
+    actionsSignature=sig;
+    const buttons=offer ? offer.build() : [];
+    box.replaceChildren(...buttons);
+    box.hidden=!buttons.length;
+  }
+  function close() {sequence++;selected=undefined;signature='';actionsSignature='';inFlight=false;nextRead=0;panel.replaceChildren();}
   function open(id) {
     close();selected=id;panel.textContent='正在读取这次任务的执行记录…';return refresh();
   }
-  return {open,close,refresh};
+  return {open,close,refresh,syncActions(){if(selected)showActions(selected);}};
 }
