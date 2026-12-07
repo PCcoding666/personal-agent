@@ -44,6 +44,15 @@ export function labTaskWait(app: App, task: Task) {
 
 const ACTIVE = new Set(['queued','running','waiting_user','waiting_event']);
 
+/** 结束了的任务在工作台上的状态：失败里再分出被拦下（blocked）和未完成（incomplete）。 */
+export function labEndState(app: App, t: Task): string {
+  if (t.state !== 'failed') return t.state;
+  const traceId = app.control.trace.lookup(`task:${t.id}`);
+  const worker = traceId ? app.store.db.prepare(
+    "SELECT status FROM execution_trace WHERE trace_id=? AND name='worker' ORDER BY started_at DESC,rowid DESC LIMIT 1").get(traceId) as {status?:string}|undefined : undefined;
+  return ['blocked','incomplete'].includes(worker?.status ?? '') ? worker!.status! : t.state;
+}
+
 type ChatEntry = {
   id:string; at:string; role:string; text?:string; status?:string; imported:boolean; taskId?:string;
 };

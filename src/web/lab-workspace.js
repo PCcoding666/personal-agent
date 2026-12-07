@@ -36,9 +36,23 @@ const mac=/Mac|iPhone|iPad/.test(navigator.platform);
 const keys=letter=>mac?'⌘⇧'+letter:'Ctrl+Shift+'+letter;
 const icon=name=>'<svg class="i" aria-hidden="true"><use href="#i-'+name+'"/></svg>';
 const taskDetail=createTaskDetail({panel:$('detail-panel'),api,status,names,why,esc,stamp,duration,
-  liveState:id=>snapshot?.system?.activity.find(item=>item.id===id)?.state});
+  liveState:id=>snapshot?.system?.activity.find(item=>item.id===id)?.state,
+  followUps:id=>{
+    const entry=snapshot?.timeline?.find(e=>e.kind==='task'&&e.task.id===id&&(e.followUps?.length||e.instruction));
+    return entry&&{followUps:entry.followUps,instruction:entry.instruction,build:()=>conversation.followUpButtons(entry)};
+  }});
 const conversation=createConversation({messages:$('messages'),inbox:$('inbox-list'),status,names,why,
-  onDetails:openDetails,onOpenTask:openTask,onAction:act,onError:showError});
+  onDetails:openDetails,onOpenTask:openTask,onAction:act,onEdit:editInstruction,onError:showError});
+// 「改一下再发」：把原指令放回输入框，不覆盖已经写了一半的内容。
+function editInstruction(text) {
+  const input=$('input');
+  if(input.value.trim()&&input.value.trim()!==text&&!confirm('输入框里已有内容，替换成原来的指令吗？'))return;
+  input.value=text;
+  input.dispatchEvent(new Event('input',{bubbles:true}));
+  if(drawer.matches(':modal'))closePanel();
+  input.focus();
+  input.setSelectionRange(text.length,text.length);
+}
 
 async function api(path,method='GET',body) {
   const response=await fetch(path,{method,cache:'no-store',headers:body?{'content-type':'application/json'}:{},body:body?JSON.stringify(body):undefined});
@@ -261,7 +275,7 @@ async function load() {
     lastConnectionError='';
     $('title').textContent=data.session.title;document.title=data.session.title+' · PA';
     syncInbox(data.inbox.length);
-    conversation.render(data);setEmpty(data.timeline.length===0);
+    conversation.render(data);taskDetail.syncActions();setEmpty(data.timeline.length===0);
     if(panel==='phone') renderPhone();
     if(panel==='system') renderSystem();
     if(panel==='detail') void taskDetail.refresh();

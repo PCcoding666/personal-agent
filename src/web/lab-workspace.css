@@ -162,6 +162,10 @@ main { position: relative; display: flex; flex-direction: column; min-width: 0; 
 .task-answer input, .task-answer textarea { flex: 1; min-width: 0; padding: 7px 10px; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--bg); }
 .task-answer button { align-self: end; }
 .task-actions button, .inbox-item button { color: var(--accent); font-size: 13px; }
+.task-actions button.primary, .detail-actions button.primary { color: #fff; }
+.detail-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.detail-actions button { font-size: 13px; }
+.detail-actions button:not(.primary) { color: var(--accent); }
 .nearby-card { padding: 0; }
 .nearby-heading { background: var(--accent-wash); border-radius: 10px; padding: 9px 12px; }
 .nearby-heading h3 { margin: 2px 0; }

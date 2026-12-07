@@ -386,11 +386,14 @@ export class ControlService {
     await this.closeExpiredApprovals(); // 先清掉等过期审批的死任务，Router 看到的都是还能推进的任务
     const traceId=ev.kind === 'dm' ? this.trace.id(`event:${ev.id}`) : undefined;
     const routeSpan=traceId ? this.trace.start(traceId,'route') : undefined;
+    // 工作台的「重试」「换一种方式」：任务已由工作台按规则定好，不再经过模型。只认工作台来的事件。
+    const followUp = ev.kind === 'dm' && ev.source.startsWith('lab:') ? followUpPayload(ev.payload) : undefined;
     let decision: RouterDecision;
     try {
       const selection = ev.kind === 'dm' ? nearbySelectionDecision(this.store.db, ev, this.now(), this.weixinBinding()) : undefined;
-      decision = selection ?? await router.decide(ev, this.tasksForEvent(ev), this.routerContext(ev));
-      if (decision.action === 'new_task' && decision.args?.scenario === 'event_registration') {
+      decision = followUp?.decision ?? selection ?? await router.decide(ev, this.tasksForEvent(ev), this.routerContext(ev));
+      // 重试沿用的是当初已经核对过的报名入口，不再按这次的显示文字重新核对。
+      if (!followUp && decision.action === 'new_task' && decision.args?.scenario === 'event_registration') {
         const url = String((decision.args.registrationTarget as {url?:string})?.url ?? '');
         const explicit: string[] = ev.text.match(/https:\/\/[^\s<>()\[\]，。；、！？“”【】]+/gi) ?? [];
         if (!url || (!explicit.includes(url) && this.routerContext(ev).recentRegistrationPage?.() !== url)) {
@@ -429,7 +432,7 @@ export class ControlService {
         try {
           task=this.store.createTask(ev.ownerId,decision.title,decision.kind,ev.kind);
           if(traceId)this.trace.link(`task:${task.id}`,traceId);
-          this.store.updateTask(task.id,{checkpoint:{args:decision.args,traceId}});
+          this.store.updateTask(task.id,{checkpoint:{args:decision.args,traceId,...(followUp?{followUpOf:followUp.from}:{})}});
           this.store.enqueueForTask(task.id,ev.id);
           this.store.setEventStatus(ev.id,'delivered',task.id);
           this.store.db.exec('COMMIT');
@@ -1150,4 +1153,12 @@ export class ControlService {
   async idle(): Promise<void> {
     while (this.inflight.size > 0 || this.localRouting.size>0) await Promise.allSettled([...this.inflight,...this.localRouting.values()]);
   }
+}
+
+/** 工作台写进事件的重试/换路径信息；形状不对就当作普通指示交给 Router。 */
+function followUpPayload(payload: unknown): { from: string; decision: RouterDecision & { action: 'new_task' } } | undefined {
+  const f = (payload as { followUp?: { from?: unknown; decision?: any } } | undefined)?.followUp;
+  const d = f?.decision;
+  if (typeof f?.from !== 'string' || d?.action !== 'new_task' || typeof d.kind !== 'string' || typeof d.title !== 'string') return undefined;
+  return { from: f.from, decision: d };
 }
