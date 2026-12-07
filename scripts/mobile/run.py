@@ -496,13 +496,19 @@ async def connect_wirelessly(driver, trace, latch, handshake=None):
 
 async def diagnose_usb_failure(serial, portal_package):
     from async_adbutils import adb
+    from virtual_display import A11Y_PROBE_CMD, parse_a11y_probe
     state = accessibility = responds = None
     try:
         dev = await adb.device(serial=serial)
         state = await asyncio.wait_for(dev.get_state(), 5)
         if state == 'device':
-            services = await asyncio.wait_for(dev.shell('settings get secure enabled_accessibility_services'), 5)
-            accessibility = portal_package in str(services)
+            probe = await asyncio.wait_for(dev.shell(A11Y_PROBE_CMD), 8)
+            parsed = parse_a11y_probe(probe, portal_package)
+            if parsed is not None:
+                accessibility = parsed
+            else:
+                services = await asyncio.wait_for(dev.shell('settings get secure enabled_accessibility_services'), 5)
+                accessibility = portal_package in str(services)
             ping = await asyncio.wait_for(dev.shell(f'content query --uri content://{portal_package}/ping'), 5)
             responds = 'pong' in str(ping)
     except Exception:

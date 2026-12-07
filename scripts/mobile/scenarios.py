@@ -2,6 +2,8 @@
 import re
 import unicodedata
 
+from mobile_trace import DeviceConnectionError
+
 WATER_GOAL = (
     '仅在淘宝测试矿泉水整箱商品的搜索、规格和配送信息。先搜索“矿泉水整箱”，'
     '打开一款矿泉水商品详情，查看容量、每箱瓶数、价格和配送信息。'
@@ -43,7 +45,23 @@ async def generic_target(driver, req):
         return allowed_package(req, package)
     name = req.get('appName')
     package = req.get('expectedPackage')
-    apps = [app for app in await driver.get_apps(include_system=True) if isinstance(app.get('package'), str)]
+    try:
+        raw_apps = await driver.get_apps(include_system=True)
+    except DeviceConnectionError:
+        raise
+    except Exception as exc:
+        if 'Accessibility service not available' in str(exc):
+            raise DeviceConnectionError(
+                'portal_unavailable',
+                '手机在线，但 Mobilerun Portal 的无障碍服务未启用或已停止。请到手机「设置 → 更多设置 → 无障碍 → 已下载的应用 → Mobilerun Portal」重新打开后重试。手机未执行任何操作。',
+            ) from exc
+        raise
+    apps = [app for app in raw_apps if isinstance(app.get('package'), str)]
+    if not apps:
+        raise DeviceConnectionError(
+            'portal_unavailable',
+            '无法从手机读取已安装应用列表，请确认手机上的 Mobilerun Portal 无障碍服务已开启（设置 → 更多设置 → 无障碍 → 已下载的应用 → Mobilerun Portal）。',
+        )
     if isinstance(req.get('allowedPackages'), list):
         # A guest's name is matched only against the listed apps, so an ambiguous name cannot enumerate the others.
         listed = [app for app in apps if app['package'] in req['allowedPackages']]

@@ -32,10 +32,58 @@ DEVICE_DIR = '/data/local/tmp'
 
 
 PATCHED_PORTAL = re.compile(r'versionName=\S+-pa\d*\s')
+PORTAL_A11Y_MESSAGE = (
+    '手机在线，但 Mobilerun Portal 的无障碍服务未启用或已停止。'
+    '请到手机「设置 → 更多设置 → 无障碍 → 已下载的应用 → Mobilerun Portal」重新打开后重试。手机未执行任何操作。'
+)
 
 
 def portal_supports_target_display(dumpsys_package):
     return bool(PATCHED_PORTAL.search((dumpsys_package or '') + '\n'))
+
+
+A11Y_MARK = '@@PA_A11Y@@'
+A11Y_PROBE_CMD = (
+    'settings get secure accessibility_enabled'
+    f'; echo {A11Y_MARK}; '
+    'settings get secure enabled_accessibility_services'
+    f'; echo {A11Y_MARK}; '
+    'dumpsys accessibility | grep "Crashed services"'
+)
+_SHELL_ERROR = re.compile(r'can\'t find service|error|exception|not found|inaccessible|permission denied', re.I)
+
+
+def portal_accessibility_enabled(enabled_flag, services, crashed='', portal_package='com.mobilerun.portal'):
+    """Return True/False when Android accessibility state is readable, or None if unrecognizable."""
+    flag = str(enabled_flag or '').strip()
+    if flag in ('0', 'null'):
+        return False
+    if flag != '1':
+        return None
+    raw_services = str(services or '').strip()
+    if '\n' in raw_services or _SHELL_ERROR.search(raw_services):
+        return None
+
+    def is_portal(entry):
+        pkg, sep, cls = entry.strip().partition('/')
+        return bool(sep) and pkg == portal_package and (
+            cls == 'MobilerunAccessibilityService' or cls.endswith('.MobilerunAccessibilityService')
+        )
+
+    enabled = any(is_portal(entry) for entry in raw_services.split(':'))
+    crashed_now = any(
+        is_portal(entry)
+        for m in re.finditer(r'Crashed services:\{(.*)\}', str(crashed or ''))
+        for entry in re.split(r'[{},\s]+', m.group(1))
+    )
+    return enabled and not crashed_now
+
+
+def parse_a11y_probe(output, portal_package='com.mobilerun.portal'):
+    parts = str(output or '').split(A11Y_MARK)
+    if len(parts) != 3:
+        return None
+    return portal_accessibility_enabled(parts[0], parts[1], parts[2], portal_package)
 
 
 class DisplayFocusLost(RuntimeError):
@@ -225,13 +273,40 @@ def display_driver_class(base):
 
         async def _probe_portal(self, portal):
             # The upstream probe reads the main screen, which may be locked or mid-transition.
-            # This mode reads only the hidden display, so a version answer proves the Portal is up.
+            # This mode reads only the hidden display, so verify Portal version plus accessibility state
+            # (the version provider answers even when the accessibility service is off).
             try:
                 await portal.connect()
                 version = await asyncio.wait_for(portal.get_version(), 10)
-                return bool(re.match(r'\d+\.\d+', str(version)))
+                if not re.match(r'\d+\.\d+', str(version)):
+                    return False
             except Exception:
                 return False
+            dev = getattr(self, 'device', None) or getattr(portal, 'device', None)
+            if dev is not None:
+                try:
+                    probe = await asyncio.wait_for(dev.shell(A11Y_PROBE_CMD), 10)
+                except Exception:
+                    return True
+                if parse_a11y_probe(probe) is False:
+                    return False
+            return True
+
+        async def get_apps(self, include_system=True):
+            return await self._bounded(self._get_apps(include_system), READ_DEADLINE)
+
+        async def _get_apps(self, include_system=True):
+            await self.ensure_connected()
+            apps = await super().get_apps(include_system=include_system)
+            if apps:
+                return apps
+            raw = str(await self.device.shell('content query --uri content://com.mobilerun.portal/packages') or '')
+            if 'Accessibility service not available' in raw:
+                raise DeviceConnectionError('portal_unavailable', PORTAL_A11Y_MESSAGE)
+            err_match = re.search(r'"error"\s*:\s*"([^"]{1,160})"', raw)
+            if err_match:
+                raise DeviceConnectionError('portal_unavailable', f'手机 Portal 读取已安装应用失败：{err_match.group(1)}。')
+            return apps
 
         async def _setup_portal_keyboard(self):
             # Text goes straight to the hidden display's field; never change the person's keyboard.

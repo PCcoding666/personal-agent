@@ -95,6 +95,62 @@ class DriverTests(unittest.IsolatedAsyncioTestCase):
         d=self.driver(); await d._setup_portal_keyboard()
         self.assertTrue(d._portal_keyboard_available); self.assertEqual(d.device.cmds,[])
 
+    async def test_probe_portal_rejects_disabled_or_crashed_accessibility(self):
+        self.assertTrue(vd.portal_accessibility_enabled('1', 'com.mobilerun.portal/.MobilerunAccessibilityService', ''))
+        self.assertFalse(vd.portal_accessibility_enabled('0', 'com.mobilerun.portal/.MobilerunAccessibilityService', ''))
+        self.assertFalse(vd.portal_accessibility_enabled('null', 'null', ''))
+        self.assertFalse(vd.portal_accessibility_enabled('1', 'com.android.settings/.accessibility.AccessibilityMenuService', ''))
+        self.assertFalse(vd.portal_accessibility_enabled('1', 'com.mobilerun.portal/.FakeMobilerunAccessibilityService', ''))
+        self.assertFalse(vd.portal_accessibility_enabled('1', 'com.mobilerun.portal/.MobilerunAccessibilityService',
+                                                         'Crashed services:{}\nCrashed services:{com.mobilerun.portal/.MobilerunAccessibilityService}'))
+        self.assertIsNone(vd.portal_accessibility_enabled('ok', 'ok', 'ok'))
+        self.assertIsNone(vd.portal_accessibility_enabled('1', "cmd: Can't find service: settings", ''))
+
+        class FakePortal:
+            async def connect(self): pass
+            async def get_version(self): return '0.7.28-pa3'
+
+        d = self.driver()
+        async def a11y_off(cmd, encoding='utf-8'):
+            if vd.A11Y_MARK in cmd:
+                return f'1\n{vd.A11Y_MARK}\ncom.android.settings/.AccessibilityMenuService\n{vd.A11Y_MARK}\n'
+            return 'ok'
+        d.device.shell = a11y_off
+        self.assertFalse(await d._probe_portal(FakePortal()))
+
+        async def a11y_on(cmd, encoding='utf-8'):
+            if vd.A11Y_MARK in cmd:
+                return f'1\n{vd.A11Y_MARK}\ncom.mobilerun.portal/com.mobilerun.portal.service.MobilerunAccessibilityService\n{vd.A11Y_MARK}\n'
+            return 'ok'
+        d.device.shell = a11y_on
+        self.assertTrue(await d._probe_portal(FakePortal()))
+
+    async def test_get_apps_surfaces_accessibility_error_when_empty(self):
+        from mobile_trace import DeviceConnectionError
+        d = self.driver()
+        Base.get_apps = lambda self, include_system=True: asyncio.sleep(0, [])
+        async def a11y_error(cmd, encoding='utf-8'):
+            if 'content://com.mobilerun.portal/packages' in cmd:
+                return 'Row: 0 result={"status":"error","error":"Accessibility service not available"}\n'
+            return 'ok'
+        d.device.shell = a11y_error
+        try:
+            with self.assertRaises(DeviceConnectionError) as caught:
+                await d.get_apps(include_system=True)
+            self.assertEqual(caught.exception.code, 'portal_unavailable')
+            self.assertIn('无障碍', str(caught.exception))
+
+            async def other_error(cmd, encoding='utf-8'):
+                if 'content://com.mobilerun.portal/packages' in cmd:
+                    return 'Row: 0 result={"status":"error","error":"permission denied"}\n'
+                return 'ok'
+            d.device.shell = other_error
+            with self.assertRaises(DeviceConnectionError) as caught2:
+                await d.get_apps(include_system=True)
+            self.assertIn('permission denied', str(caught2.exception))
+        finally:
+            del Base.get_apps
+
 
 
 STACKS = """RootTask id=9 bounds=[0,0][1220,2712] displayId=0 userId=0
