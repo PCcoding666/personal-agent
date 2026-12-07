@@ -54,7 +54,15 @@ export interface RouterProvider {
 
 export interface RouterContext {
   trackedCases?():Record<string,unknown>[];
-  runtimeState?(): {observedAt:string;routerModel:string;mobileModel:string;mobileEnabled:boolean;activeMobileTasks:{id:string;title:string;state:string}[]};
+  runtimeState?(): {
+    observedAt: string;
+    routerModel: string;
+    mobileModel: string;
+    mobileEnabled: boolean;
+    computerEnabled?: boolean;
+    allowedMobileApps?: string[];
+    activeMobileTasks: { id: string; title: string; state: string }[];
+  };
   recentRegistrationPage?(): string | undefined;
   recentDialogue?(): {role: 'user' | 'assistant'; content: string}[];
   search(query: string, limit?: number): RecallHit[];

@@ -77,8 +77,10 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
     ...(scenario==='meituan_waima'?{orderTarget:publicWaimaTarget(cp.args?.orderTarget)}:{}),
     ...(scenario === 'nearby_restaurants' ? {nearbyQuery:cp.args.nearbyQuery.trim()} : {}), ...(queueTarget ? {queueTarget} : {}), ...(['meituan_booking','dianping_booking'].includes(scenario) ? {bookingTarget,verifyRestaurant:true}: {}) };
   if (!tools.autoApprove('mobile_task', plan) && (!cp.approvalId || !tools.isApproved(cp.approvalId, plan))) {
-    cp.approvalId = tools.requestApproval('手机界面测试（不提交订单或预订）', plan);
-    return { status: 'waiting_user', reason: 'approval', approvalId: cp.approvalId, prompt: `在 ${tools.guestTask?'手机':opts.device} 测试手机界面，不提交订单或预订：\n${plan.goal}`, checkpoint: cp };
+    const appHint = plan.scenario === 'generic_mobile' ? (plan.appName ?? plan.expectedPackage ?? (plan.currentApp ? '当前应用' : undefined)) : undefined;
+    const summary = appHint ? `手机界面测试：${appHint}（不提交订单或预订）` : '手机界面测试（不提交订单或预订）';
+    cp.approvalId = tools.requestApproval(summary, plan);
+    return { status: 'waiting_user', reason: 'approval', approvalId: cp.approvalId, prompt: `在 ${tools.guestTask?'手机':opts.device}${appHint ? ` 打开「${appHint}」` : ''}测试手机界面，不提交订单或预订：\n${plan.goal}`, checkpoint: cp };
   }
   if(cp.humanVerification) {
     // Only an explicit user answer can resume this paused, read-only action.

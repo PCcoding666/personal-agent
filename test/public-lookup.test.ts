@@ -6,16 +6,37 @@ import { dm } from './helpers.ts';
 
 const context = { search: () => [], recentSessions: () => [], runners: () => [] };
 const question = '你帮我订一个12月份火山引擎AI原动力大会的票';
-test('an unsupported booking request is routed to public lookup even after a capability refusal', async () => {
-  const chat = async () => JSON.stringify({ action: 'reply', text: '暂不支持这个场景' });
-  for (const router of [new KeywordRouter(), new LlmRouter({ name: 'test', chat }, 'fixture')]) {
-    const decision = await router.decide(dm(question), [], context);
-    assert.equal(decision.action, 'new_task');
-    if (decision.action === 'new_task') {
-      assert.equal(decision.kind, 'public_lookup');
-      assert.equal(decision.args?.query, question);
-    }
-    assert.equal((await router.decide(dm('为什么刚才帮我订这个票会失败？'), [], context)).action, 'reply');
+test('offline KeywordRouter routes public booking requests to public lookup without hijacking questions', async () => {
+  const router = new KeywordRouter();
+  const decision = await router.decide(dm(question), [], context);
+  assert.equal(decision.action, 'new_task');
+  if (decision.action === 'new_task') {
+    assert.equal(decision.kind, 'public_lookup');
+    assert.equal(decision.args?.query, question);
+  }
+  assert.equal((await router.decide(dm('为什么刚才帮我订这个票会失败？'), [], context)).action, 'reply');
+});
+
+test('LlmRouter keeps the planner decision instead of forcing public_lookup fallback', async () => {
+  const replyRouter = new LlmRouter({ name: 'test', chat: async () => JSON.stringify({ action: 'reply', text: '暂不支持这个场景' }) }, 'fixture');
+  const replyDecision = await replyRouter.decide(dm(question), [], context);
+  assert.deepEqual(replyDecision, { action: 'reply', text: '暂不支持这个场景' });
+
+  const mobileRouter = new LlmRouter({
+    name: 'test',
+    chat: async () => JSON.stringify({
+      action: 'new_task',
+      kind: 'mobile_task',
+      title: '美团查询一次性内裤',
+      args: { scenario: 'generic_mobile', appName: '美团', goal: '在美团搜索 5 条装一次性内裤并查看价格和配送' },
+    }),
+  }, 'fixture');
+  const mobileDecision = await mobileRouter.decide(dm('可以帮我买5条一次性内裤吗？'), [], context);
+  assert.equal(mobileDecision.action, 'new_task');
+  if (mobileDecision.action === 'new_task') {
+    assert.equal(mobileDecision.kind, 'mobile_task');
+    assert.equal(mobileDecision.args?.scenario, 'generic_mobile');
+    assert.equal(mobileDecision.args?.appName, '美团');
   }
 });
 
