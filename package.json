@@ -13,7 +13,9 @@
     "mcp": "node --no-warnings src/mcp/server.ts",
     "demo": "node --no-warnings scripts/demo.ts",
     "test": "node --no-warnings --test test/*.test.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "verify:guards": "node --no-warnings src/main.ts verify guards",
+    "verify:smoke": "node --no-warnings src/main.ts verify smoke --dry-run"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

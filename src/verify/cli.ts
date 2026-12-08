@@ -1,0 +1,119 @@
+import { execSync } from 'node:child_process';
+import { resolve } from 'node:path';
+import type { AppConfig } from '../core/config.ts';
+import { checkPrReportGate, runAllGuards } from './guards.ts';
+import { runSmoke } from './smoke.ts';
+import { captureWorkbenchScenario, renderRegressionHtml, verifyHtmlFile } from './visual-e2e.ts';
+
+function flagValue(args: string[], flag: string): string | undefined {
+  const idx = args.indexOf(flag);
+  return idx >= 0 && args[idx + 1] && !args[idx + 1].startsWith('--') ? args[idx + 1] : undefined;
+}
+
+export async function verifyCommand(args: string[], config: AppConfig, root = process.cwd()): Promise<void> {
+  const [sub, ...rest] = args;
+  const asJson = rest.includes('--json');
+
+  if (!sub || sub === 'help' || sub === '-h' || sub === '--help') {
+    console.log(`用法：
+  pa verify guards [--json]                                  运行架构分层、清洁脱敏与 feature-map 静态护栏
+  pa verify pr-gate [--base origin/main] [--json]            校验当前 PR 是否附带合规前后对比视觉 HTML 报告
+  pa verify smoke [--dry-run] [--cases OL-01,RM-02] [--model ...] [--name ...]  运行 4 题真机/真模型标准冒烟
+  pa verify visual [--before <dir>] [--after <dir>] [--out <htmlPath>] [--title <标题>]  运行真实无头 Chrome 前后对比视觉回归
+  pa verify html-check <htmlPath>                            使用无头 Chrome 检查归档 HTML 是否零破图、零报错`);
+    return;
+  }
+
+  if (sub === 'guards') {
+    const res = runAllGuards(root);
+    if (asJson) console.log(JSON.stringify(res, null, 2));
+    else {
+      for (const c of res.checks) {
+        console.log(`${c.ok ? '✓' : '✖'} [${c.name}] ${c.details.join('；')}`);
+      }
+    }
+    if (!res.ok) process.exitCode = 1;
+    return;
+  }
+
+  if (sub === 'pr-gate') {
+    const baseRef = flagValue(rest, '--base') ?? 'origin/main';
+    const res = checkPrReportGate(root, { baseRef });
+    if (asJson) console.log(JSON.stringify(res, null, 2));
+    else console.log(`${res.ok ? '✓' : '✖'} [${res.name}] ${res.details.join('；')}`);
+    if (!res.ok) process.exitCode = 1;
+    return;
+  }
+
+  if (sub === 'smoke') {
+    const dryRun = rest.includes('--dry-run');
+    const rawCases = flagValue(rest, '--cases');
+    const cases = rawCases ? rawCases.split(',').map(s => s.trim()).filter(Boolean) : undefined;
+    const model = flagValue(rest, '--model');
+    const name = flagValue(rest, '--name');
+    const res = await runSmoke(root, config, { cases, model, name, dryRun });
+    if (asJson || dryRun) console.log(JSON.stringify(res, null, 2));
+    else console.log(`${res.ok ? '✓' : '✖'} smoke (${res.cases.map(c => c.id).join(', ')}): ${res.reasons.join('；') || '执行完成'}`);
+    if (!res.ok) process.exitCode = 1;
+    return;
+  }
+
+  if (sub === 'html-check') {
+    const htmlPath = rest.find(a => !a.startsWith('--'));
+    if (!htmlPath) throw new Error('用法：pa verify html-check <htmlPath>');
+    const res = await verifyHtmlFile(htmlPath);
+    if (asJson) console.log(JSON.stringify(res, null, 2));
+    else console.log(`${res.ok ? '✓' : '✖'} html-check ${res.htmlPath}: imgs=${res.totalImgs}, broken=${res.brokenImgs.length}, lightbox=${res.lightboxOpen}, assertions=${res.assertionsTotal}`);
+    if (!res.ok) process.exitCode = 1;
+    return;
+  }
+
+  if (sub === 'visual') {
+    const afterRoot = resolve(flagValue(rest, '--after') ?? root);
+    const beforeRoot = flagValue(rest, '--before') ? resolve(flagValue(rest, '--before')!) : undefined;
+    const outPath = resolve(flagValue(rest, '--out') ?? 'docs/pr-reports/pr-visual-check.html');
+    const title = flagValue(rest, '--title') ?? 'Personal Agent 工作台前后对比视觉回归报告';
+
+    const afterCap = await captureWorkbenchScenario(afterRoot, 'after', 'workbench-two-phase');
+    const beforeCap = beforeRoot ? await captureWorkbenchScenario(beforeRoot, 'before', 'workbench-two-phase') : undefined;
+    const beforeCommit = beforeCap?.commit ?? execSync('git rev-parse --short HEAD', { cwd: afterRoot, encoding: 'utf8' }).trim();
+
+    const written = renderRegressionHtml(
+      {
+        title,
+        subtitle: '由 pa verify visual 启动真实无头 Chrome 执行 /lab 与 /tasks 交互后自动捕获并验证',
+        beforeCommit,
+        afterCommit: afterCap.commit,
+        generatedAt: new Date().toISOString(),
+        boundaryNotes: [
+          'Web 工作台 /lab、审批卡、抽屉、/tasks 轨迹页与 SQLite 状态机由无头 Google Chrome 真实运行截取。',
+          '手机端与 LLM Router 在未连接真机与 API 密钥时使用确定性替身执行。',
+        ],
+        assertions: afterCap.assertions,
+        scenarios: [
+          {
+            id: 'workbench-two-phase',
+            code: 'V-WB',
+            title: '工作台两阶段审批与任务轨迹回归',
+            subtitle: '在 Chrome 中发起任务、验证过程审批卡、打开执行详情、同意写入并在 /tasks 核对步骤轨迹。',
+            beforePoints: beforeCap ? ['基线分支实测捕获，见左侧真实截图'] : ['未传入 --before 工作树，展示当前分支单端回归'],
+            afterPoints: afterCap.assertions.map(a => `${a.name}: ${a.passed ? '通过' : '失败'}`),
+            beforeShots: beforeCap?.shots ?? [],
+            afterShots: afterCap.shots,
+            beforeTrace: beforeCap?.traceDetail,
+            afterTrace: afterCap.traceDetail,
+            beforeRaw: beforeCap,
+            afterRaw: afterCap,
+          },
+        ],
+      },
+      outPath,
+    );
+    const check = await verifyHtmlFile(written.path);
+    console.log(JSON.stringify({ written, check }, null, 2));
+    if (!check.ok) process.exitCode = 1;
+    return;
+  }
+
+  throw new Error(`未知 verify 子命令：${sub}`);
+}

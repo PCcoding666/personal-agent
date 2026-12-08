@@ -22,6 +22,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       - name: Set up Node.js
         uses: actions/setup-node@v7
@@ -35,6 +36,13 @@ jobs:
 
       - name: Typecheck
         run: npm run typecheck
+
+      - name: Run static & feature-map guards
+        run: npm run verify:guards
+
+      - name: Check PR visual report gate
+        if: github.event_name == 'pull_request'
+        run: node --no-warnings src/main.ts verify pr-gate --base "origin/${{ github.base_ref }}"
 
       - name: Run Node tests
         run: npm test
