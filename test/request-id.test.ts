@@ -326,3 +326,68 @@ test('pa trace CLI 以只读模式查询 requestId 与 --recent，0 DB 写入', 
     check.close();
   }
 });
+
+test('new_task -> waiting_event -> append -> done 续跑将 worker/result_send/消息归因到触发本次续跑的 req2', async () => {
+  const seenWorkerReqs: Array<string | undefined> = [];
+  let workerCall = 0;
+  let lastTaskId = '';
+  let routerTurn = 0;
+  const app = await setup({}, [
+    {
+      name: 'resume-router-and-worker',
+      apply(ctx) {
+        ctx.router = {
+          async decide() {
+            routerTurn++;
+            if (routerTurn === 1) {
+              return { action: 'new_task', title: '两轮等待事件任务', kind: 'run', args: { harness: 'codex', cwd: '/tmp', prompt: 'p1' }, ack: '第1轮受理' };
+            }
+            return { action: 'append', taskId: lastTaskId, ack: '第2轮追加已收到' };
+          },
+        };
+        ctx.workers.set('builtin', {
+          name: 'builtin',
+          async run(task: any) {
+            workerCall++;
+            seenWorkerReqs.push(task.requestId);
+            if (workerCall === 1) return { status: 'waiting_event', checkpoint: { turn: 1 } };
+            return { status: 'done', summary: '二轮已完成' };
+          },
+        } as any);
+      },
+    },
+  ]);
+  const server = await startWeb(app, 0);
+  try {
+    const r1 = await app.control.ingest({ ...dm('发起第一轮'), externalId: 'resume-1' });
+    assert.equal(r1.outcome, 'routed');
+    assert.equal(r1.decision, 'new_task');
+    lastTaskId = r1.taskId!;
+    const req1 = r1.requestId!;
+    await app.control.idle();
+
+    const r2 = await app.control.ingest({ ...dm(`继续任务 ${lastTaskId}`), externalId: 'resume-2' });
+    assert.equal(r2.outcome, 'routed');
+    assert.equal(r2.decision, 'append');
+    const req2 = r2.requestId!;
+    assert.notEqual(req2, req1);
+    await app.control.idle();
+
+    // 任务原始 requestId 保留为 req1，而 worker 两轮分别拿到 req1 与 req2
+    assert.equal(app.store.getTask(lastTaskId)?.requestId, req1);
+    assert.deepEqual(seenWorkerReqs, [req1, req2]);
+
+    const res = await (await fetch(`${server.url}/api/traces/${req2}`)).json() as any;
+    const workerSpans = res.trace.filter((s: any) => s.name === 'worker');
+    assert.equal(workerSpans.length, 2);
+    assert.equal(workerSpans[0].requestId, req1);
+    assert.equal(workerSpans[1].requestId, req2);
+
+    const sendSpans = res.trace.filter((s: any) => s.name === 'result_send');
+    assert.ok(sendSpans.some((s: any) => s.requestId === req2));
+    assert.ok(res.records.some((r: any) => r.name === 'message_record' && r.requestId === req2 && r.text === '二轮已完成'));
+  } finally {
+    server.close();
+    await app.close();
+  }
+});

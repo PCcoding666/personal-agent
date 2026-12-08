@@ -669,16 +669,19 @@ export class ControlService {
     }
     const runtime = this.ctx.require(this.ctx.workers, this.config.worker.runtime, 'Worker 运行时');
     const inbox = this.store.takeInbox(taskId);
+    const requestId = [...inbox].reverse().map((e) => e.requestId).find(isRequestId)
+      ?? task.requestId
+      ?? (task.checkpoint as { requestId?: string } | undefined)?.requestId;
+    const execTask = requestId && requestId !== task.requestId ? { ...task, requestId } : task;
     if(task.kind==='mobile_task' || task.kind==='orchestrate')this.mobileCancellations.set(task.id,new AbortController());
-    const tools = this.makeTools(task);
-    const requestId = task.requestId ?? (task.checkpoint as { requestId?: string } | undefined)?.requestId;
+    const tools = this.makeTools(execTask);
     const reqTag = requestId ? `[${requestId}] ` : '';
     this.log(`${reqTag}Worker 开始：${taskId}（收件 ${inbox.length} 条）`);
     const traceId=this.trace.lookup(`task:${task.id}`);
     const span=traceId ? this.trace.start(traceId,'worker','execution',undefined,requestId) : undefined;
     let outcome: WorkerOutcome;
     try {
-      outcome = await runtime.run(task, inbox, tools);
+      outcome = await runtime.run(execTask, inbox, tools);
       if(span) this.trace.end(span,outcome.status==='failed'?(outcome.traceStatus ?? 'error'):outcome.status==='waiting_user'?'waiting_user':outcome.status==='waiting_device'?'queued':'success',outcome.status);
     } catch(e) {if(span) this.trace.end(span,'error','worker_exception'); throw e;}
     finally{this.mobileCancellations.delete(task.id);}
@@ -691,7 +694,7 @@ export class ControlService {
     }
     // 运行期间被用户取消：丢弃结果
     if (this.store.getTask(taskId)?.state === 'cancelled') return;
-    await this.applyOutcome(task, outcome);
+    await this.applyOutcome(execTask, outcome);
   }
 
   /** True while a phone task is running in this service. */
@@ -739,19 +742,19 @@ export class ControlService {
           checkpoint:{...checkpoint,args:latest?.args??checkpoint.args,mobileBusyNotified:true},
           wakeAt:new Date(this.now().getTime()+10_000).toISOString(),
         });
-        this.markMobileQueued(this.store.getTask(task.id)!,'mobile_busy');
-        if (!checkpoint.mobileBusyNotified) await this.send(task.ownerId,{type:'text',text:this.mobileQueueAck(task),taskId:task.id,data:quietFor(task)});
+        this.markMobileQueued({ ...this.store.getTask(task.id)!, requestId: task.requestId }, 'mobile_busy');
+        if (!checkpoint.mobileBusyNotified) await this.send(task.ownerId,{type:'text',text:this.mobileQueueAck(task),taskId:task.id,requestId:task.requestId,data:quietFor(task)});
         break;
       }
       case 'done':
         if (o.nearbyCard && await this.finishNearbyTask(task, o.summary, o.nearbyCard)) break;
         this.store.updateTask(task.id, { state: 'done', result: o.summary, checkpoint: undefined }, true);
         this.store.unsubscribeTask(task.id);
-        await this.send(task.ownerId, { type: 'text', text: o.summary, taskId: task.id, data: quietFor(task) });
+        await this.send(task.ownerId, { type: 'text', text: o.summary, taskId: task.id, requestId: task.requestId, data: quietFor(task) });
         break;
       case 'failed':
         this.store.updateTask(task.id, { state: 'failed', result: o.error }, true);
-        await this.send(task.ownerId, { type: 'text', text: o.traceStatus==='incomplete' ? o.error : `任务「${task.title}」失败：${o.error}`, taskId: task.id, data: quietFor(task) });
+        await this.send(task.ownerId, { type: 'text', text: o.traceStatus==='incomplete' ? o.error : `任务「${task.title}」失败：${o.error}`, taskId: task.id, requestId: task.requestId, data: quietFor(task) });
         break;
       case 'waiting_event':
         this.store.updateTask(task.id, { state: 'waiting_event', checkpoint: o.checkpoint, waitingFor: 'event', wakeAt: o.wakeAt }, true);
@@ -766,7 +769,7 @@ export class ControlService {
             const traceId=this.trace.lookup(`task:${task.id}`);
             if (traceId) this.trace.start(traceId, 'screen_unlock_wait', 'user_wait', undefined, task.requestId);
             if (wait.unlockNoticeSent!==true) await this.send(task.ownerId, {
-              type:'text', text:o.prompt, taskId:task.id, data:{...quietFor(task), screenUnlockNotice:true},
+              type:'text', text:o.prompt, taskId:task.id, requestId:task.requestId, data:{...quietFor(task), screenUnlockNotice:true},
             });
             break;
           }
@@ -801,7 +804,7 @@ export class ControlService {
         const msgData = task.kind==='mobile_task' && o.reason==='question' && ((o.checkpoint as any)?.humanVerification || (o.checkpoint as any)?.waitReason === 'registration_choice')
           ? {naturalReply:true}
           : previewImage ? { previewImage } : undefined;
-        await this.send(task.ownerId, { type, text: o.prompt, taskId: task.id, approvalId: o.approvalId, data: msgData });
+        await this.send(task.ownerId, { type, text: o.prompt, taskId: task.id, approvalId: o.approvalId, requestId: task.requestId, data: msgData });
         break;
       }
     }
@@ -848,14 +851,14 @@ export class ControlService {
       subscribe: (topicKey) => { if (!guest) this.store.subscribe(task.ownerId, topicKey, task.id); },
       guestTask: !!guest,
       guestApps: guest ? guest.perms.apps : undefined,
-      notify: (text) => this.send(task.ownerId, { type: 'text', text, taskId: task.id, data: quietFor(task) }),
+      notify: (text) => this.send(task.ownerId, { type: 'text', text, taskId: task.id, requestId, data: quietFor(task) }),
       requestApproval: (summary, content) => this.store.createApproval(task.id, task.ownerId, summary, content, ttl),
       isApproved: (id, content) => this.store.isApprovalValid(id, content),
       autoApprove: (kind, content) => {
         if (guest && kind !== 'mobile_task') return false;
         if (kind === 'mobile_task' && (content as { mode?: string } | undefined)?.mode === 'commit_action') return false;
         const traceId=this.trace.lookup(`task:${task.id}`);
-        const span=traceId ? this.trace.start(traceId,'approval_policy','execution',undefined,task.requestId) : undefined;
+        const span=traceId ? this.trace.start(traceId,'approval_policy','execution',undefined,requestId) : undefined;
         const writeQueue=false; // ticket taking no longer needs a separate approval
         const allowed=!!this.config.approval?.auto && !writeQueue && !(kind==='phone_call' && ((content as any)?.dialer ?? this.config.phone.dialer ?? 'mock')!=='mock');
         if(span) this.trace.end(span,allowed?'success':'waiting_user',allowed?'read_or_configured_auto':'explicit_approval_required');
