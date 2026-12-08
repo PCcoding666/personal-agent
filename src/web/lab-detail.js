@@ -37,7 +37,7 @@ export function createTaskDetail({panel, api, status, names, why, esc, stamp, du
     }
     if(receipts.length) parts.push(section('delivery','消息回传 · '+receipts.length,'<ul>'+receipts.map(delivery).join('')+'</ul>'));
     parts.push(...data.notices.map(n=>'<p class="detail-meta">'+esc(n)+'</p>'));
-    parts.push('<a href="'+full+'" target="_blank" rel="noopener">在任务页查看完整记录 ↗</a>');
+    parts.push('<a href="'+esc(full)+'" target="_blank" rel="noopener">在任务页查看完整记录 ↗</a>');
     return parts.join('');
   }
   async function refresh() {

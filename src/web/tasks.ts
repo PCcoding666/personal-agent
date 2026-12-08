@@ -107,7 +107,10 @@ export class TaskTraces {
       waitingFor:this.text(row.waiting_for),result:this.text(row.result),wakeAt:row.wake_at,
       elapsedMs:Math.max(0,(TERMINAL.has(row.state)?Date.parse(row.updated_at):Date.now())-Date.parse(row.created_at))};
   }
-  private owned(id:string):Row|undefined {return this.db.prepare('SELECT * FROM tasks WHERE id=? AND owner_id=?').get(id,this.owner) as Row|undefined;}
+  private owned(id:string):Row|undefined {
+    if(!this.has('tasks'))return undefined;
+    return this.db.prepare('SELECT * FROM tasks WHERE id=? AND owner_id=?').get(id,this.owner) as Row|undefined;
+  }
   private link(id:string):{traceId?:string;coverage:'recorded'|'missing'|'ambiguous'} {
     if(!this.has('execution_trace_links')||!this.has('execution_trace'))return {coverage:'missing'};
     const row=this.db.prepare('SELECT trace_id FROM execution_trace_links WHERE key=?').get(`task:${id}`) as Row|undefined;
@@ -119,9 +122,18 @@ export class TaskTraces {
   }
   private traceOwnership(traceId:string):{coverage:'recorded'|'missing'|'ambiguous';taskIds:string[];foreignOwner:boolean} {
     if(!this.has('execution_trace_links'))return {coverage:'missing',taskIds:[],foreignOwner:false};
+    if(this.has('events')){
+      const evLinks=this.db.prepare("SELECT substr(key,7) AS eid FROM execution_trace_links WHERE trace_id=? AND key LIKE 'event:%'").all(traceId) as {eid:string}[];
+      for(const l of evLinks){
+        const ev=this.db.prepare('SELECT owner_id FROM events WHERE id=?').get(Number(l.eid)) as {owner_id:string}|undefined;
+        if(ev && ev.owner_id!==this.owner)return {coverage:'ambiguous',taskIds:[],foreignOwner:true};
+      }
+    }
     const links=this.db.prepare("SELECT substr(key,6) AS task_id FROM execution_trace_links WHERE trace_id=? AND key LIKE 'task:%'").all(traceId) as {task_id:string}[];
     if(!links.length)return {coverage:'missing',taskIds:[],foreignOwner:false};
-    const tasks=links.map(l=>this.db.prepare('SELECT id,owner_id FROM tasks WHERE id=?').get(l.task_id) as {id:string;owner_id:string}|undefined);
+    const tasks=this.has('tasks')
+      ? links.map(l=>this.db.prepare('SELECT id,owner_id FROM tasks WHERE id=?').get(l.task_id) as {id:string;owner_id:string}|undefined)
+      : [];
     if(tasks.some(t=>t && t.owner_id!==this.owner))return {coverage:'ambiguous',taskIds:[],foreignOwner:true};
     const ownedIds=tasks.filter((t):t is {id:string;owner_id:string}=>!!t&&t.owner_id===this.owner).map(t=>t.id);
     if(links.length>1)return {coverage:'ambiguous',taskIds:ownedIds,foreignOwner:false};
@@ -143,6 +155,7 @@ export class TaskTraces {
     const {limit,offset,q}=this.parsePaging(url);
     const state=url.searchParams.get('state');
     if(state!==null&&!STATES.includes(state))throw new Error('invalid_query');
+    if(!this.has('tasks'))return {tasks:[],total:0,limit,offset};
     const conds=['owner_id=?'];
     const args:any[]=[this.owner];
     if(state){conds.push('state=?');args.push(state);}
@@ -176,7 +189,7 @@ export class TaskTraces {
     const where=conds.join(' AND ');
     const total=(this.db.prepare(`SELECT COUNT(*) n FROM events WHERE ${where}`).get(...args) as Row).n;
     const rows=this.db.prepare(`SELECT id,source,status,task_id,received_at,body,${this.hasCol('events','request_id')?'request_id':'NULL AS request_id'} FROM events WHERE ${where} ORDER BY id DESC LIMIT ? OFFSET ?`).all(...args,limit,offset) as Row[];
-    const hasLinks=this.has('execution_trace_links'),hasSteps=this.has('execution_trace'),hasMsgs=this.has('execution_trace_messages');
+    const hasLinks=this.has('execution_trace_links'),hasSteps=this.has('execution_trace'),hasMsgs=this.has('execution_trace_messages')&&this.has('messages');
     const requests=rows.map(r=>{
       let traceId:string|undefined;
       let coverage:'recorded'|'missing'|'ambiguous'='missing';
@@ -316,7 +329,7 @@ export class TaskTraces {
           model:this.text(item.model),
           attempt:Number.isInteger(item.attempt)?item.attempt:1,
           action:code(d.action),
-          ...(typeof d.taskId==='string'?{taskId:d.taskId}:{}),
+          ...(typeof d.taskId==='string' && TASK_ID.test(d.taskId)?{taskId:d.taskId}:{}),
           ...(typeof d.kind==='string'?{kind:code(d.kind)}:{}),
           ...(typeof d.title==='string'?{title:this.text(d.title)}:{}),
           ...(typeof d.reason==='string'?{reason:this.text(d.reason)}:{}),
@@ -394,6 +407,10 @@ export class TaskTraces {
         targetTask=this.db.prepare('SELECT * FROM tasks WHERE owner_id=? AND request_id=?').get(this.owner,id) as Row|undefined;
       }
       if(targetEvent?.task_id && !targetTask)targetTask=this.owned(targetEvent.task_id);
+      if(!targetEvent && !targetTask){
+        if(this.hasCol('events','request_id') && this.db.prepare('SELECT 1 FROM events WHERE request_id=? LIMIT 1').get(id))throw new Error('not_found');
+        if(this.hasCol('tasks','request_id') && this.db.prepare('SELECT 1 FROM tasks WHERE request_id=? LIMIT 1').get(id))throw new Error('not_found');
+      }
       if(!targetEvent && !targetTask && this.has('execution_trace_links')){
         const link=this.db.prepare('SELECT trace_id FROM execution_trace_links WHERE key=?').get(`request:${id}`) as Row|undefined;
         if(link?.trace_id){
@@ -491,8 +508,9 @@ export class TaskTraces {
       const l=this.db.prepare('SELECT trace_id FROM execution_trace_links WHERE key=?').get(`event:${targetEvent.id}`) as Row|undefined;
       if(l?.trace_id){
         const own=this.traceOwnership(l.trace_id);
+        if(own.foreignOwner)throw new Error('not_found');
         if(own.coverage==='ambiguous')ambiguous=true;
-        else if(!own.foreignOwner)traceId=l.trace_id;
+        else traceId=l.trace_id;
       }
     }
     const trace=ambiguous||!traceId?[]:this.traceSteps(traceId);
@@ -500,7 +518,7 @@ export class TaskTraces {
     if(coverage==='missing' && !standaloneRun)notices.push('此请求没有保存细粒度执行轨迹。下方仅显示已有持久化记录。');
     const records:Row[]=[];
     const relatedEvs:Row[]=targetEvent?[targetEvent]:[];
-    if(!targetEvent && traceId && this.has('execution_trace_links') && this.has('events')){
+    if(!ambiguous && !targetEvent && traceId && this.has('execution_trace_links') && this.has('events')){
       const evLinks=this.db.prepare("SELECT substr(key,7) AS eid FROM execution_trace_links WHERE trace_id=? AND key LIKE 'event:%'").all(traceId) as {eid:string}[];
       for(const l of evLinks){
         const e=this.db.prepare(`SELECT id,source,status,task_id,received_at,body,${reqCol} FROM events WHERE id=? AND owner_id=?`).get(Number(l.eid),this.owner) as Row|undefined;

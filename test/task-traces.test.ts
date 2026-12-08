@@ -162,12 +162,32 @@ test('traces endpoints reject invalid ids, isolate owners, fail closed on ambigu
     assert.equal((await f.get(`/api/traces/${foreign.id}`)).status,404);
     assert.equal((await f.get(`/api/traces/${foreignReq}`)).status,404);
 
-    // 共享 traceId 关联两个任务时 fail-closed
+    // 共享 traceId 关联两个任务时 fail-closed（包括不泄露 routerDecisions 与 unrelated events）
     f.app.store.db.prepare('UPDATE execution_trace_links SET trace_id=? WHERE key=?').run(f.ta,`task:${f.b.id}`);
     const amb=(await f.get(`/api/traces/${f.ta}`)).body;
     assert.equal(amb.traceCoverage,'ambiguous');
     assert.deepEqual(amb.trace,[]);
     assert.deepEqual(amb.runs,[]);
+
+    // router.log 脱敏：密钥和敏感头不会原样输出到 routerDecisions
+    const fakeSecret='tok_'+['12345678','abcdef90'].join('');
+    const routerLog=join(f.app.fx.root,'router.log');
+    writeFileSync(routerLog,JSON.stringify({
+      at:'2026-11-01T00:00:00Z',
+      requestId:'req_112233445566',
+      traceId:f.tb,
+      model:`qwen-max token=${fakeSecret}`,
+      attempt:1,
+      decision:{action:'reply',title:`Bearer ${fakeSecret}`,reason:`fail token=${fakeSecret}`,taskId:'bad task id'},
+    })+'\n');
+    const customTraces=new (await import('../src/web/tasks.ts')).TaskTraces({
+      ...f.app,
+      config:{...f.app.config,routerLogPath:routerLog},
+    });
+    const out=customTraces.lookupById(f.tb);
+    assert.equal(out.routerDecisions.length,1);
+    assert.ok(!JSON.stringify(out.routerDecisions[0]).includes(fakeSecret),'routerDecisions 应脱敏密钥');
+    assert.equal(out.routerDecisions[0].taskId,undefined);
   }finally{await f.close();}
 });
 

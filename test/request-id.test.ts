@@ -75,6 +75,10 @@ test('requestId 生成、去重幂等、无任务直接回复与路由失败均�
     assert.equal(rFiltered.outcome, 'filtered_out');
     assert.ok(isRequestId(rFiltered.requestId));
 
+    // 被过滤的非 owner 请求不能通过 /api/traces/:reqId 或 /api/requests/:reqId 查到（必须 404）
+    assert.equal((await fetch(`${server.url}/api/traces/${rFiltered.requestId}`)).status, 404);
+    assert.equal((await fetch(`${server.url}/api/requests/${rFiltered.requestId}`)).status, 404);
+
     // 全部请求列表包含直接回复与路由失败（均归属 me）
     const listRes = await fetch(`${server.url}/api/requests`);
     assert.equal(listRes.status, 200);
