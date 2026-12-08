@@ -21,6 +21,8 @@ function task(goal: string): RouterDecision {
   };
 }
 
+const CROSS_CHANNEL = /(?:，|,|。|\s)(?:再|然后|接着|之后|最后|顺便).*(?:手机|App|美团|小象|淘宝|京东|大众点评|12306|高德|携程|加购|下单|订位|取号|打电话)/iu;
+
 export function computerDecision(text: string): RouterDecision | undefined {
   const explicit = text.match(EXPLICIT);
   if (explicit) {
@@ -30,6 +32,6 @@ export function computerDecision(text: string): RouterDecision | undefined {
   const lead = text.match(LEAD);
   if (!lead) return undefined;
   const goal = text.slice(lead[0].length).trim();
-  if (goal.length < 4 || !ACTION.test(goal)) return undefined;
+  if (goal.length < 4 || !ACTION.test(goal) || CROSS_CHANNEL.test(goal)) return undefined;
   return task(goal);
 }

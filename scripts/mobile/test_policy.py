@@ -175,3 +175,50 @@ class ReadOnlyTransactionTests(unittest.TestCase):
         from policy import check_target
         for label in ['确认','下一步','联系商家','取消订单']:
             check_target({'text':label,'visible':True},'大众点评')
+
+
+class GenericOverlayAndWritePolicyTests(unittest.TestCase):
+    def test_classify_interrupt_overlay_distinguishes_promo_dismiss_and_hard_login_wall(self):
+        promo_ui = SimpleNamespace(
+            phone_state={'packageName': 'ctrip.android.view', 'activityName': 'MainActivity'},
+            elements=[control('新人专属礼包 立即领取', 1), control('领取', 2), control('关闭', 3)],
+        )
+        self.assertEqual(policy.classify_interrupt_overlay(promo_ui), {'kind': 'promo_popup', 'dismissIndex': 3, 'dismissLabel': '关闭'})
+
+        # QQ 可取消的身份验证失效提醒不能误判为硬登录墙
+        qq_ui = SimpleNamespace(
+            phone_state={'packageName': 'com.tencent.mobileqq', 'activityName': 'SplashActivity'},
+            elements=[control('身份验证失效', 1), control('手机号登录', 2), control('取消', 3)],
+        )
+        self.assertIsNone(policy.classify_interrupt_overlay(qq_ui))
+
+        # 纯阻断登录页没有跳过/取消，也没有正常浏览列表
+        login_ui = SimpleNamespace(
+            phone_state={'packageName': 'com.taobao.taobao', 'activityName': 'LoginActivity'},
+            elements=[control('请先登录淘宝', 1), control('本机号码一键登录', 2)],
+        )
+        self.assertEqual(policy.classify_interrupt_overlay(login_ui)['kind'], 'login_wall')
+
+    def test_rebind_similar_target_matches_unique_shifted_non_protected_control(self):
+        old = dict(text='全部美食', className='TextView', resourceId='mt:id/tab', bounds='10,100,200,150', visible=True)
+        shifted = dict(old, index=9, bounds='10,160,200,210')
+        self.assertIs(policy.rebind_similar_target(old, [control('首页', 1), shifted]), shifted)
+        self.assertIsNone(policy.rebind_similar_target(old, [shifted, dict(shifted, index=10)]))
+        pay = dict(text='立即支付', className='Button', resourceId='mt:id/pay', bounds='10,100,200,150', visible=True)
+        self.assertIsNone(policy.rebind_similar_target(pay, [dict(pay, bounds='10,200,200,250')]))
+
+    def test_write_action_allowed_boundaries_and_hard_payment_block(self):
+        for btn in ('立即支付', '确认付款', '微信支付', '输入密码'):
+            ok, reason = policy.write_action_allowed({'text': btn}, 'checkout_preview', '订单总额 19.9元')
+            self.assertFalse(ok)
+            self.assertIn('永远由用户亲自完成', reason)
+
+        self.assertTrue(policy.write_action_allowed({'text': '加入购物车'}, 'add_to_cart')[0])
+        self.assertFalse(policy.write_action_allowed({'text': '立即购买'}, 'add_to_cart')[0])
+        self.assertFalse(policy.write_action_allowed({'text': '提交订单'}, 'add_to_cart')[0])
+
+        self.assertTrue(policy.write_action_allowed({'text': '去结算(1)'}, 'checkout_preview')[0])
+        self.assertFalse(policy.write_action_allowed({'text': '提交订单'}, 'checkout_preview')[0])
+
+        self.assertTrue(policy.write_action_allowed({'text': '确认订座'}, 'free_booking', '免付费在线订座')[0])
+        self.assertFalse(policy.write_action_allowed({'text': '确认订座'}, 'free_booking', '本次预订需支付定金 50 元')[0])

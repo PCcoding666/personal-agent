@@ -6,6 +6,7 @@ import type { AnyConnector } from '../context/connector.ts';
 import type { ContextBundle, SessionInfo } from '../context/types.ts';
 import type { SearchHit } from '../context/store.ts';
 import type { RecallHit } from '../context/recall.ts';
+import type { RouterComputerHealth, RouterPhoneHealth } from '../control/runtime-health.ts';
 
 export interface Plugin {
   name: string;
@@ -54,13 +55,18 @@ export interface RouterProvider {
 
 export interface RouterContext {
   trackedCases?():Record<string,unknown>[];
+  preferences?(): string | undefined;
   runtimeState?(): {
     observedAt: string;
     routerModel: string;
     mobileModel: string;
     mobileEnabled: boolean;
+    mobileVision?: boolean;
     computerEnabled?: boolean;
     allowedMobileApps?: string[];
+    installedMobileApps?: string[];
+    phoneHealth?: RouterPhoneHealth;
+    computerHealth?: RouterComputerHealth;
     activeMobileTasks: { id: string; title: string; state: string }[];
   };
   recentRegistrationPage?(): string | undefined;
@@ -130,6 +136,8 @@ export interface WorkerTools {
   autoApprove(kind: 'run_harness' | 'phone_call' | 'mobile_task' | 'computer_task', content?: unknown): boolean;
   /** 有副作用的操作先登记，结果不明时必须先回查。 */
   actions: ActionLogHandle;
+  /** 被动向控制服务汇报执行通道的健康状态（避免盲飞）。 */
+  reportHealth?(target: 'phone' | 'computer', ok: boolean, reason?: string): void;
   log(msg: string): void;
   now(): Date;
 }

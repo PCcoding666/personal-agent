@@ -29,15 +29,33 @@ export interface MobileOptions {
   controlFile?: string;
   run?: (request: MobileRequest) => Promise<MobileResult>;
 }
+export type MobileWriteAction = 'add_to_cart' | 'checkout_preview' | 'free_booking';
+export const VALID_WRITE_ACTIONS: readonly MobileWriteAction[] = ['add_to_cart', 'checkout_preview', 'free_booking'];
+
+export function isValidWriteAction(value: unknown): value is MobileWriteAction {
+  return typeof value === 'string' && (VALID_WRITE_ACTIONS as readonly string[]).includes(value);
+}
+
+export function writeActionLabel(action: MobileWriteAction): string {
+  switch (action) {
+    case 'add_to_cart': return '加入购物车';
+    case 'checkout_preview': return '停在结算确认页';
+    case 'free_booking': return '提交免付费预订';
+  }
+}
+
 export interface MobileRequest extends Omit<MobileOptions, 'run'> {
   traceId?: string;
   goal: string;
-  mode: 'preview' | 'doctor' | 'take_ticket';
+  mode: 'preview' | 'doctor' | 'take_ticket' | 'commit_action';
+  writeAction?: MobileWriteAction;
   nearbyQuery?: string;
   scenario?: 'nearby_restaurants' | 'meituan_booking' | 'dianping_booking' | 'taobao_water' | 'meituan_queue' | 'meituan_waima' | 'event_registration' | 'generic_mobile';
   expectedPackage?: string;
   /** Packages a cross-app generic task may switch between (the worker exposes switch_app when there are two or more). */
   switchApps?: string[];
+  /** App display names a cross-app generic task may switch between (resolved on the phone against installed apps). */
+  switchAppNames?: string[];
   /** 访客任务的应用白名单：设了以后，手机端只允许绑定名单里的包。 */
   allowedPackages?: string[];
   currentApp?: true;
@@ -122,14 +140,15 @@ export function parseQueueArgs(words: string[]): {goal: string; queueTarget: Que
   return {goal:parts.join(' ').trim() || '只读查询当前等位信息',queueTarget:normalizeQueueTarget({restaurant,partySize:party === undefined ? 4 : Number(party)})};
 }
 export interface MobileResult {
-  status: 'preview_ready' | 'incomplete' | 'blocked' | 'error' | 'ready' | 'waiting_user' | 'ticket_taken' | 'device_busy';
+  status: 'preview_ready' | 'action_completed' | 'incomplete' | 'blocked' | 'error' | 'ready' | 'waiting_user' | 'ticket_taken' | 'device_busy';
   summary: string;
   artifactDir: string;
   steps: number;
   device: string;
   model: string;
-  /** true only for an approved take_ticket run that pressed the ticket button. */
+  /** true only for an approved take_ticket or commit_action run that pressed the target button. */
   submitted: boolean;
+  writeAction?: MobileWriteAction;
   ticket?: TicketSnapshot;
   scenario?: MobileRequest['scenario'];
   candidates?: NearbyCandidate[];
@@ -152,10 +171,13 @@ export async function runMobile(request: MobileRequest, progress?: (text: string
   if(request.allowedPackages!==undefined&&(!Array.isArray(request.allowedPackages)||!request.allowedPackages.every(validAndroidPackage)))throw new Error('应用白名单无效');
   if(request.allowedPackages&&request.switchApps?.some(p=>!request.allowedPackages!.includes(p)))throw new Error('这个邀请码不能使用该应用。');
   if(request.switchApps!==undefined&&(!Array.isArray(request.switchApps)||!request.switchApps.every(validAndroidPackage)))throw new Error('可切换的应用包名无效');
+  if(request.switchAppNames!==undefined&&(!Array.isArray(request.switchAppNames)||request.switchAppNames.length===0||request.switchAppNames.length>6||!request.switchAppNames.every(validAppName)))throw new Error('可切换的应用名称无效');
   if(request.appName!==undefined&&!validAppName(request.appName))throw new Error('目标应用名称无效');
   if(request.scenario==='generic_mobile'&&((!request.expectedPackage&&!request.appName&&request.currentApp!==true)||
     ((request.expectedPackage||request.appName)&&request.currentApp===true)))throw new Error('请指定目标应用，或明确使用手机当前应用。');
   if(request.privateFormOnly!==undefined&&(request.privateFormOnly!==true||request.scenario!=='generic_mobile'))throw new Error('私密填写模式必须指定目标应用。');
+  if(request.mode==='commit_action'&&(!isValidWriteAction(request.writeAction)||request.privateFormOnly===true))throw new Error('受限写入模式参数无效');
+  if(request.writeAction!==undefined&&!isValidWriteAction(request.writeAction))throw new Error('不支持的写入操作类型');
   if(request.privateContext&&(!/^[0-9a-f]{64}$/.test(request.privateContext.owner)||
     !/^task_[a-z0-9]+$/i.test(request.privateContext.taskId)))throw new Error('私密处理任务上下文无效');
   if(request.signal?.aborted)throw new Error('手机任务已取消');
@@ -238,12 +260,13 @@ export async function runMobile(request: MobileRequest, progress?: (text: string
         if (!line) throw new Error(`执行端退出 ${code}，没有结构化结果`);
         const raw = JSON.parse(line.slice(10));
         const ticketRun=request.mode==='take_ticket';
-        if (!['preview_ready', 'incomplete', 'blocked', 'error', 'ready', 'waiting_user', ...(ticketRun?['ticket_taken']:[])].includes(raw.status) || typeof raw.submitted !== 'boolean' || (raw.submitted && !ticketRun) || typeof raw.summary !== 'string' || !Number.isInteger(raw.steps) || raw.steps < 0) throw new Error('执行端结果格式无效');
+        const commitRun=request.mode==='commit_action';
+        if (!['preview_ready', 'incomplete', 'blocked', 'error', 'ready', 'waiting_user', ...(ticketRun?['ticket_taken']:[]), ...(commitRun?['action_completed']:[])].includes(raw.status) || typeof raw.submitted !== 'boolean' || (raw.submitted && !ticketRun && !commitRun) || typeof raw.summary !== 'string' || !Number.isInteger(raw.steps) || raw.steps < 0) throw new Error('执行端结果格式无效');
         if (raw.status==='ticket_taken' && !(raw.submitted && raw.ticket?.taken===true && typeof raw.ticket.number==='string' && raw.ticket.restaurant===request.queueTarget!.restaurant && raw.ticket.partySize===request.queueTarget!.partySize)) throw new Error('取号结果缺少号码或门店证据，结果不明，请查看美团短信或App');
         const privateWait=raw.waitReason==='private_input'||raw.waitReason==='private_review';
         const privateFilled=raw.privateOutcome==='filled'&&raw.status==='preview_ready'&&!raw.submitted;
         const summary=privateFilled?PRIVATE_MOBILE_FILLED:privateWait||onPrivateScreen?PRIVATE_MOBILE_WAIT:redact(raw.summary);
-        const result: MobileResult = {status:raw.status, summary, steps:raw.steps, submitted:raw.submitted, artifactDir, device:request.device, model:request.model, scenario:request.scenario ?? 'meituan_booking',trajectorySummary:join(artifactDir,'trajectory-summary.json')};
+        const result: MobileResult = {status:raw.status, summary, steps:raw.steps, submitted:raw.submitted, artifactDir, device:request.device, model:request.model, scenario:request.scenario ?? 'meituan_booking',...(commitRun&&request.writeAction?{writeAction:request.writeAction}:{}),trajectorySummary:join(artifactDir,'trajectory-summary.json')};
         if(privateFilled)result.privateOutcome='filled';
         if (raw.deviceBusy===true && raw.status==='error' && !raw.submitted && raw.steps===0) {
           return accept({...result,status:'device_busy'});
@@ -278,6 +301,11 @@ export async function runMobile(request: MobileRequest, progress?: (text: string
 export function formatMobileResult(result: MobileResult, detailed = true): string {
   if (result.scenario === 'nearby_restaurants') return result.summary + (detailed ? `\n手机操作步数：${result.steps}\n证据：${result.artifactDir}` : '');
   const diagnostics=detailed ? `\n模型轮次：${result.steps}｜模型：${result.model}\n证据：${result.artifactDir}` : '';
+  if (result.status === 'action_completed' && result.writeAction) {
+    const label = writeActionLabel(result.writeAction);
+    const tail = result.writeAction === 'free_booking' ? '如涉及费用仍需你亲自核对。' : '最终提交订单与付款密码留给你本人亲自操作。';
+    return `已完成「${label}」：${result.summary}\n${tail}${diagnostics}`;
+  }
   if(result.scenario==='generic_mobile'||result.privateOutcome==='filled')return `${result.summary}${diagnostics}`;
   if (result.scenario === 'meituan_queue' && (result.ticket || result.submitted || result.status==='ticket_taken')) {
     const head=result.status==='ticket_taken' ? '美团已取号' : result.submitted ? '美团取号结果不明（已点击取号，不会重试或取消）' : '美团未取号';

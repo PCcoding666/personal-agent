@@ -2,7 +2,7 @@
 // 按槽位派发 Worker、检查点、审批、操作记录、工作目录操作权互斥、消息发送。
 import type { InboundEvent, StoredEvent, Task, WorkerOutcome, RouterDecision } from '../core/types.ts';
 import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { PluginContext, OutboundMessage, WorkerTools, RouterContext } from '../core/plugin.ts';
 import type { AppConfig } from '../core/config.ts';
 import { MESSAGE_DISCARDED, Store, type Clock, type PendingMessage } from './store.ts';
@@ -16,6 +16,8 @@ import { ExecutionTrace } from './trace.ts';
 import { NEARBY_SELECTION_TTL_MS, nearbySelectionDecision } from './nearby-selection.ts';
 import type { NearbyCard } from '../mobile/nearby.ts';
 import { ContextStore, renderBundle } from '../context/store.ts';
+import { PreferencesStore, defaultPreferencesPath } from '../core/preferences.ts';
+import { RuntimeHealthCache } from './runtime-health.ts';
 import { normalizeBookingTarget, type MobileRequest } from '../mobile/runtime.ts';
 
 export type IngestResult =
@@ -73,11 +75,24 @@ function changedScenarioWait(checkpoint: Record<string, unknown>): Extract<Worke
 
 type MobileWait = 'mobile_busy' | 'mobile_paused' | 'mobile_user_wait' | 'mobile_queue' | 'worker_capacity';
 
+function usesMobileNow(task?: Task): boolean {
+  if (!task) return false;
+  if (task.kind === 'mobile_task') return true;
+  if (task.kind !== 'orchestrate') return false;
+  const cp = task.checkpoint as { activeTool?: string; currentIndex?: number; steps?: { tool?: string }[]; args?: { steps?: { tool?: string }[] } } | undefined;
+  if (cp?.activeTool) return cp.activeTool === 'mobile_task';
+  const idx = cp?.currentIndex ?? 0;
+  const steps = cp?.steps ?? cp?.args?.steps;
+  return Array.isArray(steps) && steps[idx]?.tool === 'mobile_task';
+}
+
 export class ControlService {
   readonly trace: ExecutionTrace;
   readonly access: Access;
   readonly profiles: ProfileInbox;
   readonly cases: CaseManager;
+  readonly preferences: PreferencesStore;
+  readonly health: RuntimeHealthCache;
   private checkingUnlock = false;
   private sendingUnlockNotice = new Set<number>();
   private running = new Set<string>(); // 运行中的 taskId
@@ -108,6 +123,9 @@ export class ControlService {
     this.access = new Access(store.db, now);
     this.profiles = new ProfileInbox(this);
     this.cases = new CaseManager(this);
+    this.preferences = new PreferencesStore(defaultPreferencesPath(config.dbPath, config.preferencesFile));
+    const phoneHealthFile = config.dbPath !== ':memory:' ? join(dirname(config.dbPath), 'phone-health.json') : undefined;
+    this.health = new RuntimeHealthCache({ phoneHealthFile, now });
   }
 
   /** 订阅所有发给用户的消息（本地界面用）。 */
@@ -125,8 +143,11 @@ export class ControlService {
     const sameBinding = !weixinScope || weixinScope === this.weixinBinding();
     return {
       trackedCases:()=>guest?[]:this.cases.list(),
+      preferences:()=>guest?undefined:(this.preferences.loadForRouter()||undefined),
       runtimeState:()=>({observedAt:this.now().toISOString(),routerModel:guest?'PA':this.config.router.model,mobileModel:guest?'PA':this.config.mobile.model||this.config.worker.model,mobileEnabled:this.config.mobile.enabled,
+        mobileVision:this.config.mobile.vision===true,
         computerEnabled:!guest&&this.config.computer.enabled,...(guest?{allowedMobileApps:guest.perms.apps}:{}),
+        ...this.health.snapshotForRouter({mobileEnabled:this.config.mobile.enabled,computerEnabled:!guest&&this.config.computer.enabled,guestApps:guest?.perms.apps}),
         activeMobileTasks:[...this.running].map(id=>this.store.getTask(id)!).filter(t=>t.kind==='mobile_task').map(t=>ownTask(t.id)?{id:t.id,title:t.title,state:t.state}:{id:'other',title:'其他人的手机任务',state:t.state})}),
       recentRegistrationPage: () => {
         if (!event || event.kind !== 'dm' || !sameBinding) return undefined;
@@ -177,16 +198,16 @@ export class ControlService {
 
   activeWorkerTaskIds(): string[] {return [...this.running];}
   private queuedMobileTasks(): Task[] {
-    return this.store.activeTasks(this.config.owner.id).filter(task => task.kind==='mobile_task' && task.state==='queued');
+    return this.store.activeTasks(this.config.owner.id).filter(task => usesMobileNow(task) && task.state==='queued');
   }
   mobileQueuePositions(): Map<string,number> {
     return new Map(this.queuedMobileTasks().map((task,index) => [task.id,index+1]));
   }
 
   private mobileWaitReason(task: Task): MobileWait | undefined {
-    if (task.kind!=='mobile_task') return;
+    if (!usesMobileNow(task)) return;
     if (task.wakeAt && task.wakeAt>this.now().toISOString()) return 'mobile_busy';
-    if ([...this.running].some(id => this.store.getTask(id)?.kind==='mobile_task')) return 'mobile_busy';
+    if ([...this.running].some(id => usesMobileNow(this.store.getTask(id)))) return 'mobile_busy';
     const mobile=this.config.mobile;
     if (mobile.enabled) {
       if (existsSync(holdPath(mobile))) return 'mobile_paused';
@@ -371,7 +392,7 @@ export class ControlService {
     // A short completion answer can resume one matching human-verification wait.
     // It never approves a booking/ticket, nor wakes an unrelated waiting task.
     if(ev.kind==='dm' && /^(?:好了|已完成|完成了|验证好了|验证码好了|已验证|ok了)[。！!\s]*$/i.test(ev.text.trim())) {
-      const waiting=this.tasksForEvent(ev).filter(t=>t.kind==='mobile_task' && t.state==='waiting_user' && t.waitingFor==='question' && (t.checkpoint as any)?.humanVerification && !this.hasNewerMobileTask(t));
+      const waiting=this.tasksForEvent(ev).filter(t=>usesMobileNow(t) && t.state==='waiting_user' && t.waitingFor==='question' && (t.checkpoint as any)?.humanVerification && !this.hasNewerMobileTask(t));
       if(waiting.length===1) {
         const task=waiting[0],cp=task.checkpoint as any;
         const id=this.trace.lookup(`task:${task.id}`),incoming=this.trace.id(`event:${ev.id}`);
@@ -513,16 +534,16 @@ export class ControlService {
           if (queueStep) this.trace.end(queueStep,'cancelled','user_cancelled');
         }
         const cancelled={state:'cancelled' as const};
-        this.store.updateTask(t.id,t.kind==='mobile_task'?{...cancelled,waitingFor:undefined,wakeAt:undefined}:cancelled,true);
+        this.store.updateTask(t.id,usesMobileNow(t)?{...cancelled,waitingFor:undefined,wakeAt:undefined}:cancelled,true);
         this.store.unsubscribeTask(t.id);
-        if (t.kind === 'mobile_task'){
+        if (t.kind === 'mobile_task' || t.kind === 'orchestrate'){
           this.mobileCancellations.get(t.id)?.abort();
           await this.profiles.taskCancelled(t.id);
         }
         // 任务在外部还有在跑的部分（云电脑上的 run）时，让它也停下，并如实说明有没有确认停住。
         const stopNote = await Promise.resolve().then(() => this.ctx.workers.get(this.config.worker.runtime)?.cancel?.(t)).catch((e: Error) => `停止云端任务时出错：${e.message}`);
         await this.send(ownerId, { type: 'text', text: `已取消任务「${t.title}」${stopNote ? `\n${stopNote}` : ''}`, taskId: t.id });
-        if (t.kind==='mobile_task') this.dispatchQueued(ownerId);
+        if (usesMobileNow(t)) this.dispatchQueued(ownerId);
         return { outcome: 'routed', decision: 'cancel', taskId: t.id };
       } else {
         if (looksLikePrivateIdentity(cmd.text)) return { outcome: 'error', error: privateInputNotice };
@@ -640,7 +661,7 @@ export class ControlService {
     }
     const runtime = this.ctx.require(this.ctx.workers, this.config.worker.runtime, 'Worker 运行时');
     const inbox = this.store.takeInbox(taskId);
-    if(task.kind==='mobile_task')this.mobileCancellations.set(task.id,new AbortController());
+    if(task.kind==='mobile_task' || task.kind==='orchestrate')this.mobileCancellations.set(task.id,new AbortController());
     const tools = this.makeTools(task);
     this.log(`Worker 开始：${taskId}（收件 ${inbox.length} 条）`);
     const traceId=this.trace.lookup(`task:${task.id}`);
@@ -665,7 +686,7 @@ export class ControlService {
 
   /** True while a phone task is running in this service. */
   mobileTaskRunning(): boolean {
-    return [...this.running].some(id => this.store.getTask(id)?.kind==='mobile_task');
+    return [...this.running].some(id => usesMobileNow(this.store.getTask(id)));
   }
 
   async refreshScreenUnlock(probe: UnlockProbe = probeScreenUnlock): Promise<void> {
@@ -763,7 +784,14 @@ export class ControlService {
         const traceId=this.trace.lookup(`task:${task.id}`);
         if(traceId) this.trace.start(traceId,o.reason==='approval'?'approval_wait':'answer_wait','user_wait');
         const type = o.reason === 'approval' ? 'approval_card' : 'question';
-        await this.send(task.ownerId, { type, text: o.prompt, taskId: task.id, approvalId: o.approvalId, data: task.kind==='mobile_task' && o.reason==='question' && ((o.checkpoint as any)?.humanVerification || (o.checkpoint as any)?.waitReason === 'registration_choice') ? {naturalReply:true} : undefined });
+        const previewMeta = (checkpoint as any)?.previewResult as { runDirName?: string; screenshotFile?: string } | undefined;
+        const previewImage = o.reason === 'approval' && previewMeta?.runDirName && previewMeta?.screenshotFile
+          ? `/api/lab/evidence/${previewMeta.runDirName}/${previewMeta.screenshotFile}`
+          : undefined;
+        const msgData = task.kind==='mobile_task' && o.reason==='question' && ((o.checkpoint as any)?.humanVerification || (o.checkpoint as any)?.waitReason === 'registration_choice')
+          ? {naturalReply:true}
+          : previewImage ? { previewImage } : undefined;
+        await this.send(task.ownerId, { type, text: o.prompt, taskId: task.id, approvalId: o.approvalId, data: msgData });
         break;
       }
     }
@@ -772,13 +800,13 @@ export class ControlService {
   private makeTools(task: Task): WorkerTools {
     const ttl = this.config.approvalTtlMinutes * 60_000;
     const holder = `agent:${task.id}`;
-    const publicTraceId = task.kind === 'public_lookup' ? this.trace.lookup('task:' + task.id) : undefined;
+    const publicTraceId = (task.kind === 'public_lookup' || task.kind === 'orchestrate') ? this.trace.lookup('task:' + task.id) : undefined;
     // 访客任务：不带 owner 的私人档案；没有上下文权限时读不到 harness 会话；手机任务之外的动作不自动放行。
     const guest = this.access.guestOfTask(task.id);
     const useContext = !guest || guest.perms.context;
     return {
       publicLookupTrace: publicTraceId ? this.trace.publicLookup(publicTraceId) : undefined,
-      mobilePrivateContext:task.kind==='mobile_task'&&task.ownerId===this.config.owner.id&&!guest?{owner:this.profiles.scopeForOwner(),taskId:task.id}:undefined,
+      mobilePrivateContext:(task.kind==='mobile_task'||task.kind==='orchestrate')&&task.ownerId===this.config.owner.id&&!guest?{owner:this.profiles.scopeForOwner(),taskId:task.id}:undefined,
       mobileSignal:this.mobileCancellations.get(task.id)?.signal,
       context: {
         search: (q, opts) => useContext ? this.context.search(q, opts) : [],
@@ -814,6 +842,7 @@ export class ControlService {
       isApproved: (id, content) => this.store.isApprovalValid(id, content),
       autoApprove: (kind, content) => {
         if (guest && kind !== 'mobile_task') return false;
+        if (kind === 'mobile_task' && (content as { mode?: string } | undefined)?.mode === 'commit_action') return false;
         const traceId=this.trace.lookup(`task:${task.id}`);
         const span=traceId ? this.trace.start(traceId,'approval_policy') : undefined;
         const writeQueue=false; // ticket taking no longer needs a separate approval
@@ -832,6 +861,14 @@ export class ControlService {
         markUnknown: (id) => this.store.setActionState(id, 'unknown'),
         retryUnstarted: (id) => this.store.retryUnstartedAction(id,task.id),
         fail: (id, error) => this.store.setActionState(id, 'failed', error),
+      },
+      reportHealth: (target, ok, reason) => {
+        if (target === 'phone') {
+          if (ok) this.health.reportPhoneOk();
+          else if (reason) this.health.reportPhoneFailure(reason);
+        } else {
+          this.health.recordComputer(ok, reason);
+        }
       },
       now: () => this.now(),
       log: (msg) => {

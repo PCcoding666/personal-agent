@@ -1,8 +1,10 @@
 import { nearbySummary, validNearbyCard, validNearbyQuery } from '../../mobile/nearby.ts';
 import { createHash } from 'node:crypto';
+import { existsSync, readdirSync } from 'node:fs';
+import { basename, join } from 'node:path';
 import type { WorkerTools } from '../../core/plugin.ts';
 import type { Task, WorkerOutcome } from '../../core/types.ts';
-import { runMobile, formatMobileResult, normalizeQueueTarget, normalizeBookingTarget, validAndroidPackage, validAppName, validQueueSnapshot, noWaitAnswer, publicWaimaTarget, requestsPrivateViewOnly, PRIVATE_MOBILE_WAIT, type MobileOptions, type MobileRequest, type QueueSnapshot, type QueueTarget } from '../../mobile/runtime.ts';
+import { runMobile, formatMobileResult, normalizeQueueTarget, normalizeBookingTarget, validAndroidPackage, validAppName, validQueueSnapshot, noWaitAnswer, publicWaimaTarget, requestsPrivateViewOnly, isValidWriteAction, writeActionLabel, PRIVATE_MOBILE_EVIDENCE, PRIVATE_MOBILE_WAIT, type MobileOptions, type MobileRequest, type MobileWriteAction, type QueueSnapshot, type QueueTarget } from '../../mobile/runtime.ts';
 
 const SCENARIO_PACKAGE:Record<string,string>={nearby_restaurants:'com.sankuai.meituan',meituan_booking:'com.sankuai.meituan',meituan_queue:'com.sankuai.meituan',meituan_waima:'com.sankuai.meituan',
   dianping_booking:'com.dianping.v1',taobao_water:'com.taobao.taobao',event_registration:'com.android.chrome'};
@@ -45,7 +47,7 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
   }
   if (scenario === 'nearby_restaurants' && !validNearbyQuery(cp.args?.nearbyQuery)) return {status:'failed',error:'缺少有效的附近餐厅搜索关键词'};
   if (!['nearby_restaurants','meituan_booking','dianping_booking','taobao_water','meituan_queue','meituan_waima','generic_mobile'].includes(scenario)) return {status:'failed',error:'不支持的手机测试场景'};
-  let genericTarget: Pick<MobileRequest,'expectedPackage'|'currentApp'|'appName'|'privateFormOnly'>={};
+  let genericTarget: Pick<MobileRequest,'expectedPackage'|'currentApp'|'appName'|'privateFormOnly'|'switchApps'|'switchAppNames'>={};
   if(scenario==='generic_mobile'){
     const {expectedPackage,currentApp}=cp.args;
     // “当前应用”是 owner 手机上此刻开着的界面，访客必须指明要用的应用。
@@ -60,6 +62,18 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
       genericTarget={currentApp:true};
     }else return {status:'failed',error:'请指定目标应用，或明确使用手机当前应用。'};
     if(cp.args.privateFormOnly===true)genericTarget.privateFormOnly=true;
+    if(!genericTarget.privateFormOnly){
+      const switchApps=Array.isArray(cp.args.switchApps)
+        ?cp.args.switchApps.filter((p:unknown)=>typeof p==='string'&&validAndroidPackage(p)):undefined;
+      if(switchApps?.length){
+        if(guestApps&&switchApps.some((p:string)=>!guestApps.includes(p)))return {status:'failed',error:GUEST_APP_DENIED};
+        genericTarget.switchApps=switchApps;
+      }
+      const switchAppNames=Array.isArray(cp.args.switchAppNames)
+        ?[...new Set(cp.args.switchAppNames.map((n:unknown)=>typeof n==='string'?n.trim():'').filter((n:string)=>n&&validAppName(n)))].slice(0,6)
+        :undefined;
+      if(switchAppNames?.length)genericTarget.switchAppNames=switchAppNames as string[];
+    }
   }
   let queueTarget;
   if (scenario === 'meituan_queue') {
@@ -67,17 +81,22 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
   }
   let bookingTarget;
   try{bookingTarget=normalizeBookingTarget(cp.args?.bookingTarget,goal,task.createdAt);}catch(e){return {status:'failed',error:(e as Error).message};}
+  const writeAction=cp.args?.privateFormOnly!==true&&isValidWriteAction(cp.args?.writeAction)?cp.args.writeAction:undefined;
   // 取号会在 owner 的账号上留下真实排队记录，访客任务只做只读查询。
   const guestTicket = scenario === 'meituan_queue' && cp.args?.takeTicket === true && tools.guestTask === true;
   const takeTicket = scenario === 'meituan_queue' && cp.args?.takeTicket === true && !tools.guestTask;
   // Phase 2 of a ticket request: the read-only check already passed.
   if (takeTicket && cp.queuePreview) return ticketPhase(cp, tools, opts, goal, queueTarget!);
+  if (writeAction && !tools.guestTask && cp.previewResult) {
+    return commitPhase(cp, tools, opts, goal, scenario as MobileRequest['scenario'], genericTarget, bookingTarget, writeAction, privateRun);
+  }
   const plan = { goal:scenario==='meituan_waima'?'为歪马送酒准备购物车，结算前停止。':goal, device: opts.device, mode: 'preview' as const, scenario: scenario as MobileRequest['scenario'], ...genericTarget,
     privateViewOnly:cp.args?.privateViewOnly===true||requestsPrivateViewOnly(goal)?true as const:undefined,
     ...(scenario==='meituan_waima'?{orderTarget:publicWaimaTarget(cp.args?.orderTarget)}:{}),
     ...(scenario === 'nearby_restaurants' ? {nearbyQuery:cp.args.nearbyQuery.trim()} : {}), ...(queueTarget ? {queueTarget} : {}), ...(['meituan_booking','dianping_booking'].includes(scenario) ? {bookingTarget,verifyRestaurant:true}: {}) };
   if (!tools.autoApprove('mobile_task', plan) && (!cp.approvalId || !tools.isApproved(cp.approvalId, plan))) {
-    const appHint = plan.scenario === 'generic_mobile' ? (plan.appName ?? plan.expectedPackage ?? (plan.currentApp ? '当前应用' : undefined)) : undefined;
+    const appNames=[genericTarget.appName??genericTarget.expectedPackage, ...(genericTarget.switchAppNames??[])].filter(Boolean);
+    const appHint = plan.scenario === 'generic_mobile' ? (appNames.length ? appNames.join('、') : (plan.currentApp ? '当前应用' : undefined)) : undefined;
     const summary = appHint ? `手机界面测试：${appHint}（不提交订单或预订）` : '手机界面测试（不提交订单或预订）';
     cp.approvalId = tools.requestApproval(summary, plan);
     return { status: 'waiting_user', reason: 'approval', approvalId: cp.approvalId, prompt: `在 ${tools.guestTask?'手机':opts.device}${appHint ? ` 打开「${appHint}」` : ''}测试手机界面，不提交订单或预订：\n${plan.goal}`, checkpoint: cp };
@@ -107,6 +126,7 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
     // Unlock waits only come from the main-screen path; after the person unlocks, stay on it.
     const screen = cp.screenResumeAttempt && scenario==='nearby_restaurants' ? {virtualDisplay:false} : {};
     const result = await (opts.run ?? ((r) => runMobile(r, tools.log)))({ ...opts, ...plan, ...privateRun, ...screen, traceId: cp.traceId });
+    tools.reportHealth?.('phone', true);
     if (result.status==='device_busy') {
       tools.actions.retryUnstarted(action.id);
       return {status:'waiting_device',checkpoint:cp};
@@ -153,9 +173,17 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
       cp.queuePreview=q;
       return ticketPhase(cp, tools, opts, goal, queueTarget!);
     }
+    if (writeAction && tools.guestTask) {
+      return { status: 'done', summary: summary + '\n这是访客发起的任务，只做只读查询，未执行写入操作。' };
+    }
+    if (writeAction && !tools.guestTask) {
+      cp.previewResult = buildPreviewSnapshot(result.artifactDir, summary, writeAction, tools.now());
+      return commitPhase(cp, tools, opts, goal, scenario as MobileRequest['scenario'], genericTarget, bookingTarget, writeAction, privateRun);
+    }
     return { status: 'done', summary };
   } catch (e) {
     const diagnostic = (e as Error).message;
+    tools.reportHealth?.('phone', false, diagnostic);
     tools.log(diagnostic);
     const error=diagnostic.split(/。?证据[:：]/)[0].replace('当前已离开目标应用，停止操作','未能读取目标应用页面，尚未查到门店信息').slice(0,300);
     // Preserve unknown: process failures can happen after a phone action.
@@ -186,7 +214,119 @@ async function ticketPhase(cp: any, tools: WorkerTools, opts: MobileOptions, goa
     if (!result.submitted) tools.actions.fail(action.id, summary);
     return { status: 'failed', error: summary, traceStatus: result.status==='blocked'?'blocked':'incomplete' };
   } catch (e) {
+    tools.reportHealth?.('phone', false, (e as Error).message);
     tools.log((e as Error).message);
     return { status: 'failed', error: ('取号过程出错，结果不明，请查看美团短信或App里的排队记录；不会自动重试或取消。' + (e as Error).message).slice(0,300) };
+  }
+}
+
+const RUN_DIR_RE = /^\d{4}-\d{2}-\d{2}T[\dTZ.-]+-[a-f0-9]{8}$/;
+const FRAME_PNG_RE = /^(?:final|\d{3}-[a-z-]+)\.png$/;
+
+function buildPreviewSnapshot(artifactDir: string, summary: string, writeAction: MobileWriteAction, now: Date) {
+  let runDirName: string | undefined;
+  let screenshotFile: string | undefined;
+  try {
+    if (artifactDir && existsSync(artifactDir) && !existsSync(join(artifactDir, PRIVATE_MOBILE_EVIDENCE))) {
+      const dirName = basename(artifactDir);
+      if (RUN_DIR_RE.test(dirName)) runDirName = dirName;
+      const frames = readdirSync(artifactDir).filter((f) => FRAME_PNG_RE.test(f)).sort();
+      if (frames.includes('final.png')) screenshotFile = 'final.png';
+      else if (frames.length) screenshotFile = frames.at(-1);
+    }
+  } catch {
+    /* 忽略截图检查失败，仍允许进入文字确认卡 */
+  }
+  return {
+    summary,
+    artifactDir,
+    ...(runDirName ? { runDirName } : {}),
+    ...(screenshotFile ? { screenshotFile } : {}),
+    writeAction,
+    capturedAt: now.toISOString(),
+  };
+}
+
+/** 统一两阶段受限写入协议（第二阶段）：在预览截图确认后，始终要求本人审批，再执行加购 / 结算确认预览 / 免付费预订。 */
+async function commitPhase(
+  cp: any,
+  tools: WorkerTools,
+  opts: MobileOptions,
+  goal: string,
+  scenario: MobileRequest['scenario'],
+  genericTarget: Pick<MobileRequest, 'expectedPackage' | 'currentApp' | 'appName' | 'privateFormOnly' | 'switchApps' | 'switchAppNames'>,
+  bookingTarget: MobileRequest['bookingTarget'],
+  writeAction: MobileWriteAction,
+  privateRun: Pick<MobileRequest, 'privateContext' | 'signal' | 'allowedPackages'>,
+): Promise<WorkerOutcome> {
+  const preview = cp.previewResult as { summary: string; screenshotFile?: string; runDirName?: string };
+  const commitPlan = {
+    goal,
+    device: opts.device,
+    mode: 'commit_action' as const,
+    writeAction,
+    scenario,
+    ...genericTarget,
+    ...(bookingTarget ? { bookingTarget } : {}),
+    previewSummary: preview.summary,
+  };
+  if (!cp.commitApprovalId || !tools.isApproved(cp.commitApprovalId, commitPlan)) {
+    const actionLabel = writeActionLabel(writeAction);
+    const boundary =
+      writeAction === 'add_to_cart'
+        ? '仅允许加入购物车，不结算、不提交订单、不付款'
+        : writeAction === 'checkout_preview'
+          ? '允许进入结算确认页，绝不提交订单、不付款'
+          : '允许提交免付费预订，遇到定金或付费立即停止';
+    cp.commitApprovalId = tools.requestApproval(`${actionLabel}确认（${boundary}）`, commitPlan);
+    return {
+      status: 'waiting_user',
+      reason: 'approval',
+      approvalId: cp.commitApprovalId,
+      prompt:
+        `已完成页面核对：\n${preview.summary}\n\n` +
+        `请确认是否执行下一步：**${actionLabel}**（${boundary}；最终付款密码留给你本人亲自完成）。` +
+        `${preview.screenshotFile ? '\n（工作台审批卡已附带本次预览截图）' : ''}`,
+      checkpoint: cp,
+    };
+  }
+  if (cp.humanVerification) {
+    return { status: 'waiting_user', reason: 'question', prompt: cp.waitPrompt ?? '请先在手机上完成验证或登录，完成后回复“好了”。', checkpoint: cp };
+  }
+  const attempt = cp.humanResumeAttempt ? [commitPlan, cp.humanResumeAttempt] : commitPlan;
+  const action = tools.actions.prepare('mobile_commit_action', createHash('sha256').update(JSON.stringify(attempt)).digest('hex'), commitPlan);
+  if (action.state === 'committed') return { status: 'done', summary: action.result ?? '已执行受限写入操作，请查看先前记录' };
+  if (action.state === 'unknown' || action.state === 'failed') {
+    return { status: 'waiting_user', reason: 'question', prompt: '上次受限写入操作结果不明或失败，请先在手机 App 里核对当前状态；不会自动重试。', checkpoint: cp };
+  }
+  tools.actions.markUnknown(action.id);
+  try {
+    const result = await (opts.run ?? ((r) => runMobile(r, tools.log)))({ ...opts, ...commitPlan, ...privateRun, traceId: cp.traceId });
+    tools.reportHealth?.('phone', true);
+    if (result.status === 'device_busy') {
+      tools.actions.retryUnstarted(action.id);
+      return { status: 'waiting_device', checkpoint: cp };
+    }
+    if (result.status === 'waiting_user') {
+      tools.actions.fail(action.id, result.waitReason ?? 'human_verification');
+      cp.humanVerification = result.waitReason !== 'manual_takeover';
+      cp.waitReason = result.waitReason ?? 'human_verification';
+      cp.waitPrompt = result.summary;
+      return { status: 'waiting_user', reason: 'question', prompt: result.summary, checkpoint: cp };
+    }
+    result.scenario = scenario;
+    result.writeAction = writeAction;
+    const summary = formatMobileResult(result, false);
+    if (result.status === 'action_completed') {
+      tools.actions.commit(action.id, summary);
+      return { status: 'done', summary };
+    }
+    if (!result.submitted) tools.actions.fail(action.id, summary);
+    return { status: 'failed', error: summary, traceStatus: result.status === 'blocked' ? 'blocked' : 'incomplete' };
+  } catch (e) {
+    const diagnostic = (e as Error).message;
+    tools.reportHealth?.('phone', false, diagnostic);
+    tools.log(diagnostic);
+    return { status: 'failed', error: (`受限写入过程出错，结果不明，请在手机 App 核对当前状态。${diagnostic}`).slice(0, 300) };
   }
 }

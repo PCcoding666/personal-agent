@@ -99,7 +99,9 @@ export class LocalLab {
   private replyEntry(row:any, id:string, imported:boolean) {
     const message:OutboundMessage=JSON.parse(row.body);
     const text=protectedText(message.text);
-    const entry={id:`m${row.id}`,at:row.created_at,role:'assistant',text,type:message.type,taskId:message.taskId,approvalId:message.approvalId,imported};
+    const previewImage=typeof message.data?.previewImage==='string'&&/^\/api\/lab\/evidence\/\d{4}-\d{2}-\d{2}T[\dTZ.-]+-[a-f0-9]{8}\/(?:final|\d{3}-[a-z-]+)\.png$/.test(message.data.previewImage)
+      ?message.data.previewImage:undefined;
+    const entry={id:`m${row.id}`,at:row.created_at,role:'assistant',text,type:message.type,taskId:message.taskId,approvalId:message.approvalId,imported,...(previewImage?{previewImage}:{})};
     const card=message.nearbyCard;
     if (card===undefined || text===privateInputNotice) return entry;
     if (!validNearbyCard(card)) return {...entry,text:'门店清单暂时不可用，请重新查询。'};

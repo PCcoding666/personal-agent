@@ -1,0 +1,675 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>PR #45 前后对比 E2E 验证报告 — 跨越应用墙的 Personal Agent</title>
+<style>
+  :root {
+    --bg: #0b1020;
+    --panel: #131a2e;
+    --panel-2: #19223c;
+    --border: #293558;
+    --text: #e6ebf5;
+    --muted: #98a4c3;
+    --red-bg: rgba(239, 68, 68, 0.12);
+    --red-bd: rgba(239, 68, 68, 0.45);
+    --red-tx: #fca5a5;
+    --green-bg: rgba(34, 197, 94, 0.12);
+    --green-bd: rgba(34, 197, 94, 0.45);
+    --green-tx: #86efac;
+    --blue: #60a5fa;
+    --amber-bg: rgba(245, 158, 11, 0.12);
+    --amber-bd: rgba(245, 158, 11, 0.45);
+    --amber-tx: #fcd34d;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.6;
+  }
+  .container { max-width: 1280px; margin: 0 auto; padding: 32px 24px 64px; }
+  header {
+    background: linear-gradient(135deg, #162040 0%, #0f172a 100%);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 28px 32px;
+    margin-bottom: 24px;
+  }
+  .tag-row { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 12px; }
+  .pill {
+    font-size: 12px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--panel-2);
+    color: var(--blue);
+    font-weight: 600;
+  }
+  h1 { margin: 0 0 8px; font-size: 26px; letter-spacing: -0.02em; }
+  .subtitle { margin: 0; color: var(--muted); font-size: 14px; }
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 14px;
+    margin: 22px 0;
+  }
+  .kpi {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px 18px;
+  }
+  .kpi .label { font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+  .kpi .value { font-size: 22px; font-weight: 700; color: #fff; }
+  .kpi .hint { font-size: 12px; color: var(--muted); margin-top: 4px; }
+  .boundary-box {
+    background: var(--amber-bg);
+    border: 1px solid var(--amber-bd);
+    border-radius: 12px;
+    padding: 16px 20px;
+    margin-bottom: 28px;
+    font-size: 13.5px;
+  }
+  .boundary-box strong { color: var(--amber-tx); }
+  .boundary-box ul { margin: 8px 0 0; padding-left: 20px; }
+  .toc {
+    display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 24px;
+  }
+  .toc a {
+    text-decoration: none;
+    color: var(--text);
+    background: var(--panel);
+    border: 1px solid var(--border);
+    padding: 6px 12px;
+    border-radius: 8px;
+    font-size: 13px;
+  }
+  .toc a:hover { border-color: var(--blue); color: var(--blue); }
+  .e2e-card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 24px;
+    margin-bottom: 24px;
+  }
+  .e2e-head { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; margin-bottom: 8px; }
+  .e2e-id {
+    background: var(--blue);
+    color: #081229;
+    font-weight: 800;
+    font-size: 12px;
+    padding: 3px 9px;
+    border-radius: 6px;
+  }
+  .e2e-title { margin: 0; font-size: 19px; }
+  .e2e-summary { margin: 0 0 18px; color: var(--muted); font-size: 14px; }
+  .compare-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 16px;
+  }
+  @media (max-width: 900px) { .compare-grid { grid-template-columns: 1fr; } }
+  .side {
+    border-radius: 12px;
+    padding: 16px;
+    border: 1px solid;
+  }
+  .side.before { background: var(--red-bg); border-color: var(--red-bd); }
+  .side.after { background: var(--green-bg); border-color: var(--green-bd); }
+  .side-title {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    font-weight: 700;
+    margin-bottom: 10px;
+  }
+  .side.before .side-title { color: var(--red-tx); }
+  .side.after .side-title { color: var(--green-tx); }
+  .side ul { margin: 0 0 12px; padding-left: 18px; font-size: 13.5px; }
+  .side li { margin-bottom: 6px; }
+  details { margin-top: 8px; }
+  summary {
+    cursor: pointer;
+    font-size: 12px;
+    color: var(--muted);
+    user-select: none;
+  }
+  pre {
+    margin: 8px 0 0;
+    background: rgba(5, 8, 18, 0.75);
+    border: 1px solid rgba(255,255,255,0.08);
+    border-radius: 8px;
+    padding: 12px;
+    font-size: 12px;
+    line-height: 1.45;
+    overflow-x: auto;
+    color: #dbe4ff;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+  footer {
+    margin-top: 32px;
+    text-align: center;
+    color: var(--muted);
+    font-size: 12.5px;
+  }
+</style>
+</head>
+<body>
+<div class="container">
+  <header>
+    <div class="tag-row">
+      <span class="pill">PR #45 · codex/cross-app-agent</span>
+      <span class="pill">Before 基线: origin/main (209749b)</span>
+      <span class="pill">After 分支: 1262e57</span>
+      <span class="pill">运行时间: 2026-12-08T18:33:24.664Z</span>
+    </div>
+    <h1>跨越应用墙的 Personal Agent — 前后对比独立 E2E 验收报告</h1>
+    <p class="subtitle">覆盖全部 5 项核心改造：跨应用 Orchestrator、运行时健康与 App 感知（反盲飞）、个人生活偏好记忆、通用 GUI 安全策略下沉、统一两阶段「预览 → 审批 → 受限写入」协议。</p>
+  </header>
+
+  <section class="kpi-grid">
+    <div class="kpi">
+      <div class="label">独立前后对比 E2E 用例</div>
+      <div class="value">5 / 5 已实测</div>
+      <div class="hint">双工作树隔离进程运行（TS + Python 3.13）</div>
+    </div>
+    <div class="kpi">
+      <div class="label">Node.js 单元与集成测试</div>
+      <div class="value">308 / 308 通过</div>
+      <div class="hint">npm run typecheck &amp;&amp; npm test（0 失败）</div>
+    </div>
+    <div class="kpi">
+      <div class="label">Python 移动端策略测试</div>
+      <div class="value">238 / 238 通过</div>
+      <div class="hint">unittest discover -s scripts/mobile（0 失败）</div>
+    </div>
+    <div class="kpi">
+      <div class="label">PR 流程制度化</div>
+      <div class="value">已写入规范</div>
+      <div class="hint">AGENTS.md 与 .github/PULL_REQUEST_TEMPLATE.md</div>
+    </div>
+  </section>
+
+  <section class="boundary-box">
+    <strong>实测边界与可信度说明（严格区分真实运行与可控替身）：</strong>
+    <ul>
+      <li><strong>真实运行的系统与协议层</strong>：Before（<code>209749b</code>）与 After（<code>1262e57</code>）分别在各自独立的 Git worktree 进程中启动，真实执行了 <code>startWeb(app, 0)</code> 本地 HTTP 服务、<code>SQLite (:memory:)</code> 状态机与任务/审批流转、<code>LlmRouter / KeywordRouter</code> 路由与脱敏约束、<code>ControlService</code>、以及 Python 3.13 下的 <code>scripts/mobile/policy.py</code> 与 <code>run.py</code> 模块校验。</li>
+      <li><strong>可控替身（Mock / Fixture）边界</strong>：本机未连接真机 Redmi K40 / Mobilerun Portal / 云电脑 SSH 与外部付费 LLM API（测试环境无 <code>.env</code> 密钥），因此 ModelProvider 响应、<code>adb dumpsys/pm</code> 文本回包与 <code>mobile.run</code> / <code>ComputerLike</code> 返回采用了确定性可控替身，并在证据目录写入真实 1×1 PNG（<code>final.png</code>）验证 WorkBench 图片证据链路。</li>
+    </ul>
+  </section>
+
+  <nav class="toc">
+    <a href="#E2E-1">E2E-1 · 跨应用 Orchestrator</a><a href="#E2E-2">E2E-2 · 运行时健康与已安装 App 感知</a><a href="#E2E-3">E2E-3 · 个人生活偏好记忆</a><a href="#E2E-4">E2E-4 · 通用 GUI 执行与安全 Policy 下沉</a><a href="#E2E-5">E2E-5 · 统一两阶段「预览 → 审批 → 受限写入」协议</a>
+  </nav>
+
+  
+  <section class="e2e-card" id="E2E-1">
+    <div class="e2e-head">
+      <span class="e2e-id">E2E-1</span>
+      <h2 class="e2e-title">跨应用 Orchestrator（串联执行 · 上下文传递 · 跨 App 切换 · 观察失败自动切换）</h2>
+    </div>
+    <p class="e2e-summary">验证同一个跨应用意图在 Before（209749b）与 After（PR #45）下的全链路流转：包含云电脑调研结果注入手机下一步、generic_mobile 在线透传 switchAppNames、以及手机超时（portal_timeout）后自动切到云电脑 / 公开检索。</p>
+    <div class="compare-grid">
+      <div class="side before">
+        <div class="side-title">
+          <span>BEFORE · 209749b</span>
+          <span>单跳黑洞：无 orchestrate 执行器，仅回复“已记录”</span>
+        </div>
+        <ul>
+          <li>task.kind = &quot;orchestrate&quot;，但 BuiltinWorker 不识别该 kind，直接走到 default 分支：「先查评价再小象加购」已记录。</li><li>云电脑调用 0 次，手机调用 0 次（核心链路完全未触发）</li><li>手机超时后：不触发云电脑或公开检索兜底（lookupFallbackCount = 0），直接返回“已记录”</li>
+        </ul>
+        <details>
+          <summary>查看 Before 原始实测输出 JSON</summary>
+          <pre>{
+  &quot;chainTaskKind&quot;: &quot;orchestrate&quot;,
+  &quot;computerStepsCalled&quot;: 0,
+  &quot;mobileCallsCount&quot;: 0,
+  &quot;mobileStep1GoalReceivedContext&quot;: false,
+  &quot;mobileStep1SwitchAppNames&quot;: null,
+  &quot;mobileStep1SwitchApps&quot;: null,
+  &quot;stoppedAtApprovalCard&quot;: false,
+  &quot;chainApprovedOk&quot;: false,
+  &quot;mobileStep2Mode&quot;: null,
+  &quot;chainTaskState&quot;: &quot;done&quot;,
+  &quot;chainTaskResultSummary&quot;: &quot;「先查评价再小象加购」已记录。&quot;,
+  &quot;computerFallbackTaskState&quot;: &quot;done&quot;,
+  &quot;computerFallbackUsedComputer&quot;: false,
+  &quot;computerFallbackTaskResult&quot;: &quot;「手机超时自动降级公开检索」已记录。&quot;,
+  &quot;lookupFallbackCount&quot;: 0,
+  &quot;lookupFallbackTaskState&quot;: &quot;done&quot;,
+  &quot;lookupFallbackTaskResult&quot;: &quot;「无云电脑时手机超时降级公开检索」已记录。&quot;
+}</pre>
+        </details>
+      </div>
+      <div class="side after">
+        <div class="side-title">
+          <span>AFTER · 1262e57</span>
+          <span>多步闭环：云电脑 → 手机加购预览 → 审批后 commit_action，失败自动降级</span>
+        </div>
+        <ul>
+          <li>先调云电脑调研（computerStepsCalled = 2），把“全棉时代 5 条装”写入下一步手机 goal（true）</li><li>手机端在线收到 switchAppNames = [&quot;淘宝&quot;]，先跑 preview 后停在审批卡（true），批准后触发 commit_action 完成闭环（state = done）</li><li>只读查询在手机超时时：有云电脑自动切 computer_task（true -&gt; done）；无云电脑自动切 public_lookup（lookupFallbackCount = 1 -&gt; done）</li>
+        </ul>
+        <details>
+          <summary>查看 After 原始实测输出 JSON</summary>
+          <pre>{
+  &quot;chainTaskKind&quot;: &quot;orchestrate&quot;,
+  &quot;computerStepsCalled&quot;: 2,
+  &quot;mobileCallsCount&quot;: 3,
+  &quot;mobileStep1Mode&quot;: &quot;preview&quot;,
+  &quot;mobileStep1GoalReceivedContext&quot;: true,
+  &quot;mobileStep1SwitchAppNames&quot;: [
+    &quot;淘宝&quot;
+  ],
+  &quot;mobileStep1SwitchApps&quot;: null,
+  &quot;stoppedAtApprovalCard&quot;: true,
+  &quot;chainApprovedOk&quot;: true,
+  &quot;mobileStep2Mode&quot;: &quot;commit_action&quot;,
+  &quot;chainTaskState&quot;: &quot;done&quot;,
+  &quot;chainTaskResultSummary&quot;: &quot;1. **云电脑口碑调研**（完成）：\n云电脑已完成：\n\n全棉时代 5 条装 M 码口碑第一，均价 23.9 元\n\n（3 步；轨迹：pa computer show crun-e2e-1）\n\n2. **小象与淘宝跨App比价并加购**（完成）：\n已完成「加入购物车」：已加入购物车 1 份\n最终提交订单与付款密码留给你本&quot;,
+  &quot;computerFallbackTaskState&quot;: &quot;done&quot;,
+  &quot;computerFallbackUsedComputer&quot;: true,
+  &quot;computerFallbackTaskResult&quot;: &quot;云电脑已完成：\n\n全棉时代 5 条装 M 码口碑第一，均价 23.9 元\n\n（3 步；轨迹：pa computer show crun-e2e-1）&quot;,
+  &quot;lookupFallbackCount&quot;: 1,
+  &quot;lookupFallbackTaskState&quot;: &quot;done&quot;,
+  &quot;lookupFallbackTaskResult&quot;: &quot;公开检索兜底结果：查深圳地铁1号线末班车（来源 https://example.com/fallback ）&quot;
+}</pre>
+        </details>
+      </div>
+    </div>
+  </section>
+
+  <section class="e2e-card" id="E2E-2">
+    <div class="e2e-head">
+      <span class="e2e-id">E2E-2</span>
+      <h2 class="e2e-title">运行时健康与已安装 App 感知（反盲飞路由 + mobile.vision 默认开启）</h2>
+    </div>
+    <p class="e2e-summary">基于 phone-health.json 离线缓存、adb probePhoneSnapshot 真实格式解析与 ControlService.routerContext()，对比路由器在手机离线时对“附近餐厅”与“美团取号”的路由决策，以及“你现在手机用什么模型？”的状态回答。</p>
+    <div class="compare-grid">
+      <div class="side before">
+        <div class="side-title">
+          <span>BEFORE · 209749b</span>
+          <span>盲飞派单：手机 Portal TIMEOUT 仍派手机任务；mobile.vision 未开启</span>
+        </div>
+        <ul>
+          <li>DEFAULT_CONFIG.mobile.vision = null；hasProbePhoneSnapshot = false</li><li>runtimeState 字段仅 6 个（无 phoneHealth / computerHealth / installedMobileApps / mobileVision）</li><li>手机离线时：附近餐厅仍盲派 kind=&quot;mobile_task&quot;，美团取号仍盲派 kind=&quot;mobile_task&quot;</li>
+        </ul>
+        <details>
+          <summary>查看 Before 原始实测输出 JSON</summary>
+          <pre>{
+  &quot;defaultConfigMobileVision&quot;: null,
+  &quot;hasProbePhoneSnapshot&quot;: false,
+  &quot;hasParseInstalledKnownApps&quot;: false,
+  &quot;legacyPhoneHealthJsonSnapshot&quot;: null,
+  &quot;probeSnapshotInstalledApps&quot;: null,
+  &quot;routerStateKeys&quot;: [
+    &quot;observedAt&quot;,
+    &quot;routerModel&quot;,
+    &quot;mobileModel&quot;,
+    &quot;mobileEnabled&quot;,
+    &quot;computerEnabled&quot;,
+    &quot;activeMobileTasks&quot;
+  ],
+  &quot;routerStatePhoneHealth&quot;: null,
+  &quot;routerStateComputerHealth&quot;: null,
+  &quot;routerStateInstalledApps&quot;: null,
+  &quot;routerStateMobileVision&quot;: null,
+  &quot;offlineNearbyDecision&quot;: {
+    &quot;action&quot;: &quot;new_task&quot;,
+    &quot;kind&quot;: &quot;mobile_task&quot;,
+    &quot;title&quot;: &quot;找附近的粤&quot;,
+    &quot;args&quot;: {
+      &quot;scenario&quot;: &quot;nearby_restaurants&quot;,
+      &quot;goal&quot;: &quot;帮我找一下附近的粤菜馆&quot;,
+      &quot;nearbyQuery&quot;: &quot;粤&quot;
+    },
+    &quot;ack&quot;: &quot;我用美团查附近的粤，把门店和页面显示的距离、人均、评分发给你。&quot;
+  },
+  &quot;offlineTicketDecision&quot;: {
+    &quot;action&quot;: &quot;new_task&quot;,
+    &quot;title&quot;: &quot;取号：陶陶居&quot;,
+    &quot;kind&quot;: &quot;mobile_task&quot;,
+    &quot;args&quot;: {
+      &quot;goal&quot;: &quot;美团帮我取个号，门店：陶陶居&quot;,
+      &quot;scenario&quot;: &quot;meituan_queue&quot;,
+      &quot;queueTarget&quot;: {
+        &quot;restaurant&quot;: &quot;陶陶居&quot;,
+        &quot;partySize&quot;: 4
+      },
+      &quot;takeTicket&quot;: true
+    },
+    &quot;ack&quot;: &quot;先查美团排队情况，取号前会再请你确认，只取一次，不会取消。&quot;
+  },
+  &quot;modelQueryReply&quot;: &quot;当前配置：Router 用 x；手机 GUI 执行器用 qwen-plus。手机链路读取 Android 页面结构，由模型选择点击和滑动，当前未开启截图视觉输入。现在没有手机任务在执行。（状态读取于 2026-12-08T18:33:24.236Z）&quot;
+}</pre>
+        </details>
+      </div>
+      <div class="side after">
+        <div class="side-title">
+          <span>AFTER · 1262e57</span>
+          <span>实时健康阻断：识别 offline/a11y/installedApps，只读切流、专属动作拦截</span>
+        </div>
+        <ul>
+          <li>DEFAULT_CONFIG.mobile.vision = true；probePhoneSnapshot 提取已安装常用 App：[&quot;小象超市&quot;,&quot;美团&quot;,&quot;淘宝&quot;]</li><li>兼容旧版 phone-health.json：立即识别 online=false / portalReason=cached_unreachable；模型查询准确回答“已开启截图视觉输入”</li><li>手机离线时：附近餐厅自动切流到 kind=&quot;computer_task&quot;；美团取号直接拒绝盲派（action=&quot;reply&quot;，告知 Mobilerun Portal TIMEOUT 原因）</li>
+        </ul>
+        <details>
+          <summary>查看 After 原始实测输出 JSON</summary>
+          <pre>{
+  &quot;defaultConfigMobileVision&quot;: true,
+  &quot;hasProbePhoneSnapshot&quot;: true,
+  &quot;hasParseInstalledKnownApps&quot;: true,
+  &quot;legacyPhoneHealthJsonSnapshot&quot;: {
+    &quot;phoneHealth&quot;: {
+      &quot;online&quot;: false,
+      &quot;portal&quot;: &quot;unreachable&quot;,
+      &quot;portalReason&quot;: &quot;cached_unreachable&quot;,
+      &quot;accessibility&quot;: &quot;off&quot;,
+      &quot;adb&quot;: &quot;unreachable&quot;,
+      &quot;checkedAt&quot;: &quot;2026-12-08T18:33:24.741Z&quot;,
+      &quot;stale&quot;: false,
+      &quot;reason&quot;: &quot;手机上的 Mobilerun Portal 暂时连不上（cached_unreachable）。请检查手机网络、Tailscale 和 Portal 服务。&quot;
+    },
+    &quot;computerHealth&quot;: {
+      &quot;online&quot;: &quot;unknown&quot;
+    }
+  },
+  &quot;probeSnapshotInstalledApps&quot;: [
+    &quot;小象超市&quot;,
+    &quot;美团&quot;,
+    &quot;淘宝&quot;
+  ],
+  &quot;routerStateKeys&quot;: [
+    &quot;observedAt&quot;,
+    &quot;routerModel&quot;,
+    &quot;mobileModel&quot;,
+    &quot;mobileEnabled&quot;,
+    &quot;mobileVision&quot;,
+    &quot;computerEnabled&quot;,
+    &quot;phoneHealth&quot;,
+    &quot;installedMobileApps&quot;,
+    &quot;computerHealth&quot;,
+    &quot;activeMobileTasks&quot;
+  ],
+  &quot;routerStatePhoneHealth&quot;: {
+    &quot;online&quot;: false,
+    &quot;portal&quot;: &quot;unreachable&quot;,
+    &quot;portalReason&quot;: &quot;TIMEOUT&quot;,
+    &quot;adb&quot;: &quot;unreachable&quot;,
+    &quot;checkedAt&quot;: &quot;2026-12-08T18:33:24.756Z&quot;,
+    &quot;stale&quot;: false,
+    &quot;reason&quot;: &quot;手机上的 Mobilerun Portal 暂时连不上（TIMEOUT）。请检查手机网络、Tailscale 和 Portal 服务。&quot;
+  },
+  &quot;routerStateComputerHealth&quot;: {
+    &quot;online&quot;: true,
+    &quot;checkedAt&quot;: &quot;2026-12-08T18:33:24.756Z&quot;,
+    &quot;stale&quot;: false
+  },
+  &quot;routerStateInstalledApps&quot;: [
+    &quot;美团&quot;
+  ],
+  &quot;routerStateMobileVision&quot;: true,
+  &quot;offlineNearbyDecision&quot;: {
+    &quot;action&quot;: &quot;new_task&quot;,
+    &quot;kind&quot;: &quot;computer_task&quot;,
+    &quot;title&quot;: &quot;云电脑：帮我找一下附近的粤菜馆&quot;,
+    &quot;args&quot;: {
+      &quot;goal&quot;: &quot;帮我找一下附近的粤菜馆&quot;
+    },
+    &quot;ack&quot;: &quot;手机当前不可用（手机上的 Mobilerun Portal 暂时连不上（TIMEOUT）。请检查手机网络、Tailscale 和 Portal 服务。），已为你改用云电脑浏览器查询。&quot;
+  },
+  &quot;offlineTicketDecision&quot;: {
+    &quot;action&quot;: &quot;reply&quot;,
+    &quot;text&quot;: &quot;当前无法执行手机任务：手机上的 Mobilerun Portal 暂时连不上（TIMEOUT）。请检查手机网络、Tailscale 和 Portal 服务。&quot;
+  },
+  &quot;modelQueryReply&quot;: &quot;当前配置：Router 用 x；手机 GUI 执行器用 qwen-plus。手机链路读取 Android 页面结构，由模型选择点击和滑动，已开启截图视觉输入（每步同步发送截图）。现在没有手机任务在执行。（状态读取于 2026-12-08T18:33:24.758Z）&quot;
+}</pre>
+        </details>
+      </div>
+    </div>
+  </section>
+
+  <section class="e2e-card" id="E2E-3">
+    <div class="e2e-head">
+      <span class="e2e-id">E2E-3</span>
+      <h2 class="e2e-title">个人生活偏好记忆（真实 Web HTTP API + 敏感凭据拦截 + 访客隔离）</h2>
+    </div>
+    <p class="e2e-summary">启动真实 startWeb 本地 HTTP 服务器，先后执行 GET /api/preferences、PUT 含密码凭据、PUT 合法生活偏好，再对比 Owner 与访客（lab:&lt;guestSid&gt;）进入 LlmRouter 时的实际 System Prompt。</p>
+    <div class="compare-grid">
+      <div class="side before">
+        <div class="side-title">
+          <span>BEFORE · 209749b</span>
+          <span>HTTP 404：无 /api/preferences 接口与偏好注入，日用品规划易选错渠道</span>
+        </div>
+        <ul>
+          <li>GET /api/preferences -&gt; HTTP 404；PUT -&gt; HTTP 404</li><li>Owner System Prompt 是否含“美团闪购或小象超市”：false</li><li>无法沉淀“买日用品急用优先美团闪购或小象超市”等非凭据偏好</li>
+        </ul>
+        <details>
+          <summary>查看 Before 原始实测输出 JSON</summary>
+          <pre>{
+  &quot;getInitialStatus&quot;: 404,
+  &quot;getInitialPreview&quot;: &quot;{\&quot;error\&quot;:\&quot;not found\&quot;}&quot;,
+  &quot;putSensitiveStatus&quot;: 404,
+  &quot;putSensitiveBody&quot;: &quot;{\&quot;error\&quot;:\&quot;not found\&quot;}&quot;,
+  &quot;putValidStatus&quot;: 404,
+  &quot;putValidBody&quot;: &quot;{\&quot;error\&quot;:\&quot;not found\&quot;}&quot;,
+  &quot;ownerPromptHasMeituanPref&quot;: false,
+  &quot;guestPromptHasMeituanPref&quot;: false,
+  &quot;ownerPromptSnippet&quot;: &quot;(no preferences block injected)&quot;
+}</pre>
+        </details>
+      </div>
+      <div class="side after">
+        <div class="side-title">
+          <span>AFTER · 1262e57</span>
+          <span>HTTP 200 读写闭环：密码/身份证 HTTP 400 拦截，Owner 注入而 Guest 完全不可见</span>
+        </div>
+        <ul>
+          <li>GET /api/preferences -&gt; HTTP 200；PUT 含“密码：...” -&gt; HTTP 400（成功拦截）；PUT 合法偏好 -&gt; HTTP 200</li><li>Owner 对话 System Prompt 注入偏好：true（片段：“通道时优先遵循；若用户本次明确指定了其他应用，以用户本次原话为准）：
+- 买日用品急用优先美团闪购或小象超市；比价网购用淘宝/京东”）</li><li>访客会话（invite principal）System Prompt 含 Owner 偏好：false（隐私完全隔离）</li>
+        </ul>
+        <details>
+          <summary>查看 After 原始实测输出 JSON</summary>
+          <pre>{
+  &quot;getInitialStatus&quot;: 200,
+  &quot;getInitialPreview&quot;: &quot;{\&quot;path\&quot;:\&quot;/var/folders/2b/y40mjr4136q28vlkbjl3jpym0000gn/T/pa-e2e-after-g584kw/preferences.md\&quot;,\&quot;content\&quot;:\&quot;\&quot;,\&quot;editable\&quot;:tr&quot;,
+  &quot;putSensitiveStatus&quot;: 400,
+  &quot;putSensitiveBody&quot;: &quot;{\&quot;error\&quot;:\&quot;偏好记忆仅保存生活与工具习惯，不能写入私密身份信息或密钥凭据。\&quot;}&quot;,
+  &quot;putValidStatus&quot;: 200,
+  &quot;putValidBody&quot;: &quot;{\&quot;ok\&quot;:true,\&quot;content\&quot;:\&quot;- 买日用品急用优先美团闪购或小象超市；比价网购用淘宝/京东\\n\&quot;}&quot;,
+  &quot;ownerPromptHasMeituanPref&quot;: true,
+  &quot;guestPromptHasMeituanPref&quot;: false,
+  &quot;ownerPromptSnippet&quot;: &quot;通道时优先遵循；若用户本次明确指定了其他应用，以用户本次原话为准）：\n- 买日用品急用优先美团闪购或小象超市；比价网购用淘宝/京东&quot;
+}</pre>
+        </details>
+      </div>
+    </div>
+  </section>
+
+  <section class="e2e-card" id="E2E-4">
+    <div class="e2e-head">
+      <span class="e2e-id">E2E-4</span>
+      <h2 class="e2e-title">通用 GUI 执行与安全 Policy 下沉（促销弹窗 vs 登录墙 · 漂移重绑 · 跨 App 白名单）</h2>
+    </div>
+    <p class="e2e-summary">直接导入两侧 worktree 的 Python scripts/mobile/policy.py 与 run.py，针对携带促销弹窗、QQ 身份验证失效（可取消）、淘宝硬登录墙、控件位移重绑、以及 switchAppNames / 访客应用白名单做端到端对比。</p>
+    <div class="compare-grid">
+      <div class="side before">
+        <div class="side-title">
+          <span>BEFORE · 209749b</span>
+          <span>策略分散在 run.py；缺统一弹窗/登录墙分类器与 switchAppNames 解析</span>
+        </div>
+        <ul>
+          <li>config.example.json mobile.vision = null；policy.py 无 protected_control（false）</li><li>无 classify_interrupt_overlay（false）与 rebind_similar_target（false）</li><li>无 resolve_switch_apps（false），在线不支持 App 名称解析与跨 App 白名单校验</li>
+        </ul>
+        <details>
+          <summary>查看 Before 原始实测输出 JSON</summary>
+          <pre>{
+  &quot;configExampleMobileVision&quot;: null,
+  &quot;hasProtectedControlInPolicy&quot;: false,
+  &quot;hasProtectedControlInRun&quot;: true,
+  &quot;hasClassifyInterruptOverlay&quot;: false,
+  &quot;promoOverlayResult&quot;: null,
+  &quot;qqDismissibleOverlayResult&quot;: null,
+  &quot;hardLoginWallResult&quot;: null,
+  &quot;hasRebindSimilarTarget&quot;: false,
+  &quot;rebindShiftedTabOk&quot;: null,
+  &quot;rebindProtectedPayBlocked&quot;: null,
+  &quot;hasResolveSwitchApps&quot;: false,
+  &quot;resolvedSwitchApps&quot;: null,
+  &quot;guestCrossAppBlocked&quot;: null
+}</pre>
+        </details>
+      </div>
+      <div class="side after">
+        <div class="side-title">
+          <span>AFTER · 1262e57</span>
+          <span>策略下沉 policy.py；精准识别关闭弹窗/QQ可取消弹窗/硬登录墙与跨 App 权限校验</span>
+        </div>
+        <ul>
+          <li>config.example.json mobile.vision = true；policy.py 导出 protected_control（true）</li><li>classify_interrupt_overlay 实测：促销弹窗 -&gt; dismiss「关闭」；QQ 可取消提示 -&gt; null；硬登录墙 -&gt; login_wall</li><li>rebind_similar_target：普通 Tab 位移重绑=true，支付按钮重绑被拦截=true；resolve_switch_apps 解析=[&quot;com.sankuai.meituan&quot;,&quot;com.taobao.taobao&quot;]，访客越权被拒：“这个邀请码不能使用该应用。需要的话请联系邀请你的人开通。”</li>
+        </ul>
+        <details>
+          <summary>查看 After 原始实测输出 JSON</summary>
+          <pre>{
+  &quot;configExampleMobileVision&quot;: true,
+  &quot;hasProtectedControlInPolicy&quot;: true,
+  &quot;hasProtectedControlInRun&quot;: true,
+  &quot;hasClassifyInterruptOverlay&quot;: true,
+  &quot;promoOverlayResult&quot;: {
+    &quot;kind&quot;: &quot;promo_popup&quot;,
+    &quot;dismissIndex&quot;: 3,
+    &quot;dismissLabel&quot;: &quot;关闭&quot;
+  },
+  &quot;qqDismissibleOverlayResult&quot;: null,
+  &quot;hardLoginWallResult&quot;: {
+    &quot;kind&quot;: &quot;login_wall&quot;,
+    &quot;reason&quot;: &quot;当前页面要求登录后才能继续。&quot;
+  },
+  &quot;hasRebindSimilarTarget&quot;: true,
+  &quot;rebindShiftedTabOk&quot;: true,
+  &quot;rebindProtectedPayBlocked&quot;: true,
+  &quot;hasResolveSwitchApps&quot;: true,
+  &quot;resolvedSwitchApps&quot;: [
+    &quot;com.sankuai.meituan&quot;,
+    &quot;com.taobao.taobao&quot;
+  ],
+  &quot;guestCrossAppBlocked&quot;: &quot;这个邀请码不能使用该应用。需要的话请联系邀请你的人开通。&quot;
+}</pre>
+        </details>
+      </div>
+    </div>
+  </section>
+
+  <section class="e2e-card" id="E2E-5">
+    <div class="e2e-head">
+      <span class="e2e-id">E2E-5</span>
+      <h2 class="e2e-title">统一两阶段「预览 → 审批 → 受限写入」协议（Node Web + Python 双端联动）</h2>
+    </div>
+    <p class="e2e-summary">打通 ControlService + LocalLab（带真实 final.png 证据图）+ Python write_action_allowed：验证开启 approval.auto=true 时“加入购物车”仍必须停在审批卡；用户点同意后跑 commit_action；访客自动剥离写入降级为只读；Python 层硬拦截付款/定金/提交订单。</p>
+    <div class="compare-grid">
+      <div class="side before">
+        <div class="side-title">
+          <span>BEFORE · 209749b</span>
+          <span>无统一 writeAction 协议：仅停在只读预览直接结束，approval.auto 下无二次把关</span>
+        </div>
+        <ul>
+          <li>阶段 1 后即直接结束：approvalCardEmittedEvenWithAutoApprove = false（无法进入真正写入阶段）</li><li>无 phase2CommitTriggered（false），finalReplyText 停在预览文本</li><li>Python policy 无 write_action_allowed（false）；run.execute(mode=&quot;commit_action&quot;) 未校验 writeAction（报缺 tokenFile 而非参数拒止）</li>
+        </ul>
+        <details>
+          <summary>查看 Before 原始实测输出 JSON</summary>
+          <pre>{
+  &quot;node&quot;: {
+    &quot;ownerMobileCallsCount&quot;: 1,
+    &quot;phase1Mode&quot;: &quot;preview&quot;,
+    &quot;phase1WriteActionPassed&quot;: null,
+    &quot;approvalCardEmittedEvenWithAutoApprove&quot;: false,
+    &quot;approvalCardPreviewImage&quot;: null,
+    &quot;approvalCardText&quot;: null,
+    &quot;phase2CommitTriggered&quot;: false,
+    &quot;phase2Mode&quot;: &quot;preview&quot;,
+    &quot;finalReplyText&quot;: &quot;小象超市找到 5 条装一次性内裤 19.9 元&quot;,
+    &quot;guestMobileWriteActionStripped&quot;: true,
+    &quot;guestTaskState&quot;: &quot;done&quot;
+  },
+  &quot;python&quot;: {
+    &quot;hasWriteActionAllowed&quot;: false,
+    &quot;writeGates&quot;: {},
+    &quot;commitActionWithoutWriteActionError&quot;: &quot;RuntimeError: 无线 Portal 缺少令牌，请配置 mobile.tokenFile&quot;
+  }
+}</pre>
+        </details>
+      </div>
+      <div class="side after">
+        <div class="side-title">
+          <span>AFTER · 1262e57</span>
+          <span>预览截屏必出审批卡（无视 approval.auto），审批后触发 commit_action 且硬锁付款/定金</span>
+        </div>
+        <ul>
+          <li>开启 approval.auto=true 仍强制停在审批卡（true），携带预览图 /api/lab/evidence/2026-12-08T18-00-00-000Z-e2e5abcd/final.png</li><li>用户通过 /api/lab/sessions/.../approval 批准后，自动续跑阶段 2（phase2CommitTriggered = true，mode = commit_action），并显式声明“最终提交订单与付款密码留给你本人亲自操作”</li><li>访客被自动剥离写入权限（guestMobileWriteActionStripped = true）；Python write_action_allowed 精确放行“加入购物车/去结算/免付费预订确认订座”，硬阻断“立即支付 / 立即购买 / 提交订单 / 定金 50 元”</li>
+        </ul>
+        <details>
+          <summary>查看 After 原始实测输出 JSON</summary>
+          <pre>{
+  &quot;node&quot;: {
+    &quot;ownerMobileCallsCount&quot;: 2,
+    &quot;phase1Mode&quot;: &quot;preview&quot;,
+    &quot;phase1WriteActionPassed&quot;: null,
+    &quot;approvalCardEmittedEvenWithAutoApprove&quot;: true,
+    &quot;approvalCardPreviewImage&quot;: &quot;/api/lab/evidence/2026-12-08T18-00-00-000Z-e2e5abcd/final.png&quot;,
+    &quot;approvalCardText&quot;: &quot;已完成页面核对：\n小象超市找到 5 条装一次性内裤 19.9 元\n\n请确认是否执行下一步：**加入购物车**（仅允许加入购物车，不结算、不提交订单、不付款；最终付款密码留给你本人亲自完成）。\n（工作台审批卡已附带本次预览截图）&quot;,
+    &quot;phase2CommitTriggered&quot;: true,
+    &quot;phase2Mode&quot;: &quot;commit_action&quot;,
+    &quot;finalReplyText&quot;: &quot;已完成「加入购物车」：已加入购物车（5 条装一次性内裤 1 份），未结算未付款\n最终提交订单与付款密码留给你本人亲自操作。&quot;,
+    &quot;guestMobileWriteActionStripped&quot;: true,
+    &quot;guestTaskState&quot;: &quot;done&quot;
+  },
+  &quot;python&quot;: {
+    &quot;hasWriteActionAllowed&quot;: true,
+    &quot;writeGates&quot;: {
+      &quot;pay_button&quot;: {
+        &quot;allowed&quot;: false,
+        &quot;reason&quot;: &quot;涉及最终付款、密码或高危操作（立即支付），永远由用户亲自完成&quot;
+      },
+      &quot;add_to_cart_ok&quot;: {
+        &quot;allowed&quot;: true,
+        &quot;reason&quot;: &quot;&quot;
+      },
+      &quot;buy_now_blocked_in_cart&quot;: {
+        &quot;allowed&quot;: false,
+        &quot;reason&quot;: &quot;加购模式禁止点击「立即购买」，仅允许加入购物车或确认规格&quot;
+      },
+      &quot;checkout_preview_ok&quot;: {
+        &quot;allowed&quot;: true,
+        &quot;reason&quot;: &quot;&quot;
+      },
+      &quot;submit_order_blocked&quot;: {
+        &quot;allowed&quot;: false,
+        &quot;reason&quot;: &quot;结算确认预览模式禁止点击「提交订单」（不提交订单、不付款）&quot;
+      },
+      &quot;free_booking_ok&quot;: {
+        &quot;allowed&quot;: true,
+        &quot;reason&quot;: &quot;&quot;
+      },
+      &quot;deposit_booking_blocked&quot;: {
+        &quot;allowed&quot;: false,
+        &quot;reason&quot;: &quot;页面涉及定金或付费，免付费预订已停止&quot;
+      }
+    },
+    &quot;commitActionWithoutWriteActionError&quot;: &quot;ValueError: commit_action 模式需要有效的 writeAction&quot;
+  }
+}</pre>
+        </details>
+      </div>
+    </div>
+  </section>
+
+  <footer>
+    归档自 <code>personal-agent</code> 仓库 · 依据 <code>AGENTS.md</code> 每次 PR 提交前后对比 E2E 归档规范生成
+  </footer>
+</div>
+</body>
+</html>

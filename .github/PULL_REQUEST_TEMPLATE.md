@@ -6,6 +6,11 @@ Closes #
 
 <!-- 说明变更、影响范围和关联 Issue 讨论中的决定。 -->
 
+## 前后对比 E2E 报告（HTML 归档，必附）
+
+- 归档文件：`docs/pr-reports/pr-<编号>-<主题>.html`
+- 独立 E2E 覆盖项：<!-- 逐项列出 Before（origin/main）vs After 对比点与真实运行/mock 边界 -->
+
 ## 本地测试
 
 <!-- 写明实际运行的命令和结果。 -->

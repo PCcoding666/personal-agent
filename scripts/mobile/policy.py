@@ -1,5 +1,6 @@
 """Conservative policy for booking previews; completion requires visible controls."""
 import re
+import unicodedata
 
 PROTECTED = re.compile(r'买单|买券|抢购|结算|支付|付款|下单|购买|立即抢')
 
@@ -301,3 +302,192 @@ def assert_same_target(before, after):
     if before and after and before.get('resourceId') in ROTATING_HINT_IDS and before.get('resourceId')==after.get('resourceId') and before.get('bounds')==after.get('bounds'): return
     if not before or not after or labels(before)!=labels(after) or before.get('bounds')!=after.get('bounds'):
         raise ValueError('页面已变化，旧目标失效；请重新观察')
+
+
+# ---------------- Sunk Generic GUI Policy & Two-Phase Write Protocol ----------------
+
+GENERIC_PROTECTED = re.compile(r'提交|确认订单|付款|支付|取号|下单|发送|删除|注销|授权|publish|send|submit|purchase|checkout|delete', re.I)
+SALES_COUNT = re.compile(r'\d[\d.,]*\s*[万千wW]?\s*\+?\s*人(?:已)?(?:付款|购买|下单|买过|加购|支付|付)')
+PRICE_OR_COUNT = re.compile(r'[¥$]?\s*\d[\d.,]*\s*[元万千件]?|[()]')
+BUTTON_LABEL_MAX = 8
+PROTECTED_REFUSAL = '付款、下单、提交、发送一类的按钮不点。只查询的任务停在这一步：用已经看到的信息作答，或者返回换一条路。'
+
+
+def protected_text(text):
+    """The label when `text` reads as a payment, order, submit or send button's own short label, else ''."""
+    text = SALES_COUNT.sub('', unicodedata.normalize('NFKC', str(text or '')))
+    short = re.sub(r'\s+', '', PRICE_OR_COUNT.sub('', text))
+    if not short or len(short) > (20 if short.isascii() else BUTTON_LABEL_MAX) or re.search(r'搜索|search', short, re.I):
+        return ''
+    return short if PROTECTED.search(short) or GENERIC_PROTECTED.search(short) else ''
+
+
+def _own_texts(node):
+    yield from (str(node.get(k) or '') for k in ('text', 'contentDescription'))
+    for child in node.get('children') or ():
+        if isinstance(child, dict):
+            yield from _own_texts(child)
+
+
+def protected_control(node):
+    """The label of a payment, order, submit or send button, or '' (input boxes and search bars never count)."""
+    if not node or node.get('editable') is True or node.get('isEditable') is True or 'EditText' in str(node.get('className', '')):
+        return ''
+    if re.search(r'search', str(node.get('resourceId') or ''), re.I):
+        return ''
+    found = [protected_text(node.get(k)) for k in ('text', 'contentDescription')]
+    found.append(protected_text(' '.join(t for t in _own_texts(node) if t.strip())))
+    return next((label for label in found if label), '')
+
+
+def node_box(node):
+    bounds = node.get('bounds') if isinstance(node, dict) else None
+    try:
+        box = [int(float(v)) for v in (bounds.split(',') if isinstance(bounds, str) else bounds)]
+    except (TypeError, ValueError):
+        return None
+    return box if len(box) == 4 else None
+
+
+def protected_under(elements, x, y):
+    """The label of a payment, order, submit or send button under screen point (x, y), or ''."""
+    for node in flatten(elements):
+        box = node_box(node)
+        if box and box[0] <= x <= box[2] and box[1] <= y <= box[3]:
+            label = protected_control(node)
+            if label:
+                return label
+    return ''
+
+
+def rebind_similar_target(before, elements):
+    """Fallback rebind for scrolling product/price lists when bounds shifted but text/class/id uniquely match."""
+    if not before:
+        return None
+    label = labels(before).strip()
+    if not label:
+        return None
+    cls = before.get('className') or ''
+    rid = before.get('resourceId') or ''
+    same = [
+        n for n in flatten(elements)
+        if labels(n).strip() == label
+        and (n.get('className') or '') == cls
+        and (n.get('resourceId') or '') == rid
+        and not protected_control(n)
+    ]
+    return same[0] if len(same) == 1 else None
+
+
+_PROMO_CONTEXT = re.compile(r'广告|礼包|优惠券|新人|新客|升级|版本更新|发现新版本|开启通知|消息通知|弹窗|福利|领券|会员|专属优惠|开屏')
+_SAFE_DISMISS = re.compile(r'跳过(?:\s*\d+)?|暂不升级|以后再说|下次再说|稍后再说|不再提示|暂不开启|残忍拒绝|关闭|取消|skip|close|cancel', re.I)
+_UNSAFE_DISMISS = re.compile(r'领取|收下|立即开通|同意|授权|升级|立即购买|确认')
+_LOGIN_WALL_CTRL = re.compile(
+    r'^(?:本机号码一键登录|一键登录|手机号登录|密码登录|账号密码登录|短信登录|微信登录|QQ登录|登录/?注册|立即登录|请先登录|获取验证码|发送验证码)$',
+    re.I,
+)
+_BROWSE_CONTENT_CUE = re.compile(r'搜索|首页|推荐|外卖|闪购|超市|购物车|附近|排序|筛选|销量|评价')
+
+
+def classify_interrupt_overlay(ui):
+    """Classify dismissible promo/update popups vs hard blocking login walls without false positives."""
+    if not ui:
+        return None
+    nodes = list(flatten(getattr(ui, 'elements', ()) or ()))
+    if not nodes:
+        return None
+    page_text = '\n'.join(filter(None, (_shown_label(n) or str(n.get('guardLabel') or '').strip() for n in nodes)))
+    has_promo = bool(_PROMO_CONTEXT.search(page_text))
+    safe_dismiss = None
+    for n in nodes:
+        if not (n.get('clickable') or n.get('enabled') is not False):
+            continue
+        cap = (_shown_label(n) or str(n.get('guardLabel') or '')).strip()
+        if not cap or len(cap) > 16 or _UNSAFE_DISMISS.search(cap):
+            continue
+        if _SAFE_DISMISS.fullmatch(cap) or (has_promo and re.fullmatch(r'x|×|✕|关闭弹窗', cap, re.I)):
+            if n.get('index') is not None:
+                safe_dismiss = (n.get('index'), cap)
+                break
+    if has_promo and safe_dismiss is not None:
+        return {'kind': 'promo_popup', 'dismissIndex': safe_dismiss[0], 'dismissLabel': safe_dismiss[1]}
+
+    activity = str((getattr(ui, 'phone_state', {}) or {}).get('activityName') or '')
+    has_login_ctrl = any(
+        _LOGIN_WALL_CTRL.fullmatch((_shown_label(n) or str(n.get('guardLabel') or '')).strip())
+        for n in nodes
+    )
+    has_login_activity = bool(re.search(r'login|signin|auth|passport', activity, re.I))
+    has_browse = bool(_BROWSE_CONTENT_CUE.search(page_text))
+    if (has_login_ctrl or has_login_activity) and safe_dismiss is None and not has_browse:
+        return {'kind': 'login_wall', 'reason': '当前页面要求登录后才能继续。'}
+    return None
+
+
+VALID_WRITE_ACTIONS = ('add_to_cart', 'checkout_preview', 'free_booking')
+
+HARD_PAYMENT_BLOCK = re.compile(
+    r'立即支付|确认支付|去支付|确认付款|立即付款|付款|支付|免密|指纹支付|刷脸支付|微信支付|支付宝|银行卡|输入密码|注销|删除|发送|publish|pay\s*now|confirm\s*pay',
+    re.I,
+)
+DEPOSIT_OR_FEE_BLOCK = re.compile(
+    r'定金|订金|押金|需支付|(?<![免无不])付费|(?<![免无不])收费|实付\s*[¥￥]?\s*[1-9]|支付\s*[¥￥]?\s*[1-9]',
+)
+
+_CART_ALLOW = re.compile(r'^(?:加入购物车|加购物车|加购|选规格|确定|确认)$')
+_CHECKOUT_ALLOW = re.compile(r'^(?:加入购物车|加购物车|加购|立即购买|去结算|结算|选规格|确定|确认)$')
+_FREE_BOOKING_ALLOW = re.compile(r'^(?:立即订座|确认订座|提交预订|立即预订|确认预订|立即预约|确认预约|提交预约|提交报名|确认报名|下一步|确定|确认)$')
+_COMMIT_STEP_BTN = re.compile(r'^(?:加入购物车|加购物车|加购|立即购买|去结算|结算|立即订座|确认订座|提交预订|立即预订|确认预订|立即预约|确认预约|提交预约|提交报名|确认报名)$')
+
+
+def _clean_action_label(text):
+    cleaned = SALES_COUNT.sub('', unicodedata.normalize('NFKC', str(text or '')))
+    return re.sub(r'\s+', '', PRICE_OR_COUNT.sub('', cleaned))
+
+
+def _node_action_short_label(node):
+    if not node:
+        return ''
+    candidates = [node.get('text'), node.get('contentDescription')]
+    own = ' '.join(t for t in _own_texts(node) if t.strip())
+    if own:
+        candidates.append(own)
+    for raw in candidates:
+        short = _clean_action_label(raw)
+        if short and len(short) <= (20 if short.isascii() else BUTTON_LABEL_MAX):
+            return short
+    return ''
+
+
+def write_action_allowed(node, write_action, page_text=''):
+    """Validate whether a protected control may be tapped in phase-2 commit_action mode."""
+    if write_action not in VALID_WRITE_ACTIONS:
+        return False, '未授权的写入操作类型'
+    short = _node_action_short_label(node)
+    if not short:
+        return False, '目标控件没有可核对的按钮文字，禁止执行写入'
+    if HARD_PAYMENT_BLOCK.search(short):
+        return False, f'涉及最终付款、密码或高危操作（{short}），永远由用户亲自完成'
+    if write_action == 'add_to_cart':
+        if _CART_ALLOW.fullmatch(short):
+            return True, ''
+        return False, f'加购模式禁止点击「{short}」，仅允许加入购物车或确认规格'
+    if write_action == 'checkout_preview':
+        if _CHECKOUT_ALLOW.fullmatch(short):
+            return True, ''
+        return False, f'结算确认预览模式禁止点击「{short}」（不提交订单、不付款）'
+    if write_action == 'free_booking':
+        if DEPOSIT_OR_FEE_BLOCK.search(str(page_text or '')):
+            return False, '页面涉及定金或付费，免付费预订已停止'
+        if _FREE_BOOKING_ALLOW.fullmatch(short):
+            return True, ''
+        return False, f'免付费预订模式禁止点击「{short}」'
+    return False, '不允许的写入操作'
+
+
+def is_write_commit_control(node, write_action):
+    short = _node_action_short_label(node)
+    if not short:
+        return False
+    return bool(_COMMIT_STEP_BTN.fullmatch(short)) and write_action_allowed(node, write_action, '')[0]
+

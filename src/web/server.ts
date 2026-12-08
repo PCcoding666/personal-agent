@@ -172,6 +172,23 @@ export function startWeb(app: App, port: number, opts: {captureScreen?:()=>Promi
       if (url.pathname === '/api/search') {
         return json(res, 200, control.context.recall(url.searchParams.get('q') ?? '', { limit: 20 }));
       }
+      if (url.pathname === '/api/preferences' && req.method === 'GET') {
+        return json(res, 200, {
+          path: control.preferences.path ?? null,
+          content: control.preferences.loadRaw(),
+          editable: Boolean(control.preferences.path),
+        });
+      }
+      if (url.pathname === '/api/preferences' && req.method === 'PUT') {
+        const data = await body(req);
+        if (typeof data?.content !== 'string') return json(res, 400, { error: 'content 必须是字符串' });
+        try {
+          const content = control.preferences.save(data.content);
+          return json(res, 200, { ok: true, content });
+        } catch (err) {
+          return json(res, 400, { error: (err as Error).message });
+        }
+      }
       json(res, 404, { error: 'not found' });
     } catch (err) {
       if (!res.headersSent) json(res, 500, { error: (err as Error).message });
