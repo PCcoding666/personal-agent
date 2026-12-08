@@ -26,6 +26,7 @@ const stamp=value=>Number.isFinite(Date.parse(value))?timeFormat.format(new Date
 const duration=ms=>ms<1000?Math.round(ms)+' 毫秒':ms<60000?(ms/1000).toFixed(1)+' 秒':Math.floor(ms/60000)+' 分 '+Math.floor((ms%60000)/1000)+' 秒';
 const drafts=new Map();
 const pendingChats=new Map();
+const sendingSessions=new Map();
 let sessionId=localStorage.getItem('pa-lab-session'), generation=0, snapshot, fresh=false;
 let screenUrl, screenEpoch=0, screenBusy=false, panel='', openedView='chat', sessionsSignature='';
 let polling, again=false, lastConnectionError='';
@@ -54,12 +55,19 @@ function editInstruction(text) {
   input.setSelectionRange(text.length,text.length);
 }
 
-async function api(path,method='GET',body) {
-  const response=await fetch(path,{method,cache:'no-store',headers:body?{'content-type':'application/json'}:{},body:body?JSON.stringify(body):undefined});
-  if(response.status===401){location.assign('/login');throw Error('请先登录');}
-  const result=await response.json();
-  if(!response.ok||result.outcome==='error') throw Error(result.error||'请求未成功');
-  return result;
+async function api(path,method='GET',body,timeoutMs=15000) {
+  const controller=new AbortController();
+  const timer=setTimeout(()=>controller.abort(),timeoutMs);
+  try {
+    const response=await fetch(path,{method,cache:'no-store',signal:controller.signal,headers:body?{'content-type':'application/json'}:{},body:body?JSON.stringify(body):undefined});
+    if(response.status===401){location.assign('/login');throw Error('请先登录');}
+    const result=await response.json();
+    if(!response.ok||result.outcome==='error') throw Error(result.error||'请求未成功');
+    return result;
+  } catch(error) {
+    if(error?.name==='AbortError') throw Error('请求超时，请检查本机服务状态');
+    throw error;
+  } finally {clearTimeout(timer);}
 }
 const errorTimers={};
 // The panel's own notice is only in view while the panel covers the page as a sheet. Docked beside
@@ -243,7 +251,7 @@ async function removeSession(id) {
   deleting=true;generation++;
   try {
     await api('/api/lab/sessions/'+encodeURIComponent(id)+'/delete','POST',{});
-    drafts.delete(id);pendingChats.delete(id);
+    drafts.delete(id);pendingChats.delete(id);sendingSessions.delete(id);
     sessionRows=sessionRows.filter(s=>s.id!==id);sessionsSignature='';
     // Still looking at the conversation that is gone: land on a fresh one. Someone who has
     // already opened another conversation while the request was out stays where they went.
@@ -292,16 +300,21 @@ function refresh() {
   return polling;
 }
 function syncAvailability() {
+  const sending=sendingSessions.has(sessionId);
+  const sendLabel=sending?'正在发送…':fresh?'发送':'等待连接恢复';
   $('service-status').textContent=fresh?'在线':snapshot?'连接中断 · 上次状态':'连接中';
   $('service-status').dataset.stale=!fresh;
-  $('send').disabled=!fresh||Boolean($('compose').dataset.sending);
+  $('send').disabled=!fresh||sending;
+  $('send').title=sendLabel;$('send').setAttribute('aria-label',sendLabel);
+  $('input-hint').textContent=sending?'正在发送…':fresh?'Enter 发送 · Shift + Enter 换行':snapshot?'连接中断，正在重连…':'正在连接服务…';
   $('open-phone').disabled=!fresh;
   if(!fresh){$('pause').disabled=true;$('resume').disabled=true;$('wake').disabled=true;}
 }
 async function act(origin,action,body) {
   if(origin!==sessionId || !fresh) throw Error('会话已切换或状态尚未更新，请重试。');
   const version=generation;
-  const result=await api('/api/lab/sessions/'+encodeURIComponent(origin)+'/'+action,'POST',body);
+  const timeoutMs=(action==='resume'||action==='cancel')?30000:15000;
+  const result=await api('/api/lab/sessions/'+encodeURIComponent(origin)+'/'+action,'POST',body,timeoutMs);
   if(version===generation) await refresh();
   return result;
 }
@@ -340,16 +353,18 @@ function renderPhone(){
 async function getScreen(){
   if(panel!=='phone'||!fresh||document.hidden||screenBusy||snapshot?.phone.screenBlocked)return;
   const epoch=screenEpoch;screenBusy=true;
+  const controller=new AbortController();
+  const timer=setTimeout(()=>controller.abort(),15000);
   try {
-    const response=await fetch('/api/lab/screen',{cache:'no-store'});
+    const response=await fetch('/api/lab/screen',{cache:'no-store',signal:controller.signal});
     if(!response.ok)throw Error((await response.json()).error||'未取得画面');
     const data=await response.blob();
     if(epoch!==screenEpoch||panel!=='phone'||!fresh||document.hidden||snapshot?.phone.screenBlocked)return;
     if(screenUrl)URL.revokeObjectURL(screenUrl);
     screenUrl=URL.createObjectURL(data);$('screen').src=screenUrl;$('screen').hidden=false;$('phone-empty').hidden=true;
     $('screen-time').textContent=(response.headers.get('x-screen-source')==='worker'?'最近一次执行画面':'当前手机画面')+' · '+stamp(response.headers.get('x-captured-at'));
-  } catch(error){if(epoch===screenEpoch)hideScreen(error.message);}
-  finally{screenBusy=false;}
+  } catch(error){if(epoch===screenEpoch)hideScreen(error?.name==='AbortError'?'读取手机画面超时':error.message);}
+  finally{clearTimeout(timer);screenBusy=false;}
 }
 const casesState={open:'跟踪中',notifying:'等待微信通知回执',closed:'已结案',stopped:'已停止跟踪'};
 const facts={pending:'审核中',submitted:'申请已提交',approved:'审核通过',rejected:'审核未通过',unclear:'短信未给出结论'};
@@ -395,19 +410,22 @@ function renderSystem(){
 }
 $('compose').onsubmit=async event=>{
   event.preventDefault();
-  if(!fresh||$('compose').dataset.sending)return;
-  const text=$('input').value.trim(),origin=sessionId;
+  const origin=sessionId;
+  if(!fresh||!origin||sendingSessions.has(origin))return;
+  const text=$('input').value.trim();
   if(!text)return;
   const pending=pendingChats.get(origin);
   const id=pending?.text===text?pending.id:crypto.randomUUID();
-  pendingChats.set(origin,{text,id});$('compose').dataset.sending=id;clearErrors();syncAvailability();
+  pendingChats.set(origin,{text,id});sendingSessions.set(origin,id);clearErrors();syncAvailability();
   try {
-    await act(origin,'chat',{text,clientId:id});
+    // 服务端收到后立刻返回 202；拿到 202 即清空输入框并释放发送按钮，不卡在后续轮询刷新上。
+    await api('/api/lab/sessions/'+encodeURIComponent(origin)+'/chat','POST',{text,clientId:id});
     pendingChats.delete(origin);
     if(origin===sessionId && $('input').value.trim()===text){$('input').value='';fitInput();drafts.delete(origin);$('messages').scrollTop=$('messages').scrollHeight;}
     else if(drafts.get(origin)?.trim()===text)drafts.delete(origin);
+    if(origin===sessionId) void refresh();
   }catch(error){if(origin===sessionId)showError(error);}
-  finally{if($('compose').dataset.sending===id)delete $('compose').dataset.sending;syncAvailability();}
+  finally{if(sendingSessions.get(origin)===id)sendingSessions.delete(origin);syncAvailability();}
 };
 $('input').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing&&e.keyCode!==229){e.preventDefault();$('compose').requestSubmit();}};
 $('input').addEventListener('input',fitInput);
