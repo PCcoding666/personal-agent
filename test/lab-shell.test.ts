@@ -311,3 +311,15 @@ test('starting a conversation reuses one that was never used, and the list helpe
   assert.equal((await f.request(f.url(fresh.body.id, 'rename'), {title: '留着以后用'})).status, 200);
   assert.notEqual((await start()).body.id, fresh.body.id);
 });
+
+test('工作台发送栏按会话隔离发送状态、使用标准 aria-label 并带超时与状态提示', () => {
+  const html = readFileSync(web('lab.html'), 'utf8');
+  const script = readFileSync(web('lab-workspace.js'), 'utf8');
+  assert.match(html, /id="input-hint"/);
+  assert.match(script, /sendingSessions\.has\(sessionId\)/);
+  assert.match(script, /\$\('send'\)\.setAttribute\('aria-label',sendLabel\)/);
+  assert.doesNotMatch(script, /\.ariaLabel\b/);
+  assert.match(script, /new AbortController\(\)/);
+  assert.match(script, /正在发送…/);
+  assert.match(script, /连接中断，正在重连…/);
+});

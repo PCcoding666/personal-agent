@@ -4,7 +4,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { ContextRecord } from './types.ts';
 
 const STOP = new Set(
-  '我的 我们 你的 什么 怎么 怎样 哪个 哪里 哪些 一下 一个 上周 昨天 今天 之前 以前 最近 时候 帮我 请问 是否 有没 没有 可以 那个 这个 就是 然后 还是 问题 讨论 关于 里面 当时 记得 结论 情况 哪次 过的 调过 做过 在哪 我在 的是 了吗 的吗 吗？ 呢？'.split(
+  '我的 我们 你的 什么 怎么 怎样 哪个 哪里 哪些 一下 一个 上周 上次 昨天 今天 之前 以前 最近 时候 帮我 请问 是否 有没 没有 可以 那个 这个 就是 然后 还是 问题 讨论 关于 里面 当时 记得 结论 情况 哪次 过的 调过 做过 在哪 我在 的是 了吗 的吗 吗？ 呢？ 提到 找一 查一 看看 测试'.split(
     /\s+/,
   ),
 );
@@ -29,6 +29,47 @@ export function queryTerms(q: string): { strong: string[]; weak: string[] } {
   }
   return { strong, weak: [...new Set(weak)] };
 }
+
+interface ChineseGroup {
+  trigrams: string[];
+  bigrams: string[];
+}
+
+/** 按中文连续片段拆出可走 FTS5 的 3-gram 与回退用的 2-gram，保留词组归属以便混合查询不丢独立短词。 */
+function chineseGroups(q: string): ChineseGroup[] {
+  const groups: ChineseGroup[] = [];
+  for (let run of q.match(/[一-鿿]+/g) ?? []) {
+    while (run.length > 2 && EDGE.has(run[0])) run = run.slice(1);
+    while (run.length > 2 && EDGE.has(run[run.length - 1])) run = run.slice(0, -1);
+    if (run.length < 2) continue;
+    if (run.length === 2) {
+      if (!STOP.has(run)) groups.push({ trigrams: [], bigrams: [run] });
+      continue;
+    }
+    if (run.length === 3) {
+      if (!STOP.has(run)) groups.push({ trigrams: [run], bigrams: [run.slice(0, 2), run.slice(1)].filter((b) => !STOP.has(b)) });
+      continue;
+    }
+    const trigrams: string[] = [];
+    const bigrams: string[] = [];
+    for (let i = 0; i + 3 <= run.length; i++) {
+      const tri = run.slice(i, i + 3);
+      if (!STOP.has(tri.slice(0, 2)) && !STOP.has(tri.slice(1))) trigrams.push(tri);
+    }
+    for (let i = 0; i + 2 <= run.length; i++) {
+      const bi = run.slice(i, i + 2);
+      if (!STOP.has(bi)) bigrams.push(bi);
+    }
+    if (trigrams.length || bigrams.length) groups.push({ trigrams: [...new Set(trigrams)], bigrams: [...new Set(bigrams)] });
+  }
+  return groups;
+}
+
+/** 短词（2 字符，无法走 trigram 索引）只在最近窗口内扫描，避免全表扫描卡死主线程。 */
+const SHORT_SCAN_WINDOW = 20_000;
+const MAX_FTS_TERMS = 10;
+const MAX_SHORT_TERMS = 6;
+const escapeLike = (term: string) => term.replace(/[\\%_]/g, '\\$&');
 
 /** 问题里点名的 harness（"我在 dsh 里做过什么"）：该 harness 的记录加分，命中太少时补充其最近记录。 */
 const HARNESS_ALIASES: [RegExp, string][] = [
@@ -55,26 +96,84 @@ export interface RecallHit extends ContextRecord {
 
 export function recall(db: DatabaseSync, q: string, opts: { limit?: number; harness?: string } = {}): RecallHit[] {
   const { strong, weak } = queryTerms(q);
-  if (!strong.length && !weak.length) return [];
+  const groups = chineseGroups(q);
+  const allTrigrams = [...new Set(groups.flatMap((g) => g.trigrams))];
+  if (!strong.length && !weak.length && !allTrigrams.length) return [];
   const scores = new Map<number, { row: any; score: number }>();
-  const add = (term: string, weight: number) => {
+  const record = (row: any, weight: number) => {
+    const cur = scores.get(row.id) ?? { row, score: 0 };
+    cur.score += weight;
+    scores.set(row.id, cur);
+  };
+  const ftsQuery = (term: string, weight: number): number => {
+    const match = `"${term.replace(/"/g, '""')}"`;
+    try {
+      // 按 f.rowid DESC 走 FTS5 原生反向索引，避免高频词触发 USE TEMP B-TREE FOR ORDER BY。
+      const rows = db
+        .prepare(
+          `SELECT r.*, s.title FROM ctx_fts f
+           JOIN ctx_records r ON r.id = f.rowid
+           LEFT JOIN ctx_sessions s ON s.harness = r.harness AND s.session_id = r.session_id
+           WHERE ctx_fts MATCH ? ${opts.harness ? 'AND +r.harness = ?' : ''} AND r.role IN ('user','assistant','summary')
+           ORDER BY f.rowid DESC LIMIT 300`,
+        )
+        .all(match, ...(opts.harness ? [opts.harness] : [])) as any[];
+      for (const row of rows) record(row, weight);
+      return rows.length;
+    } catch {
+      return -1;
+    }
+  };
+  const ftsStrong = strong.filter((t) => [...t].length >= 3).slice(0, MAX_FTS_TERMS);
+  const shortStrong = strong.filter((t) => [...t].length < 3).slice(0, MAX_SHORT_TERMS);
+  const ftsFallbackTerms: { term: string; weight: number }[] = [];
+  for (const t of ftsStrong) {
+    if (ftsQuery(t, 3) < 0) ftsFallbackTerms.push({ term: t, weight: 3 });
+  }
+  // 句末常是核心实体，超出上限时优先保留后段 trigram；单条 3-gram 权重与原 weak 一致为 1，避免压过强词。
+  const pickedTrigrams = allTrigrams.length > MAX_FTS_TERMS ? allTrigrams.slice(-MAX_FTS_TERMS) : allTrigrams;
+  const matchedTrigrams = new Set<string>();
+  for (const t of pickedTrigrams) {
+    const n = ftsQuery(t, 1);
+    if (n > 0) matchedTrigrams.add(t);
+    else if (n < 0) ftsFallbackTerms.push({ term: t, weight: 1 });
+  }
+  // 独立的 2 字中文词（如「美团 一次性内裤」里的「美团」）以及 trigram 未命中的词组，统一合并在单次有界窗口内扫描。
+  const shortWeakRaw: string[] = [];
+  for (const g of groups) {
+    if (!g.trigrams.some((t) => matchedTrigrams.has(t))) shortWeakRaw.push(...g.bigrams);
+  }
+  const uniqueShortWeak = [...new Set(shortWeakRaw)];
+  const shortWeak = uniqueShortWeak.length > MAX_SHORT_TERMS ? uniqueShortWeak.slice(-MAX_SHORT_TERMS) : uniqueShortWeak;
+  const shortTerms: { term: string; weight: number }[] = [
+    ...ftsFallbackTerms,
+    ...shortStrong.map((term) => ({ term, weight: 3 })),
+    ...shortWeak.map((term) => ({ term, weight: 1 })),
+  ];
+  if (shortTerms.length) {
+    const maxRow = db.prepare('SELECT COALESCE(MAX(id), 0) AS m FROM ctx_records').get() as { m: number } | undefined;
+    const floorId = Math.max(0, Number(maxRow?.m ?? 0) - SHORT_SCAN_WINDOW);
+    const likes = shortTerms.map(() => "r.text LIKE ? ESCAPE '\\'").join(' OR ');
+    // +r.harness 防止 SQLite 错选 UNIQUE(harness,session_id,seq) 索引引发全历史扫描与临时排序。
     const rows = db
       .prepare(
         `SELECT r.*, s.title FROM ctx_records r
          LEFT JOIN ctx_sessions s ON s.harness = r.harness AND s.session_id = r.session_id
-         WHERE r.text LIKE ? ${opts.harness ? 'AND r.harness = ?' : ''} AND r.role IN ('user','assistant','summary')
-         ORDER BY r.ts DESC LIMIT 300`,
+         WHERE r.id > ? ${opts.harness ? 'AND +r.harness = ?' : ''}
+           AND r.role IN ('user','assistant','summary')
+           AND (${likes})
+         ORDER BY r.id DESC LIMIT 300`,
       )
-      .all(`%${term}%`, ...(opts.harness ? [opts.harness] : [])) as any[];
+      .all(floorId, ...(opts.harness ? [opts.harness] : []), ...shortTerms.map((x) => `%${escapeLike(x.term)}%`)) as any[];
     for (const row of rows) {
-      const cur = scores.get(row.id) ?? { row, score: 0 };
-      cur.score += weight;
-      scores.set(row.id, cur);
+      const lower = String(row.text ?? '').toLowerCase();
+      for (const { term, weight } of shortTerms) {
+        if (lower.includes(term.toLowerCase())) record(row, weight);
+      }
     }
-  };
-  for (const t of strong) add(t, 3);
-  for (const t of weak) add(t, 1);
-  const minScore = strong.length ? 3 : Math.min(2, weak.length);
+  }
+  const weakUnitCount = allTrigrams.length + shortWeak.length;
+  const minScore = strong.length ? 3 : Math.min(2, Math.max(1, weakUnitCount));
   const named = opts.harness ?? namedHarness(q);
   // 近期记录略微加分：同样相关时优先给最近的；点名的 harness 再加分
   const nowMs = Date.now();

@@ -99,6 +99,23 @@ class AppNameTests(unittest.TestCase):
         self.assertEqual(asyncio.run(s.generic_target(driver,{'appName':'携程旅行'})),'ctrip.android.view')
         self.assertEqual(asyncio.run(s.generic_target(driver,{'currentApp':True})),'com.tencent.mm')
 
+    def test_empty_app_list_reports_portal_accessibility_instead_of_missing_app(self):
+        import asyncio
+        from mobile_trace import DeviceConnectionError
+        driver = type('D', (), {'get_apps': lambda self, include_system=True: asyncio.sleep(0, [])})()
+        with self.assertRaises(DeviceConnectionError) as caught:
+            asyncio.run(s.generic_target(driver, {'appName': '美团'}))
+        self.assertEqual(caught.exception.code, 'portal_unavailable')
+        self.assertIn('无障碍', str(caught.exception))
+
+        async def http_a11y_error(self, include_system=True):
+            raise RuntimeError('Portal error: Accessibility service not available')
+        http_driver = type('D', (), {'get_apps': http_a11y_error})()
+        with self.assertRaises(DeviceConnectionError) as caught_http:
+            asyncio.run(s.generic_target(http_driver, {'appName': '美团'}))
+        self.assertEqual(caught_http.exception.code, 'portal_unavailable')
+        self.assertIn('无障碍', str(caught_http.exception))
+
 if __name__=='__main__': unittest.main()
 
 
