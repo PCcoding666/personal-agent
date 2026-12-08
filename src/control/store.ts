@@ -4,6 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { InboundEvent, StoredEvent, EventStatus, Task, TaskState } from '../core/types.ts';
 import type { OutboundMessage } from '../core/plugin.ts';
 import { ACTIVE_STATES } from '../core/types.ts';
+import { isRequestId, newRequestId } from './trace.ts';
 
 export type Clock = () => Date;
 export const MESSAGE_DISCARDED = 2;
@@ -31,6 +32,7 @@ CREATE TABLE IF NOT EXISTS events (
   status TEXT NOT NULL DEFAULT 'new',
   task_id TEXT,
   received_at TEXT NOT NULL,
+  request_id TEXT,
   UNIQUE (source, external_id)
 );
 CREATE TABLE IF NOT EXISTS tasks (
@@ -46,7 +48,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   last_progress_at TEXT NOT NULL,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
-  origin TEXT
+  origin TEXT,
+  request_id TEXT
 );
 CREATE TABLE IF NOT EXISTS subscriptions (
   owner_id TEXT NOT NULL,
@@ -122,9 +125,13 @@ export class Store {
     this.db.exec(SCHEMA);
     for (const sql of [
       'ALTER TABLE tasks ADD COLUMN origin TEXT',
+      'ALTER TABLE events ADD COLUMN request_id TEXT',
+      'ALTER TABLE tasks ADD COLUMN request_id TEXT',
       // 发件箱：最近一次失败原因，以及退避后的下次重试时间
       'ALTER TABLE messages ADD COLUMN last_error TEXT',
       'ALTER TABLE messages ADD COLUMN next_attempt_at TEXT',
+      'CREATE UNIQUE INDEX IF NOT EXISTS events_request_id ON events(request_id) WHERE request_id IS NOT NULL',
+      'CREATE INDEX IF NOT EXISTS tasks_request_id ON tasks(request_id) WHERE request_id IS NOT NULL',
     ]) {
       try {
         this.db.exec(sql);
@@ -141,18 +148,30 @@ export class Store {
   // ---------- 事件 ----------
   /** 写入事件。重复（source + externalId 已存在）返回 null。 */
   insertEvent(e: InboundEvent): StoredEvent | null {
+    const requestId = isRequestId(e.requestId) ? e.requestId : newRequestId();
     const r = this.db
       .prepare(
-        `INSERT OR IGNORE INTO events (source, external_id, owner_id, topic_key, body, received_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
+        `INSERT OR IGNORE INTO events (source, external_id, owner_id, topic_key, body, received_at, request_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(e.source, e.externalId, e.ownerId, e.topicKey ?? null, JSON.stringify(e), this.ts());
+      .run(e.source, e.externalId, e.ownerId, e.topicKey ?? null, JSON.stringify(e), this.ts(), requestId);
     if (r.changes === 0) return null;
     return this.getEvent(Number(r.lastInsertRowid))!;
   }
 
   getEvent(id: number): StoredEvent | undefined {
     const row = this.db.prepare('SELECT * FROM events WHERE id = ?').get(id) as Row | undefined;
+    return row ? this.toEvent(row) : undefined;
+  }
+
+  getEventByRequestId(requestId: string): StoredEvent | undefined {
+    if (!isRequestId(requestId)) return undefined;
+    const row = this.db.prepare('SELECT * FROM events WHERE request_id = ?').get(requestId) as Row | undefined;
+    return row ? this.toEvent(row) : undefined;
+  }
+
+  getEventByExternalId(source: string, externalId: string): StoredEvent | undefined {
+    const row = this.db.prepare('SELECT * FROM events WHERE source = ? AND external_id = ?').get(source, externalId) as Row | undefined;
     return row ? this.toEvent(row) : undefined;
   }
 
@@ -166,19 +185,28 @@ export class Store {
   }
 
   private toEvent(row: Row): StoredEvent {
-    return { ...JSON.parse(row.body), id: row.id, status: row.status, taskId: row.task_id ?? undefined, receivedAt: row.received_at };
+    const parsed = JSON.parse(row.body);
+    return {
+      ...parsed,
+      id: row.id,
+      status: row.status,
+      taskId: row.task_id ?? undefined,
+      receivedAt: row.received_at,
+      requestId: (row.request_id as string | null) ?? (isRequestId(parsed.requestId) ? parsed.requestId : undefined),
+    };
   }
 
   // ---------- 任务 ----------
-  createTask(ownerId: string, title: string, kind: string, origin?: string): Task {
+  createTask(ownerId: string, title: string, kind: string, origin?: string, requestId?: string): Task {
     const t = this.ts();
     const id = `task_${randomUUID().slice(0, 8)}`;
+    const safeReqId = isRequestId(requestId) ? requestId : null;
     this.db
       .prepare(
-        `INSERT INTO tasks (id, owner_id, title, kind, state, last_progress_at, created_at, updated_at, origin)
-         VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?)`,
+        `INSERT INTO tasks (id, owner_id, title, kind, state, last_progress_at, created_at, updated_at, origin, request_id)
+         VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)`,
       )
-      .run(id, ownerId, title, kind, t, t, t, origin ?? null);
+      .run(id, ownerId, title, kind, t, t, t, origin ?? null, safeReqId);
     return this.getTask(id)!;
   }
 
@@ -236,6 +264,7 @@ export class Store {
       lastProgressAt: row.last_progress_at,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
+      requestId: (row.request_id as string | null) ?? undefined,
     };
   }
 

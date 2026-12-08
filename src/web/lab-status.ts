@@ -125,7 +125,7 @@ export function labStatus(app:App, sessionId:string, sessionTaskIds:Set<string>,
     const state=t.state==='cancelled'&&live?'stopping':t.state==='running'&&!live?'interrupted':
       t.state==='failed'&&['blocked','incomplete'].includes(worker?.status)?worker.status:t.state;
     return {id:t.id,kind:'task',title:safeLabText(t.title),state,sessionId:local,source:session?'lab':source??'system',
-      originEventId:origin?.id,traceId,startedAt:t.createdAt,updatedAt:t.updatedAt,
+      originEventId:origin?.id,requestId:t.requestId,traceId,startedAt:t.createdAt,updatedAt:t.updatedAt,
       step:state==='running'?(child??lookupStep??worker):t.state==='waiting_user'?wait:queue,
       queuePosition:mobileQueue.get(t.id),waitingSince:t.state==='waiting_user'?(wait?.at??t.updatedAt):undefined,
       ...waiting,waitingFor:t.waitingFor,waitReason:waiting?.waitReason??t.waitingFor,canAnswer:!!local&&!!waiting?.canAnswer,
@@ -145,7 +145,7 @@ export function labStatus(app:App, sessionId:string, sessionTaskIds:Set<string>,
     if(!e||e.task_id)continue;
     const traceId=app.control.trace.lookup(`event:${e.id}`),trace=getSteps(traceId);
     const step=trace.findLast(r=>!r.endedAt&&r.status==='running');
-    const request={id:`event:${e.id}`,originEventId:Number(e.id),kind:'request',title:safeLabText(JSON.parse(e.body).text)?.slice(0,120),state:active.state,
+    const request={id:`event:${e.id}`,originEventId:Number(e.id),requestId:typeof e.request_id==='string'?e.request_id:undefined,kind:'request',title:safeLabText(JSON.parse(e.body).text)?.slice(0,120),state:active.state,
       sessionId:e.source.startsWith('lab:')?e.source.slice(4):undefined,source:e.source.startsWith('lab:')?'lab':e.source,
       traceId,startedAt:e.received_at,updatedAt:step?.at??e.received_at,step};
     requests.push(request);activity.push(request);

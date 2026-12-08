@@ -23,6 +23,7 @@ export interface InboundEvent {
   cwd?: string; // harness 会话的工作目录
   payload?: unknown;
   occurredAt?: string;
+  requestId?: string;
 }
 
 export interface StoredEvent extends InboundEvent {
@@ -30,6 +31,7 @@ export interface StoredEvent extends InboundEvent {
   status: EventStatus;
   taskId?: string;
   receivedAt: string;
+  requestId?: string;
 }
 
 export type EventStatus = 'new' | 'filtered_out' | 'routed' | 'delivered' | 'ignored' | 'replied';
@@ -59,6 +61,7 @@ export interface Task {
   createdAt: string;
   updatedAt: string;
   result?: string;
+  requestId?: string;
 }
 
 /** Router 对一条候选事件的判断。 */

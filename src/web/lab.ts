@@ -14,6 +14,7 @@ import { PRIVATE_MOBILE_EVIDENCE, PRIVATE_MOBILE_FILLED, PRIVATE_MOBILE_WAIT } f
 import { labEndState, labStatus, labTaskOrigin, labTaskWait, safeLabText } from './lab-status.ts';
 import { FOLLOW_UP_LIMIT, followUpDecision, followUpOptions, followUpText, type FollowUpOption, type FollowUpTask } from '../control/follow-ups.ts';
 import type { Guest, Principal } from '../control/access.ts';
+import { isRequestId, newRequestId } from '../control/trace.ts';
 
 const exec=promisify(execFile);
 const HTML=readFileSync(new URL('./lab.html',import.meta.url),'utf8');
@@ -101,7 +102,7 @@ export class LocalLab {
     const text=protectedText(message.text);
     const previewImage=typeof message.data?.previewImage==='string'&&/^\/api\/lab\/evidence\/\d{4}-\d{2}-\d{2}T[\dTZ.-]+-[a-f0-9]{8}\/(?:final|\d{3}-[a-z-]+)\.png$/.test(message.data.previewImage)
       ?message.data.previewImage:undefined;
-    const entry={id:`m${row.id}`,at:row.created_at,role:'assistant',text,type:message.type,taskId:message.taskId,approvalId:message.approvalId,imported,...(previewImage?{previewImage}:{})};
+    const entry={id:`m${row.id}`,at:row.created_at,role:'assistant',text,type:message.type,taskId:message.taskId,approvalId:message.approvalId,requestId:isRequestId(message.requestId)?message.requestId:undefined,imported,...(previewImage?{previewImage}:{})};
     const card=message.nearbyCard;
     if (card===undefined || text===privateInputNotice) return entry;
     if (!validNearbyCard(card)) return {...entry,text:'门店清单暂时不可用，请重新查询。'};
@@ -116,7 +117,8 @@ export class LocalLab {
     const entries:any[]=[];
     for(const e of events) {
       const data=JSON.parse(e.body);const imported=e.source!==`lab:${id}`;
-      entries.push({id:`e${e.id}`,at:e.received_at,role:'user',text:protectedText(data.text),status:e.status,imported,taskId:e.task_id});
+      const requestId=isRequestId(e.request_id)?e.request_id:(isRequestId(data.requestId)?data.requestId:undefined);
+      entries.push({id:`e${e.id}`,at:e.received_at,role:'user',text:protectedText(data.text),status:e.status,imported,taskId:e.task_id,requestId});
       const replies=this.app.store.db.prepare('SELECT m.* FROM messages m JOIN execution_trace_messages em ON em.message_id=m.id WHERE em.event_id=? AND m.owner_id=? ORDER BY m.id').all(e.id,this.app.config.owner.id) as any[];
       for(const r of replies) entries.push(this.replyEntry(r,id,imported));
     }
@@ -294,7 +296,7 @@ export class LocalLab {
     const runs=globalTraceIds.size?this.runs(globalTraceIds):[],phone=this.phoneState();
     const session=this.session(id);
     const messages=this.sessionMessages(id,events);
-    const view:any={session:{id:session.id,title:protectedText(session.title),created_at:session.created_at,updated_at:session.updated_at},messages,cases:this.app.control.cases.list(),tasks:tasks.map(t=>({id:t!.id,title:protectedText(t!.title),state:t!.state,waitingFor:t!.waitingFor,result:protectedText(t!.result),waitReason:(t!.checkpoint as any)?.waitReason,canCancel:this.ownsTask(id,t!.id)&&!['done','failed','cancelled'].includes(t!.state)})),trace,runs:runs.filter(r=>traceIds.has(r.traceId)),approvals,phone,
+    const view:any={session:{id:session.id,title:protectedText(session.title),created_at:session.created_at,updated_at:session.updated_at},messages,cases:this.app.control.cases.list(),tasks:tasks.map(t=>({id:t!.id,requestId:t!.requestId,title:protectedText(t!.title),state:t!.state,waitingFor:t!.waitingFor,result:protectedText(t!.result),waitReason:(t!.checkpoint as any)?.waitReason,canCancel:this.ownsTask(id,t!.id)&&!['done','failed','cancelled'].includes(t!.state)})),trace,runs:runs.filter(r=>traceIds.has(r.traceId)),approvals,phone,
       ...labStatus(this.app,id,new Set(tasks.map(t=>t!.id)),phone,runs,messages),capabilities:{query:true,privateForm:true,submitBooking:false,queueTicket:false,cancelTicket:false},localOnly:true};
     // 失败或未完成的任务卡片上的「重试」「换一种方式」「改一下再发」。
     view.timeline=view.timeline.map((entry:any)=>{
@@ -461,10 +463,13 @@ export class LocalLab {
         if(typeof text!=='string'||!text.trim()||text.length>6000)throw new Error('请输入6000字以内的指示');
         if (looksLikePrivateIdentity(text)) { json(res,400,{error:privateInputNotice});return true; }
         if(guest)this.countChat(guest);
+        const existing=this.app.store.getEventByExternalId(`lab:${id}`,input.clientId);
+        const requestId=existing?.requestId ?? newRequestId();
         const context=messages.filter(m=>m.imported).slice(-20).map(m=>({role:m.role,content:m.text}));
-        const pending=this.app.control.ingest({source:`lab:${id}`,externalId:input.clientId,ownerId:this.app.config.owner.id,senderId:this.app.config.owner.id,kind:'dm',text:text.trim(),payload:{conversationContext:context,...(nearbySelection?{nearbySelection}:{})}});
+        const pending=this.app.control.ingest({source:`lab:${id}`,externalId:input.clientId,ownerId:this.app.config.owner.id,senderId:this.app.config.owner.id,kind:'dm',text:text.trim(),requestId,payload:{conversationContext:context,...(nearbySelection?{nearbySelection}:{})}});
         this.app.store.db.prepare("UPDATE lab_sessions SET updated_at=?,title=CASE WHEN title=? THEN ? ELSE title END WHERE id=?").run(this.app.now().toISOString(),NEW_TITLE,text.trim().slice(0,32),id);
-        void pending.catch(e=>this.app.control.log(`工作台路由失败：${e.message}`));json(res,202,{accepted:true});return true;
+        void pending.catch(e=>this.app.control.log(`[${requestId}] 工作台路由失败：${e.message}`));
+        res.setHeader('x-pa-request-id',requestId);json(res,202,{accepted:true,requestId});return true;
       }
       if(action==='followup') {
         if(typeof input.taskId!=='string'||typeof input.path!=='string')throw new Error('需要任务和处理方式');
@@ -476,10 +481,14 @@ export class LocalLab {
         if(guest)this.countChat(guest);
         const decision=followUpDecision(option.path,offer.task,offer.instruction);
         // 外部 ID 固定为来源任务：同一个任务只能重试或换路径一次，重复点击会被去重。
-        const pending=this.app.control.ingest({source:`lab:${id}`,externalId:`followup-${input.taskId}`,ownerId:this.app.config.owner.id,
-          senderId:this.app.config.owner.id,kind:'dm',text,payload:{followUp:{from:input.taskId,path:option.path,instruction:offer.instruction,decision}}});
+        const extId=`followup-${input.taskId}`;
+        const existing=this.app.store.getEventByExternalId(`lab:${id}`,extId);
+        const requestId=existing?.requestId ?? newRequestId();
+        const pending=this.app.control.ingest({source:`lab:${id}`,externalId:extId,ownerId:this.app.config.owner.id,
+          senderId:this.app.config.owner.id,kind:'dm',text,requestId,payload:{followUp:{from:input.taskId,path:option.path,instruction:offer.instruction,decision}}});
         this.app.store.db.prepare('UPDATE lab_sessions SET updated_at=? WHERE id=?').run(this.app.now().toISOString(),id);
-        void pending.catch(e=>this.app.control.log(`工作台路由失败：${e.message}`));json(res,202,{accepted:true});return true;
+        void pending.catch(e=>this.app.control.log(`[${requestId}] 工作台路由失败：${e.message}`));
+        res.setHeader('x-pa-request-id',requestId);json(res,202,{accepted:true,requestId});return true;
       }
       if(action==='pause'){this.setPause(true);json(res,200,this.phoneState());return true;}
       if(action==='resume') {

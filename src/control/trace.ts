@@ -5,6 +5,13 @@ import type { Clock } from './store.ts';
 import type { PublicLookupTrace, PublicTraceEvidence } from '../core/public-lookup-trace.ts';
 import { clip, redact } from '../context/redact.ts';
 export type TraceStatus = 'success' | 'error' | 'blocked' | 'incomplete' | 'waiting_user' | 'queued' | 'cancelled';
+export const REQUEST_ID = /^req_[0-9a-f]{12}$/;
+export function newRequestId(): string {
+  return `req_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+}
+export function isRequestId(value: unknown): value is string {
+  return typeof value === 'string' && REQUEST_ID.test(value);
+}
 export class ExecutionTrace {
   private db: DatabaseSync;
   private now: Clock;
@@ -14,9 +21,11 @@ export class ExecutionTrace {
       CREATE TABLE IF NOT EXISTS execution_trace_links (key TEXT PRIMARY KEY, trace_id TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS execution_trace (step_id TEXT PRIMARY KEY, trace_id TEXT NOT NULL, name TEXT NOT NULL,
       category TEXT NOT NULL, attempt INTEGER NOT NULL, started_at TEXT NOT NULL, ended_at TEXT,
-      duration_ms REAL, status TEXT NOT NULL, reason_code TEXT);
+      duration_ms REAL, status TEXT NOT NULL, reason_code TEXT, request_id TEXT);
       CREATE TABLE IF NOT EXISTS execution_trace_evidence (step_id TEXT PRIMARY KEY, detail TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS execution_trace_id ON execution_trace(trace_id);`);
+    try { db.exec('ALTER TABLE execution_trace ADD COLUMN request_id TEXT'); } catch { /* 列已存在 */ }
+    db.exec('CREATE INDEX IF NOT EXISTS execution_trace_request_id ON execution_trace(request_id) WHERE request_id IS NOT NULL');
   }
   id(key: string): string {
     this.db.prepare('INSERT OR IGNORE INTO execution_trace_links VALUES (?,?)').run(key,randomUUID());
@@ -32,11 +41,12 @@ export class ExecutionTrace {
   openStep(id: string, name: string): string | undefined {
     return (this.db.prepare('SELECT step_id FROM execution_trace WHERE trace_id=? AND name=? AND ended_at IS NULL').get(id,name) as {step_id:string}|undefined)?.step_id;
   }
-  start(id: string, name: string, category='execution', reason?: string): string {
+  start(id: string, name: string, category='execution', reason?: string, requestId?: string): string {
     const step=randomUUID();
     const attempt=(this.db.prepare('SELECT COUNT(*) AS n FROM execution_trace WHERE trace_id=? AND name=?').get(id,name) as any).n+1;
     const status=category==='user_wait'?'waiting_user':category==='queue_wait'?'queued':'running';
-    this.db.prepare('INSERT INTO execution_trace(step_id,trace_id,name,category,attempt,started_at,status,reason_code) VALUES (?,?,?,?,?,?,?,?)').run(step,id,name,category,attempt,this.now().toISOString(),status,reason??null);
+    const safeReqId = isRequestId(requestId) ? requestId : null;
+    this.db.prepare('INSERT INTO execution_trace(step_id,trace_id,name,category,attempt,started_at,status,reason_code,request_id) VALUES (?,?,?,?,?,?,?,?,?)').run(step,id,name,category,attempt,this.now().toISOString(),status,reason??null,safeReqId);
     return step;
   }
   end(step: string, status: TraceStatus='success', reason='ok'): void {
@@ -45,7 +55,7 @@ export class ExecutionTrace {
     const end=this.now();
     this.db.prepare('UPDATE execution_trace SET ended_at=?,duration_ms=?,status=?,reason_code=? WHERE step_id=?').run(end.toISOString(),Math.max(0,end.getTime()-Date.parse(row.started_at)),status,reason,step);
   }
-  publicLookup(traceId: string): PublicLookupTrace {
+  publicLookup(traceId: string, requestId?: string): PublicLookupTrace {
     const save = (step: string, evidence: PublicTraceEvidence) => {
       const detail = safeEvidence(evidence);
       this.db.prepare('INSERT INTO execution_trace_evidence VALUES (?,?) ' +
@@ -54,7 +64,7 @@ export class ExecutionTrace {
     };
     return {
       start: (name, evidence) => {
-        const step = this.start(traceId, name, 'public_lookup');
+        const step = this.start(traceId, name, 'public_lookup', undefined, requestId);
         save(step, evidence);
         return step;
       },
@@ -63,7 +73,7 @@ export class ExecutionTrace {
         this.end(step, status, reason);
       },
       report: (name, status, evidence) => {
-        const step = this.start(traceId, name, 'provider_report');
+        const step = this.start(traceId, name, 'provider_report', undefined, requestId);
         save(step, evidence);
         // The provider supplies a receipt without client-observable start/end times.
         this.db.prepare('UPDATE execution_trace SET status=?,ended_at=started_at WHERE step_id=?').run(status,step);

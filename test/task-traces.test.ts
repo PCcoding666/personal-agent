@@ -144,6 +144,53 @@ test('standalone viewer reads legacy DB without schema writes or action endpoint
     const detail=await (await fetch(url+'/api/tasks/'+t.id)).json() as any;assert.equal(detail.traceCoverage,'missing');
     assert.equal((await fetch(url+'/api/ask',{method:'POST',body:'{"text":"must not execute"}'})).status,404);
     const root=await fetch(url+'/');assert.equal(root.url,url+'/tasks');assert.equal(root.status,200);
+    const reqList=await fetch(url+'/api/requests');assert.equal(reqList.status,200);assert.equal(((await reqList.json()) as any).total,0);
+    const byTask=await fetch(url+'/api/traces/'+t.id);assert.equal(byTask.status,200);assert.equal(((await byTask.json()) as any).task.id,t.id);
     const check=new Store(dbPath);try{assert.equal(check.db.prepare("SELECT 1 FROM sqlite_master WHERE name='execution_trace'").get(),undefined);assert.equal(check.db.prepare('SELECT COUNT(*) n FROM tasks').get()!.n,1);}finally{check.close();}
+  }finally{child.kill();await f.close();}
+});
+
+test('traces endpoints reject invalid ids, isolate owners, fail closed on ambiguous traceId and redact router logs',async()=>{
+  const f=await fixture();try {
+    for(const bad of ['../etc/passwd','bad!id','req_nothex']){
+      assert.equal((await f.get('/api/traces/'+encodeURIComponent(bad))).status,400);
+    }
+    const foreign=f.app.store.createTask('other','foreign','generic');
+    const foreignReq='req_abcdef012345';
+    const fe=f.app.store.insertEvent({source:'cli',externalId:'f-1',ownerId:'other',senderId:'other',kind:'dm',text:'foreign',requestId:foreignReq})!;
+    f.app.store.setEventStatus(fe.id,'delivered',foreign.id);
+    assert.equal((await f.get(`/api/traces/${foreign.id}`)).status,404);
+    assert.equal((await f.get(`/api/traces/${foreignReq}`)).status,404);
+
+    // 共享 traceId 关联两个任务时 fail-closed
+    f.app.store.db.prepare('UPDATE execution_trace_links SET trace_id=? WHERE key=?').run(f.ta,`task:${f.b.id}`);
+    const amb=(await f.get(`/api/traces/${f.ta}`)).body;
+    assert.equal(amb.traceCoverage,'ambiguous');
+    assert.deepEqual(amb.trace,[]);
+    assert.deepEqual(amb.runs,[]);
+  }finally{await f.close();}
+});
+
+test('pre-migration legacy DB without request_id columns works read-only with 0 writes',async()=>{
+  const f=await fixture();
+  const {DatabaseSync}=await import('node:sqlite');
+  const legacyDbPath=join(f.app.fx.root,'pre-reqid.db');
+  const wdb=new DatabaseSync(legacyDbPath);
+  wdb.exec(`CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT NULL, external_id TEXT NOT NULL, owner_id TEXT NOT NULL, topic_key TEXT, body TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'new', task_id TEXT, received_at TEXT NOT NULL);
+    CREATE TABLE tasks (id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, title TEXT NOT NULL, kind TEXT NOT NULL, state TEXT NOT NULL, checkpoint TEXT, waiting_for TEXT, wake_at TEXT, result TEXT, last_progress_at TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, origin TEXT);
+    CREATE TABLE approvals (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, owner_id TEXT NOT NULL, summary TEXT NOT NULL, content_hash TEXT NOT NULL, state TEXT NOT NULL, expires_at TEXT NOT NULL, decided_at TEXT);
+    CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id TEXT NOT NULL, body TEXT NOT NULL, sent INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);`);
+  wdb.prepare("INSERT INTO tasks VALUES ('task_legacy1','me','历史任务','generic','done',NULL,NULL,NULL,'ok','2026-11-01T00:00:00Z','2026-11-01T00:00:00Z','2026-11-01T00:01:00Z','dm')").run();
+  wdb.prepare("INSERT INTO events(source,external_id,owner_id,body,status,task_id,received_at) VALUES ('cli','ext-1','me',?,'delivered','task_legacy1','2026-11-01T00:00:00Z')").run(JSON.stringify({kind:'dm',text:'历史请求'}));
+  wdb.close();
+  const configPath=join(f.app.fx.root,'pre-reqid-config.json');
+  writeFileSync(configPath,JSON.stringify({dbPath:legacyDbPath,mobile:{artifactsDir:f.app.config.mobile.artifactsDir}}));
+  const child=spawn(process.execPath,['--no-warnings',resolve('scripts/task-traces.ts'),'--config',configPath,'--port','0'],{stdio:['ignore','pipe','pipe']});
+  try {
+    const url=await new Promise<string>((accept)=>{let output='';const timer=setTimeout(()=>accept(''),3000);child.stdout.on('data',chunk=>{output+=chunk;const m=output.match(/http:\/\/127\.0\.0\.1:\d+/);if(m){clearTimeout(timer);accept(m[0]);}});child.on('exit',()=>{clearTimeout(timer);accept('');});});
+    assert.ok(url,'legacy viewer should start');
+    const tasks=await (await fetch(url+'/api/tasks')).json() as any;assert.equal(tasks.total,1);
+    const reqs=await (await fetch(url+'/api/requests')).json() as any;assert.equal(reqs.total,1);assert.equal(reqs.requests[0].text,'历史请求');
+    const trace=await (await fetch(url+'/api/traces/task_legacy1')).json() as any;assert.equal(trace.task.id,'task_legacy1');assert.equal(trace.relatedRequests.length,1);
   }finally{child.kill();await f.close();}
 });
