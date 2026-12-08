@@ -96,6 +96,7 @@ export class ControlService {
   private checkingUnlock = false;
   private sendingUnlockNotice = new Set<number>();
   private running = new Set<string>(); // 运行中的 taskId
+  private taskLogs = new Map<string, string[]>(); // 运行中任务的最近进度日志
   private mobileCancellations = new Map<string,AbortController>();
   readonly unavailableRunners = new Map<string, string>(); // 运行时发现不可用的执行器 → 原因
   private inflight = new Set<Promise<void>>();
@@ -199,6 +200,7 @@ export class ControlService {
   }
 
   activeWorkerTaskIds(): string[] {return [...this.running];}
+  taskProgressLogs(taskId: string): readonly string[] {return this.taskLogs.get(taskId) ?? [];}
   private queuedMobileTasks(): Task[] {
     return this.store.activeTasks(this.config.owner.id).filter(task => usesMobileNow(task) && task.state==='queued');
   }
@@ -627,6 +629,7 @@ export class ControlService {
       })
       .finally(() => {
         set.delete(task.id);
+        this.taskLogs.delete(task.id);
         this.inflight.delete(p);
         this.afterRun(task.ownerId, task.id);
       });
@@ -673,6 +676,7 @@ export class ControlService {
       ?? task.requestId
       ?? (task.checkpoint as { requestId?: string } | undefined)?.requestId;
     const execTask = requestId && requestId !== task.requestId ? { ...task, requestId } : task;
+    this.taskLogs.delete(task.id);
     if(task.kind==='mobile_task' || task.kind==='orchestrate')this.mobileCancellations.set(task.id,new AbortController());
     const tools = this.makeTools(execTask);
     const reqTag = requestId ? `[${requestId}] ` : '';
@@ -684,7 +688,7 @@ export class ControlService {
       outcome = await runtime.run(execTask, inbox, tools);
       if(span) this.trace.end(span,outcome.status==='failed'?(outcome.traceStatus ?? 'error'):outcome.status==='waiting_user'?'waiting_user':outcome.status==='waiting_device'?'queued':'success',outcome.status);
     } catch(e) {if(span) this.trace.end(span,'error','worker_exception'); throw e;}
-    finally{this.mobileCancellations.delete(task.id);}
+    finally{this.mobileCancellations.delete(task.id);this.taskLogs.delete(task.id);}
     // A read-only mobile search may receive time/headcount while it is running.
     // Finish the current read safely, then consume the updated request once.
     const current=this.store.getTask(taskId);
@@ -887,6 +891,12 @@ export class ControlService {
       now: () => this.now(),
       log: (msg) => {
         this.log(`[${task.id}] ${msg}`);
+        if (this.running.has(task.id)) {
+          const list = this.taskLogs.get(task.id) ?? [];
+          list.push(msg);
+          if (list.length > 20) list.splice(0, list.length - 20);
+          this.taskLogs.set(task.id, list);
+        }
         this.store.updateTask(task.id, {}, true);
       },
     };

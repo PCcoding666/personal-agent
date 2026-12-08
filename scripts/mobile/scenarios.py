@@ -187,6 +187,19 @@ def query_present(shown, restaurant):
     return any(n.get('resourceId')=='com.sankuai.meituan:id/default_text' and canon(own_label(n))==canon(restaurant) for n in shown)
 
 
+REF_SCREEN_W, REF_SCREEN_H = 1220, 2712
+
+
+def _sx(ui, px):
+    w = getattr(ui, 'screen_width', REF_SCREEN_W) or REF_SCREEN_W
+    return px * (w / REF_SCREEN_W)
+
+
+def _sy(ui, px):
+    h = getattr(ui, 'screen_height', REF_SCREEN_H) or REF_SCREEN_H
+    return px * (h / REF_SCREEN_H)
+
+
 def first_result_card(ui, restaurant):
     """Bounds of the first full-width result card when the submitted query is exactly the target."""
     shown=list(visible_nodes(ui.elements))
@@ -195,11 +208,12 @@ def first_result_card(ui, restaurant):
     if not filters: return None
     try: below=max(int(f['bounds'].split(',')[3]) for f in filters)
     except (KeyError,ValueError,TypeError): return None
+    width=getattr(ui,'screen_width',REF_SCREEN_W) or REF_SCREEN_W
     for n in shown:
         if n.get('className') not in {'Button','android.widget.Button'}: continue
         try: l,t,r,b=map(int,n['bounds'].split(','))
         except (KeyError,ValueError,TypeError): continue
-        if 0<=t-below<=60 and l<=40 and r>=getattr(ui,'screen_width',1220)-40 and 400<=b-t<=900: return (l,t,r,b)
+        if 0<=t-below<=_sy(ui,60) and l<=_sx(ui,40) and r>=width-_sx(ui,40) and _sy(ui,400)<=b-t<=_sy(ui,900): return (l,t,r,b)
     return None
 
 
@@ -213,7 +227,7 @@ def check_queue_target(node, ui, target=None):
             x,y,right,bottom=map(int,node['bounds'].split(','))
             l,t,r,b=card
             label=own_label(node).strip()
-            thumb=l<=x<right<=r and t<=y<bottom<=min(b,t+300) and not re.search(r'取号|排号|购|买|付|领|订',label)
+            thumb=l<=x<right<=r and t<=y<bottom<=min(b,t+_sy(ui,300)) and not re.search(r'取号|排号|购|买|付|领|订',label)
         except (KeyError,ValueError,TypeError): thumb=False
         text=' '.join(own_label(n) for n in visible_nodes(ui.elements))
         if thumb and not queue_barrier_reason(text,ui.elements): return
@@ -248,7 +262,7 @@ def check_queue_target(node, ui, target=None):
             query=guarded
         try:
             x,y,right,bottom=map(int,node['bounds'].split(','))
-            header=100 <= x < right <= 1052 and 130 <= y < bottom <= 262
+            header=_sx(ui,100) <= x < right <= _sx(ui,1052) and _sy(ui,130) <= y < bottom <= _sy(ui,262)
         except (KeyError,ValueError,TypeError): header=False
         if header and len(compact(query))>=3 and compact(query) in compact(restaurant) and (not guarded or guarded==query): return
     # Search suggestions expose the exact shop title without parentheses.
@@ -256,7 +270,9 @@ def check_queue_target(node, ui, target=None):
         compact=lambda value: re.sub(r'[\s（）()]','',value)
         try:
             x,y,right,bottom=map(int,node['bounds'].split(','))
-            suggestion=0<=x<right<=getattr(ui,'screen_width',1220) and 279<=y<bottom<=getattr(ui,'screen_height',2712)
+            w=getattr(ui,'screen_width',REF_SCREEN_W) or REF_SCREEN_W
+            h=getattr(ui,'screen_height',REF_SCREEN_H) or REF_SCREEN_H
+            suggestion=0<=x<right<=w and _sy(ui,279)<=y<bottom<=h
         except (KeyError,ValueError,TypeError): suggestion=False
         if suggestion and compact(own_label(node))==compact(restaurant) and (not guarded or compact(guarded)==compact(restaurant)): return
     # Observed merchant header has separate booking and queue-detail buttons.
@@ -308,7 +324,8 @@ def check_queue_target(node, ui, target=None):
             try:
                 l,t,r,b=map(int,node['bounds'].split(','))
                 below=max(int(f['bounds'].split(',')[3]) for f in filters)
-                first=0<=t-below<=60 and l<=40 and r>=getattr(ui,'screen_width',1220)-40 and 400<=b-t<=900
+                w=getattr(ui,'screen_width',REF_SCREEN_W) or REF_SCREEN_W
+                first=0<=t-below<=_sy(ui,60) and l<=_sx(ui,40) and r>=w-_sx(ui,40) and _sy(ui,400)<=b-t<=_sy(ui,900)
             except (KeyError,ValueError,TypeError): first=False
             if first: return
     # Observed 2026-11-18 Meituan home: the top bar is a static entry that opens the search page.
@@ -417,7 +434,7 @@ def queue_evidence(ui, target=None):
         for container in nodes:
             if container.get('className') not in {'ViewGroup','android.view.ViewGroup'}: continue
             l,t,r,b=map(int,container['bounds'].split(','))
-            if not (header_bottom<t<b<chart_top and 80<=b-t<=240 and r-l>=500): continue
+            if not (header_bottom<t<b<chart_top and _sy(ui,80)<=b-t<=_sy(ui,240) and r-l>=_sx(ui,500)): continue
             cells=[]
             for n in nodes:
                 label=own_label(n).strip()
@@ -552,7 +569,7 @@ def booking_evidence(ui,target):
     # A party limit must be beside this form's party row, not in later content.
     party_top=min((c[2] for c in parties),default=-1);party_bottom=max((c[4] for c in parties),default=-1)
     ranges={tuple(map(int,m.groups())) for n in form_nodes
-            if parties and party_top<=int(n['bounds'].split(',')[1])<=party_bottom+max(100,2*(party_bottom-party_top))
+            if parties and party_top<=int(n['bounds'].split(',')[1])<=party_bottom+max(_sy(ui,100),2*(party_bottom-party_top))
             and (m:=re.fullmatch(r'(\d{1,2})\s*[-–至]\s*(\d{1,2})人可订',own_label(n).strip()))}
     if len(ranges)==1:
         low,high=next(iter(ranges))
@@ -563,7 +580,7 @@ def booking_evidence(ui,target):
     # The merchant's selection summary binds date, time and party together.
     # A time elsewhere on the page (or an unselected option) proves no availability.
     summaries=[(n,re.fullmatch(r'(\d{1,2})月(\d{1,2})日\s*(?:今天|明天|后天|周[一二三四五六日天])?\s*(\d{1,2}:\d{2})',own_label(n).strip()))
-               for n in nodes if form_bottom-400<=int(n['bounds'].split(',')[1])<form_bottom]
+               for n in nodes if form_bottom-_sy(ui,400)<=int(n['bounds'].split(',')[1])<form_bottom]
     summaries=[(n,m) for n,m in summaries if m]
     if len(summaries)==1:
         n,m=summaries[0];_,top,_,bottom=map(int,n['bounds'].split(','))

@@ -1,4 +1,4 @@
-import { readFileSync, readdirSync, existsSync, mkdirSync, writeFileSync, renameSync, realpathSync, statSync } from 'node:fs';
+import { readFileSync, readdirSync, existsSync, mkdirSync, writeFileSync, renameSync, realpathSync, statSync, lstatSync } from 'node:fs';
 import { resolve, join, dirname, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { execFile, execFileSync } from 'node:child_process';
@@ -11,7 +11,7 @@ import { validNearbyCard } from '../mobile/nearby.ts';
 import { looksLikePrivateIdentity, privateInputNotice } from '../private/inbox.ts';
 import { holdPath } from '../private/broker.ts';
 import { PRIVATE_MOBILE_EVIDENCE, PRIVATE_MOBILE_FILLED, PRIVATE_MOBILE_WAIT } from '../mobile/runtime.ts';
-import { labEndState, labStatus, labTaskOrigin, labTaskWait, safeLabText } from './lab-status.ts';
+import { labEndState, labStatus, labTaskOrigin, labTaskWait, latestRunnerProgress, safeLabText } from './lab-status.ts';
 import { FOLLOW_UP_LIMIT, followUpDecision, followUpOptions, followUpText, type FollowUpOption, type FollowUpTask } from '../control/follow-ups.ts';
 import type { Guest, Principal } from '../control/access.ts';
 import { isRequestId, newRequestId } from '../control/trace.ts';
@@ -258,9 +258,23 @@ export class LocalLab {
         const steps=new Map<string,any>();
         for(const r of rows)if(r.stepId && ['start','end'].includes(r.event))steps.set(r.stepId,{id:`${name}:${r.stepId}`,at:r.startedAt??r.timestamp,endedAt:r.endedAt,name:r.name,phase:r.phase,attempt:r.attempt,status:r.status??'running',durationMs:r.durationMs,reason:r.ruleCode??r.reasonCode,artifacts:protectedRun?[]:(r.artifacts??[]).filter((f:string)=>FRAME.test(f)).map((f:string)=>`/api/lab/evidence/${name}/${f}`)});
         const result=existsSync(join(dir,'result.json'))?JSON.parse(readFileSync(join(dir,'result.json'),'utf8')):null;
-        const frames=protectedRun?[]:readdirSync(dir).filter(f=>FRAME.test(f)).sort();
-        const summary=protectedRun?(result?.privateOutcome==='filled'?PRIVATE_MOBILE_FILLED:PRIVATE_MOBILE_WAIT):protectedText(result?.summary);
-        out.push({id:name,traceId:req.traceId??req.runId,startedAt:rows[0]?.startedAt??rows[0]?.timestamp,status:result?.status??'running',elapsedSec:result?.elapsedSec,summary,steps:[...steps.values()],evidence:frames.length?`/api/lab/evidence/${name}/${frames.includes('final.png')?'final.png':frames.at(-1)}`:undefined});
+        const stepList=[...steps.values()];
+        const lastAgentRunIdx=stepList.findLastIndex(s=>s.name==='agent_run');
+        const roundSteps=lastAgentRunIdx>=0?stepList.slice(lastAgentRunIdx+1):stepList;
+        const modelRounds=roundSteps.filter(s=>s.phase==='model'&&s.name==='inference_attempt').length;
+        const rawStepCount=modelRounds>0?modelRounds:roundSteps.filter(s=>s.name==='achat').length;
+        const logPath=join(dir,'runner.log');
+        let progress:string|undefined;
+        if(!protectedRun&&!result&&existsSync(logPath)){
+          const st=lstatSync(logPath);
+          if(st.isFile()&&!st.isSymbolicLink()&&st.size<=1024*1024)progress=latestRunnerProgress(readFileSync(logPath,'utf8'));
+        }
+        const protectedAfter=protectedRun||this.protectedRun(dir);
+        const frames=protectedAfter?[]:readdirSync(dir).filter(f=>FRAME.test(f)).sort();
+        const summary=protectedAfter?(result?.privateOutcome==='filled'?PRIVATE_MOBILE_FILLED:PRIVATE_MOBILE_WAIT):protectedText(result?.summary);
+        const stepCount=protectedAfter?0:rawStepCount;
+        if(protectedAfter)progress=undefined;
+        out.push({id:name,traceId:req.traceId??req.runId,startedAt:rows[0]?.startedAt??rows[0]?.timestamp,status:result?.status??'running',elapsedSec:result?.elapsedSec,summary,steps:stepList,protected:protectedAfter,progress,stepCount,evidence:frames.length?`/api/lab/evidence/${name}/${frames.includes('final.png')?'final.png':frames.at(-1)}`:undefined});
       }catch{/* Partial writes become visible next refresh. */}
     }
     return out;

@@ -11,6 +11,7 @@ never switched. When the person has to take over, the app's task moves to the ma
 """
 import asyncio
 import hashlib
+import os
 import random
 import re
 import shlex
@@ -131,12 +132,38 @@ def scrcpy_server(scrcpy='scrcpy'):
     return version[1], jar
 
 
+DEFAULT_VIRTUAL_DISPLAY_SIZE = '720x1600/260'
+VIRTUAL_DISPLAY_SIZE_RE = re.compile(r'^([1-9]\d{2,3})x([1-9]\d{2,3})/([1-9]\d{1,2})$', re.ASCII)
+
+
+def valid_virtual_display_size(value):
+    match = VIRTUAL_DISPLAY_SIZE_RE.fullmatch(str(value or '').strip())
+    if not match:
+        return False
+    width, height, dpi = (int(g) for g in match.groups())
+    return (320 <= width <= 2560 and 480 <= height <= 4096 and 120 <= dpi <= 640
+            and width % 2 == 0 and height % 2 == 0)
+
+
+def resolve_virtual_display_size(size=None, env=None):
+    """Virtual display geometry: keeps ~443x985dp layout while cutting wireless screencap PNG bytes ~2x."""
+    if size is not None:
+        cleaned = str(size).strip()
+        if not valid_virtual_display_size(cleaned):
+            raise ValueError(f'无效的后台虚拟屏尺寸：{size}')
+        return cleaned
+    configured = str((os.environ if env is None else env).get('PA_MOBILE_VIRTUAL_DISPLAY_SIZE') or '').strip()
+    if valid_virtual_display_size(configured):
+        return configured
+    return DEFAULT_VIRTUAL_DISPLAY_SIZE
+
+
 class VirtualDisplay:
     max_fps = 1
     bit_rate = 50_000
 
-    def __init__(self, serial, log_path, size='1220x2712/440', scrcpy='scrcpy'):
-        self.serial, self.log_path, self.size, self.scrcpy = serial, Path(log_path), size, scrcpy
+    def __init__(self, serial, log_path, size=None, scrcpy='scrcpy'):
+        self.serial, self.log_path, self.size, self.scrcpy = serial, Path(log_path), resolve_virtual_display_size(size), scrcpy
         self.proc = None
         self.display_id = None
         self.port = None
@@ -181,7 +208,9 @@ class VirtualDisplay:
                    # screen, in front of whoever is using the phone. Input still reaches the field (Android 12+).
                    'display_ime_policy=hide']
         # The server deletes its own jar on start (cleanup), so each run gets a fresh local copy.
-        command = f'cp {keep} {run} && CLASSPATH={run} app_process / com.genymobile.scrcpy.Server {version} ' + ' '.join(options)
+        command = (f'cp {shlex.quote(keep)} {shlex.quote(run)} && '
+                   f'CLASSPATH={shlex.quote(run)} app_process / com.genymobile.scrcpy.Server {shlex.quote(version)} '
+                   + ' '.join(shlex.quote(opt) for opt in options))
         self.proc = await self._spawn(command)
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline and self.proc.returncode is None:

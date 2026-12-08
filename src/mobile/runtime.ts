@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import { resolve, join, dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { isRequestId, newRequestId } from '../control/trace.ts';
+import { StringDecoder } from 'node:string_decoder';
 
 export interface MobileOptions {
   enabled: boolean;
@@ -213,7 +214,8 @@ export async function runMobile(request: MobileRequest, progress?: (text: string
       catch(error){if((error as NodeJS.ErrnoException).code!=='ESRCH')child.kill(signal);}
     };
     child.once('exit',()=>{if(processGroup)killRunner('SIGKILL');});
-    let out = '', err = '', pendingProgress = '', timedOut = false, privateActive = false;
+    let out = '', err = '', pendingProgress = '', timedOut = false, holdActive = false, evidenceHidden = false;
+    const errDecoder = new StringDecoder('utf8');
     let cancelTimer:ReturnType<typeof setTimeout>|undefined;
     const cancel=()=>{
       try{writeFileSync(cancelFile,'{}',{mode:0o600,flag:'wx'});}
@@ -224,16 +226,23 @@ export async function runMobile(request: MobileRequest, progress?: (text: string
     const startedAt = Date.now();
     const timer = setTimeout(() => { timedOut = true; killRunner('SIGKILL'); }, (request.timeoutSec + 20) * 1000);
     child.stdout.on('data', (b) => { out = (out + b).slice(-1_000_000); });
+    const privateMarker = join(artifactDir, PRIVATE_MOBILE_EVIDENCE);
     child.stderr.on('data', (b) => {
-      if(privateActive||existsSync(holdFile)){
-        if(!privateActive){
-          try{writeFileSync(join(artifactDir,PRIVATE_MOBILE_EVIDENCE),'',{mode:0o600,flag:'wx'});}catch{}
+      if (holdActive || existsSync(holdFile)) {
+        if (!holdActive) {
+          try{writeFileSync(privateMarker,'',{mode:0o600,flag:'wx'});}catch{}
         }
-        privateActive=true;
-        pendingProgress='';
+        holdActive = true;
+        evidenceHidden = true;
+        pendingProgress = '';
         return;
       }
-      const s = String(b);
+      if (evidenceHidden || existsSync(privateMarker)) {
+        evidenceHidden = true;
+        pendingProgress = '';
+        return;
+      }
+      const s = typeof b === 'string' ? b : errDecoder.write(b);
       err = (err + s).slice(-100_000);
       // Keep bounded diagnostics available while the phone appears idle.
       writeFileSync(join(artifactDir, 'runner.log'), redact(err), { mode: 0o600 });
@@ -249,6 +258,10 @@ export async function runMobile(request: MobileRequest, progress?: (text: string
     child.stdin.on('error', () => {});
     child.on('close', (code) => {
       clearTimeout(timer);clearTimeout(cancelTimer);signal?.removeEventListener('abort',cancel);
+      if (!evidenceHidden && !existsSync(holdFile) && !existsSync(privateMarker)) {
+        const tail = errDecoder.end();
+        if (tail) err = (err + tail).slice(-100_000);
+      }
       // Upstream libraries can log provider errors. Never persist environment secrets.
       writeFileSync(join(artifactDir, 'runner.log'), redact(err), { mode: 0o600 });
       const hasResult=out.split('\n').some(s=>s.startsWith('PA_RESULT '));
@@ -258,7 +271,7 @@ export async function runMobile(request: MobileRequest, progress?: (text: string
       if (slowest) progress?.(`轨迹最慢阶段：${slowest.phase}/${slowest.name} ${Math.round(slowest.durationMs)}毫秒；错误阶段${trajectory.failed.length}，规则拒绝${trajectory.policyBlocked.length}，未结束${trajectory.unfinished.length}`);
       // The timer counts awake time only, so a sleep usually shows up here as a late timeout.
       if (timedOut) return reject(new Error(`${(lastMacWake() ?? 0) > startedAt ? MAC_SLEPT : ''}手机任务超时，执行结果不明，请先查看手机再决定下一步。证据：${artifactDir}`));
-      const onPrivateScreen=privateActive||existsSync(holdFile);
+      const onPrivateScreen=holdActive||existsSync(holdFile);
       try {
         const line = out.split('\n').findLast((s) => s.startsWith('PA_RESULT '));
         if (!line) throw new Error(`执行端退出 ${code}，没有结构化结果`);

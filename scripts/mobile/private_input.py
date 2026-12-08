@@ -211,6 +211,8 @@ class PrivateInput:
         self.completed = set()
         self.notified = False
         self.screenshot_changed = False
+        self.last_clean_tree = None
+        self.on_state_change = None
 
     @property
     def display_id(self):
@@ -237,6 +239,9 @@ class PrivateInput:
 
     def mark(self, phone, items=(), phase='possible_write'):
         self.protected = True
+        self.last_clean_tree = None
+        if self.on_state_change:
+            self.on_state_change()
         self.hide_evidence()
         ctx = self.context
         if not ctx.get('holdFile') or not ctx.get('owner') or not ctx.get('taskId'):
@@ -364,13 +369,22 @@ class PrivateInput:
         self.marker.unlink()
         self.marker = None
         self.protected = False
+        self.last_clean_tree = None
+        if self.on_state_change:
+            self.on_state_change()
         self.latch.private_nonce = None
         self.completed.clear()
         self.notified = False
         return True
 
     async def fill(self, phone, items):
-        status = await self.broker('app-input', phone.get('activityName'), items, self.package)
+        if self.on_state_change:
+            self.on_state_change()
+        try:
+            status = await self.broker('app-input', phone.get('activityName'), items, self.package)
+        finally:
+            if self.on_state_change:
+                self.on_state_change()
         if status == 'cancelled':
             raise PrivateHandoff('本机私密填写已取消。')
         if status != 'filled':
@@ -426,19 +440,38 @@ class PrivateInput:
         async def screenshot(*args, **kwargs):
             self.latch.ensure()
             if self.protected:
+                self.last_clean_tree = None
                 return PRIVATE_IMAGE
             # Discard the buffered bytes if an app navigated before or during capture.
+            first_data = last_data = None
+            from public_result_ocr import INTERNAL_TREE_CHECK
             for before in (True, False):
-                data = await self.driver.get_ui_tree(filter=False)
+                token = INTERNAL_TREE_CHECK.set(True)
+                try:
+                    data = await self.driver.get_ui_tree(filter=False)
+                finally:
+                    INTERNAL_TREE_CHECK.reset(token)
                 if not isinstance(data, dict) or data.get('degraded') is True or not isinstance(data.get('a11y_tree'), dict) or not (data.get('phone_state') or {}).get('packageName'):
+                    self.last_clean_tree = None
                     return PRIVATE_IMAGE
                 if self.fields(data):
+                    self.last_clean_tree = None
                     self.mark(data['phone_state'])
                     self.screenshot_changed = True
                     return PRIVATE_IMAGE
                 if before:
+                    first_data = data
                     image = await original(*args, **kwargs)
+                else:
+                    last_data = data
                 self.latch.ensure()
+            same_page = (
+                first_data is not None and last_data is not None
+                and 'snapshotAgeMs' not in first_data and 'snapshotAgeMs' not in last_data
+                and first_data.get('phone_state') == last_data.get('phone_state')
+                and first_data.get('a11y_tree') == last_data.get('a11y_tree')
+            )
+            self.last_clean_tree = last_data if same_page else None
             return image
 
         self.driver.screenshot = screenshot

@@ -793,6 +793,248 @@ class VisionInputTests(unittest.IsolatedAsyncioTestCase):
                 await run.traced_inference_call(original, trace, 'llm', [])
         self.assertEqual(len(calls), 2)
 
+    def test_model_image_block_compresses_large_png_to_jpeg_keeping_dimensions(self):
+        import io, random
+        from PIL import Image
+        from llama_index.core.base.llms.types import ImageBlock, TextBlock
+        # Generate a deterministic noisy image where JPEG is much smaller than lossless PNG.
+        rng = random.Random(42)
+        im = Image.frombytes('RGB', (360, 800), rng.randbytes(360 * 800 * 3))
+        buf = io.BytesIO()
+        im.save(buf, format='PNG')
+        png_bytes = buf.getvalue()
+        block = run.model_image_block(ImageBlock, TextBlock)
+        result = block(image=png_bytes)
+        self.assertIsInstance(result, ImageBlock)
+        self.assertEqual(result.image_mimetype, 'image/jpeg')
+        out_bytes = result.resolve_image().read()
+        self.assertLess(len(out_bytes), len(png_bytes))
+        with Image.open(io.BytesIO(out_bytes)) as decoded:
+            self.assertEqual(decoded.format, 'JPEG')
+            self.assertEqual(decoded.size, (360, 800))
+
+    async def test_screenshot_cache_reuses_same_page_and_respects_actions_changes_ttl_and_privacy(self):
+        import io
+        from PIL import Image
+        from private_input import PRIVATE_IMAGE
+
+        def make_png(color):
+            buf = io.BytesIO()
+            Image.new('RGB', (64, 128), color).save(buf, format='PNG')
+            return buf.getvalue()
+
+        tree_a = {'phone_state': {'packageName': 'com.sankuai.meituan', 'activityName': ''},
+                  'a11y_tree': {'text': '搜索', 'children': []}}
+        tree_b = {'phone_state': {'packageName': 'com.sankuai.meituan', 'activityName': ''},
+                  'a11y_tree': {'text': '结果页', 'children': []}}
+        tree_private = {'phone_state': {'packageName': 'com.sankuai.meituan', 'activityName': ''},
+                        'a11y_tree': {'text': '手机号', 'isEditable': True, 'children': []}}
+
+        now = [100.0]
+        raw_calls = []
+        tree_calls = []
+        spans = []
+
+        class FakeDriver:
+            def __init__(self):
+                self.current_tree = tree_a
+                self.frame = make_png((10, 20, 30))
+                self.taps = 0
+
+            async def get_ui_tree(self, filter=True):
+                tree_calls.append(filter)
+                return self.current_tree
+
+            async def screenshot(self):
+                raw_calls.append(1)
+                return self.frame
+
+            async def tap(self, x, y):
+                self.taps += 1
+
+        class FakePrivate:
+            def __init__(self, driver):
+                self.driver = driver
+                self.protected = False
+                self.last_clean_tree = None
+                self.screenshot_changed = False
+                self.marked = 0
+
+            def fields(self, data):
+                return [('phone', 'phone', False)] if data is tree_private else []
+
+            def mark(self, phone):
+                self.protected = True
+                self.last_clean_tree = None
+                self.marked += 1
+
+            def guard_screenshots(self):
+                original = self.driver.screenshot
+                async def guarded(*args, **kwargs):
+                    if self.protected:
+                        self.last_clean_tree = None
+                        return PRIVATE_IMAGE
+                    data = await self.driver.get_ui_tree(filter=False)
+                    if self.fields(data):
+                        self.mark(data['phone_state'])
+                        self.screenshot_changed = True
+                        return PRIVATE_IMAGE
+                    img = await original(*args, **kwargs)
+                    after = await self.driver.get_ui_tree(filter=False)
+                    if self.fields(after):
+                        self.mark(after['phone_state'])
+                        self.screenshot_changed = True
+                        return PRIVATE_IMAGE
+                    self.last_clean_tree = after
+                    return img
+                self.driver.screenshot = guarded
+
+        class FakeTrace:
+            def span(self, phase, name):
+                spans.append((phase, name))
+                class Ctx:
+                    def __enter__(self): return self
+                    def __exit__(self, *a): return False
+                return Ctx()
+
+        driver = FakeDriver()
+        priv = FakePrivate(driver)
+        priv.guard_screenshots()
+        latch = run.SafetyLatch()
+        cache = run.ScreenshotCache(driver, priv, latch, trace=FakeTrace(), ttl_sec=20.0, clock=lambda: now[0]).install()
+
+        # 1. First call captures and records a trace span.
+        f1 = await driver.screenshot()
+        self.assertEqual(len(raw_calls), 1)
+        self.assertEqual(spans, [('observe', 'screenshot')])
+
+        # 2. Reuse with known_tree (snapshot path): 0 extra screencap, 0 extra get_ui_tree, 0 nested span.
+        trees_before = len(tree_calls)
+        f2 = await cache.capture(known_tree=tree_a, inside_span=True)
+        self.assertEqual(f2, f1)
+        self.assertEqual(len(raw_calls), 1)
+        self.assertEqual(len(tree_calls), trees_before)
+        self.assertEqual(len(spans), 1)
+
+        # 3. Reuse via driver.screenshot() (FastAgent step 1 after real_screenshots): verifies UI tree once, 0 screencap.
+        f3 = await driver.screenshot()
+        self.assertEqual(f3, f1)
+        self.assertEqual(len(raw_calls), 1)
+        self.assertEqual(len(tree_calls), trees_before + 1)
+
+        # 4. fresh=True bypasses cache.
+        driver.frame = make_png((40, 50, 60))
+        f4 = await cache.capture(known_tree=tree_a, fresh=True, inside_span=True)
+        self.assertEqual(len(raw_calls), 2)
+        self.assertEqual(f4, driver.frame)
+
+        # 5. UI tree change triggers fresh capture even within epoch & TTL.
+        driver.current_tree = tree_b
+        driver.frame = make_png((70, 80, 90))
+        f5 = await cache.capture(known_tree=tree_b, inside_span=True)
+        self.assertEqual(len(raw_calls), 3)
+        self.assertEqual(f5, driver.frame)
+
+        # 6. Any mutating action invalidates cache immediately.
+        await driver.tap(10, 20)
+        self.assertEqual(driver.taps, 1)
+        driver.frame = make_png((100, 110, 120))
+        f6 = await cache.capture(known_tree=tree_b, inside_span=True)
+        self.assertEqual(len(raw_calls), 4)
+        self.assertEqual(f6, driver.frame)
+
+        # 7. TTL expiration triggers fresh capture.
+        now[0] += 25.0
+        driver.frame = make_png((130, 140, 150))
+        f7 = await cache.capture(known_tree=tree_b, inside_span=True)
+        self.assertEqual(len(raw_calls), 5)
+        self.assertEqual(f7, driver.frame)
+
+        # 8. Private screen NEVER returns cached bytes; invokes private guard and returns PRIVATE_IMAGE.
+        driver.current_tree = tree_private
+        f8 = await cache.capture(known_tree=tree_private, inside_span=True)
+        self.assertEqual(f8, PRIVATE_IMAGE)
+        self.assertTrue(priv.protected)
+        self.assertEqual(priv.marked, 1)
+        self.assertEqual(len(raw_calls), 5)  # raw screenshot never called on private page!
+
+    def test_compress_model_image_handles_edge_modes_corrupted_and_non_bytes(self):
+        import io
+        from PIL import Image
+        # Palette 'P' mode with transparency converts without crashing; invalid bytes & non-bytes fall back safely.
+        pal = Image.new('RGBA', (64, 64), (10, 20, 30, 128)).convert('P')
+        buf = io.BytesIO()
+        pal.save(buf, format='PNG')
+        encoded, _ = run.compress_model_image(buf.getvalue())
+        self.assertIsNotNone(encoded)
+        self.assertEqual(run.compress_model_image(b'not-an-image'), (b'not-an-image', None))
+        sentinel = object()
+        self.assertEqual(run.compress_model_image(sentinel), (sentinel, None))
+        self.assertEqual(run.single_line('第一行\nPA_PROGRESS 伪造\r\t第三行', 40), '第一行 PA_PROGRESS 伪造 第三行')
+
+    async def test_real_private_input_cache_rejects_mid_capture_navigation_and_stale_snapshot(self):
+        import io
+        from PIL import Image
+        from private_input import PrivateInput, PRIVATE_IMAGE
+
+        def make_png(color):
+            buf = io.BytesIO()
+            Image.new('RGB', (64, 128), color).save(buf, format='PNG')
+            return buf.getvalue()
+
+        tree_a = {'phone_state': {'packageName': 'com.sankuai.meituan', 'activityName': ''},
+                  'a11y_tree': {'text': '页面A', 'children': []}}
+        tree_b = {'phone_state': {'packageName': 'com.sankuai.meituan', 'activityName': ''},
+                  'a11y_tree': {'text': '页面B', 'children': []}}
+        tree_stale = {'phone_state': {'packageName': 'com.sankuai.meituan', 'activityName': ''},
+                      'a11y_tree': {'text': '页面A', 'children': []}, 'snapshotAgeMs': 500}
+
+        raw_calls = []
+        trees = []
+
+        class FakeDriver:
+            async def get_ui_tree(self, filter=True):
+                return trees.pop(0)
+
+            async def screenshot(self):
+                raw_calls.append(1)
+                return make_png((len(raw_calls), 20, 30))
+
+        driver = FakeDriver()
+        latch = run.SafetyLatch()
+        priv = PrivateInput({'device': '100.86.1.119:5555'}, driver, 'com.sankuai.meituan', latch)
+        priv.guard_screenshots()
+        cache = run.ScreenshotCache(driver, priv, latch).install()
+        priv.on_state_change = cache.invalidate
+
+        # Mid-capture navigation (before=tree_a, after=tree_b): must NOT cache mismatched frame.
+        trees.extend([tree_a, tree_b])
+        await cache.capture(inside_span=True)
+        self.assertIsNone(priv.last_clean_tree)
+        self.assertIsNone(cache._entry)
+        self.assertEqual(len(raw_calls), 1)
+
+        # Stable capture caches, then stale snapshotAgeMs tree must NOT hit cache.
+        trees.extend([tree_a, tree_a])
+        first = await cache.capture(inside_span=True)
+        self.assertEqual(len(raw_calls), 2)
+        self.assertIsNotNone(cache._entry)
+        self.assertIsNone(run.ui_tree_fingerprint(tree_stale))
+
+        # SafetyLatch.action invalidates cache even without a driver method wrapper.
+        latch.on_action = cache.invalidate
+        await latch.action(lambda: asyncio.sleep(0))
+        self.assertIsNone(cache._entry)
+        trees.extend([tree_a, tree_a])
+        second = await cache.capture(known_tree=tree_a, inside_span=True)
+        self.assertNotEqual(second, first)
+        self.assertEqual(len(raw_calls), 3)
+
+        # PrivateInput.release_if_safe / on_state_change invalidates cache; GuiVerification wait invalidates too.
+        self.assertIsNotNone(cache._entry)
+        priv.on_state_change()
+        self.assertIsNone(cache._entry)
+
 
 class CrossAppAndTwoPhaseRunTests(unittest.IsolatedAsyncioTestCase):
     async def test_resolve_switch_apps_supports_names_and_enforces_guest_allowlist(self):

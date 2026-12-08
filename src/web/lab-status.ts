@@ -6,6 +6,80 @@ import { looksLikePrivateIdentity, privateInputNotice } from '../private/inbox.t
 export const safeLabText = (text: unknown) => typeof text === 'string'
   ? (looksLikePrivateIdentity(text) ? privateInputNotice : redact(text)) : undefined;
 
+const PROGRESS_SKIP = [
+  /^运行事件[：:]/,
+  /^尝试点击[：:]/,
+  /^开始目标应用真机预览/,
+  /^轨迹最慢阶段[：:]/,
+  /^正在读取目标应用界面$/,
+  /^目标应用界面读取完成$/,
+  /^已恢复运行前的手机输入法$/,
+  /^接续说明已写入/,
+  /^\[/,
+  /^(?:Error|TypeError|RangeError|SyntaxError|Traceback)\b/i,
+];
+
+const PROGRESS_PII = [
+  /(?:^|[^\d])(?:\+?86[\s-]?)?1[3-9]\d[\s-]?\d{4}[\s-]?\d{4}(?:$|[^\d])/,
+  /(?:^|[^\d])1[3-9]\d\*{3,6}\d{2,4}(?:$|[^\d])/,
+  /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/,
+  /(?:^|[^\d])\d{16,19}(?:$|[^\d])/,
+  /(?:手机号|手机号码|电话|联系电话|验证码|密码|身份证(?:号码|号)?|证件号码|护照号|银行卡号?|邮箱|电子邮件|收货地址|详细地址|门牌号)[\s:：=＝]+\S/u,
+  /\bBearer\s+\S+/i,
+  /(?:^|[\s:：])(?:\/(?:Users|home|private|var|tmp|etc)\/|[A-Za-z]:\\)/,
+];
+
+function scrubEnvSecrets(text: string): string {
+  let out = text;
+  for (const [key, value] of Object.entries(process.env)) {
+    if (/KEY|TOKEN|SECRET|PASSWORD/i.test(key) && value && value.length >= 8) {
+      out = out.split(value).join('[已脱敏]');
+    }
+  }
+  return out;
+}
+
+/** Clean raw worker/mobile progress text into a short, safe single-line status, or undefined if internal/noisy/private. */
+export function formatTaskProgress(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const compact = raw.replace(/\s+/g, ' ').trim();
+  if (!compact) return undefined;
+  const line = compact.startsWith('PA_PROGRESS ') ? compact.slice('PA_PROGRESS '.length).trim() : compact;
+  if (!line || PROGRESS_SKIP.some(re => re.test(line))) return undefined;
+  let normalized = line;
+  if (/^已在手机后台虚拟屏\s+\d+\s+运行/.test(normalized)) normalized = '正在手机后台虚拟屏运行';
+  else if (/^网络调试（adb）未连上/.test(normalized)) normalized = '改用手机主屏模式继续';
+  else if (/^和手机的网络调试连接断了/.test(normalized)) normalized = '手机连接中断，正在重连后重试';
+  else if (/被小米省电冻结了/.test(normalized)) normalized = '目标应用被系统省电冻结，改用手机主屏继续';
+  if (looksLikePrivateIdentity(normalized) || PROGRESS_PII.some(re => re.test(normalized))) return undefined;
+  const safe = scrubEnvSecrets(redact(normalized)).trim();
+  if (!safe || /\[[^\]]*已脱敏\]/.test(safe)) {
+    return undefined;
+  }
+  return safe.length > 60 ? safe.slice(0, 59) + '…' : safe;
+}
+
+export function latestTaskProgress(lines: readonly string[]): string | undefined {
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const formatted = formatTaskProgress(lines[i]);
+    if (formatted) return formatted;
+  }
+  return undefined;
+}
+
+export function latestRunnerProgress(logText: string): string | undefined {
+  // Ignore an incomplete trailing chunk that has not been newline-terminated yet.
+  const lines = logText.split('\n');
+  if (!logText.endsWith('\n')) lines.pop();
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]!.trim();
+    if (!line.startsWith('PA_PROGRESS ')) continue;
+    const formatted = formatTaskProgress(line);
+    if (formatted) return formatted;
+  }
+  return undefined;
+}
+
 export function labTaskOrigin(app: App, taskId: string) {
   return app.store.db.prepare(`SELECT e.id,e.source FROM task_inbox i JOIN events e ON e.id=i.event_id
     JOIN tasks t ON t.id=i.task_id AND t.owner_id=e.owner_id
@@ -124,9 +198,17 @@ export function labStatus(app:App, sessionId:string, sessionTaskIds:Set<string>,
     // A terminal outcome can already be persisted while its worker awaits delivery.
     const state=t.state==='cancelled'&&live?'stopping':t.state==='running'&&!live?'interrupted':
       t.state==='failed'&&['blocked','incomplete'].includes(worker?.status)?worker.status:t.state;
+    const activeRun=currentRun?.status==='running'?currentRun:undefined;
+    const anyProtectedRun=live&&worker ? runs.some(r=>r.traceId===traceId&&Date.parse(r.startedAt)>=Date.parse(worker.at)&&r.protected===true) : false;
+    const hideProgress=anyProtectedRun||currentRun?.protected===true||(t.kind==='mobile_task'&&phone?.privateProfile===true);
+    const progress=(state==='running'||state==='stopping')&&!hideProgress
+      ?(activeRun?.progress??latestTaskProgress(app.control.taskProgressLogs(t.id))):undefined;
+    const stepCount=(state==='running'||state==='stopping')&&!hideProgress&&typeof activeRun?.stepCount==='number'&&activeRun.stepCount>0
+      ?activeRun.stepCount:undefined;
     return {id:t.id,kind:'task',title:safeLabText(t.title),state,sessionId:local,source:session?'lab':source??'system',
       originEventId:origin?.id,requestId:t.requestId,traceId,startedAt:t.createdAt,updatedAt:t.updatedAt,
       step:state==='running'?(child??lookupStep??worker):t.state==='waiting_user'?wait:queue,
+      ...(progress?{progress}:{}),...(stepCount?{stepCount}:{}),
       queuePosition:mobileQueue.get(t.id),waitingSince:t.state==='waiting_user'?(wait?.at??t.updatedAt):undefined,
       ...waiting,waitingFor:t.waitingFor,waitReason:waiting?.waitReason??t.waitingFor,canAnswer:!!local&&!!waiting?.canAnswer,
       canCancel:!!local&&ACTIVE.has(t.state),reason:worker?.reason,result:safeLabText(t.result)};
