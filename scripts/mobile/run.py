@@ -1193,7 +1193,9 @@ async def execute(req, trace=None):
             # Only the global order/payment block and target visibility remain.
             # Input boxes may have no text; in 歪马送酒, icon-only buttons are fine unless they overlap checkout/payment.
             if not generic and not write_checked and not consent and not (editable_node(after) and after.get('visible') is not False):
-                if not (req.get('scenario') == 'meituan_waima' and after and not PROTECTED.search(labels(after)) and unlabeled_click_ok(after, ui.elements, PROTECTED)):
+                if not (req.get('scenario') == 'meituan_waima' and after and not PROTECTED.search(labels(after))
+                        and unlabeled_click_ok(after, ui.elements, PROTECTED,
+                                               getattr(ui, 'screen_width', None), getattr(ui, 'screen_height', None))):
                     traced_policy(trace, check_target, after, ui.formatted_text)
             ctx.ui = ui
             stuck_hint = track_stuck(ui, ('click', labels(after), after.get('bounds')))

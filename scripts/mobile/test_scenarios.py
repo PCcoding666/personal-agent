@@ -421,3 +421,13 @@ class BookingIdentityTests(unittest.TestCase):
         ev = queue_evidence(qpage, target)
         self.assertTrue(ev['ready'])
         self.assertEqual(ev['tableType'], '中桌')
+
+    def test_waima_unlabeled_click_scales_container_area_for_720x1600(self):
+        from policy import PROTECTED
+        from waima import unlabeled_click_ok
+        plus_btn = {'bounds': '600,700,660,760', 'text': ''}
+        root_container = {'bounds': '0,0,720,1600', 'guardLabel': '门店页面 去结算'}
+        checkout_btn = {'bounds': '500,1450,700,1550', 'text': '去结算'}
+        overlap_btn = {'bounds': '580,1480,640,1520', 'text': ''}
+        self.assertTrue(unlabeled_click_ok(plus_btn, [root_container, checkout_btn, plus_btn], PROTECTED, 720, 1600))
+        self.assertFalse(unlabeled_click_ok(overlap_btn, [root_container, checkout_btn, overlap_btn], PROTECTED, 720, 1600))
