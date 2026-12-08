@@ -32,6 +32,7 @@ import { lastMacWake, reconnectAdb, watchMacWake } from './mobile/mac-power.ts';
 import { HEALTH_INTERVAL_MS, describeHealth, healthStateFile, probePhone, probePhoneSnapshot, watchPhoneHealth } from './mobile/phone-health.ts';
 import { runMobile, formatMobileResult, parseQueueArgs, MEITUAN_PREVIEW_GOAL, TAOBAO_WATER_GOAL } from './mobile/runtime.ts';
 import { benchCommand } from './bench/cli.ts';
+import { verifyCommand } from './verify/cli.ts';
 import { computerCommand } from './computer/cli.ts';
 import { wakeAnsweredComputerTasks } from './plugins/workers/computer.ts';
 
@@ -69,6 +70,10 @@ else if (sub === 'bench') {
   catch (e) { console.error((e as Error).message); process.exitCode ||= 1; }
 }
 else if (sub === 'trace') await traceCommand(rest);
+else if (sub === 'verify') {
+  try { await verifyCommand(rest, config, ROOT); }
+  catch (e) { console.error((e as Error).message); process.exitCode ||= 1; }
+}
 else if (sub === 'help' || sub === '-h' || sub === '--help') console.log(HELP_CLI());
 else await serve();
 
@@ -97,6 +102,7 @@ function HELP_CLI(): string {
   pa mobile run "<目标>"   默认使用美团；加 --app "<应用名称>" 或 --current 可操作其他 App
   pa bench run|pending|grade|report|import|list  手机评测：跑题、评分、对照（pa bench help 查看参数）
   pa trace <ID> [--json] | --recent [N] [--json]  按 requestId / taskId / traceId / 手机运行目录只读查轨迹
+  pa verify guards|pr-gate|smoke|visual|html-check  仓库验证管道：静态护栏、PR 门禁、冒烟、视觉回归
   pa computer status|run|show|open|takeover|handback|stop  云电脑：在云端桌面执行任务、看画面、接管（pa computer help 查看参数）
   --config <路径>           指定配置文件`;
 }

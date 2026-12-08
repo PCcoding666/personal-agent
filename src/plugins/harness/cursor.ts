@@ -1,7 +1,7 @@
 // Cursor Agent 会话接入：~/.cursor/projects/<slug>/agent-transcripts/<uuid>/<uuid>.jsonl
 // 极简格式：{ role:"user"|"assistant", message:{ content:[{type:"text",text}|{type:"tool_use",name,input}] } }，
 // 以及 { type:"turn_ended" }。没有时间戳、会话 ID、工作目录：会话 ID 取文件名，时间取文件修改时间，
-// 目录从 slug 推断（Users-chengpeng-MyProject → /Users/chengpeng/MyProject，不保证准确）。
+// 目录从 slug 推断（Users-<user>-MyProject → /Users/<user>/MyProject，不保证准确）。
 import { basename, join } from 'node:path';
 import type { HarnessConnector, FileState, ParsedRecord } from '../../context/connector.ts';
 import { homeDir, listFiles, safeJson } from '../../context/connector.ts';

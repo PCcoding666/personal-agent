@@ -1,0 +1,121 @@
+{
+  "version": 1,
+  "features": [
+    {
+      "id": "cross-app-orchestrator",
+      "title": "跨应用多步 Orchestrator",
+      "ownerArea": "orchestrate",
+      "entryFiles": [
+        "src/plugins/workers/orchestrate.ts",
+        "src/router/router.ts",
+        "src/app.ts"
+      ],
+      "httpEndpoints": ["/lab", "/tasks"],
+      "cliCommands": [],
+      "tests": ["test/orchestrate.test.ts"],
+      "visualScenario": "e2e1",
+      "smokeCases": ["RM-02"],
+      "acceptance": "支持云电脑/手机/公开检索多步串联、上下文注入、在线透传 switchAppNames 与只读超时自动降级。"
+    },
+    {
+      "id": "runtime-health-guard",
+      "title": "运行时健康与已安装 App 感知",
+      "ownerArea": "health",
+      "entryFiles": [
+        "src/control/runtime-health.ts",
+        "src/mobile/phone-health.ts",
+        "src/router/router.ts"
+      ],
+      "httpEndpoints": ["/lab"],
+      "cliCommands": ["mobile"],
+      "tests": ["test/runtime-health.test.ts"],
+      "visualScenario": "e2e2",
+      "smokeCases": [],
+      "acceptance": "手机离线/Portal TIMEOUT 时阻止盲派，只读查询切换备用通道，独占手机动作明确告知故障原因。"
+    },
+    {
+      "id": "personal-preferences",
+      "title": "个人生活偏好记忆与访客隔离",
+      "ownerArea": "preferences",
+      "entryFiles": [
+        "src/core/preferences.ts",
+        "src/web/server.ts",
+        "src/router/router.ts"
+      ],
+      "httpEndpoints": ["/api/preferences"],
+      "cliCommands": ["prefs"],
+      "tests": ["test/preferences.test.ts"],
+      "visualScenario": "e2e3",
+      "smokeCases": [],
+      "acceptance": "拦截敏感凭据与密钥写入，仅向 Owner Router 注入生活偏好，访客会话完全隔离。"
+    },
+    {
+      "id": "mobile-gui-policy",
+      "title": "通用 GUI 执行与安全 Policy 下沉",
+      "ownerArea": "mobile-policy",
+      "entryFiles": [
+        "scripts/mobile/policy.py",
+        "scripts/mobile/run.py"
+      ],
+      "httpEndpoints": [],
+      "cliCommands": ["mobile"],
+      "tests": [
+        "scripts/mobile/test_policy.py",
+        "scripts/mobile/test_run.py"
+      ],
+      "visualScenario": "e2e4",
+      "smokeCases": ["OL-01", "RM-02"],
+      "acceptance": "policy.py 统一承载受保护控件、弹窗与登录墙分类、位移重绑及跨应用白名单校验。"
+    },
+    {
+      "id": "two-phase-write-protocol",
+      "title": "统一两阶段预览-审批-受限写入协议",
+      "ownerArea": "two-phase",
+      "entryFiles": [
+        "src/mobile/runtime.ts",
+        "src/plugins/workers/mobile.ts",
+        "src/web/lab.ts",
+        "src/web/tasks.ts"
+      ],
+      "httpEndpoints": ["/lab", "/tasks", "/api/lab/sessions"],
+      "cliCommands": ["approve"],
+      "tests": ["test/two-phase-mobile.test.ts"],
+      "visualScenario": "e2e5",
+      "smokeCases": ["AD-08", "MF-08"],
+      "acceptance": "即便 approval.auto=true 仍强制停在带预览图的审批卡，仅在审批后允许加购/预览结算/免付费订座，硬拦截付款定金。"
+    },
+    {
+      "id": "verification-pipeline",
+      "title": "仓库级 Verification 护栏、视觉回归与真机冒烟管道",
+      "ownerArea": "verify",
+      "entryFiles": [
+        "src/verify/guards.ts",
+        "src/verify/smoke.ts",
+        "src/verify/visual-e2e.ts",
+        "src/verify/cli.ts"
+      ],
+      "httpEndpoints": ["/lab", "/tasks"],
+      "cliCommands": ["verify"],
+      "tests": ["test/verify-pipeline.test.ts"],
+      "visualScenario": "verify",
+      "smokeCases": ["OL-01", "RM-02", "AD-08", "MF-08"],
+      "acceptance": "强制静态分层与清洁检查、Feature Map 防漂移、PR 视觉 HTML 断言门禁、CDP 视觉回归引擎及 4 题真机冒烟预检。"
+    },
+    {
+      "id": "request-id-observability",
+      "title": "全链路可独立查询 requestId 可观测性",
+      "ownerArea": "observability",
+      "entryFiles": [
+        "src/control/trace.ts",
+        "src/web/tasks.ts",
+        "src/main.ts"
+      ],
+      "httpEndpoints": ["/tasks", "/api/requests", "/api/traces"],
+      "cliCommands": ["trace"],
+      "tests": ["test/request-id.test.ts", "test/task-traces.test.ts"],
+      "visualScenario": "e2e1",
+      "smokeCases": [],
+      "acceptance": "每次请求分配 req_<12hex> 并贯穿入库、Router、多轮追加与独立手机产物，提供只读 HTTP/UI/CLI 检索并兼容无 request_id 历史库与访客 403 隔离。"
+    }
+  ]
+}

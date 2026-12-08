@@ -1,0 +1,140 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { DEFAULT_CONFIG } from '../src/core/config.ts';
+import {
+  checkArchitectureImports,
+  checkFeatureMap,
+  checkHygieneAndSecrets,
+  checkPrReportGate,
+  runAllGuards,
+} from '../src/verify/guards.ts';
+import { inspectSmokePlan } from '../src/verify/smoke.ts';
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+
+test('checkArchitectureImports 真实仓库全绿且拦截跨层违规导入', () => {
+  const real = checkArchitectureImports(REPO_ROOT);
+  assert.equal(real.ok, true, real.details.join('\n'));
+
+  const dir = mkdtempSync(join(tmpdir(), 'pa-arch-'));
+  try {
+    mkdirSync(join(dir, 'src', 'core'), { recursive: true });
+    mkdirSync(join(dir, 'src', 'web'), { recursive: true });
+    writeFileSync(join(dir, 'src', 'web', 'server.ts'), 'export const x = 1;\n');
+    writeFileSync(join(dir, 'src', 'core', 'bad.ts'), "import { x } from '../web/server.ts';\nexport { x };\n");
+    const bad = checkArchitectureImports(dir);
+    assert.equal(bad.ok, false);
+    assert.match(bad.details[0], /src\/core\/bad\.ts.*src\/web\/server\.ts/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('checkHygieneAndSecrets 真实仓库通过，拦截逃生舱与敏感信息且忽略 base64 图片串', () => {
+  const real = checkHygieneAndSecrets(REPO_ROOT);
+  assert.equal(real.ok, true, real.details.join('\n'));
+
+  const dir = mkdtempSync(join(tmpdir(), 'pa-hyg-'));
+  try {
+    mkdirSync(join(dir, 'src'), { recursive: true });
+    mkdirSync(join(dir, 'docs', 'pr-reports'), { recursive: true });
+    const escapeLine = '// @ts-' + 'ignore\nexport const n = 1;\n';
+    writeFileSync(join(dir, 'src', 'bad.ts'), escapeLine);
+    writeFileSync(join(dir, 'src', 'leak.ts'), `const k = "${'sk-' + 'abcdefghijklmnopqr1234'}";\n`);
+    writeFileSync(
+      join(dir, 'docs', 'pr-reports', 'pr-99.html'),
+      '<img src="data:image/jpeg;base64,/9j/sk-abcdefg+/==" /><p>clean text</p>',
+    );
+    const bad = checkHygieneAndSecrets(dir);
+    assert.equal(bad.ok, false);
+    assert.ok(bad.details.some(d => d.includes('类型抑制注释')));
+    assert.ok(bad.details.some(d => d.includes('未脱敏密钥')));
+    assert.equal(bad.details.some(d => d.includes('pr-99.html')), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('checkFeatureMap 真实 docs/feature-map.json 通过并拦截失效契约', () => {
+  const real = checkFeatureMap(REPO_ROOT);
+  assert.equal(real.ok, true, real.details.join('\n'));
+
+  const dir = mkdtempSync(join(tmpdir(), 'pa-fmap-'));
+  try {
+    mkdirSync(join(dir, 'docs'), { recursive: true });
+    mkdirSync(join(dir, 'src', 'web'), { recursive: true });
+    writeFileSync(join(dir, 'src', 'main.ts'), '');
+    writeFileSync(
+      join(dir, 'docs', 'feature-map.json'),
+      JSON.stringify({
+        version: 1,
+        features: [
+          {
+            id: 'broken',
+            title: 'broken feature',
+            ownerArea: 'test',
+            entryFiles: ['src/missing.ts'],
+            httpEndpoints: ['/api/missing'],
+            cliCommands: ['missingcmd'],
+            tests: [],
+            smokeCases: ['NON_EXISTENT_CASE'],
+            acceptance: 'none',
+          },
+        ],
+      }),
+    );
+    const bad = checkFeatureMap(dir);
+    assert.equal(bad.ok, false);
+    assert.ok(bad.details.some(d => d.includes('src/missing.ts')));
+    assert.ok(bad.details.some(d => d.includes('/api/missing')));
+    assert.ok(bad.details.some(d => d.includes('missingcmd')));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('checkPrReportGate 拦截缺少报告与失败断言的 PR，放行自包含合规 HTML', () => {
+  const missing = checkPrReportGate(REPO_ROOT, { changedFiles: ['src/main.ts'] });
+  assert.equal(missing.ok, false);
+  assert.match(missing.details[0], /未新增或更新 docs\/pr-reports/);
+
+  const dir = mkdtempSync(join(tmpdir(), 'pa-prgate-'));
+  try {
+    mkdirSync(join(dir, 'docs', 'pr-reports'), { recursive: true });
+    const badHtml = '<html><body><script type="application/json" id="payload">{"assertions":[{"id":"a1","passed":false}]}</script></body></html>';
+    writeFileSync(join(dir, 'docs', 'pr-reports', 'pr-1-test.html'), badHtml);
+    const badRes = checkPrReportGate(dir, { changedFiles: ['src/main.ts', 'docs/pr-reports/pr-1-test.html'] });
+    assert.equal(badRes.ok, false);
+    assert.ok(badRes.details.some(d => d.includes('缺少内嵌截图')));
+    assert.ok(badRes.details.some(d => d.includes('断言未通过')));
+
+    const goodHtml = '<html><body><img src="data:image/png;base64,iVBORw0KGgo=" /><script type="application/json" id="payload">{"assertions":[{"id":"a1","passed":true}]}</script></body></html>';
+    writeFileSync(join(dir, 'docs', 'pr-reports', 'pr-1-test.html'), goodHtml);
+    const goodRes = checkPrReportGate(dir, { changedFiles: ['src/main.ts', 'docs/pr-reports/pr-1-test.html'] });
+    assert.equal(goodRes.ok, true, goodRes.details.join('\n'));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('inspectSmokePlan 校验 4 题标准真机冒烟集与缺失题号报错，且 runAllGuards 全部通过', () => {
+  const all = runAllGuards(REPO_ROOT);
+  assert.equal(all.ok, true, JSON.stringify(all, null, 2));
+
+  const dry = inspectSmokePlan(REPO_ROOT, structuredClone(DEFAULT_CONFIG), { dryRun: true });
+  assert.equal(dry.ok, true, dry.reasons.join('; '));
+  assert.deepEqual(
+    dry.cases.map(c => c.id),
+    ['OL-01', 'RM-02', 'AD-08', 'MF-08'],
+  );
+  assert.equal(dry.unmappedApps.length, 0);
+
+  const missingCase = inspectSmokePlan(REPO_ROOT, structuredClone(DEFAULT_CONFIG), { cases: ['OL-01', 'NO_SUCH_CASE'], dryRun: true });
+  assert.equal(missingCase.ok, false);
+  assert.deepEqual(missingCase.missingCases, ['NO_SUCH_CASE']);
+  assert.ok(readFileSync(join(REPO_ROOT, '.github', 'workflows', 'ci.yml'), 'utf8').includes('verify:guards'));
+});
