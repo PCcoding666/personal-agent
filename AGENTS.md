@@ -17,7 +17,7 @@
 
 ## 本地验证与 CI
 
-使用 Node.js 官方发行版 24 和 Python 3.13。运行 `npm ci`、`npm run typecheck`、`npm test`，用 Python 虚拟环境安装 `scripts/mobile/requirements.txt`，再运行 `python -m unittest discover -s scripts/mobile -p 'test_*.py'`。GitHub Actions 在 PR 和 `main` 运行相同的验证任务。变更 GitHub Actions 时另运行 `actionlint`。
+使用 Node.js 官方发行版 24 和 Python 3.13。运行 `npm ci`、`npm run typecheck`、`npm run verify:guards`、`npm run verify:smoke`、`npm test`，用 Python 虚拟环境安装 `scripts/mobile/requirements.txt`，再运行 `python -m unittest discover -s scripts/mobile -p 'test_*.py'`。涉及前后对比视觉验收时运行 `pa verify visual` / `pa verify html-check`。GitHub Actions 在 PR 和 `main` 运行相同的验证任务（其中 PR 事件会强制执行 `pa verify pr-gate` 校验 HTML 归档与内嵌断言）。变更 GitHub Actions 时另运行 `actionlint`。
 
 CI 使用测试数据。ClawBot 发布、重启和真实设备验收独立记录。
 
