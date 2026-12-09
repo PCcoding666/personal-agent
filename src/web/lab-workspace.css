@@ -159,6 +159,11 @@ main { position: relative; display: flex; flex-direction: column; min-width: 0; 
 .task-card[data-state=done] .task-head { border-bottom: 1px solid var(--line); padding-bottom: 9px; }
 .task-body, .task-result, .task-step, .inbox-prompt { white-space: pre-wrap; overflow-wrap: anywhere; }
 .task-result { margin: 5px 0; line-height: 1.7; }
+.wait-context { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
+.wait-chip { display: inline-flex; align-items: center; padding: 2px 8px; border: 1px solid var(--line); border-radius: 999px; font-size: 12px; color: var(--muted); background: var(--bg); }
+.wait-chip.app { border-color: var(--amber); color: var(--amber); font-weight: 600; }
+.wait-thumb { display: inline-block; margin-top: 8px; border-radius: 10px; overflow: hidden; border: 1px solid var(--line); background: var(--bg); }
+.wait-thumb img { display: block; max-height: 180px; width: auto; max-width: 100%; }
 .task-controls { margin-top: 5px; }
 .task-actions, .task-answer { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }
 .task-answer input, .task-answer textarea { flex: 1; min-width: 0; padding: 7px 10px; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--bg); }

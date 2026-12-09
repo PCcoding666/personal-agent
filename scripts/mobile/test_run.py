@@ -1296,3 +1296,46 @@ class CrossAppAndTwoPhaseRunTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('二阶段受限写入已审批', commit_goal)
         self.assertIn('只允许执行“加入购物车”', commit_goal)
         self.assertNotIn('一旦找到 2–3 个满足条件', commit_goal)
+
+    def test_build_pause_context_and_barrier_filtering(self):
+        from types import SimpleNamespace
+        ui = SimpleNamespace(
+            phone_state={'packageName': 'com.jingdong.app.mall', 'currentApp': ''},
+            formatted_text='当前页面：京东验证\n验证码 123456\n请拖动滑块',
+            elements=[
+                {'text': '验证码 13800138000', 'contentDescription': ''},
+                {'text': '京东验证', 'contentDescription': ''},
+            ],
+        )
+        ctx = run.build_pause_context(
+            ui,
+            kind='human_verification',
+            planned_apps=['淘宝', '京东', '拼多多'],
+            visited_apps=['淘宝'],
+            fallback_app='淘宝',
+        )
+        self.assertEqual(ctx['pausedApp'], '京东')
+        self.assertEqual(ctx['pausedBarrier'], '京东验证')
+        self.assertEqual(ctx['visitedApps'], ['淘宝', '京东'])
+        self.assertEqual(ctx['remainingApps'], ['拼多多'])
+        self.assertIn('「京东」触发了「京东验证」', ctx['summary'])
+        self.assertIn('已查看：淘宝；待查：拼多多', ctx['summary'])
+        self.assertNotIn('13800138000', ctx['summary'])
+        self.assertNotIn('123456', ctx['summary'])
+
+        login_ui = SimpleNamespace(
+            phone_state={'packageName': 'com.taobao.taobao', 'currentApp': '淘宝'},
+            formatted_text='请登录后继续操作',
+            elements=[{'text': '短信验证码登录', 'contentDescription': ''}],
+        )
+        login_ctx = run.build_pause_context(
+            login_ui,
+            kind='login_wall',
+            planned_apps=['淘宝', '京东'],
+            visited_apps=['淘宝'],
+            fallback_app='淘宝',
+        )
+        self.assertEqual(login_ctx['pausedApp'], '淘宝')
+        self.assertEqual(login_ctx['pausedBarrier'], '短信验证码登录')
+        self.assertIn('「淘宝」需要登录账号后才能继续', login_ctx['summary'])
+        self.assertIn('待查：京东', login_ctx['summary'])

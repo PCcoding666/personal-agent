@@ -278,3 +278,78 @@ test('空闲时截屏用 adb 能认的设备名：无线模式下取网络调试
   assert.equal(readFileSync(log,'utf8'),'');
  }finally{process.env.PATH=saved.PATH;process.env.HOME=saved.HOME;await app.close();rmSync(bin,{recursive:true,force:true});}
 });
+
+test('等待卡片仅对非私密验证暂停暴露 App 标签与缩略图，私密 run 严格隐藏', async () => {
+  const { mkdirSync } = await import('node:fs');
+  const app = await setup({}, []);
+  const runPub = '2026-12-09T06-38-42-221Z-ec9eaacd';
+  const runPriv = '2026-12-09T06-45-00-000Z-deadbeef';
+  const pubDir = join(app.config.mobile.artifactsDir, runPub);
+  const privDir = join(app.config.mobile.artifactsDir, runPriv);
+  mkdirSync(pubDir, { recursive: true });
+  mkdirSync(privDir, { recursive: true });
+  writeFileSync(join(pubDir, 'final.png'), Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0]));
+  writeFileSync(join(privDir, 'final.png'), Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0]));
+  writeFileSync(join(privDir, 'private-evidence'), '');
+
+  const server = await startWeb(app, 0, { captureScreen: async () => Buffer.from([]), deviceBusy: () => false });
+  try {
+    const sess = await (await fetch(server.url + '/api/lab/sessions', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })).json() as any;
+    const tPub = app.store.createTask('me', '跨APP比价', 'mobile_task', 'dm');
+    const ePub = app.store.insertEvent({ source: `lab:${sess.id}`, externalId: 'e-pub', ownerId: 'me', senderId: 'me', kind: 'dm', text: '比价' })!;
+    app.store.setEventStatus(ePub.id, 'delivered', tPub.id);
+    app.store.enqueueForTask(tPub.id, ePub.id);
+    app.store.updateTask(tPub.id, {
+      state: 'waiting_user',
+      waitingFor: 'question',
+      checkpoint: {
+        humanVerification: true,
+        waitReason: 'human_verification',
+        waitPrompt: '「京东」触发了「京东验证」',
+        waitContext: {
+          pausedApp: '京东',
+          pausedBarrier: '京东验证',
+          visitedApps: ['淘宝', '京东'],
+          remainingApps: ['拼多多'],
+          pausedRunDir: runPub,
+          pausedScreenshotFile: 'final.png',
+        },
+      },
+    });
+
+    const tPriv = app.store.createTask('me', '私密页测试', 'mobile_task', 'dm');
+    const ePriv = app.store.insertEvent({ source: `lab:${sess.id}`, externalId: 'e-priv', ownerId: 'me', senderId: 'me', kind: 'dm', text: '私密' })!;
+    app.store.setEventStatus(ePriv.id, 'delivered', tPriv.id);
+    app.store.enqueueForTask(tPriv.id, ePriv.id);
+    app.store.updateTask(tPriv.id, {
+      state: 'waiting_user',
+      waitingFor: 'question',
+      checkpoint: {
+        humanVerification: false,
+        waitReason: 'private_input',
+        waitContext: {
+          pausedApp: '不该泄露',
+          pausedBarrier: '密码页',
+          pausedRunDir: runPriv,
+          pausedScreenshotFile: 'final.png',
+        },
+      },
+    });
+
+    const state = await (await fetch(`${server.url}/api/lab/sessions/${encodeURIComponent(sess.id)}`)).json() as any;
+    const pubItem = state.timeline?.find((x: any) => x.task?.id === tPub.id)?.task;
+    const privItem = state.inbox?.find((x: any) => x.id === tPriv.id);
+    const pubInbox = state.inbox?.find((x: any) => x.id === tPub.id);
+    assert.ok(pubItem && pubInbox && privItem, 'expected waiting items in timeline and inbox');
+    assert.equal(pubItem.pausedApp, '京东');
+    assert.equal(pubItem.pausedBarrier, '京东验证');
+    assert.equal(pubItem.waitImage, `/api/lab/evidence/${runPub}/final.png`);
+    assert.equal(pubInbox.pausedApp, '京东');
+    assert.equal(privItem.pausedApp, undefined);
+    assert.equal(privItem.pausedBarrier, undefined);
+    assert.equal(privItem.waitImage, undefined);
+  } finally {
+    server.close();
+    await app.close();
+  }
+});
