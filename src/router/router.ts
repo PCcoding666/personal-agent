@@ -78,6 +78,8 @@ export function buildRouterUserPrompt(event: InboundEvent, tasks: Task[], hits: 
 /** Router 每次调用的原始记录：排查"为什么这样分派"时看这个。 */
 export interface RouterTrace {
   at: string;
+  requestId?: string;
+  traceId?: string;
   model: string;
   event: { source: string; kind: string; externalId: string; text: string };
   attempt: number;
@@ -385,6 +387,8 @@ export class LlmRouter implements RouterProvider {
       const decision = groundOrchestrateDecision(groundGenericTarget(parseDecision(raw, taskList, event.kind), event, taskList), event, taskList);
       this.trace?.({
         at: new Date().toISOString(),
+        ...(ctx.requestId ? { requestId: ctx.requestId } : {}),
+        ...(ctx.traceId ? { traceId: ctx.traceId } : {}),
         model: this.modelName,
         event: { source: event.source, kind: event.kind, externalId: event.externalId, text: event.text },
         attempt,

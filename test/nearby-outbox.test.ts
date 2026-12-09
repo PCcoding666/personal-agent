@@ -167,6 +167,7 @@ test('after a WeChat rebind the router context omits conversations from the prev
     assert.deepEqual(app.control.routerContext(current).recentDialogue?.(),
       [{role:'user',content:'这位用户的餐厅'}]);
     const old = await app.control.ingest({...before,externalId:'old-queued-event'});
-    assert.deepEqual(old,{outcome:'filtered_out',reason:'weixin_binding_changed'});
+    assert.deepEqual(old,{outcome:'filtered_out',reason:'weixin_binding_changed',requestId:old.requestId});
+    assert.match(String(old.requestId),/^req_[0-9a-f]{12}$/);
   } finally { await app.close(); }
 });

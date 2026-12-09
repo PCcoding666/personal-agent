@@ -4,6 +4,7 @@ import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import { resolve, join, dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { isRequestId, newRequestId } from '../control/trace.ts';
 
 export interface MobileOptions {
   enabled: boolean;
@@ -46,6 +47,7 @@ export function writeActionLabel(action: MobileWriteAction): string {
 
 export interface MobileRequest extends Omit<MobileOptions, 'run'> {
   traceId?: string;
+  requestId?: string;
   goal: string;
   mode: 'preview' | 'doctor' | 'take_ticket' | 'commit_action';
   writeAction?: MobileWriteAction;
@@ -143,6 +145,7 @@ export interface MobileResult {
   status: 'preview_ready' | 'action_completed' | 'incomplete' | 'blocked' | 'error' | 'ready' | 'waiting_user' | 'ticket_taken' | 'device_busy';
   summary: string;
   artifactDir: string;
+  requestId?: string;
   steps: number;
   device: string;
   model: string;
@@ -192,7 +195,8 @@ export async function runMobile(request: MobileRequest, progress?: (text: string
   const controlFile=resolve(request.controlFile ?? join(request.artifactsDir,'..','control.json'));
   const holdFile=join(dirname(controlFile),'private-fill.json');
   const cancelFile=join(artifactDir,'cancel.json');
-  const publicPayload={...ordinaryRequest,controlFile,artifactDir,runId:request.traceId ?? randomUUID(),
+  const requestId = isRequestId(request.requestId) ? request.requestId : newRequestId();
+  const publicPayload={...ordinaryRequest,controlFile,artifactDir,runId:request.traceId ?? randomUUID(),requestId,
     privateViewOnly:request.privateViewOnly===true||requestsPrivateViewOnly(request.goal)?true:undefined,
     ...(request.scenario==='meituan_waima'?{goal:'为歪马送酒准备购物车，结算前停止。',orderTarget:publicWaimaTarget(orderTarget)}:{})};
   const protectedContext=privateContext&&{owner:privateContext.owner,taskId:privateContext.taskId,
@@ -266,7 +270,7 @@ export async function runMobile(request: MobileRequest, progress?: (text: string
         const privateWait=raw.waitReason==='private_input'||raw.waitReason==='private_review';
         const privateFilled=raw.privateOutcome==='filled'&&raw.status==='preview_ready'&&!raw.submitted;
         const summary=privateFilled?PRIVATE_MOBILE_FILLED:privateWait||onPrivateScreen?PRIVATE_MOBILE_WAIT:redact(raw.summary);
-        const result: MobileResult = {status:raw.status, summary, steps:raw.steps, submitted:raw.submitted, artifactDir, device:request.device, model:request.model, scenario:request.scenario ?? 'meituan_booking',...(commitRun&&request.writeAction?{writeAction:request.writeAction}:{}),trajectorySummary:join(artifactDir,'trajectory-summary.json')};
+        const result: MobileResult = {status:raw.status, summary, steps:raw.steps, submitted:raw.submitted, artifactDir, requestId, device:request.device, model:request.model, scenario:request.scenario ?? 'meituan_booking',...(commitRun&&request.writeAction?{writeAction:request.writeAction}:{}),trajectorySummary:join(artifactDir,'trajectory-summary.json')};
         if(privateFilled)result.privateOutcome='filled';
         if (raw.deviceBusy===true && raw.status==='error' && !raw.submitted && raw.steps===0) {
           return accept({...result,status:'device_busy'});
@@ -382,7 +386,12 @@ export function summarizeMobileTrace(artifactDir: string, processOutcome: 'compl
   }
   const ends=rows.filter(r=>r.event==='end');
   const finished=new Set(ends.map(r=>`${r.runId}:${r.stepId}`));
-  const summary={processOutcome,slowest:[...ends].sort((a,b)=>b.durationMs-a.durationMs).slice(0,10),failed:ends.filter(r=>r.status==='error'),policyBlocked:ends.filter(r=>r.status==='blocked'),unfinished:rows.filter(r=>r.event==='start'&&!finished.has(`${r.runId}:${r.stepId}`)),reportedToolFailures:rows.filter(r=>r.event==='tool_report'&&!r.reportedSuccess).length,invalidRows};
+  let requestId: string | undefined;
+  try {
+    const req = JSON.parse(readFileSync(join(artifactDir, 'request.json'), 'utf8'));
+    if (isRequestId(req?.requestId)) requestId = req.requestId;
+  } catch {}
+  const summary={processOutcome,...(requestId?{requestId}:{}),slowest:[...ends].sort((a,b)=>b.durationMs-a.durationMs).slice(0,10),failed:ends.filter(r=>r.status==='error'),policyBlocked:ends.filter(r=>r.status==='blocked'),unfinished:rows.filter(r=>r.event==='start'&&!finished.has(`${r.runId}:${r.stepId}`)),reportedToolFailures:rows.filter(r=>r.event==='tool_report'&&!r.reportedSuccess).length,invalidRows};
   writeFileSync(join(artifactDir,'trajectory-summary.json'),JSON.stringify(summary,null,2),{mode:0o600});
   return summary;
 }

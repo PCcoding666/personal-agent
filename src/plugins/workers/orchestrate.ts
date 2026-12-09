@@ -60,6 +60,7 @@ export interface OrchestrateDeps {
 export interface OrchestrateCheckpoint {
   args?: OrchestratePlanInput & Record<string, unknown>;
   traceId?: string;
+  requestId?: string;
   steps?: OrchestrateStep[];
   currentIndex?: number;
   completed?: OrchestrateCompletedStep[];
@@ -221,6 +222,7 @@ export async function orchestrateTask(
     const subCp: Record<string, unknown> = cp.subCheckpoint ?? {
       args: injectPriorContext(step, cp.completed ?? []),
       traceId: cp.traceId,
+      ...(task.requestId ?? cp.requestId ? { requestId: task.requestId ?? cp.requestId } : {}),
     };
     if (resuming && cp.humanVerification === false && typeof (cp as any).humanResumeAttempt === 'number') {
       subCp.humanVerification = false;

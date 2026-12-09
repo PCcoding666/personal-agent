@@ -16,6 +16,9 @@ import { loadConfig, loadEnvFiles, type AppConfig } from './core/config.ts';
 import { PreferencesStore, defaultPreferencesPath } from './core/preferences.ts';
 import { createApp, type App } from './app.ts';
 import { Store } from './control/store.ts';
+import { newRequestId } from './control/trace.ts';
+import { TaskTraces } from './web/tasks.ts';
+import { DatabaseSync } from 'node:sqlite';
 import { Access, parseApps } from './control/access.ts';
 import {REVIEW_INTERVAL_MS} from './events/cases.ts';
 import { startWeb, serverInfoPath } from './web/server.ts';
@@ -66,6 +69,7 @@ else if (sub === 'bench') {
   try { await benchCommand(rest, config); }
   catch (e) { console.error((e as Error).message); process.exitCode ||= 1; }
 }
+else if (sub === 'trace') await traceCommand(rest);
 else if (sub === 'verify') {
   try { await verifyCommand(rest, config, ROOT); }
   catch (e) { console.error((e as Error).message); process.exitCode ||= 1; }
@@ -97,6 +101,7 @@ function HELP_CLI(): string {
   pa mobile form           填写手机当前表单；可用 --app "<应用名称>" 指定 App
   pa mobile run "<目标>"   默认使用美团；加 --app "<应用名称>" 或 --current 可操作其他 App
   pa bench run|pending|grade|report|import|list  手机评测：跑题、评分、对照（pa bench help 查看参数）
+  pa trace <ID> [--json] | --recent [N] [--json]  按 requestId / taskId / traceId / 手机运行目录只读查轨迹
   pa verify guards|pr-gate|smoke|visual|html-check  仓库验证管道：静态护栏、PR 门禁、冒烟、视觉回归
   pa computer status|run|show|open|takeover|handback|stop  云电脑：在云端桌面执行任务、看画面、接管（pa computer help 查看参数）
   --config <路径>           指定配置文件`;
@@ -234,6 +239,7 @@ async function mobileCommand(args: string[]): Promise<void> {
       ...(action === 'form' ? {privateFormOnly:true} : {}),
       mode: action === 'doctor' ? 'doctor' : 'preview' }, (s) => console.log(s));
     console.log(formatMobileResult(result));
+    if (result.requestId) console.log(`请求 ID：${result.requestId}（排查：pa trace ${result.requestId}）`);
     if (!['ready', 'preview_ready'].includes(result.status)) process.exitCode = 1;
   } catch (e) {
     console.error(cancellation.signal.aborted?'手机任务已取消':(e as Error).message);
@@ -296,21 +302,96 @@ async function askCommand(text: string): Promise<void> {
       process.exitCode = 1;
       return;
     }
-    const data = (await r.json()) as { messages: OutboundMessage[] };
+    const data = (await r.json()) as { requestId?: string; messages: OutboundMessage[] };
     for (const m of data.messages) printMsg(m);
     if (!data.messages.length) console.log('（没有回复：事件被过滤或 Router 判断无需行动）');
+    const reqId = data.requestId ?? r.headers.get('x-pa-request-id') ?? undefined;
+    if (reqId) console.log(`请求 ID：${reqId}（排查：pa trace ${reqId}）`);
     return;
   }
   // 服务没开：本进程一次性回答（用已有的上下文库，不重新采集）
   const app = await createApp(config);
+  const requestId = newRequestId();
   const got: OutboundMessage[] = [];
   app.control.onMessage((_o, m) => void got.push(m));
-  await app.control.ingest({ source: 'cli', externalId: randomUUID(), ownerId: config.owner.id, kind: 'dm', senderId: config.owner.id, text: text.trim() });
+  await app.control.ingest({ source: 'cli', externalId: randomUUID(), ownerId: config.owner.id, kind: 'dm', senderId: config.owner.id, text: text.trim(), requestId });
   await app.control.idle();
   for (const m of got) printMsg(m);
   if (!got.length) console.log('（没有回复）');
+  console.log(`请求 ID：${requestId}（排查：pa trace ${requestId}）`);
   console.log('提示：服务未在运行，这次回答基于上次采集的数据。用 `pa` 启动常驻服务可以持续采集并执行任务。');
   await app.close();
+}
+
+async function traceCommand(args: string[]): Promise<void> {
+  const words = [...args];
+  const takeFlag = (name: string) => { const i = words.indexOf(name); if (i < 0) return false; words.splice(i, 1); return true; };
+  const asJson = takeFlag('--json');
+  const includeAll = takeFlag('--all');
+  const recentIdx = words.indexOf('--recent');
+  const recent = recentIdx >= 0;
+  let limit = 10;
+  if (recentIdx >= 0) {
+    const next = words[recentIdx + 1];
+    if (next && /^\d+$/.test(next)) {
+      limit = Math.min(100, Math.max(1, Number(next)));
+      words.splice(recentIdx, 2);
+    } else {
+      words.splice(recentIdx, 1);
+    }
+  }
+  if ((recent && words.length) || (!recent && (words.length !== 1 || words[0].startsWith('-')))) {
+    console.error('用法：pa trace <requestId|taskId|traceId|runDir> [--json] | pa trace --recent [N] [--all] [--json]');
+    process.exitCode = 2;
+    return;
+  }
+  const dbFile = config.dbPath !== ':memory:' ? resolve(config.dbPath) : undefined;
+  const db = dbFile && existsSync(dbFile) ? new DatabaseSync(dbFile, { readOnly: true }) : new DatabaseSync(':memory:');
+  db.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=3000;');
+  try {
+    const viewer = new TaskTraces({ store: { db }, config });
+    if (recent) {
+      const res = viewer.listRequests({ limit, offset: 0, all: includeAll });
+      if (asJson) { console.log(JSON.stringify(res, null, 2)); return; }
+      if (!res.requests.length) { console.log('没有可展示的请求记录。'); return; }
+      console.log(`最近 ${res.requests.length} 条请求（共 ${res.total} 条）：`);
+      for (const r of res.requests) {
+        const line = [r.requestId ?? `event:${r.eventId}`, String(r.receivedAt).slice(0, 19).replace('T', ' '), r.source, r.status, r.taskId ?? '-', String(r.text ?? '').replace(/\s+/g, ' ').slice(0, 60)].join('  ');
+        console.log(`  ${line}`);
+      }
+      return;
+    }
+    const res = viewer.lookupById(words[0]);
+    if (asJson) { console.log(JSON.stringify(res, null, 2)); return; }
+    console.log(`查询：${res.query}（匹配方式：${res.matchedBy}）`);
+    if (res.requestId) console.log(`请求 ID：${res.requestId}`);
+    if (res.traceId) console.log(`轨迹 ID：${res.traceId}（覆盖：${res.traceCoverage}）`);
+    if (res.request) console.log(`入站事件：#${res.request.eventId}  来源=${res.request.source}  状态=${res.request.status}  时间=${res.request.receivedAt}\n  原文：${res.request.text}`);
+    if (res.task) console.log(`关联任务：${res.task.id}  状态=${res.task.state}  类型=${res.task.kind}  标题=${res.task.title}${res.task.result ? `\n  结果：${res.task.result}` : ''}`);
+    if (res.relatedRequests?.length > 1) console.log(`同轨迹关联请求（${res.relatedRequests.length}）：${res.relatedRequests.map((r: any) => r.requestId ?? `event:${r.eventId}`).join(', ')}`);
+    if (res.routerDecisions?.length) {
+      console.log(`Router 分派记录（${res.routerDecisions.length}）：`);
+      for (const d of res.routerDecisions) console.log(`  ${d.at}  ${d.requestId ?? '-'}  ${d.model ?? '-'}  #${d.attempt}  -> ${d.action}${d.taskId ? `(${d.taskId})` : ''}${d.reason ? ` (${d.reason})` : ''}`);
+    }
+    if (res.trace?.length) {
+      console.log(`执行步骤（${res.trace.length}）：`);
+      for (const s of res.trace) console.log(`  ${s.at}  ${s.name}  ${s.status}${s.durationMs !== undefined ? `  ${Math.round(s.durationMs)}ms` : ''}${s.requestId ? `  [${s.requestId}]` : ''}${s.reason ? `  (${s.reason})` : ''}`);
+    }
+    if (res.runs?.length) {
+      console.log(`手机执行（${res.runs.length}）：`);
+      for (const run of res.runs) console.log(`  ${run.id}  状态=${run.status}${run.requestId ? `  [${run.requestId}]` : ''}  步骤=${run.steps?.length ?? 0}`);
+    }
+    if (res.records?.length) {
+      console.log(`持久化记录（${res.records.length}）：`);
+      for (const rec of res.records) console.log(`  ${rec.at ?? '-'}  ${rec.name}  ${rec.status}${rec.requestId ? `  [${rec.requestId}]` : ''}${rec.text ? `  ${String(rec.text).replace(/\s+/g, ' ').slice(0, 80)}` : ''}`);
+    }
+    for (const n of res.notices ?? []) console.log(`提示：${n}`);
+  } catch (e) {
+    console.error((e as Error).message === 'invalid_query' ? '无效的查询 ID 格式' : '未找到匹配的请求或任务轨迹');
+    process.exitCode = 1;
+  } finally {
+    db.close();
+  }
 }
 
 async function statusCommand(): Promise<void> {

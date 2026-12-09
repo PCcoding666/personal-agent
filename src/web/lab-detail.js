@@ -5,7 +5,7 @@ export function createTaskDetail({panel, api, status, names, why, esc, stamp, du
   function heading(text) { return '<h3>' + esc(text) + '</h3>'; }
   function recordedStatus(code) { return esc(status[code] || code || '未记录'); }
   function step(row) {
-    const meta = [stamp(row.at), row.attempt && '第 ' + row.attempt + ' 次', why[row.reason] ?? row.reason].filter(Boolean);
+    const meta = [stamp(row.at), row.attempt && '第 ' + row.attempt + ' 次', row.requestId, why[row.reason] ?? row.reason].filter(Boolean);
     return '<li><div class="detail-row"><b>'+esc(names[row.name] || row.name)+'</b><span>'+recordedStatus(row.status)+'</span></div>'
       + '<div class="detail-meta">'+esc(meta.join(' · '))+(row.durationMs != null ? ' · '+duration(row.durationMs) : '')+'</div></li>';
   }
@@ -21,10 +21,11 @@ export function createTaskDetail({panel, api, status, names, why, esc, stamp, du
   }
   function content(data, current) {
     const t=data.task;
-    const full='/tasks#'+encodeURIComponent(t.id);
+    const full='/tasks#'+encodeURIComponent(t.requestId || t.id);
     const receipts=data.records.filter(r=>r.name==='message_record' && r.destination!=='internal');
+    const reqBadge = t.requestId ? ' · 请求 <button type="button" class="req-id" data-copy-req="'+esc(t.requestId)+'" title="点击复制请求 ID">'+esc(t.requestId)+'</button>' : '';
     const parts=['<div class="detail-group">'+heading(t.title)+'<p>'+recordedStatus(current)+'</p><div class="detail-meta">创建于 '
-      +esc(stamp(t.createdAt))+' · 更新于 '+esc(stamp(t.updatedAt))+'</div><div class="detail-actions" hidden></div></div>'];
+      +esc(stamp(t.createdAt))+' · 更新于 '+esc(stamp(t.updatedAt))+' · 任务 '+esc(t.id)+reqBadge+'</div><div class="detail-actions" hidden></div></div>'];
     if(data.trace.length) parts.push(section('control','执行步骤 · '+data.trace.length,'<ol>'+data.trace.map(step).join('')+'</ol>',true));
     for(const run of data.runs) {
       const prefix='/api/tasks/'+encodeURIComponent(t.id)+'/evidence/'+encodeURIComponent(run.id)+'/';
@@ -36,7 +37,7 @@ export function createTaskDetail({panel, api, status, names, why, esc, stamp, du
     }
     if(receipts.length) parts.push(section('delivery','消息回传 · '+receipts.length,'<ul>'+receipts.map(delivery).join('')+'</ul>'));
     parts.push(...data.notices.map(n=>'<p class="detail-meta">'+esc(n)+'</p>'));
-    parts.push('<a href="'+full+'" target="_blank" rel="noopener">在任务页查看完整记录 ↗</a>');
+    parts.push('<a href="'+esc(full)+'" target="_blank" rel="noopener">在任务页查看完整记录 ↗</a>');
     return parts.join('');
   }
   async function refresh() {
@@ -85,6 +86,15 @@ export function createTaskDetail({panel, api, status, names, why, esc, stamp, du
     box.replaceChildren(...buttons);
     box.hidden=!buttons.length;
   }
+  panel.addEventListener('click', e => {
+    const copyBtn = e.target.closest('[data-copy-req]');
+    if (!copyBtn) return;
+    const val = copyBtn.dataset.copyReq;
+    if (!val) return;
+    void navigator.clipboard?.writeText(val).catch(() => {});
+    copyBtn.textContent = '已复制';
+    setTimeout(() => { if (copyBtn.isConnected) copyBtn.textContent = val; }, 1200);
+  });
   function close() {sequence++;selected=undefined;signature='';actionsSignature='';inFlight=false;nextRead=0;panel.replaceChildren();}
   function open(id) {
     close();selected=id;panel.textContent='正在读取这次任务的执行记录…';return refresh();

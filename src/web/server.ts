@@ -12,6 +12,7 @@ import { LocalLab } from './lab.ts';
 import { TaskTraces } from './tasks.ts';
 import { WebAuth } from './auth.ts';
 import { ComputerPage } from './computer.ts';
+import { newRequestId } from '../control/trace.ts';
 
 const HTML = readFileSync(new URL('./index.html', import.meta.url), 'utf8');
 
@@ -113,9 +114,11 @@ export function startWeb(app: App, port: number, opts: {captureScreen?:()=>Promi
         const { text } = await body(req);
         if (!text?.trim()) return json(res, 400, { error: 'empty' });
         if (looksLikePrivateIdentity(text)) return json(res, 400, {error: privateInputNotice});
-        push('me', { type: 'text', text });
-        json(res, 202, { ok: true });
-        await control.ingest({ source: 'web', externalId: randomUUID(), ownerId: app.config.owner.id, kind: 'dm', senderId: app.config.owner.id, text: text.trim() });
+        const requestId = newRequestId();
+        res.setHeader('x-pa-request-id', requestId);
+        push('me', { type: 'text', text, requestId });
+        json(res, 202, { ok: true, requestId });
+        await control.ingest({ source: 'web', externalId: randomUUID(), ownerId: app.config.owner.id, kind: 'dm', senderId: app.config.owner.id, text: text.trim(), requestId });
         await control.idle();
         return;
       }
@@ -124,16 +127,18 @@ export function startWeb(app: App, port: number, opts: {captureScreen?:()=>Promi
         const { text } = await body(req);
         if (!text?.trim()) return json(res, 400, { error: 'empty' });
         if (looksLikePrivateIdentity(text)) return json(res, 400, {error: privateInputNotice});
-        push('me', { type: 'text', text });
+        const requestId = newRequestId();
+        res.setHeader('x-pa-request-id', requestId);
+        push('me', { type: 'text', text, requestId });
         const got: OutboundMessage[] = [];
         const off = control.onMessage((_o, m) => void got.push(m));
         try {
-          await control.ingest({ source: 'cli', externalId: randomUUID(), ownerId: app.config.owner.id, kind: 'dm', senderId: app.config.owner.id, text: text.trim() });
+          await control.ingest({ source: 'cli', externalId: randomUUID(), ownerId: app.config.owner.id, kind: 'dm', senderId: app.config.owner.id, text: text.trim(), requestId });
           await control.idle();
         } finally {
           off();
         }
-        return json(res, 200, { messages: got });
+        return json(res, 200, { requestId, messages: got });
       }
       if (req.method === 'POST' && url.pathname === '/api/approval') {
         const { approvalId, approve } = await body(req);

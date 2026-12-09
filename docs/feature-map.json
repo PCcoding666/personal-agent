@@ -100,6 +100,22 @@
       "visualScenario": "verify",
       "smokeCases": ["OL-01", "RM-02", "AD-08", "MF-08"],
       "acceptance": "强制静态分层与清洁检查、Feature Map 防漂移、PR 视觉 HTML 断言门禁、CDP 视觉回归引擎及 4 题真机冒烟预检。"
+    },
+    {
+      "id": "request-id-observability",
+      "title": "全链路可独立查询 requestId 可观测性",
+      "ownerArea": "observability",
+      "entryFiles": [
+        "src/control/trace.ts",
+        "src/web/tasks.ts",
+        "src/main.ts"
+      ],
+      "httpEndpoints": ["/tasks", "/api/requests", "/api/traces"],
+      "cliCommands": ["trace"],
+      "tests": ["test/request-id.test.ts", "test/task-traces.test.ts"],
+      "visualScenario": "e2e1",
+      "smokeCases": [],
+      "acceptance": "每次请求分配 req_<12hex> 并贯穿入库、Router、多轮追加与独立手机产物，提供只读 HTTP/UI/CLI 检索并兼容无 request_id 历史库与访客 403 隔离。"
     }
   ]
 }

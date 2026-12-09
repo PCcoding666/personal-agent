@@ -37,6 +37,19 @@ function button(text, activate, className) {
   return b;
 }
 
+function copyChip(id) {
+  const b = element('button', 'req-id', id);
+  b.type = 'button';
+  b.title = '点击复制请求 ID：' + id;
+  b.setAttribute('aria-label', '复制请求 ID ' + id);
+  b.addEventListener('click', () => {
+    void navigator.clipboard?.writeText(id).catch(() => {});
+    b.textContent = '已复制';
+    setTimeout(() => { if (b.isConnected) b.textContent = id; }, 1200);
+  });
+  return b;
+}
+
 // Leave matching elements in place (including selection, keyboard focus and open details).
 function syncRows(container, items, keyFor, build, update) {
   const before = new Map([...container.children].map(node => [node.dataset.key, node]));
@@ -169,8 +182,10 @@ export function createConversation({messages, inbox, onOpenTask, onDetails, onAc
     updateSlot(row, JSON.stringify(message), () => {
       row.className = ['msg', message.role === 'user' ? 'user' : '', message.imported ? 'imported' : ''].filter(Boolean).join(' ');
       const caption = [message.role === 'user' ? '你' : 'PA', timestamp(message.at), message.imported && '历史对话'].filter(Boolean).join(' · ');
+      const who = element('div', 'who', caption);
+      if (message.requestId) who.append(' · ', copyChip(message.requestId));
       const body = message.nearbyCard ? nearbyResult(message, !message.imported, scopedSend(sessionId)) : element('div', 'message-text', message.text);
-      return [element('div', 'who', caption), body];
+      return [who, body];
     });
   }
 
@@ -189,7 +204,10 @@ export function createConversation({messages, inbox, onOpenTask, onDetails, onAc
     row.dataset.state = task.state;
     label(parts.title, hasTask ? task.title || '任务' : '处理这条指示');
     label(parts.state, stateText);
-    label(parts.meta, [entry.imported ? '历史任务' : 'PA', timestamp(task.startedAt)].filter(Boolean).join(' · '));
+    updateSlot(parts.meta, JSON.stringify([entry.imported, task.startedAt, task.requestId]), () => {
+      const text = [entry.imported ? '历史任务' : 'PA', timestamp(task.startedAt)].filter(Boolean).join(' · ');
+      return task.requestId ? [document.createTextNode(text + ' · '), copyChip(task.requestId)] : [document.createTextNode(text)];
+    });
     const step = task.step && (names[task.step.name] || task.step.name);
     let progress = '';
     if (task.state === 'queued' || task.state === 'waiting_user') progress = why[task.waitReason] || step || '';

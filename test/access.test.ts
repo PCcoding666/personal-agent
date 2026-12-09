@@ -121,7 +121,8 @@ test('访客之间互相隔离：会话、对话、任务、审批、截图都�
   assert.equal((await f.call(`/api/lab/evidence/${run}/final.png`,{cookie:noScreen.cookie})).status,403);
 
   // 管理员专属入口
-  for(const path of ['/api/state','/api/tasks','/api/stream','/api/session?harness=claude-code&id=x','/console','/tasks','/api/search?q=voice'])assert.equal((await f.call(path,{cookie:a.cookie})).status,403,path);
+  for(const path of ['/api/state','/api/tasks','/api/requests','/api/requests/req_000000000000','/api/traces/req_000000000000','/api/stream','/api/session?harness=claude-code&id=x','/console','/tasks','/api/search?q=voice'])assert.equal((await f.call(path,{cookie:a.cookie})).status,403,path);
+  assert.equal((await f.call(`/api/lab/sessions/${sa}`,{cookie:a.cookie})).body.messages.some((m:any)=>m.role==='user'&&typeof m.requestId==='string'&&m.requestId.startsWith('req_')),true);
   for(const path of ['/api/chat','/api/ask','/api/approval','/api/answer','/api/cancel','/api/lab/private-profile/request',`/api/lab/sessions/${sa}/pause`,`/api/lab/sessions/${sa}/resume`,`/api/lab/sessions/${sa}/wake`])
    assert.equal((await f.call(path,{cookie:a.cookie,data:{text:'x',taskId}})).status,403,path);
   // 访客从不拿到主屏截图

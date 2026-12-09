@@ -30,7 +30,7 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
     try { url = new URL(target?.url); } catch { return { status: 'failed', error: '缺少已核实的活动报名入口。' }; }
     if (url.protocol !== 'https:' || url.username || url.password || url.port) return { status: 'failed', error: '报名入口必须是公开 HTTPS 官网。' };
     const request = { ...opts, ...privateRun, mode: 'preview' as const, goal: '查看官网报名页', scenario: 'event_registration' as const,
-      registrationTarget: { url: url.href, ticket: cp.selectedTicket, resume: Boolean(cp.registrationTab || cp.waitReason === 'registration_form' || cp.humanResumeAttempt), registrationTab: cp.registrationTab }, traceId: cp.traceId };
+      registrationTarget: { url: url.href, ticket: cp.selectedTicket, resume: Boolean(cp.registrationTab || cp.waitReason === 'registration_form' || cp.humanResumeAttempt), registrationTab: cp.registrationTab }, traceId: cp.traceId, requestId: task.requestId ?? cp.requestId };
     try {
       const result = await (opts.run ?? (r => runMobile(r, tools.log)))(request);
       if (result.status==='device_busy') return {status:'waiting_device',checkpoint:cp};
@@ -86,9 +86,10 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
   const guestTicket = scenario === 'meituan_queue' && cp.args?.takeTicket === true && tools.guestTask === true;
   const takeTicket = scenario === 'meituan_queue' && cp.args?.takeTicket === true && !tools.guestTask;
   // Phase 2 of a ticket request: the read-only check already passed.
-  if (takeTicket && cp.queuePreview) return ticketPhase(cp, tools, opts, goal, queueTarget!);
+  const requestId = task.requestId ?? cp.requestId;
+  if (takeTicket && cp.queuePreview) return ticketPhase(cp, tools, opts, goal, queueTarget!, requestId);
   if (writeAction && !tools.guestTask && cp.previewResult) {
-    return commitPhase(cp, tools, opts, goal, scenario as MobileRequest['scenario'], genericTarget, bookingTarget, writeAction, privateRun);
+    return commitPhase(cp, tools, opts, goal, scenario as MobileRequest['scenario'], genericTarget, bookingTarget, writeAction, privateRun, requestId);
   }
   const plan = { goal:scenario==='meituan_waima'?'为歪马送酒准备购物车，结算前停止。':goal, device: opts.device, mode: 'preview' as const, scenario: scenario as MobileRequest['scenario'], ...genericTarget,
     privateViewOnly:cp.args?.privateViewOnly===true||requestsPrivateViewOnly(goal)?true as const:undefined,
@@ -125,7 +126,7 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
   try {
     // Unlock waits only come from the main-screen path; after the person unlocks, stay on it.
     const screen = cp.screenResumeAttempt && scenario==='nearby_restaurants' ? {virtualDisplay:false} : {};
-    const result = await (opts.run ?? ((r) => runMobile(r, tools.log)))({ ...opts, ...plan, ...privateRun, ...screen, traceId: cp.traceId });
+    const result = await (opts.run ?? ((r) => runMobile(r, tools.log)))({ ...opts, ...plan, ...privateRun, ...screen, traceId: cp.traceId, requestId });
     tools.reportHealth?.('phone', true);
     if (result.status==='device_busy') {
       tools.actions.retryUnstarted(action.id);
@@ -171,14 +172,14 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
       if (q.ticketAvailability==='distance_limited') return {status:'done',summary:summary+'\n美团提示距离太远，现在不能取号，未取号。'};
       if (!q.ready) return {status:'done',summary:summary+'\n现在不能取号，未取号。'};
       cp.queuePreview=q;
-      return ticketPhase(cp, tools, opts, goal, queueTarget!);
+      return ticketPhase(cp, tools, opts, goal, queueTarget!, requestId);
     }
     if (writeAction && tools.guestTask) {
       return { status: 'done', summary: summary + '\n这是访客发起的任务，只做只读查询，未执行写入操作。' };
     }
     if (writeAction && !tools.guestTask) {
       cp.previewResult = buildPreviewSnapshot(result.artifactDir, summary, writeAction, tools.now());
-      return commitPhase(cp, tools, opts, goal, scenario as MobileRequest['scenario'], genericTarget, bookingTarget, writeAction, privateRun);
+      return commitPhase(cp, tools, opts, goal, scenario as MobileRequest['scenario'], genericTarget, bookingTarget, writeAction, privateRun, requestId);
     }
     return { status: 'done', summary };
   } catch (e) {
@@ -192,7 +193,7 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
 }
 
 /** Taking a ticket always needs the user's explicit yes for this shop, party size and table, even with approval.auto. */
-async function ticketPhase(cp: any, tools: WorkerTools, opts: MobileOptions, goal: string, queueTarget: QueueTarget): Promise<WorkerOutcome> {
+async function ticketPhase(cp: any, tools: WorkerTools, opts: MobileOptions, goal: string, queueTarget: QueueTarget, requestId?: string): Promise<WorkerOutcome> {
   const q=cp.queuePreview as QueueSnapshot;
   const plan = { goal, device: opts.device, mode: 'take_ticket' as const, scenario: 'meituan_queue' as const, queueTarget, tableType: q.tableType, peopleRange: q.peopleRange };
   const describe=`${q.restaurant}｜${q.partySize}人｜${q.tableType}（${q.peopleRange?.join('-')}人）｜刚才查到前面${q.ahead}桌，预计等待${q.eta ?? '未知'}`;
@@ -202,7 +203,7 @@ async function ticketPhase(cp: any, tools: WorkerTools, opts: MobileOptions, goa
   if (action.state === 'unknown' || action.state === 'failed') return { status: 'waiting_user', reason: 'question', prompt: '上次取号结果不明或失败。请先在美团或短信里核对是否已有排队号；不会自动再取。', checkpoint: cp };
   tools.actions.markUnknown(action.id);
   try {
-    const result = await (opts.run ?? ((r) => runMobile(r, tools.log)))({ ...opts, ...plan, privateContext:tools.mobilePrivateContext, signal:tools.mobileSignal, ...(tools.guestTask?{allowedPackages:tools.guestApps??[]}:{}), traceId: cp.traceId });
+    const result = await (opts.run ?? ((r) => runMobile(r, tools.log)))({ ...opts, ...plan, privateContext:tools.mobilePrivateContext, signal:tools.mobileSignal, ...(tools.guestTask?{allowedPackages:tools.guestApps??[]}:{}), traceId: cp.traceId, requestId });
     if (result.status==='device_busy') {
       tools.actions.retryUnstarted(action.id);
       return {status:'waiting_device',checkpoint:cp};
@@ -258,6 +259,7 @@ async function commitPhase(
   bookingTarget: MobileRequest['bookingTarget'],
   writeAction: MobileWriteAction,
   privateRun: Pick<MobileRequest, 'privateContext' | 'signal' | 'allowedPackages'>,
+  requestId?: string,
 ): Promise<WorkerOutcome> {
   const preview = cp.previewResult as { summary: string; screenshotFile?: string; runDirName?: string };
   const commitPlan = {
@@ -301,7 +303,7 @@ async function commitPhase(
   }
   tools.actions.markUnknown(action.id);
   try {
-    const result = await (opts.run ?? ((r) => runMobile(r, tools.log)))({ ...opts, ...commitPlan, ...privateRun, traceId: cp.traceId });
+    const result = await (opts.run ?? ((r) => runMobile(r, tools.log)))({ ...opts, ...commitPlan, ...privateRun, traceId: cp.traceId, requestId });
     tools.reportHealth?.('phone', true);
     if (result.status === 'device_busy') {
       tools.actions.retryUnstarted(action.id);
