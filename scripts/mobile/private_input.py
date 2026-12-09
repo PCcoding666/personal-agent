@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from mobile_trace import HumanVerification, ManualTakeover
-from policy import PROTECTED
+from policy import PROTECTED, same_ui_page
 
 
 class PrivateHandoff(HumanVerification):
@@ -468,8 +468,7 @@ class PrivateInput:
             same_page = (
                 first_data is not None and last_data is not None
                 and 'snapshotAgeMs' not in first_data and 'snapshotAgeMs' not in last_data
-                and first_data.get('phone_state') == last_data.get('phone_state')
-                and first_data.get('a11y_tree') == last_data.get('a11y_tree')
+                and same_ui_page(first_data, last_data)
             )
             self.last_clean_tree = last_data if same_page else None
             return image

@@ -132,7 +132,7 @@ def scrcpy_server(scrcpy='scrcpy'):
     return version[1], jar
 
 
-DEFAULT_VIRTUAL_DISPLAY_SIZE = '720x1600/260'
+DEFAULT_VIRTUAL_DISPLAY_SIZE = '540x1200/195'
 VIRTUAL_DISPLAY_SIZE_RE = re.compile(r'^([1-9]\d{2,3})x([1-9]\d{2,3})/([1-9]\d{1,2})$', re.ASCII)
 
 

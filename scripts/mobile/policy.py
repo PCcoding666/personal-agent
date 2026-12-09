@@ -491,3 +491,71 @@ def is_write_commit_control(node, write_action):
         return False
     return bool(_COMMIT_STEP_BTN.fullmatch(short)) and write_action_allowed(node, write_action, '')[0]
 
+
+_DYNAMIC_TEXT_RE = re.compile(r'\d{1,2}:\d{2}(?::\d{2})?|\d+\s*(?:秒|分钟|小时|天)')
+
+
+def _normalize_dynamic_text(text):
+    return _DYNAMIC_TEXT_RE.sub('<T>', str(text or '').strip())
+
+
+def ui_tree_signature(data):
+    """Structured same-page signature tolerating countdown ticks while strictly tracking package/activity/inputs."""
+    if not isinstance(data, dict) or data.get('degraded') is True or 'snapshotAgeMs' in data:
+        return None
+    phone = data.get('phone_state')
+    tree = data.get('a11y_tree')
+    if not isinstance(phone, dict) or not phone.get('packageName') or not isinstance(tree, dict):
+        return None
+    node_sigs = set()
+    editable_sigs = []
+    stack = [tree]
+    while stack:
+        node = stack.pop()
+        if not isinstance(node, dict):
+            continue
+        cls = str(node.get('className') or '')
+        editable = bool(node.get('editable') or node.get('isEditable') or 'EditText' in cls)
+        sig = (
+            cls,
+            str(node.get('resourceId') or ''),
+            str(node.get('bounds') or ''),
+            bool(node.get('clickable')),
+            editable,
+            _normalize_dynamic_text(node.get('text')),
+            _normalize_dynamic_text(node.get('contentDescription')),
+        )
+        node_sigs.add(sig)
+        if editable:
+            editable_sigs.append(sig)
+        children = node.get('children')
+        if isinstance(children, list):
+            for child in children:
+                if isinstance(child, dict):
+                    stack.append(child)
+    return (
+        str(phone.get('packageName') or ''),
+        str(phone.get('activityName') or ''),
+        tuple(sorted(editable_sigs)),
+        frozenset(node_sigs),
+    )
+
+
+def same_ui_page_sig(sig_a, sig_b, min_overlap=0.85):
+    if sig_a is None or sig_b is None:
+        return False
+    pkg_a, act_a, edit_a, nodes_a = sig_a
+    pkg_b, act_b, edit_b, nodes_b = sig_b
+    if pkg_a != pkg_b or act_a != act_b or edit_a != edit_b:
+        return False
+    if max(len(nodes_a), len(nodes_b)) < 6:
+        return nodes_a == nodes_b
+    union_size = len(nodes_a | nodes_b)
+    if union_size == 0:
+        return True
+    return (len(nodes_a & nodes_b) / union_size) >= min_overlap
+
+
+def same_ui_page(data_a, data_b, min_overlap=0.85):
+    return same_ui_page_sig(ui_tree_signature(data_a), ui_tree_signature(data_b), min_overlap=min_overlap)
+
