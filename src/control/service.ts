@@ -18,7 +18,7 @@ import type { NearbyCard } from '../mobile/nearby.ts';
 import { ContextStore, renderBundle } from '../context/store.ts';
 import { PreferencesStore, defaultPreferencesPath } from '../core/preferences.ts';
 import { RuntimeHealthCache } from './runtime-health.ts';
-import { normalizeBookingTarget, type MobileRequest } from '../mobile/runtime.ts';
+import { answerPausedQuestion, normalizeBookingTarget, type MobileRequest } from '../mobile/runtime.ts';
 
 export type IngestResult =
   | { outcome: 'duplicate'; requestId?: string }
@@ -405,9 +405,32 @@ export class ControlService {
         const task=waiting[0],cp=task.checkpoint as any;
         const id=this.trace.lookup(`task:${task.id}`),incoming=this.trace.id(`event:${ev.id}`);
         if(id) {this.trace.merge(incoming,id);this.trace.end(this.trace.start(id,'route','execution',undefined,reqId),'success','human_verification_completed');this.trace.finishWait(id,'success','user_answered');}
-        this.store.updateTask(task.id,{state:'queued',waitingFor:undefined,checkpoint:{...cp,humanVerification:false,humanResumeAttempt:(cp.humanResumeAttempt ?? 0)+1}});
+        this.store.updateTask(task.id,{state:'queued',waitingFor:undefined,checkpoint:{...cp,humanVerification:false,waitContext:undefined,humanResumeAttempt:(cp.humanResumeAttempt ?? 0)+1}});
         this.deliver(this.store.getTask(task.id)!,ev);
         return {outcome:'routed',decision:'append',taskId:task.id,requestId:reqId};
+      }
+    }
+
+    // 暂停期间的状态追问（例如“哪个APP?”/“卡在哪了”）：直接回答当前 App 与障碍页，不复读模板也不重跑任务。
+    if (ev.kind === 'dm') {
+      const waiting = this.tasksForEvent(ev).filter((t) =>
+        usesMobileNow(t) && t.state === 'waiting_user' && t.waitingFor === 'question'
+        && ((t.checkpoint as any)?.humanVerification || (t.checkpoint as any)?.waitReason === 'manual_takeover')
+        && !this.hasNewerMobileTask(t),
+      );
+      if (waiting.length === 1) {
+        const task = waiting[0], cp = task.checkpoint as any;
+        const answer = answerPausedQuestion(ev.text, cp);
+        if (answer) {
+          const id = this.trace.lookup(`task:${task.id}`), incoming = this.trace.id(`event:${ev.id}`);
+          if (id) {
+            this.trace.merge(incoming, id);
+            this.trace.end(this.trace.start(id, 'route', 'execution', undefined, reqId), 'success', 'paused_status_question');
+          }
+          this.store.setEventStatus(ev.id, 'replied');
+          await this.send(ev.ownerId, { type: 'text', text: answer, requestId: reqId }, id, ev.id);
+          return { outcome: 'routed', decision: 'reply', taskId: task.id, requestId: reqId };
+        }
       }
     }
 
@@ -567,8 +590,15 @@ export class ControlService {
           if (!cp.registrationChoices?.includes(name)) return { outcome: 'error', error: '请选择报名页上列出的票种。' };
           this.store.updateTask(taskId, { checkpoint: { ...cp, selectedTicket: name, waitReason: undefined } });
         }
+        if((cp?.humanVerification || cp?.waitReason === 'manual_takeover') && task) {
+          const answer = answerPausedQuestion(cmd.text, cp);
+          if (answer) {
+            await this.send(ownerId, { type: 'text', text: answer, taskId: task.id, requestId: task.requestId });
+            return { outcome: 'routed', decision: 'reply', taskId: task.id };
+          }
+        }
         if(cp?.humanVerification && /^(?:好了|已完成|完成了|验证好了|验证码好了|已验证|ok了)[。！!\s]*$/i.test(cmd.text.trim())) {
-          this.store.updateTask(taskId,{checkpoint:{...cp,humanVerification:false,humanResumeAttempt:(cp.humanResumeAttempt ?? 0)+1}});
+          this.store.updateTask(taskId,{checkpoint:{...cp,humanVerification:false,waitContext:undefined,humanResumeAttempt:(cp.humanResumeAttempt ?? 0)+1}});
         }
         const traceId=this.trace.lookup(`task:${taskId}`);
         if(traceId) this.trace.finishWait(traceId,'success','user_answered');

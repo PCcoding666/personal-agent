@@ -272,3 +272,32 @@ test('只有核对过的“现在不用排队”页面才算查完', () => {
   const text=formatMobileResult({status:'preview_ready',summary:'现在休息中，现在不用排队。',steps:3,submitted:false,artifactDir:'/fixture',device:'fixture',model:'fixture',scenario:'meituan_queue',queue:closed} as any,false);
   assert.equal(text,'现在休息中，现在不用排队。');
 });
+
+test('answerPausedQuestion 准确回答暂停 App、障碍与进度并忽略恢复/取消指令', async () => {
+  const { answerPausedQuestion } = await import('../src/mobile/runtime.ts');
+  const cp = {
+    args: { appName: '淘宝', switchAppNames: ['京东', '拼多多'] },
+    waitPrompt: '当前验证未能通过 GUI 完成',
+    waitContext: {
+      pausedApp: '京东',
+      pausedBarrier: '京东验证',
+      visitedApps: ['淘宝', '京东'],
+      remainingApps: ['拼多多'],
+    },
+  };
+  const ans1 = answerPausedQuestion('哪个APP?', cp);
+  assert.ok(ans1);
+  assert.match(ans1, /京东/);
+  assert.match(ans1, /京东验证/);
+  assert.match(ans1, /已查看：淘宝/);
+  assert.match(ans1, /待查：拼多多/);
+
+  assert.ok(answerPausedQuestion('现在卡在哪了？', cp)?.includes('京东'));
+  assert.ok(answerPausedQuestion('进度怎么样', cp)?.includes('拼多多'));
+  assert.equal(answerPausedQuestion('好了', cp), undefined);
+  assert.equal(answerPausedQuestion('取消', cp), undefined);
+  assert.equal(answerPausedQuestion('帮我再查一下携程机票', cp), undefined);
+
+  const legacy = answerPausedQuestion('哪个APP?', { args: { appName: '淘宝', switchAppNames: ['京东'] }, waitPrompt: '请处理验证码' });
+  assert.ok(legacy && legacy.includes('淘宝、京东') && legacy.includes('请处理验证码'));
+});

@@ -1,6 +1,10 @@
+import { existsSync } from 'node:fs';
+import { resolve, join } from 'node:path';
 import type { App } from '../app.ts';
 import type { Task } from '../core/types.ts';
 import { redact } from '../context/redact.ts';
+import { PRIVATE_MOBILE_EVIDENCE, type MobileWaitContext } from '../mobile/runtime.ts';
+import { holdPath } from '../private/broker.ts';
 import { looksLikePrivateIdentity, privateInputNotice } from '../private/inbox.ts';
 
 export const safeLabText = (text: unknown) => typeof text === 'string'
@@ -87,10 +91,13 @@ export function labTaskOrigin(app: App, taskId: string) {
     {id:number; source:string} | undefined;
 }
 
+const WAIT_RUN_DIR_RE = /^\d{4}-\d{2}-\d{2}T[\dTZ.-]+-[a-f0-9]{8}$/;
+const WAIT_FRAME_PNG_RE = /^(?:final|\d{3}-[a-z-]+)\.png$/;
+
 // Recomputed immediately before an answer too. Two successive questions can share a millisecond.
 export function labTaskWait(app: App, task: Task) {
   if (task.state !== 'waiting_user') return;
-  const cp = task.checkpoint as {waitReason?:string; waitPrompt?:string} | undefined;
+  const cp = task.checkpoint as {waitReason?:string; waitPrompt?:string; waitContext?:MobileWaitContext} | undefined;
   const reason = cp?.waitReason ?? task.waitingFor;
   const approvalId = task.waitingFor?.startsWith('approval:') ? task.waitingFor.slice('approval:'.length) : undefined;
   const approval = approvalId ? app.store.getApproval(approvalId) : undefined;
@@ -110,9 +117,43 @@ export function labTaskWait(app: App, task: Task) {
   const waitPrompt = needsPrivate ? (reason==='private_review'?'请在手机上核对资料。':privateInputNotice)
     : safeLabText(latest?.text ?? (approvalId ? approval?.summary : cp?.waitPrompt));
   const canAnswer=task.waitingFor==='question' && !needsPrivate && reason!=='screen_unlock';
+
+  let pausedApp: string | undefined;
+  let pausedBarrier: string | undefined;
+  let visitedApps: string[] | undefined;
+  let remainingApps: string[] | undefined;
+  let waitImage: string | undefined;
+  if (!needsPrivate && cp?.waitContext && typeof cp.waitContext === 'object') {
+    const wc = cp.waitContext;
+    const cleanApps = (list: unknown) => Array.isArray(list)
+      ? list.map((v) => safeLabText(typeof v === 'string' ? v.trim() : undefined)).filter((v): v is string => Boolean(v && v !== privateInputNotice)).slice(0, 8)
+      : [];
+    const safeApp = safeLabText(typeof wc.pausedApp === 'string' ? wc.pausedApp.trim() : undefined);
+    const safeBarrier = safeLabText(typeof wc.pausedBarrier === 'string' ? wc.pausedBarrier.trim() : undefined);
+    if (safeApp && safeApp !== privateInputNotice) pausedApp = safeApp;
+    if (safeBarrier && safeBarrier !== privateInputNotice) pausedBarrier = safeBarrier;
+    const v = cleanApps(wc.visitedApps);
+    const rem = cleanApps(wc.remainingApps);
+    if (v.length) visitedApps = v;
+    if (rem.length) remainingApps = rem;
+    if (typeof wc.pausedRunDir === 'string' && WAIT_RUN_DIR_RE.test(wc.pausedRunDir)
+      && typeof wc.pausedScreenshotFile === 'string' && WAIT_FRAME_PNG_RE.test(wc.pausedScreenshotFile)) {
+      const dir = resolve(app.config.mobile.artifactsDir, wc.pausedRunDir);
+      const file = join(dir, wc.pausedScreenshotFile);
+      if (existsSync(file) && !existsSync(join(dir, PRIVATE_MOBILE_EVIDENCE)) && !existsSync(holdPath(app.config.mobile))) {
+        waitImage = `/api/lab/evidence/${wc.pausedRunDir}/${wc.pausedScreenshotFile}`;
+      }
+    }
+  }
+
   return {
     waitPrompt, waitReason:reason, approvalId:validApproval ? approvalId : undefined,
     canAnswer, waitToken:canAnswer ? (span?.step_id ?? (latest ? 'message:'+latest.id : task.updatedAt)) : undefined,
+    ...(pausedApp ? { pausedApp } : {}),
+    ...(pausedBarrier ? { pausedBarrier } : {}),
+    ...(visitedApps ? { visitedApps } : {}),
+    ...(remainingApps ? { remainingApps } : {}),
+    ...(waitImage ? { waitImage } : {}),
   };
 }
 

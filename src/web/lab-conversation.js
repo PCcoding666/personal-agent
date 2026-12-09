@@ -240,9 +240,35 @@ export function createConversation({messages, inbox, onOpenTask, onDetails, onAc
     // A previous acknowledgement can be the latest message when cancellation interrupted the worker.
     // Only the stored outcome or its structured result is evidence of a terminal answer.
     const text = terminal.has(task.state) ? task.result : task.state === 'waiting_user' ? prompt : '';
-    updateSlot(parts.body, JSON.stringify(showRich ? [rich, local] : text), () => {
+    const waitMeta = task.state === 'waiting_user'
+      ? [task.pausedApp || '', task.pausedBarrier || '', task.visitedApps || [], task.remainingApps || [], task.waitImage || '']
+      : null;
+    updateSlot(parts.body, JSON.stringify(showRich ? [rich, local] : [text, waitMeta]), () => {
       if (showRich) return [nearbyResult(rich, local, send)];
-      return text ? [element('p', 'task-result', text)] : [];
+      const nodes = [];
+      if (task.state === 'waiting_user' && (task.pausedApp || task.pausedBarrier || task.visitedApps?.length || task.remainingApps?.length)) {
+        const bar = element('div', 'wait-context');
+        if (task.pausedApp) bar.append(element('span', 'wait-chip app', `触发应用：${task.pausedApp}`));
+        if (task.pausedBarrier) bar.append(element('span', 'wait-chip', task.pausedBarrier));
+        const visitedBefore = Array.isArray(task.visitedApps) ? task.visitedApps.filter(a => a && a !== task.pausedApp) : [];
+        if (visitedBefore.length) bar.append(element('span', 'wait-chip', `已查看：${visitedBefore.join('、')}`));
+        if (Array.isArray(task.remainingApps) && task.remainingApps.length) bar.append(element('span', 'wait-chip', `待查：${task.remainingApps.join('、')}`));
+        nodes.push(bar);
+      }
+      if (text) nodes.push(element('p', 'task-result', text));
+      if (task.state === 'waiting_user' && task.waitImage) {
+        const link = element('a', 'wait-thumb');
+        link.href = task.waitImage;
+        link.target = '_blank';
+        link.rel = 'noopener';
+        const img = document.createElement('img');
+        img.loading = 'lazy';
+        img.src = task.waitImage;
+        img.alt = task.pausedApp ? `${task.pausedApp} 暂停时手机画面（点击查看大图）` : '暂停时手机画面（点击查看大图）';
+        link.append(img);
+        nodes.push(link);
+      }
+      return nodes;
     });
     const canAnswer = local && entry.canAnswer && task.state === 'waiting_user';
     updateSlot(parts.input, JSON.stringify([canAnswer && task.waitToken, approval && approval.id]), () => {
@@ -271,7 +297,8 @@ export function createConversation({messages, inbox, onOpenTask, onDetails, onAc
     }
     syncRows(container, items, task => task.id, () => element('article', 'inbox-item'), (row, task) => {
       const origin = task.sessionId ? '工作台对话' : {weixin:'微信', cli:'命令行', lab:'已移除的对话'}[task.source] || '其他来源';
-      const prompt = task.waitPrompt || why[task.waitReason] || '查看任务的待处理事项';
+      const basePrompt = task.waitPrompt || why[task.waitReason] || '查看任务的待处理事项';
+      const prompt = task.pausedApp ? `[${task.pausedApp}] ${basePrompt}` : basePrompt;
       const when = timestamp(task.waitingSince || task.updatedAt);
       updateSlot(row, JSON.stringify([task.title, task.sessionId, origin, prompt, when]), () => {
         let destination;

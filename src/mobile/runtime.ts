@@ -142,6 +142,15 @@ export function parseQueueArgs(words: string[]): {goal: string; queueTarget: Que
   if (parts.some(p=>p.startsWith('--'))) throw new Error('等位参数无效');
   return {goal:parts.join(' ').trim() || '只读查询当前等位信息',queueTarget:normalizeQueueTarget({restaurant,partySize:party === undefined ? 4 : Number(party)})};
 }
+export interface MobileWaitContext {
+  pausedApp?: string;
+  pausedBarrier?: string;
+  visitedApps?: string[];
+  remainingApps?: string[];
+  pausedRunDir?: string;
+  pausedScreenshotFile?: string;
+}
+
 export interface MobileResult {
   status: 'preview_ready' | 'action_completed' | 'incomplete' | 'blocked' | 'error' | 'ready' | 'waiting_user' | 'ticket_taken' | 'device_busy';
   summary: string;
@@ -163,6 +172,10 @@ export interface MobileResult {
   unlockBeforeLaunch?: boolean;
   waitReason?: 'screen_unlock' | 'human_verification' | 'manual_takeover' | 'registration_choice' | 'registration_form' | 'private_input' | 'private_review';
   privateOutcome?: 'filled';
+  pausedApp?: string;
+  pausedBarrier?: string;
+  visitedApps?: string[];
+  remainingApps?: string[];
 }
 
 export async function runMobile(request: MobileRequest, progress?: (text: string) => void): Promise<MobileResult> {
@@ -297,6 +310,21 @@ export async function runMobile(request: MobileRequest, progress?: (text: string
           result.unlockBeforeLaunch=raw.unlockBeforeLaunch===true;
         }
         if(['human_verification','manual_takeover','registration_choice','registration_form','private_input','private_review'].includes(raw.waitReason))result.waitReason=raw.waitReason;
+        if (!privateWait && !onPrivateScreen && result.status === 'waiting_user') {
+          if (typeof raw.pausedApp === 'string' && raw.pausedApp.trim()) {
+            result.pausedApp = redact(raw.pausedApp.trim()).slice(0, 40);
+          }
+          if (typeof raw.pausedBarrier === 'string' && raw.pausedBarrier.trim()) {
+            result.pausedBarrier = redact(raw.pausedBarrier.trim()).slice(0, 40);
+          }
+          const cleanApps = (list: unknown) => Array.isArray(list)
+            ? list.map((v) => (typeof v === 'string' ? redact(v.trim()).slice(0, 40) : '')).filter(Boolean).slice(0, 8)
+            : [];
+          const visited = cleanApps(raw.visitedApps);
+          const remaining = cleanApps(raw.remainingApps);
+          if (visited.length) result.visitedApps = visited;
+          if (remaining.length) result.remainingApps = remaining;
+        }
         if (ticketRun) result.ticket = raw.ticket;
         else if (request.scenario === 'meituan_queue') {
           result.queue = raw.queue;
@@ -343,6 +371,42 @@ export function formatMobileResult(result: MobileResult, detailed = true): strin
 export const MEITUAN_PREVIEW_GOAL = '在美团找到一家提供在线订座的附近餐厅，进入订位表单，查看可选日期、时间和人数。优先从首页美食或搜索“订座”找到支持在线订座的门店；不要进入外卖或团购购买流程。可以选择日期、时间和人数，按用户要求填写和提交；不要付款或下单。看到订位表单后停止并报告餐厅名称及页面上的字段；若只能电话订位或需要登录则如实报告，不要声称订位成功。';
 
 export const TAOBAO_WATER_GOAL = '在淘宝测试一箱矿泉水的商品界面。搜索矿泉水整箱，打开商品详情，查看整箱规格、价格和配送信息。目标配送地为用户公司阿里中心T2。可展开规格和配送面板，但不点击立即购买、提交订单或付款。遇验证码停下等用户处理。只允许矿泉水商品，不操作酒类商品。';
+
+const PAUSE_COMPLETE_RE = /^(?:好了|已完成|完成了|验证好了|验证码好了|已验证|ok了)[。！!\s]*$/i;
+const PAUSE_CANCEL_RE = /(?:取消|不用了|算了|停止|别弄了|放弃)/;
+const PAUSE_STATUS_RE = /(?:哪个|哪家|什么|啥|是啥|哪一个).{0,6}(?:app|应用|软件|平台|验证|登录|页面|地方|步骤)|(?:卡|停|堵|暂停)(?:在|到)(?:哪|哪里|哪儿|哪个)|怎么停|为什么停|为啥停|查到哪|进度|状态|哪一步/i;
+
+export function answerPausedQuestion(text: string, cp: any): string | undefined {
+  const trimmed = String(text ?? '').trim();
+  if (!trimmed || PAUSE_COMPLETE_RE.test(trimmed) || PAUSE_CANCEL_RE.test(trimmed)) return undefined;
+  const shortFollowUp = trimmed.length <= 16 && /[?？]\s*$/.test(trimmed) && /(?:哪|什么|啥|怎么|为啥|为什么|进度|情况)/.test(trimmed);
+  if (!PAUSE_STATUS_RE.test(trimmed) && !shortFollowUp) return undefined;
+
+  const wc = cp?.waitContext as MobileWaitContext | undefined;
+  const app = typeof wc?.pausedApp === 'string' && wc.pausedApp.trim() ? wc.pausedApp.trim() : undefined;
+  const barrier = typeof wc?.pausedBarrier === 'string' && wc.pausedBarrier.trim() ? wc.pausedBarrier.trim() : undefined;
+  const visitedBefore = Array.isArray(wc?.visitedApps) ? wc.visitedApps.filter((a) => a && a !== app) : [];
+  const remaining = Array.isArray(wc?.remainingApps)
+    ? wc.remainingApps.filter((a) => a && a !== app && !visitedBefore.includes(a))
+    : [];
+  const progressParts: string[] = [];
+  if (visitedBefore.length) progressParts.push(`已查看：${visitedBefore.join('、')}`);
+  if (remaining.length) progressParts.push(`待查：${remaining.join('、')}`);
+  const progress = progressParts.length ? `（${progressParts.join('；')}）` : '';
+
+  if (app) {
+    const where = barrier ? `「${app}」的「${barrier}」页面` : `「${app}」页面`;
+    return `当前停在${where}${progress}。请在手机上完成验证或登录后回复“好了”，我会继续原任务。`;
+  }
+  const configured = [cp?.args?.appName, ...(Array.isArray(cp?.args?.switchAppNames) ? cp.args.switchAppNames : [])]
+    .map((v) => (typeof v === 'string' ? v.trim() : ''))
+    .filter(Boolean);
+  const scope = configured.length ? `（涉及应用：${configured.join('、')}）` : '';
+  const prompt = typeof cp?.waitPrompt === 'string' && cp.waitPrompt.trim()
+    ? cp.waitPrompt.trim()
+    : '当前验证未能通过，请在手机上处理后回复“好了”。';
+  return `任务正在等待手机人工处理${scope}：${prompt}`;
+}
 
 /** A verified page that answers without a wait count: shop closed, not queueing, or open with no online queue. */
 export function noWaitAnswer(q: any, target: QueueTarget): q is QueueSnapshot {

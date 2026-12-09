@@ -386,3 +386,57 @@ test('旧手机验证等待不再对已经开始后续查询的同一会话发�
   assert.equal(app.store.getTask(first.taskId)!.state,'waiting_user');
  }finally{await app.close();}
 });
+
+test('暂停期间用户追问“哪个APP?”时直接用结构化 waitContext 回答，不重复模板且不重跑任务', async () => {
+  const app = await setup({ approval: { auto: true } });
+  let runs = 0;
+  let routerCalls = 0;
+  app.ctx.router = {
+    decide: async () => {
+      routerCalls++;
+      return { action: 'new_task', kind: 'mobile_task', title: '跨APP对比', args: { goal: '对比价格' } };
+    },
+  };
+  app.ctx.workers.set('builtin', {
+    name: 'builtin',
+    run: async () => {
+      runs++;
+      return {
+        status: 'waiting_user',
+        reason: 'question',
+        prompt: '「京东」触发了「京东验证」，自动尝试未能通过（已查看：淘宝；待查：拼多多）。请在手机上完成「京东」的验证后回复“好了”，我会继续原任务。',
+        checkpoint: {
+          humanVerification: true,
+          waitReason: 'human_verification',
+          waitPrompt: '「京东」触发了「京东验证」',
+          waitContext: {
+            pausedApp: '京东',
+            pausedBarrier: '京东验证',
+            visitedApps: ['淘宝', '京东'],
+            remainingApps: ['拼多多'],
+          },
+        },
+      };
+    },
+  });
+  try {
+    const first: any = await app.control.ingest(dm('对比淘宝京东拼多多五粮液价格'));
+    await app.control.idle();
+    assert.equal(runs, 1);
+    assert.equal(routerCalls, 1);
+
+    const followUp: any = await app.control.ingest(dm('哪个APP?'));
+    await app.control.idle();
+    assert.equal(followUp.outcome, 'routed');
+    assert.equal(followUp.decision, 'reply');
+    assert.equal(runs, 1);
+    assert.equal(routerCalls, 1);
+    assert.equal(app.store.getTask(first.taskId)!.state, 'waiting_user');
+    const lastReply = app.channel.sent.at(-1)?.msg.text ?? '';
+    assert.match(lastReply, /京东/);
+    assert.match(lastReply, /京东验证/);
+    assert.match(lastReply, /已查看：淘宝/);
+  } finally {
+    await app.close();
+  }
+});

@@ -842,13 +842,94 @@ def make_formatter():
 
 OUTSIDE_ALLOWED = '任务离开了这个邀请码可以使用的应用，已停止，没有读取那个页面。'
 
+APP_PACKAGE_LABELS = {
+    'com.taobao.taobao': '淘宝',
+    'com.jingdong.app.mall': '京东',
+    'com.xunmeng.pinduoduo': '拼多多',
+    'com.sankuai.meituan': '美团',
+    'com.dianping.v1': '大众点评',
+    'com.ctrip.android.view': '携程旅行',
+    'com.autonavi.minimap': '高德地图',
+    'tv.danmaku.bili': '哔哩哔哩',
+    'com.ss.android.ugc.aweme': '抖音',
+    'com.xingin.xhs': '小红书',
+    'com.sina.weibo': '微博',
+    'com.tencent.mm': '微信',
+}
+
+_PAUSE_BARRIER_RE = re.compile(r'验证|滑块|拼图|安全校验|人机|安全中心|登录|短信验证|刷脸')
+
+
+def friendly_app_label(phone_state, fallback=''):
+    state = phone_state if isinstance(phone_state, dict) else {}
+    pkg = str(state.get('packageName') or '').strip()
+    raw = str(state.get('currentApp') or '').strip() or APP_PACKAGE_LABELS.get(pkg, '') or str(fallback or '').strip()
+    if raw and pkg == raw and pkg in APP_PACKAGE_LABELS:
+        raw = APP_PACKAGE_LABELS[pkg]
+    return single_line(raw, 24)
+
+
+def extract_pause_barrier(ui, kind='human_verification'):
+    candidates = []
+    for node in flatten(getattr(ui, 'elements', None) or []):
+        for key in ('text', 'contentDescription'):
+            val = single_line(node.get(key) or '', 30)
+            if val:
+                candidates.append(val)
+    for line in str(getattr(ui, 'formatted_text', '') or '').splitlines():
+        cleaned = single_line(line, 40)
+        if cleaned:
+            candidates.append(cleaned)
+    for text in candidates:
+        if 2 <= len(text) <= 24 and _PAUSE_BARRIER_RE.search(text) and not re.search(r'\d{6,}', text):
+            return text
+    return '账号登录' if kind == 'login_wall' else '安全验证'
+
+
+def build_pause_context(ui, *, kind='human_verification', planned_apps=(), visited_apps=(), fallback_app=''):
+    phone_state = getattr(ui, 'phone_state', None) or {}
+    paused_pkg = single_line(phone_state.get('packageName') or '', 80)
+    paused_app = friendly_app_label(phone_state, fallback_app)
+    paused_barrier = extract_pause_barrier(ui, kind=kind)
+    visited = []
+    for app in [*(visited_apps or ()), *( [paused_app] if paused_app else [] )]:
+        clean = single_line(app, 24)
+        if clean and clean not in visited:
+            visited.append(clean)
+    visited_before = [a for a in visited if a != paused_app]
+    remaining = []
+    for app in (planned_apps or ()):
+        clean = single_line(app, 24)
+        if clean and clean not in visited and clean != paused_app and clean not in remaining:
+            remaining.append(clean)
+    progress_parts = []
+    if visited_before:
+        progress_parts.append('已查看：' + '、'.join(visited_before))
+    if remaining:
+        progress_parts.append('待查：' + '、'.join(remaining))
+    progress = f"（{'；'.join(progress_parts)}）" if progress_parts else ''
+    app_title = f'「{paused_app}」' if paused_app else '当前应用'
+    if kind == 'login_wall':
+        summary = f'{app_title}需要登录账号后才能继续（当前停在「{paused_barrier}」页）{progress}。请在手机上完成{app_title}登录后回复“好了”，我会继续原任务。'
+    else:
+        summary = f'{app_title}触发了「{paused_barrier}」，自动尝试未能通过{progress}。请在手机上完成{app_title}的验证后回复“好了”，我会继续原任务。'
+    return {
+        'pausedApp': paused_app,
+        'pausedPackage': paused_pkg,
+        'pausedBarrier': paused_barrier,
+        'visitedApps': visited,
+        'remainingApps': remaining,
+        'summary': summary,
+    }
+
 
 class RestrictedProvider:
     """Validate the package before formatting data for any model observation.
 
     Direct reads intentionally bypass upstream accessibility restart/retry logic.
     """
-    def __init__(self, driver, provider, latch, package, switch_apps=(), detect_login_wall=False):
+    def __init__(self, driver, provider, latch, package, switch_apps=(), detect_login_wall=False,
+                 planned_apps=(), on_pause=None, fallback_app=''):
         self.driver, self.provider, self.latch, self.package = driver, provider, latch, package
         # Packages a cross-app task may switch to: being in front of one of them is not a sign of a lock screen.
         self.expected = {package, *switch_apps}
@@ -861,6 +942,18 @@ class RestrictedProvider:
         self._login_wall_streak = 0
         self.last_raw_tree = None
         self.screenshot_cache = None
+        self.planned_apps = [single_line(a, 24) for a in planned_apps if single_line(a, 24)]
+        self.visited_apps = []
+        self.fallback_app = single_line(fallback_app, 24)
+        self.on_pause = on_pause
+
+    def record_visited(self, phone_state):
+        state = phone_state if isinstance(phone_state, dict) else {}
+        pkg = state.get('packageName')
+        fallback = self.fallback_app if pkg == self.package else ''
+        app = friendly_app_label(state, fallback)
+        if app and app not in self.visited_apps:
+            self.visited_apps.append(app)
 
     def __getattr__(self, name): return getattr(self.provider, name)
 
@@ -895,7 +988,10 @@ class RestrictedProvider:
                 if data is None:
                     return None
             ui = self.provider._state_from_data(data)
-            if not (self.private_input and (self.private_input.fill_only or self.private_input.protected)) and queue_barrier_reason(ui.formatted_text,ui.elements)=='human_verification':
+            is_priv = bool(self.private_input and (self.private_input.fill_only or self.private_input.protected))
+            if not is_priv:
+                self.record_visited(ui.phone_state)
+            if not is_priv and queue_barrier_reason(ui.formatted_text,ui.elements)=='human_verification':
                 if self.verification and await self.verification.step(ui, data):
                     # Re-read the device after every GUI attempt; never trust a model's success claim.
                     return None
@@ -909,14 +1005,42 @@ class RestrictedProvider:
                         shot.finish(artifacts=['final-ui.json','final.png'])
                     with trace.span('verification','tool_policy') as span:
                         span.finish('waiting_user','policy_rejected',['final-ui.json','final.png'],rule_code='human_verification')
-                raise HumanVerification('human_verification: 当前验证未能通过 GUI 完成，或需要本人验证。请在手机上处理后回复“好了”，我会继续原任务。')
-            overlay = classify_interrupt_overlay(ui) if self.detect_login_wall and not (self.private_input and self.private_input.protected) else None
+                pause_ctx = build_pause_context(
+                    ui,
+                    kind='human_verification',
+                    planned_apps=self.planned_apps,
+                    visited_apps=self.visited_apps,
+                    fallback_app=self.fallback_app,
+                )
+                if self.on_pause:
+                    self.on_pause(pause_ctx)
+                raise HumanVerification('human_verification: ' + pause_ctx['summary'])
+            overlay = classify_interrupt_overlay(ui) if self.detect_login_wall and not is_priv else None
             if overlay and overlay['kind'] == 'promo_popup':
                 print(f"PA_PROGRESS 检测到可关闭弹窗控件 #{overlay['dismissIndex']}（{single_line(overlay['dismissLabel'], 30)}）", file=sys.stderr, flush=True)
             if overlay and overlay['kind'] == 'login_wall':
                 self._login_wall_streak += 1
                 if self._login_wall_streak >= 2:
-                    raise HumanVerification('当前应用需要登录后才能继续，请在手机上完成登录后回复“好了”，我会继续原任务。')
+                    trace = self.latch.trace
+                    if trace and not (trace.root / 'private-evidence').exists():
+                        save(trace.root / 'final-ui.json', {'text': ui.formatted_text, 'phone_state': ui.phone_state, 'elements': ui.elements})
+                        with trace.span('observe', 'screenshot') as shot:
+                            frame = await (self.screenshot_cache.capture(fresh=True, inside_span=True)
+                                           if self.screenshot_cache else self.driver.screenshot())
+                            (trace.root / 'final.png').write_bytes(frame)
+                            shot.finish(artifacts=['final-ui.json', 'final.png'])
+                        with trace.span('verification', 'tool_policy') as span:
+                            span.finish('waiting_user', 'policy_rejected', ['final-ui.json', 'final.png'], rule_code='human_verification')
+                    pause_ctx = build_pause_context(
+                        ui,
+                        kind='login_wall',
+                        planned_apps=self.planned_apps,
+                        visited_apps=self.visited_apps,
+                        fallback_app=self.fallback_app,
+                    )
+                    if self.on_pause:
+                        self.on_pause(pause_ctx)
+                    raise HumanVerification('human_verification: ' + pause_ctx['summary'])
             else:
                 self._login_wall_streak = 0
             self.last_raw_tree = None if (self.private_input and self.private_input.protected) else data
@@ -1157,7 +1281,23 @@ async def execute(req, trace=None):
                 await asyncio.sleep(1)
         # A single-app task may still switch back to its own app after leaving it (the hidden display has no launcher).
         switch_apps = await resolve_switch_apps(driver, req, package)
-        provider = RestrictedProvider(driver, AndroidStateProvider(driver, DetailedFilter(), make_formatter()), latch, package, switch_apps, detect_login_wall=generic)
+        fallback_app = single_line(req.get('appName') or req.get('_appLabel') or friendly_app_label({'packageName': package}), 24)
+        planned_apps = []
+        for raw_app in [fallback_app, *(req.get('switchAppNames') or [])]:
+            lbl = single_line(raw_app, 24)
+            if lbl and lbl not in planned_apps:
+                planned_apps.append(lbl)
+        provider = RestrictedProvider(
+            driver,
+            AndroidStateProvider(driver, DetailedFilter(), make_formatter()),
+            latch,
+            package,
+            switch_apps,
+            detect_login_wall=generic,
+            planned_apps=planned_apps,
+            on_pause=lambda info: req.__setitem__('_pauseContext', info),
+            fallback_app=fallback_app,
+        )
         if isinstance(req.get('allowedPackages'), list):
             provider.allowed = set(req['allowedPackages'])
         install_guarded_http_reader(driver, trace)
@@ -1368,6 +1508,7 @@ async def execute(req, trace=None):
             finally:
                 screenshot_cache.invalidate()
             print(f"PA_PROGRESS 切换应用：{single_line(entry.get('label'), 30)}", file=sys.stderr, flush=True)
+            provider.record_visited({'packageName': package, 'currentApp': entry.get('label')})
             return (True, f"已切换到「{entry.get('label')}」。请先重新读取页面再操作。")
 
         async def tap_point(x, y, *, ctx):
@@ -1772,6 +1913,21 @@ def main():
     if result['status'] == 'waiting_user' and req.get('_handedOver'):
         result['summary'] += '已把这个页面移到手机主屏，解锁后可以直接接着操作。'
         result['handedOver'] = True
+    if (
+        result['status'] == 'waiting_user'
+        and result.get('waitReason') in ('human_verification', 'manual_takeover')
+        and not (root / 'private-evidence').exists()
+        and isinstance(req.get('_pauseContext'), dict)
+    ):
+        pctx = req['_pauseContext']
+        if pctx.get('pausedApp'):
+            result['pausedApp'] = single_line(pctx['pausedApp'], 40)
+        if pctx.get('pausedBarrier'):
+            result['pausedBarrier'] = single_line(pctx['pausedBarrier'], 40)
+        if isinstance(pctx.get('visitedApps'), list) and pctx['visitedApps']:
+            result['visitedApps'] = [single_line(a, 40) for a in pctx['visitedApps'][:8] if single_line(a, 40)]
+        if isinstance(pctx.get('remainingApps'), list) and pctx['remainingApps']:
+            result['remainingApps'] = [single_line(a, 40) for a in pctx['remainingApps'][:8] if single_line(a, 40)]
     pressed=bool(req.get('_ticketPressed') or req.get('_writePressed'))
     if req.get('_ticketPressed') and result['status'] not in {'ticket_taken','incomplete'}:
         result['summary']='已点击取号，之后出错，取号结果不明。请查看美团短信或App里的排队记录，不会自动重试或取消。原因：'+result['summary'][:300]

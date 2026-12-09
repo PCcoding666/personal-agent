@@ -4,7 +4,7 @@ import { existsSync, readdirSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import type { WorkerTools } from '../../core/plugin.ts';
 import type { Task, WorkerOutcome } from '../../core/types.ts';
-import { runMobile, formatMobileResult, normalizeQueueTarget, normalizeBookingTarget, validAndroidPackage, validAppName, validQueueSnapshot, noWaitAnswer, publicWaimaTarget, requestsPrivateViewOnly, isValidWriteAction, writeActionLabel, PRIVATE_MOBILE_EVIDENCE, PRIVATE_MOBILE_WAIT, type MobileOptions, type MobileRequest, type MobileWriteAction, type QueueSnapshot, type QueueTarget } from '../../mobile/runtime.ts';
+import { runMobile, formatMobileResult, normalizeQueueTarget, normalizeBookingTarget, validAndroidPackage, validAppName, validQueueSnapshot, noWaitAnswer, publicWaimaTarget, requestsPrivateViewOnly, isValidWriteAction, writeActionLabel, PRIVATE_MOBILE_EVIDENCE, PRIVATE_MOBILE_WAIT, type MobileOptions, type MobileRequest, type MobileResult, type MobileWaitContext, type MobileWriteAction, type QueueSnapshot, type QueueTarget } from '../../mobile/runtime.ts';
 
 const SCENARIO_PACKAGE:Record<string,string>={nearby_restaurants:'com.sankuai.meituan',meituan_booking:'com.sankuai.meituan',meituan_queue:'com.sankuai.meituan',meituan_waima:'com.sankuai.meituan',
   dianping_booking:'com.dianping.v1',taobao_water:'com.taobao.taobao',event_registration:'com.android.chrome'};
@@ -158,6 +158,7 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
       tools.actions.fail(action.id,result.waitReason ?? 'human_verification');
       cp.humanVerification=result.waitReason!=='manual_takeover';
       cp.waitReason=result.waitReason ?? 'human_verification';cp.waitPrompt=result.summary;
+      cp.waitContext=buildWaitContext(result);
       return {status:'waiting_user',reason:'question',prompt:result.summary,checkpoint:cp};
     }
     const summary = formatMobileResult(result, false);
@@ -223,6 +224,31 @@ async function ticketPhase(cp: any, tools: WorkerTools, opts: MobileOptions, goa
 
 const RUN_DIR_RE = /^\d{4}-\d{2}-\d{2}T[\dTZ.-]+-[a-f0-9]{8}$/;
 const FRAME_PNG_RE = /^(?:final|\d{3}-[a-z-]+)\.png$/;
+
+function buildWaitContext(result: MobileResult): MobileWaitContext | undefined {
+  if (result.waitReason === 'private_input' || result.waitReason === 'private_review') return undefined;
+  const ctx: MobileWaitContext = {};
+  if (result.pausedApp) ctx.pausedApp = result.pausedApp;
+  if (result.pausedBarrier) ctx.pausedBarrier = result.pausedBarrier;
+  if (result.visitedApps?.length) ctx.visitedApps = result.visitedApps;
+  if (result.remainingApps?.length) ctx.remainingApps = result.remainingApps;
+  try {
+    if (result.artifactDir && existsSync(result.artifactDir) && !existsSync(join(result.artifactDir, PRIVATE_MOBILE_EVIDENCE))) {
+      const dirName = basename(result.artifactDir);
+      if (RUN_DIR_RE.test(dirName)) {
+        const frames = readdirSync(result.artifactDir).filter((f) => FRAME_PNG_RE.test(f)).sort();
+        const file = frames.includes('final.png') ? 'final.png' : frames.at(-1);
+        if (file) {
+          ctx.pausedRunDir = dirName;
+          ctx.pausedScreenshotFile = file;
+        }
+      }
+    }
+  } catch {
+    /* 忽略截图目录读取异常 */
+  }
+  return Object.keys(ctx).length ? ctx : undefined;
+}
 
 function buildPreviewSnapshot(artifactDir: string, summary: string, writeAction: MobileWriteAction, now: Date) {
   let runDirName: string | undefined;
@@ -314,6 +340,7 @@ async function commitPhase(
       cp.humanVerification = result.waitReason !== 'manual_takeover';
       cp.waitReason = result.waitReason ?? 'human_verification';
       cp.waitPrompt = result.summary;
+      cp.waitContext = buildWaitContext(result);
       return { status: 'waiting_user', reason: 'question', prompt: result.summary, checkpoint: cp };
     }
     result.scenario = scenario;
