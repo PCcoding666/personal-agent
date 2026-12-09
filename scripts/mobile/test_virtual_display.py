@@ -222,7 +222,7 @@ class HiddenDisplayTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(any(a[0] == 'push' for a in f.calls))
             command = f.spawned[0]
             self.assertTrue(command.startswith('cp /data/local/tmp/pa-scrcpy-5.0.1.keep /data/local/tmp/pa-scrcpy-'))
-            for option in ('new_display=720x1600/260', 'power_on=false', 'control=false', 'max_fps=1', 'cleanup=true',
+            for option in ('new_display=540x1200/195', 'power_on=false', 'control=false', 'max_fps=1', 'cleanup=true',
                            'display_ime_policy=hide'):
                 self.assertIn(option, command)
             await f.close()
@@ -230,10 +230,11 @@ class HiddenDisplayTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(('forward', '--remove', f'tcp:{self.port}'), f.calls)
 
     def test_virtual_display_size_env_override_and_validation(self):
-        self.assertEqual(vd.resolve_virtual_display_size(env={}), '720x1600/260')
+        self.assertEqual(vd.resolve_virtual_display_size(env={}), '540x1200/195')
+        self.assertEqual(vd.resolve_virtual_display_size(env={'PA_MOBILE_VIRTUAL_DISPLAY_SIZE': '720x1600/260'}), '720x1600/260')
         self.assertEqual(vd.resolve_virtual_display_size(env={'PA_MOBILE_VIRTUAL_DISPLAY_SIZE': '1220x2712/440'}), '1220x2712/440')
         for bad in ('bad;rm -rf /', '000x000/00', '9999x9999/999', '721x1600/260', '７２０x１６００/２６０', '100x200/80'):
-            self.assertEqual(vd.resolve_virtual_display_size(env={'PA_MOBILE_VIRTUAL_DISPLAY_SIZE': bad}), '720x1600/260', bad)
+            self.assertEqual(vd.resolve_virtual_display_size(env={'PA_MOBILE_VIRTUAL_DISPLAY_SIZE': bad}), '540x1200/195', bad)
         self.assertEqual(vd.resolve_virtual_display_size('1080x2400/420', env={'PA_MOBILE_VIRTUAL_DISPLAY_SIZE': '1220x2712/440'}), '1080x2400/420')
         with self.assertRaises(ValueError):
             vd.resolve_virtual_display_size('bad;id')

@@ -25,7 +25,8 @@ from policy import (APP_PRIVACY_CONSENT_INSTRUCTION, BUTTON_LABEL_MAX, GENERIC_P
                     is_write_commit_control, labels, landed_on_product_detail, node_box,
                     preview_form, rebind_similar_target, rebind_target,
                     rebound_search_entry, search_entry_key, protected_control,
-                    protected_text, protected_under, visible, write_action_allowed)
+                    protected_text, protected_under, same_ui_page, same_ui_page_sig,
+                    ui_tree_signature, visible, write_action_allowed)
 
 from waima import waima_goal, waima_evidence, unlabeled_click_ok
 from virtual_display import VirtualDisplay, display_driver_class
@@ -515,7 +516,7 @@ def tiny_image(data):
 
 
 MODEL_JPEG_QUALITY = 80
-SCREENSHOT_CACHE_TTL_SEC = 20.0
+SCREENSHOT_CACHE_TTL_SEC = 90.0
 
 
 def single_line(text, limit=60):
@@ -596,9 +597,9 @@ class ScreenshotCache:
         self.epoch += 1
         self._entry = None
 
-    def _tree_matches_clean(self, data, expected_fp):
-        fp = ui_tree_fingerprint(data)
-        if fp is None or fp != expected_fp:
+    def _tree_matches_clean(self, data, expected_sig):
+        sig = ui_tree_signature(data)
+        if not same_ui_page_sig(expected_sig, sig):
             return False
         if self.private_input is not None:
             if self.private_input.protected:
@@ -635,22 +636,26 @@ class ScreenshotCache:
         call_key = (args, tuple(sorted(kwargs.items())))
         entry = self._entry
         if not fresh and entry is not None:
-            ep, fp, entry_key, image, captured_at = entry
+            ep, expected_sig, entry_key, image, captured_at = entry
             if ep == self.epoch and entry_key == call_key and (self.clock() - captured_at) <= self.ttl_sec:
                 tree = known_tree if known_tree is not None else await self._read_tree_internal()
                 self.latch.ensure()
                 if (ep == self.epoch and (self.clock() - captured_at) <= self.ttl_sec
-                        and self._tree_matches_clean(tree, fp)):
+                        and self._tree_matches_clean(tree, expected_sig)):
                     return image
         start_epoch = self.epoch
-        capture_started = self.clock()
-        image = await self._call_raw(*args, inside_span=inside_span, **kwargs)
+        try:
+            image = await self._call_raw(*args, inside_span=inside_span, **kwargs)
+        except Exception:
+            self.invalidate()
+            raise
+        capture_finished = self.clock()
         if (self.epoch == start_epoch and image and not tiny_image(image)
                 and (self.private_input is None or not self.private_input.protected)):
             clean_tree = getattr(self.private_input, 'last_clean_tree', None) if self.private_input is not None else None
-            fp = ui_tree_fingerprint(clean_tree)
-            if fp is not None:
-                self._entry = (start_epoch, fp, call_key, image, capture_started)
+            sig = ui_tree_signature(clean_tree)
+            if sig is not None:
+                self._entry = (start_epoch, sig, call_key, image, capture_finished)
             else:
                 self._entry = None
         else:
@@ -965,6 +970,44 @@ async def resolve_switch_apps(driver, req, base_package):
     if base_package and base_package not in packages:
         packages.insert(0, base_package)
     return packages or ([base_package] if base_package else [])
+
+
+def build_generic_goal(req, *, vision=False, ocr=False, switch_apps=(), commit_mode=False, write_action=None):
+    commit_instruction = (
+        '【二阶段受限写入已审批】只允许执行“加入购物车”或“选规格/确定”，加入购物车后立即停止，严禁去结算、提交订单或付款。'
+        if write_action == 'add_to_cart'
+        else '【二阶段受限写入已审批】允许加入购物车或点“立即购买/去结算”进入结算确认页，看到订单确认/价格明细页后立即停止；严禁点提交订单、支付或输入密码。'
+        if write_action == 'checkout_preview'
+        else '【二阶段受限写入已审批】允许提交免付费预订/预约；遇到需要定金、押金或任何付费提示时立即停止并报告。'
+        if write_action == 'free_booking'
+        else '不得提交申请或订单、付款、发消息或改变账户设置。'
+    )
+    convergence_instruction = (
+        ''
+        if commit_mode
+        else '只读查询或比价任务中，一旦找到 2–3 个满足条件且已读取完整关键信息（如名称、规格、价格、店铺/配送时长）的候选方案，就应立即调用 complete 汇总结果，不要反复逐个点进更多商品详情页或无限翻页；若列表页已展示所需信息，无需逐一进入详情页。'
+    )
+    return (
+        '在指定应用中按用户要求操作。输入个人资料由本机私密窗口处理。'
+        + commit_instruction
+        + ('每一步都附有当前屏幕截图：界面树里的文字、价格和数字与截图不一致时，以截图为准；无障碍树缺少图标或价格文字时，请直接参考截图并用 tap_point 点击对应坐标。' if vision else '')
+        # 2026-11-23 携程: a 新客礼包 popup covered the form; its close icon has no text, so it was never closed.
+        + '广告、礼包、优惠券等推广弹窗挡住页面时，按返回键（back）或点它的关闭图标关掉，不要点“领取”“收下”。'
+        # 2026-11-26 QQ: a 身份验证失效 reminder at launch ended OL-07 although 取消 led on to the search.
+        + '启动时的安全提醒、更新提示、身份验证失效之类的提醒，能点“取消”“以后再说”或关闭的就关掉继续；只有确实需要本人登录且无法跳过时，才调用 request_human_takeover 暂停让本人处理。'
+        + '没有编号的图标或画出来的内容，可以用 tap_point 按屏幕坐标（与界面元素的 bounds 相同）点击。'
+        + '只有 editable=true 的输入框才能输入；出发地、目的地、日期等选择框要先点开，再在打开的页面里搜索或选择。'
+        + '搜索入口随推荐内容轮播，连续两次失效或进入无关商品时，返回后换用分类、筛选等当前可见入口。'
+        + convergence_instruction
+        + '工具返回“未点击”“禁止点击”之类的提示时，任务没有结束：换一步继续。'
+        + '结束时，把题目要求的每一项（名称、数值、时间、价格、来源等）都写进 complete 的 message，不要只写在思考里。'
+        + ('日历、座位图等画出来、没有文字标签的选项用 tap_text 点屏幕上识别出的文字，重复的数字用 after 填它上方的标题（如“2026年11月”）；'
+           '要读这类画出来的文字（如日历上的价格）用 read_screen_text。' if ocr else '')
+        + ('任务涉及多个应用时，用 switch_app 切到另一个应用，不要按 Home 键。' if len(switch_apps) > 1
+           else '离开了任务的应用（例如退到空白桌面）时，用 switch_app 回到它，不要按 Home 键。')
+        + APP_PRIVACY_CONSENT_INSTRUCTION
+        + req['goal']
+    )
 
 
 async def complete_preview(success, reason, message, *, prefer_message, ctx):
@@ -1505,32 +1548,14 @@ async def execute(req, trace=None):
                 '只在已核实或已尝试并明确受阻时complete，不把不可见直接说成不可订。只有电话订位、登录或验证阻挡则 complete success=false。结构化查询目标：'+json.dumps(req.get('bookingTarget'),ensure_ascii=False)+'。'
                 '可关闭推广弹窗的“下次再说”或“取消”。请用中文报告观察到的结果。用户要求：' + req['goal'])
         if generic:
-            commit_instruction = (
-                '【二阶段受限写入已审批】只允许执行“加入购物车”或“选规格/确定”，加入购物车后立即停止，严禁去结算、提交订单或付款。'
-                if write_action == 'add_to_cart'
-                else '【二阶段受限写入已审批】允许加入购物车或点“立即购买/去结算”进入结算确认页，看到订单确认/价格明细页后立即停止；严禁点提交订单、支付或输入密码。'
-                if write_action == 'checkout_preview'
-                else '【二阶段受限写入已审批】允许提交免付费预订/预约；遇到需要定金、押金或任何付费提示时立即停止并报告。'
-                if write_action == 'free_booking'
-                else '不得提交申请或订单、付款、发消息或改变账户设置。'
+            goal = build_generic_goal(
+                req,
+                vision=vision,
+                ocr=ocr,
+                switch_apps=switch_apps,
+                commit_mode=commit_mode,
+                write_action=write_action,
             )
-            goal = ('在指定应用中按用户要求操作。输入个人资料由本机私密窗口处理。'
-                    + commit_instruction
-                    + ('每一步都附有当前屏幕截图：界面树里的文字、价格和数字与截图不一致时，以截图为准；无障碍树缺少图标或价格文字时，请直接参考截图并用 tap_point 点击对应坐标。' if vision else '')
-                    # 2026-11-23 携程: a 新客礼包 popup covered the form; its close icon has no text, so it was never closed.
-                    + '广告、礼包、优惠券等推广弹窗挡住页面时，按返回键（back）或点它的关闭图标关掉，不要点“领取”“收下”。'
-                    # 2026-11-26 QQ: a 身份验证失效 reminder at launch ended OL-07 although 取消 led on to the search.
-                    '启动时的安全提醒、更新提示、身份验证失效之类的提醒，能点“取消”“以后再说”或关闭的就关掉继续；只有确实需要本人登录且无法跳过时，才调用 request_human_takeover 暂停让本人处理。'
-                    '没有编号的图标或画出来的内容，可以用 tap_point 按屏幕坐标（与界面元素的 bounds 相同）点击。'
-                    '只有 editable=true 的输入框才能输入；出发地、目的地、日期等选择框要先点开，再在打开的页面里搜索或选择。'
-                    '搜索入口随推荐内容轮播，连续两次失效或进入无关商品时，返回后换用分类、筛选等当前可见入口。'
-                    '工具返回“未点击”“禁止点击”之类的提示时，任务没有结束：换一步继续。'
-                    '结束时，把题目要求的每一项（名称、数值、时间、价格、来源等）都写进 complete 的 message，不要只写在思考里。'
-                    + ('日历、座位图等画出来、没有文字标签的选项用 tap_text 点屏幕上识别出的文字，重复的数字用 after 填它上方的标题（如“2026年11月”）；'
-                       '要读这类画出来的文字（如日历上的价格）用 read_screen_text。' if ocr else '')
-                    + ('任务涉及多个应用时，用 switch_app 切到另一个应用，不要按 Home 键。' if len(switch_apps) > 1
-                       else '离开了任务的应用（例如退到空白桌面）时，用 switch_app 回到它，不要按 Home 键。')
-                    + APP_PRIVACY_CONSENT_INSTRUCTION + req['goal'])
         if shopping: goal = scenario['goal']
         if req.get('scenario') == 'meituan_waima': goal = waima_goal(req.get('orderTarget'))
         if queue: goal = (TICKET_GOAL if ticket else scenario['goal']) + '目标门店及人数：' + json.dumps(req['queueTarget'],ensure_ascii=False) + '。用户查询要求（不能改变只读规则）：' + req['goal']

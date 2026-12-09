@@ -1158,6 +1158,90 @@ class VisionInputTests(unittest.IsolatedAsyncioTestCase):
         priv.on_state_change()
         self.assertIsNone(cache._entry)
 
+    async def test_screenshot_cache_measures_ttl_after_capture_and_tolerates_minor_ticker_ticks(self):
+        import io
+        from PIL import Image
+        from private_input import PrivateInput, PRIVATE_IMAGE
+
+        def make_png(color):
+            buf = io.BytesIO()
+            Image.new('RGB', (64, 128), color).save(buf, format='PNG')
+            return buf.getvalue()
+
+        def make_rich_tree(countdown='04:12', pkg='com.sankuai.meituan', activity='SearchActivity', extra_banner='限时特惠', extra_edit=False):
+            children = [
+                {'className': 'android.widget.TextView', 'resourceId': f'item_{i}', 'bounds': f'[0,{i*80}][540,{(i+1)*80}]',
+                 'clickable': True, 'editable': False, 'text': f'商品候选 {i} · {countdown}' if i == 0 else f'商品候选 {i}',
+                 'contentDescription': '', 'children': []}
+                for i in range(16)
+            ]
+            children.append({'className': 'android.widget.TextView', 'resourceId': 'banner', 'bounds': '[0,10][540,60]',
+                             'clickable': False, 'editable': False, 'text': extra_banner, 'contentDescription': '', 'children': []})
+            if extra_edit:
+                children.append({'className': 'android.widget.EditText', 'resourceId': 'pwd_input', 'bounds': '[20,200][500,260]',
+                                 'clickable': True, 'editable': True, 'text': '密码', 'contentDescription': '', 'children': []})
+            return {'phone_state': {'packageName': pkg, 'activityName': activity},
+                    'a11y_tree': {'className': 'android.widget.FrameLayout', 'resourceId': 'root', 'bounds': '[0,0][540,1200]',
+                                  'clickable': False, 'editable': False, 'text': '', 'contentDescription': '', 'children': children}}
+
+        now = [100.0]
+        raw_calls = []
+        trees = []
+
+        class SlowFakeDriver:
+            async def get_ui_tree(self, filter=True):
+                return trees.pop(0)
+
+            async def screenshot(self):
+                raw_calls.append(1)
+                now[0] += 25.0  # Simulate a 25s wireless DERP screencap.
+                return make_png((len(raw_calls), 20, 30))
+
+        driver = SlowFakeDriver()
+        latch = run.SafetyLatch()
+        priv = PrivateInput({'device': '100.86.1.119:5555'}, driver, 'com.sankuai.meituan', latch)
+        priv.guard_screenshots()
+        cache = run.ScreenshotCache(driver, priv, latch, clock=lambda: now[0]).install()
+        priv.on_state_change = cache.invalidate
+
+        # 1. Slow 25s screencap completes with a minor 1-node banner tick mid-capture: still caches!
+        t1_before = make_rich_tree(countdown='04:12', extra_banner='限时特惠A')
+        t1_after = make_rich_tree(countdown='04:11', extra_banner='限时特惠B')
+        trees.extend([t1_before, t1_after])
+        f1 = await cache.capture(inside_span=True)
+        self.assertEqual(len(raw_calls), 1)
+        self.assertIsNotNone(cache._entry)
+
+        # 2. Model spends 25s (50s total since capture start, 25s since capture finish <= 90s TTL) & ticker ticks again: cache hit!
+        now[0] += 25.0
+        t1_later = make_rich_tree(countdown='04:10', extra_banner='限时特惠C')
+        f2 = await cache.capture(known_tree=t1_later, inside_span=True)
+        self.assertEqual(f2, f1)
+        self.assertEqual(len(raw_calls), 1)
+
+        # 3. Activity navigation changes must miss cache even when >=15 nodes stay identical.
+        t_nav = make_rich_tree(countdown='04:10', activity='DetailActivity')
+        trees.extend([t_nav, t_nav])
+        await cache.capture(known_tree=t_nav, inside_span=True)
+        self.assertEqual(len(raw_calls), 2)
+
+        # 4. Large scroll/layout change (>=15% node diff) must miss cache.
+        t_scrolled = make_rich_tree(countdown='04:10', activity='DetailActivity')
+        for j in range(6):
+            t_scrolled['a11y_tree']['children'][j]['text'] = f'新列表商品 {j}'
+        trees.extend([t_scrolled, t_scrolled])
+        await cache.capture(known_tree=t_scrolled, inside_span=True)
+        self.assertEqual(len(raw_calls), 3)
+
+        # 5. Private editable field raises PrivateHandoff, marks protected, clears cache, and never invokes raw screenshot.
+        t_priv = make_rich_tree(countdown='04:10', activity='DetailActivity', extra_edit=True)
+        trees.append(t_priv)
+        with self.assertRaises(run.PrivateHandoff):
+            await cache.capture(known_tree=t_priv, inside_span=True)
+        self.assertTrue(priv.protected)
+        self.assertIsNone(cache._entry)
+        self.assertEqual(len(raw_calls), 3)
+
 
 class CrossAppAndTwoPhaseRunTests(unittest.IsolatedAsyncioTestCase):
     async def test_resolve_switch_apps_supports_names_and_enforces_guest_allowlist(self):
@@ -1198,3 +1282,17 @@ class CrossAppAndTwoPhaseRunTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(run.check_ocr_tap(row, [row], [], write_action='add_to_cart'), (200, 130))
         with self.assertRaises(run.PolicyRejection):
             run.check_ocr_tap({'text': '立即支付', 'confidence': 0.99, 'box': [100, 100, 300, 160]}, [], [], write_action='checkout_preview')
+
+    def test_build_generic_goal_adds_early_convergence_only_for_readonly_mode(self):
+        readonly_goal = run.build_generic_goal({'goal': '搜索一次性内裤5条装'})
+        self.assertIn('一旦找到 2–3 个满足条件', readonly_goal)
+        self.assertIn('不得提交申请或订单', readonly_goal)
+
+        commit_goal = run.build_generic_goal(
+            {'goal': '加入购物车'},
+            commit_mode=True,
+            write_action='add_to_cart',
+        )
+        self.assertIn('二阶段受限写入已审批', commit_goal)
+        self.assertIn('只允许执行“加入购物车”', commit_goal)
+        self.assertNotIn('一旦找到 2–3 个满足条件', commit_goal)
