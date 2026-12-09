@@ -25,8 +25,9 @@ PROMPT = '''你正在处理用户授权的手机图形验证码。只根据当�
 
 
 class GuiVerification:
-    def __init__(self, driver, latch, llm):
+    def __init__(self, driver, latch, llm, screenshot_cache=None):
         self.driver, self.latch, self.llm = driver, latch, llm
+        self.screenshot_cache = screenshot_cache
         self.steps = 0
         self.deadline = None
 
@@ -55,7 +56,10 @@ class GuiVerification:
 
         trace = self.latch.trace
         with trace.span('observe','screenshot') if trace else nullcontext():
-            screenshot = await self.driver.screenshot()
+            if self.screenshot_cache is not None:
+                screenshot = await self.screenshot_cache.capture(fresh=True, inside_span=True)
+            else:
+                screenshot = await self.driver.screenshot()
         with Image.open(io.BytesIO(screenshot)) as image:
             width, height = image.size
         bounds = data['device_context']['screen_bounds']
@@ -112,9 +116,16 @@ class GuiVerification:
         else:
             operation = lambda: asyncio.sleep(1)
         self.latch.ensure()
-        with trace.span('action', 'click' if kind == 'tap' else kind) if trace else nullcontext():
-            result = await operation()
-            if result is False: raise RuntimeError('Verification gesture failed')
+        on_action = getattr(self.latch, 'on_action', None)
+        if on_action:
+            on_action()
+        try:
+            with trace.span('action', 'click' if kind == 'tap' else kind) if trace else nullcontext():
+                result = await operation()
+                if result is False: raise RuntimeError('Verification gesture failed')
+        finally:
+            if on_action:
+                on_action()
         await asyncio.sleep(.6)
         self.latch.ensure()
         return True

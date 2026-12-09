@@ -4,6 +4,7 @@ import {readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {setup} from './helpers.ts';
 import {startWeb} from '../src/web/server.ts';
+import {formatTaskProgress, latestRunnerProgress} from '../src/web/lab-status.ts';
 
 type JsonRow = Record<string, any>;
 type Session = {id: string; title: string; created_at: string; updated_at: string};
@@ -17,6 +18,9 @@ type SessionHelpers = {
 const web = (file: string) => new URL('../src/web/' + file, import.meta.url);
 // The browser module is plain JavaScript; load it by URL so the type checker does not need a declaration.
 const helpers = await import(web('lab-sessions.js').href) as SessionHelpers;
+const conversationHelpers = await import(web('lab-conversation.js').href) as {
+  formatTaskStepLine(task: JsonRow, ctx: {names: Record<string, string>; why: Record<string, string>; stateText: string; prompt?: string}): string;
+};
 
 async function fixture(t: TestContext) {
   const app = await setup();
@@ -322,4 +326,75 @@ test('工作台发送栏按会话隔离发送状态、使用标准 aria-label �
   assert.match(script, /new AbortController\(\)/);
   assert.match(script, /正在发送…/);
   assert.match(script, /连接中断，正在重连…/);
+});
+
+test('工作台任务卡片进度清洗与拼接逻辑过滤噪声、脱敏并去重', () => {
+  assert.equal(formatTaskProgress('PA_PROGRESS 运行事件：{"event":"ToolExecutionEvent"}'), undefined);
+  assert.equal(formatTaskProgress('PA_PROGRESS 正在读取目标应用界面'), undefined);
+  assert.equal(formatTaskProgress('PA_PROGRESS 尝试点击：搜索 com.sankuai.meituan:id/btn'), undefined);
+  assert.equal(formatTaskProgress('PA_PROGRESS 开始目标应用真机预览；模型：kimi-k3.1-pro'), undefined);
+  assert.equal(formatTaskProgress('PA_PROGRESS 已在手机后台虚拟屏 5 运行，锁屏也能继续'), '正在手机后台虚拟屏运行');
+  assert.equal(formatTaskProgress('PA_PROGRESS 网络调试（adb）未连上，改用主屏模式：需要手机保持解锁'), '改用手机主屏模式继续');
+  assert.equal(formatTaskProgress('PA_PROGRESS 美团在锁屏时被小米省电冻结了，改用手机主屏继续'), '目标应用被系统省电冻结，改用手机主屏继续');
+  assert.equal(formatTaskProgress('PA_PROGRESS 接续说明已写入 /Users/alice/task.md'), undefined);
+  assert.equal(formatTaskProgress('PA_PROGRESS 点击：手机号 13900001234'), undefined);
+  assert.equal(formatTaskProgress('PA_PROGRESS 点击：13900001234'), undefined);
+  assert.equal(formatTaskProgress('PA_PROGRESS 点击：139****1234'), undefined);
+  assert.equal(formatTaskProgress('PA_PROGRESS 点击：user@example.com'), undefined);
+  assert.equal(formatTaskProgress('PA_PROGRESS 点击：验证码 482910'), undefined);
+  assert.equal(formatTaskProgress('PA_PROGRESS Bearer supersecretvalue'), undefined);
+  assert.equal(formatTaskProgress('PA_PROGRESS Error: connection reset'), undefined);
+  const oldKey = process.env.PA_TEST_SECRET_TOKEN;
+  process.env.PA_TEST_SECRET_TOKEN = 'super-secret-env-value-99';
+  try {
+    assert.equal(formatTaskProgress('PA_PROGRESS 点击：super-secret-env-value-99'), undefined);
+  } finally {
+    if (oldKey === undefined) delete process.env.PA_TEST_SECRET_TOKEN;
+    else process.env.PA_TEST_SECRET_TOKEN = oldKey;
+  }
+  assert.equal(formatTaskProgress('PA_PROGRESS 点击：' + '长'.repeat(80))?.length, 60);
+  assert.equal(
+    latestRunnerProgress('PA_PROGRESS 正在打开：美团\nPA_PROGRESS 点击：搜索\nPA_PROGRESS 正在读取目标应用界面\n'),
+    '点击：搜索',
+  );
+  // Incomplete trailing chunk without trailing newline must be ignored.
+  assert.equal(
+    latestRunnerProgress('PA_PROGRESS 正在打开：美团\nPA_PROGRESS 开始目标应用'),
+    '正在打开：美团',
+  );
+
+  const ctx = {
+    names: {worker: '执行任务', achat: '模型判断', swipe: '滑动', screenshot: '保存页面证据', route: '理解与分派'},
+    why: {mobile_queue: '等待前面的手机任务'},
+    stateText: '正在执行',
+    prompt: undefined,
+  };
+  assert.equal(
+    conversationHelpers.formatTaskStepLine({state: 'running', stepCount: 4, progress: '点击：名创优品', step: {name: 'achat'}}, ctx),
+    '第 4 步 · 点击：名创优品 · 模型判断',
+  );
+  assert.equal(
+    conversationHelpers.formatTaskStepLine({state: 'running', stepCount: 2, progress: '点击：搜索', step: {name: 'worker'}}, ctx),
+    '第 2 步 · 点击：搜索',
+  );
+  assert.equal(
+    conversationHelpers.formatTaskStepLine({state: 'running', stepCount: 3, progress: '正在通过 GUI 尝试验证码（第 1/6 步）', step: {name: 'achat'}}, ctx),
+    '正在通过 GUI 尝试验证码（第 1/6 步） · 模型判断',
+  );
+  assert.equal(
+    conversationHelpers.formatTaskStepLine({state: 'running', progress: '滑动页面', step: {name: 'swipe'}}, ctx),
+    '滑动页面',
+  );
+  assert.equal(
+    conversationHelpers.formatTaskStepLine({state: 'running', step: {name: 'worker'}}, ctx),
+    '执行任务',
+  );
+  assert.equal(
+    conversationHelpers.formatTaskStepLine({state: 'queued', waitReason: 'mobile_queue'}, ctx),
+    '等待前面的手机任务',
+  );
+  assert.equal(
+    conversationHelpers.formatTaskStepLine({state: 'routing', step: {name: 'route'}}, ctx),
+    '理解与分派',
+  );
 });

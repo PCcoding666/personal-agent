@@ -60,16 +60,17 @@ def _walk(nodes):
         yield from _walk(node.get('children') or [])
 
 
-def unlabeled_click_ok(node, elements, protected):
+def unlabeled_click_ok(node, elements, protected, screen_width=None, screen_height=None):
     """Icon-only controls (the '+' add button) are allowed when no protected control overlaps them."""
     try: x1, y1, x2, y2 = map(int, node['bounds'].split(','))
     except (KeyError, ValueError, TypeError): return False
+    half_screen = 0.5 * (screen_width or 1220) * (screen_height or 2712)
     for other in _walk(elements):
         label = ' '.join(str(other.get(k) or '') for k in ('text', 'contentDescription', 'guardLabel'))
         if other is node or not protected.search(label): continue
         try: a1, b1, a2, b2 = map(int, other['bounds'].split(','))
         except (KeyError, ValueError, TypeError): continue
         # Only overlapping protected controls block; whole-screen containers are ignored.
-        if (a2 - a1) * (b2 - b1) > 0.5 * 1220 * 2712: continue
+        if (a2 - a1) * (b2 - b1) > half_screen: continue
         if x1 < a2 and a1 < x2 and y1 < b2 and b1 < y2: return False
     return True

@@ -153,6 +153,31 @@ export function followUpButtons(entry, send, onEdit) {
   return buttons;
 }
 
+export function formatTaskStepLine(task, {names, why, stateText, prompt}) {
+  const step = task.step && (names[task.step.name] || task.step.name);
+  let progress = '';
+  if (task.state === 'queued' || task.state === 'waiting_user') {
+    progress = why[task.waitReason] || step || '';
+  } else if (task.state === 'running' || task.state === 'stopping' || task.state === 'routing') {
+    const detail = typeof task.progress === 'string' ? task.progress.trim() : '';
+    const hasStepInDetail = /第\s*\d+(?:\s*\/\s*\d+)?\s*步/.test(detail);
+    const count = Number.isInteger(task.stepCount) && task.stepCount > 0 && !hasStepInDetail ? `第 ${task.stepCount} 步` : '';
+    const phase = step && (step !== '执行任务' || (!count && !detail)) ? step : '';
+    const pieces = [];
+    for (const piece of [count, detail, phase]) {
+      if (!piece) continue;
+      if (pieces.length) {
+        const last = pieces[pieces.length - 1];
+        if (last === piece || last.includes(piece)) continue;
+        if (piece.includes(last)) { pieces[pieces.length - 1] = piece; continue; }
+      }
+      pieces.push(piece);
+    }
+    progress = pieces.join(' · ');
+  }
+  return progress && progress !== stateText && progress !== prompt ? progress : '';
+}
+
 export function createConversation({messages, inbox, onOpenTask, onDetails, onAction, onEdit, onError, status, names, why}) {
   let sessionId;
   const busy = new Set();
@@ -208,11 +233,7 @@ export function createConversation({messages, inbox, onOpenTask, onDetails, onAc
       const text = [entry.imported ? '历史任务' : 'PA', timestamp(task.startedAt)].filter(Boolean).join(' · ');
       return task.requestId ? [document.createTextNode(text + ' · '), copyChip(task.requestId)] : [document.createTextNode(text)];
     });
-    const step = task.step && (names[task.step.name] || task.step.name);
-    let progress = '';
-    if (task.state === 'queued' || task.state === 'waiting_user') progress = why[task.waitReason] || step || '';
-    else if (task.state === 'running' || task.state === 'stopping' || task.state === 'routing') progress = step || '';
-    label(parts.progress, progress && progress !== stateText && progress !== prompt ? progress : '');
+    label(parts.progress, formatTaskStepLine(task, {names, why, stateText, prompt}));
     parts.progress.hidden = !parts.progress.textContent;
 
     const showRich = rich && task.state === 'done';

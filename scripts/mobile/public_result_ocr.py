@@ -153,6 +153,9 @@ async def add_public_result_titles(raw, cleaned, goal, capture, reread, fields, 
             target['text'] = name
 
 
+INTERNAL_TREE_CHECK = ContextVar('public_result_ocr_bypass', default=False)
+
+
 def guard_with_public_results(private, goal, directory):
     # Observe the same raw input the normal guard processes. Never expose the raw frame as a tool.
     driver = private.driver
@@ -169,6 +172,8 @@ def guard_with_public_results(private, goal, directory):
     get_guarded = driver.get_ui_tree
 
     async def guarded(*args, **kwargs):
+        if INTERNAL_TREE_CHECK.get():
+            return await get_guarded(*args, **kwargs)
         token = last_raw.set(None)
         try:
             cleaned = await get_guarded(*args, **kwargs)

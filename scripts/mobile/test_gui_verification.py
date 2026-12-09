@@ -174,3 +174,20 @@ class GuiVerificationTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(run.HumanVerification): await provider.get_state()
             self.assertEqual(model.calls, 0)
             self.assertEqual(driver.gestures, [])
+
+    async def test_verification_wait_invalidates_screenshot_cache_and_avoids_nested_spans(self):
+        with tempfile.TemporaryDirectory() as root:
+            provider, driver, _, latch, trace = self.setup_flow(root, [{'action': 'wait'}, {'action': 'human'}])
+            cache = run.ScreenshotCache(driver, None, latch, trace=trace).install()
+            latch.on_action = cache.invalidate
+            provider.screenshot_cache = cache
+            provider.verification.screenshot_cache = cache
+            before_epoch = cache.epoch
+            with self.assertRaises(run.HumanVerification):
+                await provider.get_state()
+            # Wait action bumped epoch; final handoff screenshot also captured fresh without nested spans.
+            self.assertGreater(cache.epoch, before_epoch)
+            events = [json.loads(line) for line in (Path(root) / 'trajectory.jsonl').read_text().splitlines() if line.strip()]
+            shot_starts = [e for e in events if e.get('name') == 'screenshot' and e.get('event') == 'start']
+            # 2 verification steps (wait + human) + 1 final.png handoff = 3 screenshot spans (never 6 nested).
+            self.assertEqual(len(shot_starts), 3)

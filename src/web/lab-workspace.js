@@ -383,9 +383,11 @@ function renderSystem(){
   ];
   const activity=s.activity.map(a=>{
     const label=esc(a.queuePosition?'排队第 '+a.queuePosition+' 位':status[a.state]||a.state);
+    const stepBadge=Number.isInteger(a.stepCount)&&a.stepCount>0?'第 '+Number(a.stepCount)+' 步':'';
+    const detail=[label,stepBadge,a.progress&&esc(a.progress),esc(a.source)].filter(Boolean).join(' · ');
     const nav=a.sessionId?'<button data-open-session="'+esc(a.sessionId)+'" data-task="'+(a.kind==='task'?esc(a.id):'')+'">进入对话</button>'
       :a.kind==='task'?'<a href="/tasks#'+encodeURIComponent(a.id)+'">查看任务</a>':'';
-    return '<li><b>'+esc(a.title)+'</b><div class="detail-meta">'+label+' · '+esc(a.source)+'</div>'+nav+'</li>';
+    return '<li><b>'+esc(a.title)+'</b><div class="detail-meta">'+detail+'</div>'+nav+'</li>';
   }).join('');
   const cases=snapshot.cases || [];
   const caseItems=cases.map(item=>{

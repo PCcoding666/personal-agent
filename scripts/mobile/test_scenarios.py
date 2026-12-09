@@ -376,3 +376,58 @@ class BookingIdentityTests(unittest.TestCase):
         self.assertTrue(booking_evidence(page,target)['ready'])
         page.elements[-1]['enabled']=False
         self.assertFalse(booking_evidence(page,target)['ready'])
+
+    def test_queue_geometry_scales_for_720x1600_virtual_display(self):
+        from scenarios import check_queue_target, first_result_card, queue_evidence
+        # Scale standard 1220x2712 Meituan result & queue cards down to 720x1600 (~0.59x).
+        def scale(b):
+            l, t, r, bot = map(int, b.split(','))
+            return f'{round(l*720/1220)},{round(t*1600/2712)},{round(r*720/1220)},{round(bot*1600/2712)}'
+
+        target = {'restaurant': '黑山牛肉汤火锅(维家思西门店)', 'partySize': 4}
+        card_node = {'className': 'android.widget.Button', 'text': '', 'clickable': True, 'visible': True, 'enabled': True,
+                     'bounds': scale('20,420,1200,980')}
+        thumb_node = {'className': 'android.widget.ImageView', 'text': '', 'clickable': True, 'visible': True, 'enabled': True,
+                      'bounds': scale('30,440,260,680')}
+        toolbar_node = {'className': 'android.widget.TextView', 'text': '黑山牛肉汤火锅', 'clickable': True, 'visible': True, 'enabled': True,
+                        'bounds': scale('160,150,900,240')}
+        page = SimpleNamespace(
+            screen_width=720, screen_height=1600,
+            formatted_text='黑山牛肉汤火锅(维家思西门店) 地图 全部美食 智能排序',
+            elements=[
+                {'resourceId': 'com.sankuai.meituan:id/default_text', 'text': '黑山牛肉汤火锅(维家思西门店)', 'visible': True, 'bounds': scale('160,150,900,240')},
+                {'resourceId': 'com.sankuai.meituan:id/filter_container', 'text': '地图', 'visible': True, 'bounds': scale('0,300,1220,400')},
+                {'text': '全部美食', 'visible': True, 'bounds': scale('200,320,400,380')},
+                {'text': '智能排序', 'visible': True, 'bounds': scale('500,320,700,380')},
+                card_node, thumb_node, toolbar_node,
+            ],
+        )
+        self.assertIsNotNone(first_result_card(page, target['restaurant']))
+        check_queue_target(thumb_node, page, target)
+        check_queue_target(toolbar_node, page, target)
+
+        qpage = SimpleNamespace(
+            screen_width=720, screen_height=1600,
+            formatted_text='黑山牛肉汤火锅(维家思西门店) 近期排队趋势',
+            elements=[
+                {'text': '黑山牛肉汤火锅(维家思西门店)', 'visible': True, 'bounds': scale('40,140,900,220')},
+                {'className': 'android.view.ViewGroup', 'text': '', 'visible': True, 'bounds': scale('40,300,1180,450')},
+                {'text': '3-4人', 'visible': True, 'bounds': scale('60,320,240,420')},
+                {'text': '中桌', 'visible': True, 'bounds': scale('250,320,400,420')},
+                {'text': '暂未排队，无需等待', 'visible': True, 'bounds': scale('500,320,1000,420')},
+                {'text': '近期排队趋势', 'visible': True, 'bounds': scale('40,700,400,760')},
+            ],
+        )
+        ev = queue_evidence(qpage, target)
+        self.assertTrue(ev['ready'])
+        self.assertEqual(ev['tableType'], '中桌')
+
+    def test_waima_unlabeled_click_scales_container_area_for_720x1600(self):
+        from policy import PROTECTED
+        from waima import unlabeled_click_ok
+        plus_btn = {'bounds': '600,700,660,760', 'text': ''}
+        root_container = {'bounds': '0,0,720,1600', 'guardLabel': '门店页面 去结算'}
+        checkout_btn = {'bounds': '500,1450,700,1550', 'text': '去结算'}
+        overlap_btn = {'bounds': '580,1480,640,1520', 'text': ''}
+        self.assertTrue(unlabeled_click_ok(plus_btn, [root_container, checkout_btn, plus_btn], PROTECTED, 720, 1600))
+        self.assertFalse(unlabeled_click_ok(overlap_btn, [root_container, checkout_btn, overlap_btn], PROTECTED, 720, 1600))

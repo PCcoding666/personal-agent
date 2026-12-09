@@ -76,6 +76,33 @@ console.log('PA_RESULT '+JSON.stringify({status:'preview_ready',privateOutcome:'
   }finally{rmSync(root,{recursive:true,force:true});}
 });
 
+test('private-evidence without holdFile suppresses subsequent runner logs while preserving the structured summary',async()=>{
+  const root=mkdtempSync(join(tmpdir(),'pa-outside-allowed-runtime-'));
+  const exe=join(root,'fake-runner');
+  const outsideSummary='任务离开了这个邀请码可以使用的应用，已停止，没有读取那个页面。';
+  writeFileSync(exe,`#!${process.execPath}
+import {join} from 'node:path';
+import {writeFileSync} from 'node:fs';
+let input='';for await(const c of process.stdin)input+=c;
+const req=JSON.parse(input);
+process.stderr.write('PA_PROGRESS 正在打开：美团\\n');
+writeFileSync(join(req.artifactDir,${JSON.stringify(PRIVATE_MOBILE_EVIDENCE)}),'',{mode:0o600});
+process.stderr.write('PA_PROGRESS 不应继续写入的后续画面文字\\n');
+console.log('PA_RESULT '+JSON.stringify({status:'blocked',steps:1,submitted:false,summary:${JSON.stringify(outsideSummary)}}));
+`,{mode:0o700});
+  try{
+    const progress:string[]=[];
+    const result=await runMobile({enabled:true,device:'fixture',python:exe,model:'fixture',apiBase:'https://example.invalid',
+      apiKeyEnv:'NO_KEY',maxSteps:3,timeoutSec:10,artifactsDir:root,controlFile:join(root,'control.json'),
+      goal:'查看美团',scenario:'generic_mobile',appName:'美团',mode:'preview'},x=>progress.push(x));
+    assert.equal(result.status,'blocked');
+    assert.equal(result.summary,outsideSummary);
+    const log=readFileSync(join(result.artifactDir,'runner.log'),'utf8');
+    assert.doesNotMatch(log,/不应继续写入的后续画面文字/);
+    assert.ok(!progress.some(p=>p.includes('不应继续写入的后续画面文字')));
+  }finally{rmSync(root,{recursive:true,force:true});}
+});
+
 test('legacy delivery target retains product and quantity but omits plaintext private fields from the runner',async()=>{
   const root=mkdtempSync(join(tmpdir(),'pa-waima-runtime-'));
   const exe=join(root,'fake-runner'), privateValue='Synthetic-private-delivery-value';

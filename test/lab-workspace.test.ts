@@ -227,3 +227,98 @@ test('routine workspace snapshots omit historical evidence while the selected ta
   const details = (await f.request('/api/tasks/' + task.id)).body;
   assert.deepEqual(details.runs.map((entry: JsonRow) => entry.id), [run]);
 });
+
+test('running tasks surface sanitized semantic progress and step count, and hide progress on private runs', async t => {
+  const f = await fixture(t);
+  const id = await f.session();
+  const entered = gate(), allowFinish = gate();
+  let emitLog!: (msg: string) => void;
+  f.app.ctx.router = {decide:async () => ({action:'new_task', kind:'mobile_task', title:'美团买一次性内裤'})};
+  f.app.ctx.workers.set('builtin', {name:'builtin', run:async (_task, _inbox, tools) => {
+    emitLog = tools.log;
+    tools.log('已在手机后台虚拟屏 3 运行，锁屏也能继续，主屏可照常使用');
+    tools.log('开始目标应用真机预览；模型：secret-model-x');
+    entered.release();
+    await allowFinish.wait;
+    return {status:'done', summary:'已查好'};
+  }});
+  try {
+    await f.chat(id, '帮我查一次性内裤', 'progress-task-47');
+    await entered.wait;
+    // Before runner.log exists, live worker tools.log supplies sanitized semantic progress (without display id or model name).
+    const initial = (await f.request(f.url(id) + '?view=workspace')).body;
+    const taskEntry = initial.timeline.find((row: JsonRow) => row.kind === 'task');
+    assert.equal(taskEntry.task.state, 'running');
+    assert.equal(taskEntry.task.progress, '正在手机后台虚拟屏运行');
+    assert.doesNotMatch(JSON.stringify(taskEntry.task), /secret-model-x/);
+
+    // Once runner.log and trajectory.jsonl exist, semantic PA_PROGRESS and achat step count are surfaced.
+    const taskId = taskEntry.task.id;
+    const traceId = f.app.control.trace.lookup('task:' + taskId);
+    assert.ok(traceId);
+    const run = '2026-12-08T18-13-34-550Z-8afd9a18';
+    const dir = join(f.app.config.mobile.artifactsDir, run);
+    mkdirSync(dir, {recursive:true});
+    const nowIso = f.app.now().toISOString();
+    writeFileSync(join(dir, 'request.json'), JSON.stringify({traceId}));
+    writeFileSync(join(dir, 'trajectory.jsonl'), [
+      JSON.stringify({runId:traceId, stepId:'0', event:'start', name:'agent_run', phase:'orchestration', startedAt:nowIso}),
+      JSON.stringify({runId:traceId, stepId:'1', event:'end', name:'inference_attempt', phase:'model', startedAt:nowIso, durationMs:1200, status:'success'}),
+      JSON.stringify({runId:traceId, stepId:'2', event:'end', name:'inference_attempt', phase:'retry', startedAt:nowIso, durationMs:500, status:'success'}),
+      JSON.stringify({runId:traceId, stepId:'3', event:'start', name:'inference_attempt', phase:'model', startedAt:nowIso}),
+      JSON.stringify({runId:traceId, stepId:'4', event:'start', name:'achat', phase:'model', startedAt:nowIso}),
+    ].join('\n') + '\n');
+    writeFileSync(join(dir, 'runner.log'), [
+      'PA_PROGRESS 正在打开：美团',
+      'PA_PROGRESS 尝试点击：名创优品 com.sankuai.meituan:id/item',
+      'PA_PROGRESS 点击：【名创优品】一次性女士旅行内裤5条装',
+      'PA_PROGRESS 运行事件：{"event":"ToolExecutionEvent","tool_name":"click"}',
+      'PA_PROGRESS 正在读取目标应用界面',
+      'PA_PROGRESS 目标应用界面读取完成',
+    ].join('\n') + '\n');
+
+    const active = (await f.request(f.url(id) + '?view=workspace')).body;
+    const activeTask = active.timeline.find((row: JsonRow) => row.kind === 'task').task;
+    assert.equal(activeTask.progress, '点击：【名创优品】一次性女士旅行内裤5条装');
+    // Retry span does not inflate stepCount.
+    assert.equal(activeTask.stepCount, 2);
+    assert.equal(activeTask.step.name, 'achat');
+
+    // Sensitive identity text (bare phone, email, spaced OTP) is never leaked through progress.
+    writeFileSync(join(dir, 'runner.log'), [
+      'PA_PROGRESS 点击：提交订单前核对',
+      'PA_PROGRESS 点击：手机号 13900001234',
+      'PA_PROGRESS 点击：user@example.com',
+      'PA_PROGRESS 点击：验证码 482910',
+    ].join('\n') + '\n');
+    const redactedView = (await f.request(f.url(id) + '?view=workspace')).body;
+    const redactedTask = redactedView.timeline.find((row: JsonRow) => row.kind === 'task').task;
+    assert.equal(redactedTask.progress, '点击：提交订单前核对');
+    assert.doesNotMatch(JSON.stringify(redactedTask), /13900001234|user@example\.com|482910/);
+
+    // Marking the run as private hides both runner.log and in-memory tools.log progress — even after result.json is written before worker exits.
+    emitLog('点击：不该显示的旧动作');
+    writeFileSync(join(dir, 'private-evidence'), '');
+    const protectedView = (await f.request(f.url(id) + '?view=workspace')).body;
+    const protectedTask = protectedView.timeline.find((row: JsonRow) => row.kind === 'task').task;
+    assert.equal(protectedTask.progress, undefined);
+    assert.equal(protectedTask.stepCount, undefined);
+
+    writeFileSync(join(dir, 'result.json'), JSON.stringify({status:'blocked', summary:'私密阻止'}));
+    const settledProtectedView = (await f.request(f.url(id) + '?view=workspace')).body;
+    const settledProtectedTask = settledProtectedView.timeline.find((row: JsonRow) => row.kind === 'task').task;
+    assert.equal(settledProtectedTask.progress, undefined);
+    assert.equal(settledProtectedTask.stepCount, undefined);
+
+    allowFinish.release();
+    await f.app.control.idle();
+    const doneView = (await f.request(f.url(id) + '?view=workspace')).body;
+    const doneTask = doneView.timeline.find((row: JsonRow) => row.kind === 'task').task;
+    assert.equal(doneTask.state, 'done');
+    assert.equal(doneTask.progress, undefined);
+    assert.deepEqual(f.app.control.taskProgressLogs(taskId), []);
+    // Late log after completion cannot leak or re-create taskLogs entry.
+    emitLog('迟到的日志');
+    assert.deepEqual(f.app.control.taskProgressLogs(taskId), []);
+  } finally { allowFinish.release(); }
+});
