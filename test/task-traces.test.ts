@@ -214,3 +214,33 @@ test('pre-migration legacy DB without request_id columns works read-only with 0 
     const trace=await (await fetch(url+'/api/traces/task_legacy1')).json() as any;assert.equal(trace.task.id,'task_legacy1');assert.equal(trace.relatedRequests.length,1);
   }finally{child.kill();await f.close();}
 });
+
+test('task trace forwards sanitized errorCause, drops unsafe causes, and summarizes provider_connection_error',async()=>{
+  const {summarizeMobileTrace}=await import('../src/mobile/runtime.ts');
+  const f=await fixture();try {
+    const t=f.add('连接异常任务','lab:shared','failed');
+    const tid=f.trace.id(`task:${t.id}`);
+    f.trace.end(f.trace.start(tid,'worker'),'error','execution_error');
+    const runId='2026-12-08T18-13-34-550Z-8afd9a18';
+    const runDir=join(f.app.config.mobile.artifactsDir,runId);
+    mkdirSync(runDir);
+    writeFileSync(join(runDir,'request.json'),JSON.stringify({traceId:tid,runId:tid}));
+    writeFileSync(join(runDir,'trajectory.jsonl'),[
+      JSON.stringify({runId:tid,stepId:'1',event:'end',phase:'model',name:'inference_attempt',attempt:1,timestamp:'2026-12-08T18:21:27.300Z',monotonicMs:1300,startedAt:'2026-12-08T18:21:27.000Z',endedAt:'2026-12-08T18:21:27.300Z',durationMs:300,status:'error',reasonCode:'provider_connection_error',errorCause:'APIConnectionError -> RemoteProtocolError',artifacts:[]}),
+      JSON.stringify({runId:tid,stepId:'2',event:'end',phase:'retry',name:'inference_attempt',attempt:2,timestamp:'2026-12-08T18:21:29.300Z',monotonicMs:3300,startedAt:'2026-12-08T18:21:29.000Z',endedAt:'2026-12-08T18:21:29.300Z',durationMs:300,status:'error',reasonCode:'provider_connection_error',errorCause:'unsafe;https://secret.example/token',artifacts:[]}),
+      JSON.stringify({runId:tid,stepId:'3',event:'end',phase:'run',name:'execute',attempt:1,timestamp:'2026-12-08T18:21:30.000Z',monotonicMs:4000,startedAt:'2026-12-08T18:13:34.000Z',endedAt:'2026-12-08T18:21:30.000Z',durationMs:476000,status:'incomplete',reasonCode:'provider_connection_error',errorCause:'ConnectionError -> APIConnectionError',artifacts:[]}),
+    ].join('\n')+'\n');
+    const view=(await f.get(`/api/tasks/${t.id}`)).body;
+    const run=view.runs.find((r:any)=>r.id===runId);
+    assert.ok(run,'run should be present');
+    const modelStep=run.steps.find((s:any)=>s.phase==='model');
+    const retryStep=run.steps.find((s:any)=>s.phase==='retry');
+    assert.equal(modelStep.reason,'provider_connection_error');
+    assert.equal(modelStep.errorCause,'APIConnectionError -> RemoteProtocolError');
+    assert.equal(retryStep.errorCause,undefined);
+    const summary=summarizeMobileTrace(runDir,'completed');
+    assert.equal(summary.invalidRows,0);
+    assert.equal(summary.failed.length,2);
+    assert.equal(summary.failed[0].reasonCode,'provider_connection_error');
+  }finally{await f.close();}
+});

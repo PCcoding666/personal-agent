@@ -258,9 +258,11 @@ export class TaskTraces {
         }
         const previous=steps.get(r.stepId);
         if(previous?.endedAt&&!end)continue;
+        const errorCause=typeof r.errorCause==='string' && /^[A-Za-z0-9_.\s()>-]{1,120}$/.test(r.errorCause)?r.errorCause:undefined;
         steps.set(r.stepId,{id:r.stepId,at,name:code(r.name),phase:code(r.phase),attempt:Number.isInteger(r.attempt)&&r.attempt>0?r.attempt:1,
           endedAt:end?date(r.endedAt??r.timestamp):undefined,status:end?code(r.status):'unfinished',durationMs:end?positive(r.durationMs):undefined,
           reason:end?code(r.ruleCode??r.reasonCode):undefined,artifacts,
+          ...(errorCause?{errorCause}:{}),
           portalTimingMs:r.portalTimingMs && typeof r.portalTimingMs==='object' ? Object.fromEntries(
             ['queue','headers','handler'].filter(k=>Number.isInteger(r.portalTimingMs[k]) && r.portalTimingMs[k]>=0 && r.portalTimingMs[k]<=60000)
               .map(k=>[k,r.portalTimingMs[k]])) : undefined,
