@@ -161,3 +161,47 @@ class TraceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(guard.failure)
             with self.assertRaises(ValueError):await guard.wrap(tool)()
             self.assertIsNotNone(guard.failure)
+
+    async def test_connection_error_classification_and_sanitized_cause_chain(self):
+        import errno
+        import mobile_trace
+
+        class APIConnectionError(Exception):
+            pass
+
+        class RemoteProtocolError(Exception):
+            pass
+
+        try:
+            raise RemoteProtocolError('https://secret.invalid/v1 token=secret123')
+        except RemoteProtocolError as inner:
+            try:
+                raise APIConnectionError('Connection error.') from inner
+            except APIConnectionError as outer:
+                wrapped = outer
+
+        self.assertTrue(mobile_trace.is_connection_error(wrapped))
+        self.assertEqual(mobile_trace.reason_code(wrapped), 'provider_connection_error')
+        self.assertEqual(mobile_trace.error_cause_chain(wrapped), 'APIConnectionError -> RemoteProtocolError')
+
+        os_err = OSError(errno.ECONNRESET, 'peer 10.0.0.1 reset')
+        self.assertTrue(mobile_trace.is_connection_error(os_err))
+        self.assertEqual(mobile_trace.error_cause_chain(os_err), 'ConnectionResetError(ECONNRESET)')
+
+        e1 = APIConnectionError('secret-a')
+        e2 = RemoteProtocolError('secret-b')
+        e1.__cause__ = e2
+        e2.__cause__ = e1
+        self.assertEqual(mobile_trace.error_cause_chain(e1), 'APIConnectionError -> RemoteProtocolError')
+
+        with tempfile.TemporaryDirectory() as root:
+            trace = self.trace(root)
+            with self.assertRaises(APIConnectionError):
+                with trace.span('model', 'inference_attempt'):
+                    raise wrapped
+            row = [r for r in trace.rows if r['event'] == 'end'][0]
+            self.assertEqual(row['reasonCode'], 'provider_connection_error')
+            self.assertEqual(row['errorCause'], 'APIConnectionError -> RemoteProtocolError')
+            raw = Path(root, 'trajectory.jsonl').read_text(encoding='utf-8')
+            self.assertNotIn('secret.invalid', raw)
+            self.assertNotIn('secret123', raw)

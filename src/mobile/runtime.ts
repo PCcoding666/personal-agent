@@ -359,7 +359,7 @@ export function validQueueSnapshot(q: any, target: QueueTarget): q is QueueSnaps
 export function summarizeMobileTrace(artifactDir: string, processOutcome: 'completed' | 'timeout_killed' | 'exited_without_result' | 'spawn_error') {
   const phases=new Set(['run','model','retry','retry_wait','device_connect','observe','action','verification','orchestration','cleanup']);
   const names=new Set(['wait','inference_attempt','backoff','execute','achat','chat','connect','virtual_display','check_lock','launch_app','get_state','screenshot','click','type','system_button','swipe','tap_text','complete','take_ticket','queue_policy','tool_policy','completion_gate','evidence','agent_run','restore_keyboard','tool_report']);
-  const reasons=new Set(['ok','policy_rejected','timeout','cancelled','execution_error','action_unsuccessful','evidence_incomplete','verification_blocked','tool_reported_false','provider_rate_limit','provider_bad_request','device_offline','portal_unavailable','screen_locked','screen_unlock','virtual_display_unavailable']);
+  const reasons=new Set(['ok','policy_rejected','timeout','cancelled','execution_error','action_unsuccessful','evidence_incomplete','verification_blocked','tool_reported_false','provider_rate_limit','provider_bad_request','provider_connection_error','device_offline','portal_unavailable','screen_locked','screen_unlock','virtual_display_unavailable']);
   const rows:any[]=[];
   let source='';
   try { source=readFileSync(join(artifactDir,'trajectory.jsonl'),'utf8'); } catch {}

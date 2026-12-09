@@ -14,7 +14,7 @@ import unicodedata
 from typing import ClassVar
 from contextlib import nullcontext
 from portal_availability import install_guarded_http_reader, read_ui, require_unlocked, screen_lock_state, validate_tree, ScreenUnlockWait
-from mobile_trace import Trajectory, reason_code, PolicyRejection, HumanVerification, ManualTakeover, DeviceConnectionError, DeviceLinkLost
+from mobile_trace import Trajectory, reason_code, PolicyRejection, HumanVerification, ManualTakeover, DeviceConnectionError, DeviceLinkLost, is_connection_error, error_cause_chain
 from private_input import PrivateInput, PrivateHandoff
 
 from policy import (APP_PRIVACY_CONSENT_INSTRUCTION, BUTTON_LABEL_MAX, GENERIC_PROTECTED,
@@ -691,24 +691,67 @@ def content_filtered(exc):
     return 'data_inspection_failed' in str(exc)
 
 
-async def traced_inference_call(original, trace, *args, retries=3, delay=1.0, **kwargs):
+CONNECTION_BACKOFF_SCHEDULE = (2.0, 5.0, 10.0, 20.0)
+
+
+async def _reset_llm_client(llm):
+    client = getattr(llm, '_aclient', None)
+    if client is not None:
+        aclose = getattr(client, 'aclose', None)
+        if callable(aclose):
+            try:
+                maybe = aclose()
+                if hasattr(maybe, '__await__'):
+                    await maybe
+            except Exception:
+                pass
+        try:
+            llm._aclient = None
+        except Exception:
+            pass
+
+
+async def traced_inference_call(original, trace, *args, retries=3, delay=1.0,
+                                connection_delays=CONNECTION_BACKOFF_SCHEDULE, **kwargs):
     """Preserve upstream response validation; expose each retry and backoff.
     A screenshot the provider's content filter refuses is dropped and the call sent once more without images."""
     from mobilerun.agent.utils.inference import _is_permanent_http_client_error
     filtered = False
-    for attempt in range(1,retries+1):
+    attempt = 1
+    max_attempts = max(1, retries)
+    while attempt <= max_attempts:
         try:
-            with trace.span('model' if attempt==1 else 'retry','inference_attempt'):
-                return await original(*args,retries=1,delay=delay,**kwargs)
+            with trace.span('model' if attempt == 1 else 'retry', 'inference_attempt'):
+                return await original(*args, retries=1, delay=delay, **kwargs)
         except Exception as exc:
             if not filtered and content_filtered(exc) and len(args) >= 2:
                 from llama_index.core.base.llms.types import TextBlock
                 args = (args[0], without_images(args[1], TextBlock)) + tuple(args[2:])
                 filtered = True
+                attempt += 1
                 continue
-            if attempt==retries or _is_permanent_http_client_error(exc): raise
-        with trace.span('retry_wait','backoff'):
-            await asyncio.sleep(delay*attempt)
+            if _is_permanent_http_client_error(exc):
+                raise
+            if is_connection_error(exc):
+                max_attempts = max(max_attempts, len(connection_delays) + 1)
+                cause = error_cause_chain(exc)
+                if attempt >= max_attempts:
+                    raise ConnectionError(f'模型接口连接异常（{cause}），重试 {attempt} 次均未恢复') from exc
+                wait_sec = connection_delays[min(attempt - 1, len(connection_delays) - 1)]
+                print(
+                    f'PA_PROGRESS 模型接口连接异常（{cause}），{wait_sec:g} 秒后进行第 {attempt + 1}/{max_attempts} 次重试',
+                    file=sys.stderr,
+                    flush=True,
+                )
+                if args:
+                    await _reset_llm_client(args[0])
+            else:
+                if attempt >= max_attempts:
+                    raise
+                wait_sec = delay * attempt
+        with trace.span('retry_wait', 'backoff'):
+            await asyncio.sleep(wait_sec)
+        attempt += 1
 
 
 def call_usage(response):

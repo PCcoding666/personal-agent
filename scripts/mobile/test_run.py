@@ -793,6 +793,129 @@ class VisionInputTests(unittest.IsolatedAsyncioTestCase):
                 await run.traced_inference_call(original, trace, 'llm', [])
         self.assertEqual(len(calls), 2)
 
+    async def test_connection_error_retries_with_progressive_backoff_and_resets_client(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from mobile_trace import Trajectory
+
+        class APIConnectionError(Exception):
+            pass
+
+        class RemoteProtocolError(Exception):
+            pass
+
+        closed = []
+
+        class FakeClient:
+            async def aclose(self):
+                closed.append(1)
+
+        class FakeLLM:
+            def __init__(self):
+                self._aclient = FakeClient()
+
+        llm = FakeLLM()
+        calls = []
+        sleeps = []
+
+        async def original(arg_llm, *args, **kwargs):
+            if arg_llm._aclient is None:
+                arg_llm._aclient = FakeClient()
+            calls.append((len(calls) + 1, arg_llm._aclient))
+            if len(calls) <= 3:
+                try:
+                    raise RemoteProtocolError('https://private.invalid/v1 token=secret123')
+                except RemoteProtocolError as inner:
+                    raise APIConnectionError('Connection error.') from inner
+            return 'recovered-ok'
+
+        async def fake_sleep(sec):
+            sleeps.append(sec)
+
+        with TemporaryDirectory() as root:
+            trace = Trajectory(root, '12345678-1234-5678-1234-567812345678')
+            with patch('asyncio.sleep', fake_sleep):
+                result = await run.traced_inference_call(original, trace, llm, [])
+            self.assertEqual(result, 'recovered-ok')
+            self.assertEqual(len(calls), 4)
+            self.assertEqual(sleeps, [2.0, 5.0, 10.0])
+            self.assertEqual(len(closed), 3)
+            self.assertIsNotNone(llm._aclient)
+            self.assertEqual(len({id(c[1]) for c in calls}), 4)
+            raw_jsonl = Path(root, 'trajectory.jsonl').read_text(encoding='utf-8')
+            self.assertIn('"reasonCode": "provider_connection_error"', raw_jsonl)
+            self.assertIn('"errorCause": "APIConnectionError -> RemoteProtocolError"', raw_jsonl)
+            self.assertNotIn('private.invalid', raw_jsonl)
+            self.assertNotIn('secret123', raw_jsonl)
+
+    async def test_connection_error_exhausts_schedule_and_raises_sanitized_error(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from mobile_trace import Trajectory
+
+        class APIConnectionError(Exception):
+            pass
+
+        class RemoteProtocolError(Exception):
+            pass
+
+        class FakeClient:
+            async def aclose(self):
+                return None
+
+        class FakeLLM:
+            def __init__(self):
+                self._aclient = FakeClient()
+
+        llm = FakeLLM()
+        calls = []
+        sleeps = []
+
+        async def original(arg_llm, *args, **kwargs):
+            calls.append(1)
+            try:
+                raise RemoteProtocolError('secret-phone-13800138000')
+            except RemoteProtocolError as inner:
+                raise APIConnectionError('Connection error.') from inner
+
+        async def fake_sleep(sec):
+            sleeps.append(sec)
+
+        with TemporaryDirectory() as root:
+            trace = Trajectory(root, '12345678-1234-5678-1234-567812345678')
+            with patch('asyncio.sleep', fake_sleep):
+                with self.assertRaises(ConnectionError) as ctx:
+                    await run.traced_inference_call(original, trace, llm, [])
+            self.assertIn('APIConnectionError -> RemoteProtocolError', str(ctx.exception))
+            self.assertIn('重试 5 次均未恢复', str(ctx.exception))
+            self.assertNotIn('13800138000', str(ctx.exception))
+            self.assertEqual(len(calls), 5)
+            self.assertEqual(sleeps, [2.0, 5.0, 10.0, 20.0])
+            raw_jsonl = Path(root, 'trajectory.jsonl').read_text(encoding='utf-8')
+            self.assertNotIn('13800138000', raw_jsonl)
+
+    async def test_non_connection_transient_error_keeps_default_retry_schedule(self):
+        from tempfile import TemporaryDirectory
+        from mobile_trace import Trajectory
+
+        calls = []
+        sleeps = []
+
+        async def original(*args, **kwargs):
+            calls.append(1)
+            raise RuntimeError('429')
+
+        async def fake_sleep(sec):
+            sleeps.append(sec)
+
+        with TemporaryDirectory() as root:
+            trace = Trajectory(root, '12345678-1234-5678-1234-567812345678')
+            with patch('asyncio.sleep', fake_sleep):
+                with self.assertRaises(RuntimeError):
+                    await run.traced_inference_call(original, trace, 'llm', [], retries=3, delay=1.0)
+            self.assertEqual(len(calls), 3)
+            self.assertEqual(sleeps, [1.0, 2.0])
+
     def test_model_image_block_compresses_large_png_to_jpeg_keeping_dimensions(self):
         import io, random
         from PIL import Image

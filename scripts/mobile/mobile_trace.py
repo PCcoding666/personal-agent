@@ -1,5 +1,6 @@
 """Durable timing metadata only. Never records arguments, labels or exception text."""
 from datetime import datetime, timezone
+import errno
 import json
 from pathlib import Path
 import re
@@ -8,7 +9,15 @@ from uuid import UUID, uuid4
 
 PHASES={'run','model','retry','retry_wait','device_connect','observe','action','verification','orchestration','cleanup'}
 NAMES={'wait','inference_attempt','backoff','execute','achat','chat','connect','virtual_display','check_lock','launch_app','get_state','screenshot','click','type','system_button','swipe','tap_text','tap_point','switch_app','complete','take_ticket','queue_policy','tool_policy','completion_gate','evidence','agent_run','restore_keyboard','tool_report'}
-REASONS={'user_input_required','portal_timeout','portal_auth','portal_refused','ok','policy_rejected','timeout','cancelled','execution_error','action_unsuccessful','evidence_incomplete','verification_blocked','tool_reported_false','provider_rate_limit','provider_bad_request','device_offline','portal_unavailable','screen_locked','virtual_display_unavailable'}
+REASONS={'user_input_required','portal_timeout','portal_auth','portal_refused','ok','policy_rejected','timeout','cancelled','execution_error','action_unsuccessful','evidence_incomplete','verification_blocked','tool_reported_false','provider_rate_limit','provider_bad_request','provider_connection_error','device_offline','portal_unavailable','screen_locked','virtual_display_unavailable'}
+
+_CONNECTION_ERROR_NAMES={
+    'APIConnectionError','ConnectError','ConnectTimeout','RemoteProtocolError',
+    'ReadError','WriteError','ProxyError','SSLError','ClosedResourceError',
+    'BrokenPipeError','ConnectionResetError','ConnectionAbortedError',
+    'ConnectionRefusedError','ClientConnectorError','ServerDisconnectedError',
+}
+_SAFE_ERROR_CAUSE_RE=re.compile(r'^[A-Za-z0-9_.\s()>-]{1,120}$')
 
 
 class DeviceConnectionError(RuntimeError):
@@ -60,6 +69,40 @@ class ManualTakeover(HumanVerification):
     def rule_code(self):return 'manual_takeover'
 
 
+def is_connection_error(exc):
+    seen=set()
+    cur=exc
+    for _ in range(6):
+        if cur is None or id(cur) in seen:
+            break
+        seen.add(id(cur))
+        if isinstance(cur, ConnectionError) or type(cur).__name__ in _CONNECTION_ERROR_NAMES or 'connection error' in str(cur).lower():
+            return True
+        cur=getattr(cur,'__cause__',None) or getattr(cur,'__context__',None)
+    return False
+
+
+def error_cause_chain(exc):
+    """Sanitized exception class / errno chain for trace logs; never reads raw exception messages."""
+    parts=[]
+    seen=set()
+    cur=exc
+    for _ in range(6):
+        if cur is None or id(cur) in seen:
+            break
+        seen.add(id(cur))
+        name=re.sub(r'[^A-Za-z0-9_.]','',type(cur).__name__) or 'Error'
+        code=getattr(cur,'errno',None) if isinstance(cur,OSError) else None
+        if isinstance(code,int) and code in errno.errorcode:
+            name=f'{name}({errno.errorcode[code]})'
+        parts.append(name)
+        cur=getattr(cur,'__cause__',None) or getattr(cur,'__context__',None)
+    chain=' -> '.join(parts)
+    if len(chain)>120:
+        chain=chain[:120].rstrip(' ->')
+    return chain if _SAFE_ERROR_CAUSE_RE.fullmatch(chain) else None
+
+
 def reason_code(exc):
     if isinstance(exc,ScreenUnlockWait): return "screen_locked"
     if isinstance(exc,PolicyRejection): return "policy_rejected"
@@ -69,6 +112,7 @@ def reason_code(exc):
     if re.search(r'429|Throttling[.]ResourceExhausted',text): return 'provider_rate_limit'
     if re.search(r'Error code: 400|invalid_parameter_error',text): return 'provider_bad_request'
     if type(exc).__name__=='CancelledError': return 'cancelled'
+    if is_connection_error(exc): return 'provider_connection_error'
     return 'execution_error'
 
 
@@ -80,13 +124,16 @@ class Span:
 
     def __enter__(self): return self
 
-    def finish(self,status='success',reason='ok',artifacts=(),rule_code=None):
+    def finish(self,status='success',reason='ok',artifacts=(),rule_code=None,error_cause=None):
         if not self.done:
-            self.trace.end(self.row,status,reason,artifacts,rule_code)
+            self.trace.end(self.row,status,reason,artifacts,rule_code,error_cause=error_cause)
             self.done=True
 
     def __exit__(self,kind,exc,tb):
-        if exc: self.finish('waiting_user' if isinstance(exc,HumanVerification) else 'blocked' if isinstance(exc,PolicyRejection) else 'cancelled' if type(exc).__name__=='CancelledError' else 'error',reason_code(exc),rule_code=exc.rule_code if isinstance(exc,PolicyRejection) else None)
+        if exc:
+            status='waiting_user' if isinstance(exc,HumanVerification) else 'blocked' if isinstance(exc,PolicyRejection) else 'cancelled' if type(exc).__name__=='CancelledError' else 'error'
+            cause=None if isinstance(exc,PolicyRejection) else error_cause_chain(exc)
+            self.finish(status,reason_code(exc),rule_code=exc.rule_code if isinstance(exc,PolicyRejection) else None,error_cause=cause)
         else: self.finish()
 
 
@@ -123,15 +170,18 @@ class Trajectory:
         self.emit(row)
         return row
 
-    def end(self,start,status='success',reason='ok',artifacts=(),rule_code=None):
+    def end(self,start,status='success',reason='ok',artifacts=(),rule_code=None,error_cause=None):
         if status not in {'success','error','blocked','incomplete','waiting_user','cancelled'} or reason not in REASONS: raise ValueError('Invalid trace result')
         now=time.monotonic()*1000
         # References are filenames generated by runner, not user paths or labels.
         refs=[s for s in artifacts if isinstance(s,str) and re.fullmatch(r'(?:\d{3}-[a-z-]+|final|final-ui|evidence)\.(?:json|png)',s)]
         ended=datetime.now(timezone.utc).isoformat()
         safe_rule=rule_code if rule_code in {'screen_unlock','manual_takeover','human_verification','contact_required','payment_required','queue_readonly','stale_target','search_only','unknown_navigation','protected_action','policy_rejected'} else None
-        self.emit(dict(start,event='end',timestamp=ended,endedAt=ended,ruleCode=safe_rule,monotonicMs=now,
-                       durationMs=round(max(0,now-start['monotonicMs']),3),status=status,reasonCode=reason,artifacts=refs))
+        payload=dict(start,event='end',timestamp=ended,endedAt=ended,ruleCode=safe_rule,monotonicMs=now,
+                     durationMs=round(max(0,now-start['monotonicMs']),3),status=status,reasonCode=reason,artifacts=refs)
+        if isinstance(error_cause,str) and _SAFE_ERROR_CAUSE_RE.fullmatch(error_cause):
+            payload['errorCause']=error_cause
+        self.emit(payload)
 
     def span(self,phase,name,*,portal_path=None,request_id=None): return Span(self,phase,name,portal_path,request_id)
 
