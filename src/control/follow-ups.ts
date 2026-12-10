@@ -1,5 +1,6 @@
 // 失败或未完成的任务之后可以做什么：按原方式重试，或换一种执行方式。
 // 规则写死在这里，不调用模型：只看任务类型、结束状态、原指令里点名的 App 和发起人的权限。
+import { isComplexNearbyRequest } from '../mobile/nearby.ts';
 import type { RouterDecision } from '../core/types.ts';
 
 export type FollowUpPath = 'retry' | 'computer' | 'phone' | 'lookup' | 'harness';
@@ -98,8 +99,22 @@ export function followUpDecision(path: FollowUpPath, task: FollowUpTask, instruc
   const text = instruction.trim();
   const short = text.replace(/\s+/g, ' ').slice(0, 24);
   switch (path) {
-    case 'retry':
-      return { action: 'new_task', kind: task.kind, title: task.title, args: structuredClone(task.args ?? {}), ack: '好的，按原来的方式再试一次。' };
+    case 'retry': {
+      const args = structuredClone(task.args ?? {});
+      if (task.kind === 'mobile_task') {
+        const fallbackGoal = text || task.title.trim();
+        if (!String(args.goal ?? '').trim() && fallbackGoal) args.goal = fallbackGoal;
+        if (args.scenario === 'nearby_restaurants' && isComplexNearbyRequest(args.nearbyQuery, text)) {
+          const existingApp = typeof args.appName === 'string' ? args.appName.trim() : '';
+          const appName = existingApp || (/大众点评|点评/u.test(text) && !/美团/u.test(text) ? '大众点评' : '美团');
+          args.scenario = 'generic_mobile';
+          args.appName = appName;
+          delete args.nearbyQuery;
+          if (!text.toLowerCase().includes(appName.toLowerCase())) args.privateViewOnly = true;
+        }
+      }
+      return { action: 'new_task', kind: task.kind, title: task.title, args, ack: '好的，按原来的方式再试一次。' };
+    }
     case 'computer':
       return { action: 'new_task', kind: 'computer_task', title: `云电脑：${short}`, args: { goal: text }, ack: '好的，改在云电脑的浏览器里查，完成后把结论和来源发给你。' };
     case 'phone': {

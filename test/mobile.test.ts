@@ -211,3 +211,39 @@ test('booking request carries an absolute date anchored to the original task ins
  app.ctx.router={decide:async()=>({action:'new_task',kind:'mobile_task',title:'明天订位',args:{goal:'明天5人17:00，只读查看',scenario:'dianping_booking',bookingTarget:{restaurantQuery:'陶陶居 万象城',partySize:5,time:'17:00'}}})};
  try{await app.control.ingest(dm('明天订位'));await app.control.idle();assert.equal(request.bookingTarget.date,'2026-11-02');}finally{await app.close();}
 });
+
+test('mobileTask synthesizes goal from nearbyQuery and still fails when all goal sources are empty', async () => {
+  const calls: any[] = [];
+  const app = await setup({ approval: { auto: true } }, [builtinWorkerPlugin({
+    defaultCwd: '/tmp', handoffDir: '/tmp',
+    mobile: {
+      enabled: true, device: 'fixture',
+      run: async (req: any) => {
+        calls.push(req);
+        return { status: 'preview_ready', submitted: false, candidates: [{ name: '锅小鲜', distance: '200m', price: '¥98', rating: '4.7' }], summary: '已查询', artifactDir: '/fixture', steps: 1, device: 'fixture', model: 'fixture' };
+      },
+    },
+  } as any)]);
+  try {
+    let mode: 'nearby_missing_goal' | 'all_empty' = 'nearby_missing_goal';
+    app.ctx.router = {
+      decide: async () => mode === 'nearby_missing_goal'
+        ? { action: 'new_task', kind: 'mobile_task', title: '找附近火锅', args: { scenario: 'nearby_restaurants', nearbyQuery: '火锅' } }
+        : { action: 'new_task', kind: 'mobile_task', title: '', args: { scenario: 'meituan_booking' } },
+    };
+    const r1: any = await app.control.ingest(dm('帮我找附近火锅'));
+    await app.control.idle();
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].goal, '在美团搜索附近火锅');
+    assert.equal(app.store.getTask(r1.taskId)?.state, 'done');
+
+    mode = 'all_empty';
+    const r2: any = await app.control.ingest(dm('空目标测试'));
+    await app.control.idle();
+    const t2 = app.store.getTask(r2.taskId)!;
+    assert.equal(t2.state, 'failed');
+    assert.match(String(t2.result ?? app.last()?.text ?? ''), /缺少手机任务目标/);
+  } finally {
+    await app.close();
+  }
+});

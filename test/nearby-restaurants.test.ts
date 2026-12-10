@@ -92,3 +92,101 @@ test('restart replays checked cards or legacy summaries without rerunning the ph
     assert.equal(runs, 1);
   }
 });
+
+const routerCtx = {search:()=>[], recentSessions:()=>[], runners:()=>[]};
+const stubLlmRouter = (output: unknown) =>
+  new LlmRouter({name:'fixture', chat: async () => JSON.stringify(output)}, 'fixture');
+
+test('landmark and budget nearby_restaurants LLM output normalizes to generic_mobile with goal', async () => {
+  const prompt = '杭州黄龙饭店附近美食，美团帮我搜一下。适合朋友聚餐的，预算人均200以内';
+  const d = await stubLlmRouter({
+    action: 'new_task',
+    title: '美团搜索杭州黄龙饭店附近适合朋友聚餐的美食',
+    kind: 'mobile_task',
+    args: {scenario: 'nearby_restaurants', nearbyQuery: '杭州黄龙饭店 附近美食 朋友聚餐 人均200以内'},
+  }).decide(dm(prompt), [], routerCtx);
+  assert.equal(d.action, 'new_task');
+  if (d.action === 'new_task') {
+    assert.equal(d.kind, 'mobile_task');
+    assert.deepEqual(d.args, {
+      scenario: 'generic_mobile',
+      appName: '美团',
+      goal: prompt,
+    });
+  }
+
+  const unnamed = '杭州黄龙饭店附近美食，适合朋友聚餐，预算人均200以内';
+  const dUnnamed = await stubLlmRouter({
+    action: 'new_task',
+    title: '杭州黄龙饭店附近美食',
+    kind: 'mobile_task',
+    args: {scenario: 'nearby_restaurants', nearbyQuery: '杭州黄龙饭店 朋友聚餐 人均200以内'},
+  }).decide(dm(unnamed), [], routerCtx);
+  assert.equal(dUnnamed.action, 'new_task');
+  if (dUnnamed.action === 'new_task') {
+    assert.equal(dUnnamed.args?.scenario, 'generic_mobile');
+    assert.equal(dUnnamed.args?.appName, '美团');
+    assert.equal(dUnnamed.args?.privateViewOnly, true);
+    assert.equal(dUnnamed.args?.goal, unnamed);
+    assert.equal(dUnnamed.args?.nearbyQuery, undefined);
+  }
+
+  const dianping = '杭州黄龙饭店附近美食，大众点评帮我搜一下，适合朋友聚餐，预算人均200以内';
+  const dDianping = await stubLlmRouter({
+    action: 'new_task',
+    title: '点评搜索黄龙饭店美食',
+    kind: 'mobile_task',
+    args: {scenario: 'nearby_restaurants', nearbyQuery: '杭州黄龙饭店 朋友聚餐 人均200以内'},
+  }).decide(dm(dianping), [], routerCtx);
+  assert.equal(dDianping.action, 'new_task');
+  if (dDianping.action === 'new_task') {
+    assert.deepEqual(dDianping.args, {
+      scenario: 'generic_mobile',
+      appName: '大众点评',
+      goal: dianping,
+    });
+  }
+});
+
+test('simple nearby_restaurants missing goal backfills goal; orchestrate mobile step normalizes too', async () => {
+  const simpleText = '附近有哪些火锅店，帮忙搜一下';
+  const dSimple = await stubLlmRouter({
+    action: 'new_task',
+    title: '找附近火锅',
+    kind: 'mobile_task',
+    args: {scenario: 'nearby_restaurants', nearbyQuery: '火锅'},
+  }).decide(dm(simpleText), [], routerCtx);
+  assert.equal(dSimple.action, 'new_task');
+  if (dSimple.action === 'new_task') {
+    assert.deepEqual(dSimple.args, {
+      scenario: 'nearby_restaurants',
+      nearbyQuery: '火锅',
+      goal: simpleText,
+    });
+  }
+
+  const orchText = '先查杭州黄龙饭店附近美食攻略，再上美团搜人均200以内适合朋友聚餐的店';
+  const dOrch = await stubLlmRouter({
+    action: 'new_task',
+    title: '查黄龙饭店附近聚餐',
+    kind: 'orchestrate',
+    args: {
+      goal: orchText,
+      steps: [{
+        title: '美团搜黄龙饭店美食',
+        tool: 'mobile_task',
+        args: {scenario: 'nearby_restaurants', nearbyQuery: '杭州黄龙饭店 朋友聚餐 人均200以内'},
+      }],
+    },
+  }).decide(dm(orchText), [], routerCtx);
+  assert.equal(dOrch.action, 'new_task');
+  if (dOrch.action === 'new_task') {
+    assert.equal(dOrch.kind, 'orchestrate');
+    const step = (dOrch.args?.steps as any[])?.[0];
+    assert.deepEqual(step.args, {
+      scenario: 'generic_mobile',
+      appName: '美团',
+      goal: orchText,
+    });
+  }
+});
