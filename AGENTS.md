@@ -24,3 +24,8 @@ CI 使用测试数据。ClawBot 发布、重启和真实设备验收独立记录
 ## 新 Issue 通知
 
 人类作者的新 Issue 可通过 GitHub Actions 通知 Grok Bot。维护者在仓库的 Actions Secrets 配置 `GROKBOT_ISSUE_WEBHOOK_URL` 和 `GROKBOT_ISSUE_WEBHOOK_AUTH`，后者是完整的 Authorization 头值。工作流发送仓库、Issue 编号、标题、链接和作者，缺少任一 Secret 时会在 Actions 中记录跳过。通知接通前，维护者或代理可直接在 Issue 贴方案并维护状态标签。
+
+
+## 合并后通知（deploy-notify）
+
+`main` 上由 push 触发的 CI 结束后，`.github/workflows/deploy-notify.yml` 把 `{event: "deploy", sha, run_id, run_attempt, conclusion, pr_number, run_url}` POST 给 Grok Bot（与 issue-notify 同一组 secrets）。Grok Bot 只读核对 CI / 健康，在 PR 与关联 issue 下评论，格式以 `<!-- grokbot:deploy v1 status=… -->` 开头；不重试、不回滚、不改 `approval.auto` 或其它运行时配置。方案复核评论以 `<!-- grokbot:plan-review v1 verdict=… -->` 开头。完整指令见 `docs/agents/grok-bot-prompt.md`。
