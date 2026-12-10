@@ -1,6 +1,8 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, normalize, relative, resolve } from 'node:path';
+import { DEFAULT_CONFIG } from '../core/config.ts';
+import { VALID_WRITE_ACTIONS } from '../mobile/runtime.ts';
 
 export interface GuardCheckResult {
   name: string;
@@ -26,18 +28,35 @@ const PR_REPORT_RE = /^docs\/pr-reports\/pr-.*\.html$/;
 const MAX_PR_HTML_BYTES = 6 * 1024 * 1024;
 // Concatenate tokens so guards.ts does not trip its own hygiene scanner.
 const TS_ESCAPE_RE = new RegExp('@ts-(?:ignore|no' + 'check)\\b');
-const PERSONAL_PATH_RE = new RegExp('\\/Users\\/[a-zA-Z0-9._-]+\\/');
+const PERSONAL_PATH_RE = new RegExp('\\/Users\\/(?!me\\/|alice\\/|bob\\/|<)[a-zA-Z0-9._-]+\\/');
+const TILDE_PROJECT_RE = new RegExp('~\\/My' + 'Project\\/');
 const SECRET_PATTERNS = [
   new RegExp('sk-[A-Za-z0-9]{16,}'),
   new RegExp('ghp_[A-Za-z0-9]{20,}'),
+  new RegExp('AKIA[0-9A-Z]{16}'),
 ];
+const CORPORATE_ENDPOINT_RE = new RegExp(
+  '(?:oapi\\.|api\\.|alidocs\\.)?ding' + 'talk\\.com|ding' + 'talk:\\/\\/|alibaba' + '-inc\\.com',
+  'i',
+);
+const HARNESS_FORBIDDEN_WRITE_RE =
+  /\b(?:writeFileSync|writeFile|appendFileSync|appendFile|unlinkSync|unlink|rmSync|renameSync|rename|truncateSync)\b|\bnew\s+DatabaseSync\s*\(/;
+const ANDROID_PACKAGE_RE = /^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+$/;
 const DATA_IMAGE_RE = /data:image\/[a-zA-Z0-9+.-]+;base64,[A-Za-z0-9+/=]+/g;
 
 function walkFiles(dir: string, exts: string[]): string[] {
   if (!existsSync(dir)) return [];
   const out: string[] = [];
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    if (entry.name === 'node_modules' || entry.name === '.git' || entry.name === 'venv') continue;
+    if (
+      entry.name === 'node_modules' ||
+      entry.name === '.git' ||
+      entry.name === 'venv' ||
+      entry.name === '.claude' ||
+      entry.name === '.superpowers'
+    ) {
+      continue;
+    }
     const full = join(dir, entry.name);
     if (entry.isDirectory()) out.push(...walkFiles(full, exts));
     else if (exts.some(e => entry.name.endsWith(e))) out.push(full);
@@ -74,7 +93,7 @@ function resolveImportToSrcRel(root: string, file: string, spec: string): string
   return rel.startsWith('src/') ? rel : undefined;
 }
 
-/** 倒金字塔第一层：架构分层与跨层导入硬隔离。 */
+/** 倒金字塔第一层：架构分层、云端独立部署包与只读服务跨层导入硬隔离。 */
 export function checkArchitectureImports(root: string): GuardCheckResult {
   const details: string[] = [];
   const files = walkFiles(join(root, 'src'), ['.ts']);
@@ -83,14 +102,50 @@ export function checkArchitectureImports(root: string): GuardCheckResult {
     const rel = toPosix(relative(root, file));
     const content = readFileSync(file, 'utf8');
     for (const imp of extractImports(content)) {
+      // src/computer/ 会整体同步到云端 Linux 主机独立运行：禁止任何第三方包或跨出 src/computer/ 的导入。
+      if (rel.startsWith('src/computer/')) {
+        if (!imp.target.startsWith('node:') && !imp.target.startsWith('.')) {
+          details.push(`${rel} 为云端独立部署模块，禁止导入外部包 ${imp.target}（仅允许 node:* 与同目录相对导入）`);
+          continue;
+        }
+      }
+
       const target = resolveImportToSrcRel(root, file, imp.target);
-      if (!target) continue;
+      if (!target) {
+        if (rel.startsWith('src/computer/') && imp.target.startsWith('.')) {
+          details.push(`${rel} 为云端独立部署模块，禁止跨出 src/computer/ 导入 ${imp.target}`);
+        }
+        continue;
+      }
+
+      if (rel.startsWith('src/computer/') && !target.startsWith('src/computer/')) {
+        details.push(`${rel} 为云端独立部署模块，禁止导入外层模块 ${target}`);
+      }
 
       if (rel.startsWith('src/core/')) {
-        if (target.startsWith('src/web/') || target.startsWith('src/router/') || target === 'src/app.ts') {
+        if (
+          target.startsWith('src/web/') ||
+          target.startsWith('src/router/') ||
+          target.startsWith('src/mcp/') ||
+          target.startsWith('src/watchdog/') ||
+          target.startsWith('src/bench/') ||
+          target.startsWith('src/verify/') ||
+          target === 'src/app.ts'
+        ) {
           details.push(`${rel} 禁止导入 ${target}`);
         } else if (!imp.typeOnly && (target.startsWith('src/plugins/') || target.startsWith('src/control/'))) {
           details.push(`${rel} 禁止运行时导入 ${target}（请保持 core 无运行时外层依赖）`);
+        }
+      }
+
+      if (rel.startsWith('src/context/') && !target.startsWith('src/context/')) {
+        if (imp.typeOnly && target.startsWith('src/core/')) continue;
+        details.push(`${rel} 为统一上下文存储层，禁止依赖外层模块 ${target}`);
+      }
+
+      if (rel.startsWith('src/mcp/') && !target.startsWith('src/mcp/')) {
+        if (!target.startsWith('src/core/') && !target.startsWith('src/context/')) {
+          details.push(`${rel} 为只读 MCP 上下文服务，禁止导入执行/控制层模块 ${target}`);
         }
       }
 
@@ -107,12 +162,12 @@ export function checkArchitectureImports(root: string): GuardCheckResult {
   return {
     name: 'architecture-imports',
     ok: details.length === 0,
-    details: details.length ? details : [`已检查 ${files.length} 个 TS 文件，跨层导入边界干净`],
+    details: details.length ? details : [`已检查 ${files.length} 个 TS 文件，跨层导入与云端独立包边界干净`],
   };
 }
 
-/** 倒金字塔第二层：禁止类型抑制逃生舱、个人绝对路径与疑似密钥泄露。 */
-export function checkHygieneAndSecrets(root: string): GuardCheckResult {
+/** 倒金字塔第二层：禁止类型抑制逃生舱、个人绝对路径、疑似密钥泄露与公司侧系统耦合。 */
+export function checkHygieneAndSecrets(root: string, opts: { scanAllMarkdown?: boolean } = {}): GuardCheckResult {
   const details: string[] = [];
   const tsFiles = walkFiles(join(root, 'src'), ['.ts']);
 
@@ -121,7 +176,12 @@ export function checkHygieneAndSecrets(root: string): GuardCheckResult {
     const lines = readFileSync(file, 'utf8').split('\n');
     lines.forEach((line, idx) => {
       if (TS_ESCAPE_RE.test(line)) details.push(`${rel}:${idx + 1} 含禁止的类型抑制注释`);
-      if (PERSONAL_PATH_RE.test(line)) details.push(`${rel}:${idx + 1} 含本机个人绝对路径`);
+      if (PERSONAL_PATH_RE.test(line) || TILDE_PROJECT_RE.test(line)) {
+        details.push(`${rel}:${idx + 1} 含本机个人绝对路径`);
+      }
+      if (CORPORATE_ENDPOINT_RE.test(line)) {
+        details.push(`${rel}:${idx + 1} 含禁止的公司侧系统接口标识（本项目仅服务个人域）`);
+      }
       for (const pat of SECRET_PATTERNS) {
         if (pat.test(line)) details.push(`${rel}:${idx + 1} 含疑似未脱敏密钥`);
       }
@@ -132,6 +192,20 @@ export function checkHygieneAndSecrets(root: string): GuardCheckResult {
     ...walkFiles(join(root, 'docs', 'pr-reports'), ['.html', '.md']),
     ...walkFiles(join(root, '.github'), ['.yml', '.yaml', '.md']),
   ];
+  const agentsMd = join(root, 'AGENTS.md');
+  if (existsSync(agentsMd)) scanDirs.push(agentsMd);
+
+  if (opts.scanAllMarkdown) {
+    const extraMd = [
+      join(root, 'README.md'),
+      ...walkFiles(join(root, 'docs'), ['.md']),
+      ...walkFiles(join(root, 'benchmarks'), ['.md']),
+      ...walkFiles(join(root, 'deploy'), ['.md']),
+      ...walkFiles(join(root, 'config'), ['.md']),
+    ].filter(f => existsSync(f) && !scanDirs.includes(f));
+    scanDirs.push(...extraMd);
+  }
+
   for (const file of scanDirs) {
     const rel = toPosix(relative(root, file));
     const stripped = readFileSync(file, 'utf8').replace(DATA_IMAGE_RE, 'data:image/stripped');
@@ -144,7 +218,206 @@ export function checkHygieneAndSecrets(root: string): GuardCheckResult {
   return {
     name: 'hygiene-and-secrets',
     ok: details.length === 0,
-    details: details.length ? details : [`已检查 ${tsFiles.length} 个源码文件与 ${scanDirs.length} 个报告/CI 文件，零逃生舱与敏感泄露`],
+    details: details.length
+      ? details
+      : [`已检查 ${tsFiles.length} 个源码文件与 ${scanDirs.length} 个报告/规则/CI 文件，零逃生舱、零公司侧接口与零敏感泄露`],
+  };
+}
+
+/** 安全与只读契约护栏：外部 harness 连接器严格只读、手机受限写入白名单与关键动作强制人工审批。 */
+export function checkSafetyInvariants(root: string): GuardCheckResult {
+  const details: string[] = [];
+
+  const harnessFiles = walkFiles(join(root, 'src', 'plugins', 'harness'), ['.ts']);
+  for (const file of harnessFiles) {
+    const rel = toPosix(relative(root, file));
+    const lines = readFileSync(file, 'utf8').split('\n');
+    lines.forEach((line, idx) => {
+      const trimmed = line.trim();
+      if (trimmed.startsWith('//') || trimmed.startsWith('*')) return;
+      if (HARNESS_FORBIDDEN_WRITE_RE.test(line)) {
+        details.push(`${rel}:${idx + 1} 外部 harness 连接器必须严格只读（禁止写入/删除或绕过 openReadOnly 直接 new DatabaseSync）`);
+      }
+    });
+  }
+
+  const allowedWrites = new Set(['add_to_cart', 'checkout_preview', 'free_booking']);
+  for (const action of VALID_WRITE_ACTIONS) {
+    if (!allowedWrites.has(action)) {
+      details.push(`VALID_WRITE_ACTIONS 含未经审计的高风险手机写动作：${action}`);
+    }
+  }
+  if (VALID_WRITE_ACTIONS.length !== allowedWrites.size) {
+    details.push(`VALID_WRITE_ACTIONS 数量异常（期望 ${allowedWrites.size}，实际 ${VALID_WRITE_ACTIONS.length}）`);
+  }
+
+  const controlServicePath = join(root, 'src', 'control', 'service.ts');
+  if (existsSync(controlServicePath)) {
+    const svc = readFileSync(controlServicePath, 'utf8');
+    if (!svc.includes("mode === 'commit_action'") || !svc.includes("dialer !== 'mock'")) {
+      details.push('src/control/service.ts 缺少 commit_action 或真拨电话的强制人工审批硬护栏');
+    }
+  }
+
+  return {
+    name: 'safety-invariants',
+    ok: details.length === 0,
+    details: details.length
+      ? details
+      : [`已校验 ${harnessFiles.length} 个外部 harness 只读连接器、手机两阶段受限写入白名单与强制审批护栏`],
+  };
+}
+
+/** 评测集数据契约护栏：机械校验 benchmarks 下所有 suite.json 与 cases.jsonl，替代手工同步的题库 Markdown。 */
+export function checkBenchmarkSuites(root: string): GuardCheckResult {
+  const details: string[] = [];
+  const benchRoot = join(root, 'benchmarks');
+  if (!existsSync(benchRoot)) {
+    return { name: 'benchmark-suites', ok: true, details: ['无 benchmarks 目录，跳过校验'] };
+  }
+
+  const suiteFiles = walkFiles(benchRoot, ['suite.json']);
+  let totalCases = 0;
+
+  for (const suiteFile of suiteFiles) {
+    const relSuite = toPosix(relative(root, suiteFile));
+    let suite: {
+      id?: unknown;
+      title?: unknown;
+      cases?: unknown;
+      timezone?: unknown;
+      goalTemplate?: unknown;
+      apps?: Record<string, unknown>;
+    };
+    try {
+      suite = JSON.parse(readFileSync(suiteFile, 'utf8'));
+    } catch (e) {
+      details.push(`${relSuite} JSON 解析失败：${(e as Error).message}`);
+      continue;
+    }
+
+    if (typeof suite.id !== 'string' || !suite.id.trim()) details.push(`${relSuite} 缺少有效 id`);
+    if (typeof suite.goalTemplate !== 'string' || !suite.goalTemplate.includes('{query}')) {
+      details.push(`${relSuite} goalTemplate 必须包含 {query} 占位符`);
+    }
+    const apps = suite.apps && typeof suite.apps === 'object' ? suite.apps : undefined;
+    if (!apps || Object.keys(apps).length === 0) {
+      details.push(`${relSuite} 缺少非空 apps 包名映射`);
+      continue;
+    }
+    for (const [appName, pkg] of Object.entries(apps)) {
+      if (typeof pkg !== 'string' || !ANDROID_PACKAGE_RE.test(pkg)) {
+        details.push(`${relSuite} 应用 "${appName}" 的 Android 包名不合法：${String(pkg)}`);
+      }
+    }
+
+    const casesRelName = typeof suite.cases === 'string' ? suite.cases : 'cases.jsonl';
+    const casesPath = join(dirname(suiteFile), casesRelName);
+    const relCases = toPosix(relative(root, casesPath));
+    if (!existsSync(casesPath)) {
+      details.push(`${relSuite} 引用的题库文件不存在：${relCases}`);
+      continue;
+    }
+
+    const seenIds = new Set<string>();
+    const lines = readFileSync(casesPath, 'utf8').split('\n').filter(l => l.trim().length > 0);
+    if (lines.length === 0) details.push(`${relCases} 不能为空`);
+
+    lines.forEach((line, idx) => {
+      let item: { id?: unknown; query?: unknown; acceptance?: unknown; apps?: unknown };
+      try {
+        item = JSON.parse(line);
+      } catch (e) {
+        details.push(`${relCases}:${idx + 1} JSON 解析失败：${(e as Error).message}`);
+        return;
+      }
+      totalCases++;
+      if (typeof item.id !== 'string' || !item.id.trim()) {
+        details.push(`${relCases}:${idx + 1} 缺少有效题目 id`);
+      } else if (seenIds.has(item.id)) {
+        details.push(`${relCases}:${idx + 1} 重复题目 id：${item.id}`);
+      } else {
+        seenIds.add(item.id);
+      }
+      if (typeof item.query !== 'string' || !item.query.trim()) {
+        details.push(`${relCases}:${idx + 1} (${String(item.id)}) 缺少非空 query`);
+      }
+      if (!Array.isArray(item.acceptance) || item.acceptance.length === 0 || item.acceptance.some(a => typeof a !== 'string' || !a.trim())) {
+        details.push(`${relCases}:${idx + 1} (${String(item.id)}) acceptance 必须为非空字符串数组`);
+      }
+      if (!Array.isArray(item.apps) || item.apps.length === 0) {
+        details.push(`${relCases}:${idx + 1} (${String(item.id)}) apps 必须为非空数组`);
+      } else {
+        for (const a of item.apps) {
+          if (typeof a !== 'string' || !(a in apps)) {
+            details.push(`${relCases}:${idx + 1} (${String(item.id)}) 引用了未在 ${relSuite} 注册的应用：${String(a)}`);
+          }
+        }
+      }
+    });
+  }
+
+  return {
+    name: 'benchmark-suites',
+    ok: details.length === 0,
+    details: details.length ? details : [`已校验 ${suiteFiles.length} 个评测集、共 ${totalCases} 道结构化评测题与包名映射`],
+  };
+}
+
+/** 运行时版本、CI 工作流与配置样例一致性护栏：消除散落在 Markdown 里的环境与配置表格漂移。 */
+export function checkToolchainAndConfigContract(root: string): GuardCheckResult {
+  const details: string[] = [];
+
+  const pkgPath = join(root, 'package.json');
+  if (existsSync(pkgPath)) {
+    try {
+      const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as {
+        engines?: { node?: string };
+        scripts?: Record<string, string>;
+      };
+      const nodeEngine = pkg.engines?.node ?? '';
+      const majorMatch = nodeEngine.match(/(\d+)/);
+      const minMajor = majorMatch ? Number(majorMatch[1]) : 0;
+      if (minMajor < 24) {
+        details.push(`package.json engines.node (${nodeEngine || '未设置'}) 必须要求 Node >=24.0.0（与 CI 及内置 SQLite FTS5 对齐）`);
+      }
+      for (const reqScript of ['typecheck', 'test', 'verify:guards', 'verify:smoke']) {
+        if (!pkg.scripts?.[reqScript]) details.push(`package.json scripts 缺少必选验证入口：${reqScript}`);
+      }
+    } catch (e) {
+      details.push(`package.json 解析失败：${(e as Error).message}`);
+    }
+  }
+
+  const ciPath = join(root, '.github', 'workflows', 'ci.yml');
+  if (existsSync(ciPath)) {
+    const ci = readFileSync(ciPath, 'utf8');
+    if (!/node-version:\s*['"]?24['"]?/.test(ci)) details.push('.github/workflows/ci.yml 必须固定 node-version: 24');
+    if (!/python-version:\s*['"]?3\.13['"]?/.test(ci)) details.push('.github/workflows/ci.yml 必须固定 python-version: 3.13');
+    for (const cmd of ['npm run typecheck', 'npm run verify:guards', 'npm test', 'scripts/mobile']) {
+      if (!ci.includes(cmd)) details.push(`.github/workflows/ci.yml 缺少验证步骤：${cmd}`);
+    }
+  }
+
+  const cfgExamplePath = join(root, 'config', 'config.example.json');
+  if (existsSync(cfgExamplePath)) {
+    try {
+      const example = JSON.parse(readFileSync(cfgExamplePath, 'utf8')) as Record<string, unknown>;
+      const validKeys = new Set(Object.keys(DEFAULT_CONFIG));
+      for (const k of Object.keys(example)) {
+        if (!validKeys.has(k)) {
+          details.push(`config/config.example.json 含未在 DEFAULT_CONFIG 定义的过期键：${k}`);
+        }
+      }
+    } catch (e) {
+      details.push(`config/config.example.json 解析失败：${(e as Error).message}`);
+    }
+  }
+
+  return {
+    name: 'toolchain-and-config',
+    ok: details.length === 0,
+    details: details.length ? details : ['Node >=24 / Python 3.13 / CI 验证步骤 / config.example.json 键契约全部对齐'],
   };
 }
 
@@ -281,6 +554,9 @@ export function runAllGuards(root: string): { ok: boolean; checks: GuardCheckRes
   const checks = [
     checkArchitectureImports(root),
     checkHygieneAndSecrets(root),
+    checkSafetyInvariants(root),
+    checkBenchmarkSuites(root),
+    checkToolchainAndConfigContract(root),
     checkFeatureMap(root),
   ];
   return { ok: checks.every(c => c.ok), checks };

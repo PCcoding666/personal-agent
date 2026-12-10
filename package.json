@@ -4,7 +4,7 @@
   "private": true,
   "description": "本人专用 Personal Agent：打通本机所有 agent harness 的会话上下文，Router 会话 + 任务 Worker + Watchdog",
   "type": "module",
-  "engines": { "node": ">=22.18" },
+  "engines": { "node": ">=24.0.0" },
   "bin": { "pa": "bin/pa" },
   "scripts": {
     "start": "node --no-warnings src/main.ts",
@@ -15,7 +15,8 @@
     "test": "node --no-warnings --test test/*.test.ts",
     "typecheck": "tsc --noEmit",
     "verify:guards": "node --no-warnings src/main.ts verify guards",
-    "verify:smoke": "node --no-warnings src/main.ts verify smoke --dry-run"
+    "verify:smoke": "node --no-warnings src/main.ts verify smoke --dry-run",
+    "verify": "npm run typecheck && npm run verify:guards && npm run verify:smoke && npm test"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
