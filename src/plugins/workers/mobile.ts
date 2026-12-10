@@ -10,9 +10,27 @@ const SCENARIO_PACKAGE:Record<string,string>={nearby_restaurants:'com.sankuai.me
   dianping_booking:'com.dianping.v1',taobao_water:'com.taobao.taobao',event_registration:'com.android.chrome'};
 const GUEST_APP_DENIED='这个邀请码不能使用该应用。需要的话请联系邀请你的人开通。';
 
+export function resolveMobileGoal(task: Pick<Task, 'title'>, args?: Record<string, unknown>): string {
+  const explicit = typeof args?.goal === 'string' ? args.goal.trim() : '';
+  if (explicit) return explicit;
+  const nearby = typeof args?.nearbyQuery === 'string' ? args.nearbyQuery.trim() : '';
+  if (nearby) return `在美团搜索附近${nearby}`;
+  const booking =
+    typeof (args?.bookingTarget as { restaurantQuery?: unknown } | undefined)?.restaurantQuery === 'string'
+      ? String((args?.bookingTarget as { restaurantQuery?: string }).restaurantQuery).trim()
+      : '';
+  if (booking) return `搜索餐厅：${booking}`;
+  const queue =
+    typeof (args?.queueTarget as { restaurant?: unknown } | undefined)?.restaurant === 'string'
+      ? String((args?.queueTarget as { restaurant?: string }).restaurant).trim()
+      : '';
+  if (queue) return `查询等位：${queue}`;
+  return typeof task.title === 'string' ? task.title.trim() : '';
+}
+
 export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: MobileOptions): Promise<WorkerOutcome> {
   if (!opts.enabled) return { status: 'failed', error: '手机工具未启用，请先配置 mobile.enabled 和 mobile.device' };
-  const goal = String(cp.args?.goal ?? '').trim();
+  const goal = resolveMobileGoal(task, cp.args);
   if (!goal) return { status: 'failed', error: '缺少手机任务目标' };
   const scenario = cp.args?.scenario ?? 'meituan_booking';
   // 访客任务只能碰邀请码白名单里的应用。固定场景和写明包名的在这里拦，只给了应用名称的由手机端解析出包名后再拦。

@@ -5,7 +5,7 @@ import {join} from 'node:path';
 import {setup} from './helpers.ts';
 import {startWeb} from '../src/web/server.ts';
 import {builtinWorkerPlugin} from '../src/plugins/workers/builtin.ts';
-import {followUpOptions, phoneAppFor, FOLLOW_UP_LIMIT, type FollowUpEnv} from '../src/control/follow-ups.ts';
+import {followUpDecision, followUpOptions, phoneAppFor, FOLLOW_UP_LIMIT, type FollowUpEnv} from '../src/control/follow-ups.ts';
 
 const LOOKUP='帮我查一下今晚12306广州东到深圳的票价';
 const env=(over:Partial<FollowUpEnv>={}):FollowUpEnv=>({computer:true,mobile:true,harness:true,followedUp:false,depth:0,...over});
@@ -154,4 +154,35 @@ test('只有工作台来的事件能带上预定的任务，其他来源照常�
     assert.ok(!kinds.includes('run'),'cli 事件里的预定任务不生效');
     assert.ok(kinds.includes('public_lookup'));
   }finally{await f.close();}
+});
+
+test('重试历史缺少 goal 的复杂附近餐厅任务时自动补全 goal 并升级为 generic_mobile', () => {
+  const instruction = '杭州黄龙饭店附近美食，美团帮我搜一下。适合朋友聚餐的，预算人均200以内';
+  const legacyTask = {
+    kind: 'mobile_task',
+    state: 'failed',
+    title: '美团搜索杭州黄龙饭店附近适合朋友聚餐的美食',
+    args: {scenario: 'nearby_restaurants', nearbyQuery: '杭州黄龙饭店 附近美食 朋友聚餐 人均200以内'},
+  };
+  const d = followUpDecision('retry', legacyTask, instruction);
+  assert.equal(d.action, 'new_task');
+  if (d.action === 'new_task') {
+    assert.deepEqual(d.args, {
+      scenario: 'generic_mobile',
+      appName: '美团',
+      goal: instruction,
+    });
+  }
+
+  const unnamedInstruction = '杭州黄龙饭店附近美食，适合朋友聚餐，预算人均200以内';
+  const dUnnamed = followUpDecision('retry', legacyTask, unnamedInstruction);
+  assert.equal(dUnnamed.action, 'new_task');
+  if (dUnnamed.action === 'new_task') {
+    assert.deepEqual(dUnnamed.args, {
+      scenario: 'generic_mobile',
+      appName: '美团',
+      goal: unnamedInstruction,
+      privateViewOnly: true,
+    });
+  }
 });

@@ -1,6 +1,6 @@
 // Router 会话：常驻，轻量模型，不直接执行任务。
 // 判断事件是否需要行动：直接回复（含跨 harness 召回）、归入已有任务、或新建任务派给 Worker。
-import { nearbyDecision } from '../mobile/nearby.ts';
+import { isComplexNearbyRequest, nearbyDecision } from '../mobile/nearby.ts';
 import { isValidWriteAction, validAndroidPackage, validAppName } from '../mobile/runtime.ts';
 import { ORCHESTRATE_TOOLS, type OrchestrateStep } from '../plugins/workers/orchestrate.ts';
 import { computerDecision } from './computer.ts';
@@ -38,7 +38,7 @@ export const ROUTER_SYSTEM_PROMPT = `你是用户本人的 Personal Agent（本�
   kind=computer_task：在云端 Linux 电脑（真实 Chrome 浏览器、终端和文件）上办事。args={"goal":"<用户的完整要求，保留原话里的网址、关键词和交付要求>"}。仅在运行状态里 computerEnabled=true 或用户明确要求使用云电脑时选用；适合需要真实浏览器交互、抓取整理网页或处理文件的任务。任务在云端执行，本机离线也会继续。它不登录账号、不付款、不提交表单，遇到这些会回来问用户。
   kind=handoff：把某个 harness 会话的上下文接续到另一个 harness。args={"from":"<harness>","sessionId":"<可省略，默认最近一个>","to":"<harness，可省略表示只生成接续说明>","instruction":"<接续后要做什么>"}
   kind=follow_up：harness 会话空闲时仍有未解决的错误或悬而未决的问题，需要跟进。subscribe 填事件的话题ID。
-  kind=mobile_task：在手机 App 里查信息或操作。命中预设场景时使用对应 scenario：nearby_restaurants（附近找餐厅）、meituan_booking（美团餐厅订位）、dianping_booking（大众点评餐厅订位）、meituan_queue（美团排队/取号）、taobao_water（淘宝整箱矿泉水）、event_registration（已核实官网的手机浏览器报名）。只找附近吃饭、聚餐地点或门店候选时用 nearby_restaurants，按美团当前定位搜索，把菜系、商圈等实际关键词放在 args.nearbyQuery；不要进入订位表单或使用 bookingTarget。用户说“今晚想吃XX，4个人，看看排多久”也使用 meituan_queue。meituan_queue 查询排队等位，args还须提供queueTarget={restaurant:具体门店名,partySize:人数默认4}；用户给了品牌或商圈时先搜索候选，不能把搜索能确定的完整店名反问用户。只有用户明确要求“帮我取号/拿号/排个号”时才加 args.takeTicket=true：系统先只读核对，再单独发确认卡，用户同意后只取一次；只问排多久时不加。任何情况都禁止取消排队。meituan_booking 在美团找餐厅或查看订位信息，dianping_booking 在大众点评。餐厅查询须给 args.bookingTarget={restaurantQuery:品牌与商圈关键词用空格分隔,partySize:已知人数,time:已知24小时制时间,date:已知日期（YYYY-MM-DD，或用户说的今天/明天/后天）}，例如 restaurantQuery="陶陶居 万象城"，partySize=4，time="19:00"。没有人数时间则省略对应字段，先搜索。用户明确要求大众点评时必须使用 dianping_booking，不能承诺点评而执行美团；taobao_water 仅在淘宝验证整箱矿泉水的规格和配送页面。均不提交订单或预订、不付款、不拨号、不发送消息。美团订位用这个；明确要求打电话才选 phone_call。
+  kind=mobile_task：在手机 App 里查信息或操作。所有 mobile_task 必须在 args 中提供 goal（写清用户的完整目标要求）。命中预设场景时使用对应 scenario：nearby_restaurants（附近找餐厅）、meituan_booking（美团餐厅订位）、dianping_booking（大众点评餐厅订位）、meituan_queue（美团排队/取号）、taobao_water（淘宝整箱矿泉水）、event_registration（已核实官网的手机浏览器报名）。nearby_restaurants 仅用于按手机当前定位找简单菜系或餐厅候选，且不含指定城市/地标/酒店和预算/人均/聚餐条件筛选（同时填写 args.goal 和简洁的 args.nearbyQuery，如“粤菜”“火锅”，不要进入订位表单或使用 bookingTarget）；只要用户指定了具体城市/地标/酒店/商圈（如“杭州黄龙饭店附近”）或带有预算、人均、聚餐场景、包间、停车等复杂筛选条件，一律改用 scenario="generic_mobile"（appName 填“美团”或用户指定 App，goal 写清全部条件，不下单不预订）。用户说“今晚想吃XX，4个人，看看排多久”也使用 meituan_queue。meituan_queue 查询排队等位，args还须提供queueTarget={restaurant:具体门店名,partySize:人数默认4}；用户给了品牌或商圈时先搜索候选，不能把搜索能确定的完整店名反问用户。只有用户明确要求“帮我取号/拿号/排个号”时才加 args.takeTicket=true：系统先只读核对，再单独发确认卡，用户同意后只取一次；只问排多久时不加。任何情况都禁止取消排队。meituan_booking 在美团找餐厅或查看订位信息，dianping_booking 在大众点评。餐厅查询须给 args.bookingTarget={restaurantQuery:品牌与商圈关键词用空格分隔,partySize:已知人数,time:已知24小时制时间,date:已知日期（YYYY-MM-DD，或用户说的今天/明天/后天）}，例如 restaurantQuery="陶陶居 万象城"，partySize=4，time="19:00"。没有人数时间则省略对应字段，先搜索。用户明确要求大众点评时必须使用 dianping_booking，不能承诺点评而执行美团；taobao_water 仅在淘宝验证整箱矿泉水的规格和配送页面。均不提交订单或预订、不付款、不拨号、不发送消息。美团订位用这个；明确要求打电话才选 phone_call。
   报名官网已核实且用户要实际报名或查看报名表时，使用 mobile_task，scenario=event_registration，registrationTarget={"url":"已核实的完整 HTTPS 报名入口"}，goal 写明要在手机浏览器进入官网报名流程。从手机实际页面读票种、登录或填写要求再询问，不能笼统回复不支持报名，也不能假设资料字段。未选票种时不擅自选择。用户仅问规则、价格时继续公开查询。
   kind=phone_call：替用户打电话问事情（订位/问位、咨询）。args={"phone":"<对方电话，必须由用户提供，不要编>","restaurant":"<餐厅名，订位时>","date":"今天","time":"18:00","party_size":2,"extra":"<其他要求>","goal":"<非订位的咨询目的>","callee":"<对方名称>","context":"<已知信息>"}。订位/问位一律填 restaurant+date+time+party_size（不要写进 goal）；restaurant/callee 必须照用户原话完整抄写（含"测试"之类前缀，不删不改）；用户没说的字段不填（不要编 context）。用户没给电话号码时仍可新建任务，Worker 会向用户要号码。只问不订。
   kind=orchestrate：跨应用/跨通道串联执行（Plan → Execute → Observe → Replan/Fallback）。适用于必须由多个工具衔接完成的任务，例如“云电脑或公开检索查攻略/入口 → 手机下单预览”、“美团闪购与淘宝同时跨 App 比价”、或需要失败自动换路线的复杂任务。args={"goal":"总体目标","steps":[{"title":"步骤说明","tool":"computer_task|public_lookup|mobile_task|phone_call|context_recall","args":{...},"fallback":{"title":"可选备选步骤","tool":"...","args":{...}}}] }。最多 6 步；前一步的结论会自动传给下一步。
@@ -116,6 +116,30 @@ function lookupDecision(query: string): RouterDecision {
 
 const foregroundCue = /(?:当前|眼前|屏幕上|前台|正打开|现在打开|已经打开|这个|this|current)\s*(?:手机上?的?)?\s*(?:app|应用|表单|页面|界面|screen|form)/iu;
 const WEB_DOMAIN_TLD = /\.(?:com|cn|net|org|io|ai|dev|gov|edu|co|me|tv|cc|xyz|top|site|vip|hk|sg|uk|jp)$/i;
+
+function normalizeMobileDecision(decision: RouterDecision, event: InboundEvent, _tasks: Task[]): RouterDecision {
+  if (decision.action !== 'new_task' || decision.kind !== 'mobile_task') return decision;
+  const args: Record<string, unknown> = { ...(decision.args ?? {}) };
+  const existingGoal = typeof args.goal === 'string' ? args.goal.trim() : '';
+  const rawNearby = typeof args.nearbyQuery === 'string' ? args.nearbyQuery.trim() : '';
+  const fallbackGoal =
+    existingGoal ||
+    (event.kind === 'dm' ? event.text.trim() : '') ||
+    (rawNearby ? `在美团搜索附近${rawNearby}` : '') ||
+    decision.title.trim();
+  if (!existingGoal && fallbackGoal) args.goal = fallbackGoal;
+  if (args.scenario === 'nearby_restaurants' && isComplexNearbyRequest(args.nearbyQuery, event.text)) {
+    const rawApp = typeof args.appName === 'string' ? args.appName.trim() : '';
+    const appName = rawApp && validAppName(rawApp)
+      ? rawApp
+      : (/大众点评|点评/u.test(event.text) && !/美团/u.test(event.text) ? '大众点评' : '美团');
+    args.scenario = 'generic_mobile';
+    args.appName = appName;
+    delete args.nearbyQuery;
+    args.goal = existingGoal || event.text.trim() || decision.title.trim();
+  }
+  return { ...decision, args };
+}
 
 function groundGenericTarget(decision: RouterDecision, event: InboundEvent, tasks: Task[]): RouterDecision {
   if (decision.action !== 'new_task' && decision.action !== 'append') return decision;
@@ -202,7 +226,8 @@ function groundOrchestrateStep(step: unknown, title: string, event: InboundEvent
         return { step: { title: typeof raw.title === 'string' ? raw.title : '核对官方报名入口', tool: 'public_lookup', args: { query: String(args.goal ?? event.text) } } };
       }
     }
-    const checked = groundGenericTarget({ action: 'new_task', kind: 'mobile_task', title: typeof raw.title === 'string' ? raw.title : title, args }, event, tasks);
+    const normalized = normalizeMobileDecision({ action: 'new_task', kind: 'mobile_task', title: typeof raw.title === 'string' ? raw.title : title, args }, event, tasks);
+    const checked = groundGenericTarget(normalized, event, tasks);
     if (checked.action !== 'new_task') return { reject: checked };
     args = checked.args ?? args;
   }
@@ -384,7 +409,11 @@ export class LlmRouter implements RouterProvider {
         ],
         { json: true },
       );
-      const decision = groundOrchestrateDecision(groundGenericTarget(parseDecision(raw, taskList, event.kind), event, taskList), event, taskList);
+      const decision = groundOrchestrateDecision(
+        groundGenericTarget(normalizeMobileDecision(parseDecision(raw, taskList, event.kind), event, taskList), event, taskList),
+        event,
+        taskList,
+      );
       this.trace?.({
         at: new Date().toISOString(),
         ...(ctx.requestId ? { requestId: ctx.requestId } : {}),
