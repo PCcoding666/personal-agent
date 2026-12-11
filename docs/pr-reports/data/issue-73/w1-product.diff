@@ -1,0 +1,62 @@
+diff --git a/src/control/service.ts b/src/control/service.ts
+index 59a8a5a..14ad3eb 100644
+--- a/src/control/service.ts
++++ b/src/control/service.ts
+@@ -114,6 +114,7 @@ export class ControlService {
+   readonly context: ContextStore;
+   private now: Clock;
+   private listeners = new Set<(ownerId: string, msg: OutboundMessage) => void>();
++  private waitReminderListeners = new Set<(taskId: string, deliveredAt: Date) => void>();
+ 
+   constructor(ctx: PluginContext, store: Store, config: AppConfig, now: Clock = () => new Date()) {
+     this.ctx = ctx;
+@@ -136,6 +137,13 @@ export class ControlService {
+     return () => this.listeners.delete(fn);
+   }
+ 
++  /** 订阅「等待提醒成功投递」：watchdog 据此把重启恢复投递的提醒同步记入节流记忆，
++   *  避免新进程节流表为空时对同一片段紧接着再投递一条（#73 W-1）。 */
++  onWaitReminderDelivered(fn: (taskId: string, deliveredAt: Date) => void): () => void {
++    this.waitReminderListeners.add(fn);
++    return () => this.waitReminderListeners.delete(fn);
++  }
++
+   routerContext(event?: StoredEvent): RouterContext {
+     // 访客发起的对话：看不到 owner 的跟踪事项和别人的任务标题；没有上下文权限时，会话召回为空。
+     const guest=this.access.guestOfSource(event?.source);
+@@ -1266,7 +1274,16 @@ export class ControlService {
+         }
+         if (span) this.trace.end(span, receipt?.status === 'deferred' ? 'waiting_user' : 'success', receipt?.status === 'deferred' ? 'channel_buffered' : 'channel_accepted');
+         if (body.nearbyCard && receipt?.status === 'accepted') this.store.acceptNearbyCard(message.id);
+-        else if (!durable || receipt?.status !== 'deferred') this.store.markMessage(message.id, true);
++        else if (!durable || receipt?.status !== 'deferred') {
++          this.store.markMessage(message.id, true);
++          // 等待提醒真正投递成功（含重启恢复补投）才通知节流订阅者；渠道暂存/失败不算已提醒。
++          if (body.waitReminder && body.taskId) {
++            const deliveredAt = this.now();
++            for (const fn of this.waitReminderListeners) {
++              try { fn(body.taskId, deliveredAt); } catch { /* 节流订阅出错不影响投递 */ }
++            }
++          }
++        }
+         else {
+           this.store.markMessage(message.id, false, { error: '渠道暂存：还没有可用的会话令牌', retryAt: this.outboxRetryAt(message.attempts + 1) });
+           if (!body.waitReminder) blockedOwners.add(message.ownerId);
+diff --git a/src/watchdog/watchdog.ts b/src/watchdog/watchdog.ts
+index 8f9057a..0273714 100644
+--- a/src/watchdog/watchdog.ts
++++ b/src/watchdog/watchdog.ts
+@@ -36,6 +36,13 @@ export class Watchdog {
+     this.opts = opts;
+     this.now = now;
+     this.reviewer = reviewer;
++    // 重启恢复（或任何 flush）成功投递等待提醒时同步记入节流记忆：新进程的 reminded 表虽随进程
++    // 重置，但恢复投递的提醒已算「本进程已提醒」，watchdog 紧接着的 tick 不应再对同一片段重复投递
++    // （#73 W-1）。节流窗口仍用本 watchdog 的 remindMinutes，超过窗口的周期性再提醒不受影响。
++    this.control.onWaitReminderDelivered((taskId, deliveredAt) => {
++      const prev = this.reminded.get(taskId);
++      if (!prev || new Date(prev).getTime() < deliveredAt.getTime()) this.reminded.set(taskId, deliveredAt.toISOString());
++    });
+   }
+ 
+   async check(): Promise<WatchdogFinding[]> {

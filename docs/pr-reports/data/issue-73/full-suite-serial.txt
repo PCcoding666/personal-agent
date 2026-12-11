@@ -1,0 +1,15 @@
+# 编排者串行全量（verify2，CI=true，--test-concurrency=1，含 test/property/）
+ℹ tests 371
+ℹ suites 0
+ℹ pass 371
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 109893.556834
+exit=0
+
+## 此前并行跑的环境 flake 归类
+并行首跑/复跑：371/370 过/1 败/0 跳过，唯一失败=computer-browser.test.ts:190 新标签页（已知负载 flake）
+该文件单独串行复跑两次均 10/10 绿（browser-serial-rerun.txt）
+实现者空闲串行全量亦 371/371（见 worker-report.md）
