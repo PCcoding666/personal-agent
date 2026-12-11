@@ -235,13 +235,13 @@
 | 7274 | router parseDecision append 无条件接受 taskId | `{n:0}`（未知 taskId 竟成功） |
 | 7281 | weixin send 删 quiet 跳过 | `{msgs:[{kind:'plain', quiet:true, …}], seed:0}` |
 
-收缩质量说明：kit 只认 AssertionError，谓词里对「收缩产生的非法输入」抛 TypeError 作前置守卫（7222/7224/7233/7251/7252/7261/7262），避免最小反例退化成空输入；7262 另需记录型 trace 才能暴露 errorDetail 泄密（组合错误丢弃 detail）。
+收缩质量说明：kit 只认 AssertionError，谓词里对「收缩产生的非法输入」抛 TypeError 作前置守卫（7224/7233/7251/7252/7261/7262），避免最小反例退化成空输入；7222 不用 TypeError 守卫，而是以 `continue` 跳过无效候选（空值/已被收缩掉的密钥），收缩质量典型仍合理，但「最小反例恒为合法 secret」非严格保证；7262 另需记录型 trace 才能暴露 errorDetail 泄密（组合错误丢弃 detail）。
 
 ## 本轮未覆盖簇（延期原因）
 
 | 簇 | 修复提交 | 延期原因 |
 | --- | --- | --- |
-| phone_call 补充号码重审 | eaa91c9 | 核心在 `src/control/service.ts`，本轮禁改文件（其他 worker 在改） |
+| phone_call 补充号码重审 | eaa91c9 | 核心在 `src/plugins/workers/phone.ts` / `builtin.ts` / `router.ts`（该提交未触禁改的 `service.ts`）；行为已被 `test/phone.test.ts:76` 锚点端到端覆盖（缺号码→提问→答案合并→审批卡），本轮不重复 property 化（已覆盖类延期） |
 | 召回 FTS5 / 点名 harness 加分 | 209749b / a9009c5 / fd9055b | 依赖 FTS5 launcher 与真实召回排序，夹具边界大；a9009c5 的执行器部分已由簇 k 覆盖 |
 | 无线空闲截屏地址 | 56f1385 / 016237d | 涉及真实设备/截屏路径，本轮禁设备调用 |
 | 手机运行器门禁 / 离开 App 不结束 | 93b5b98 / d16f7b7 | Python mobilerun 本机不可解析（已知环境边界） |
