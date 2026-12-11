@@ -1,0 +1,41 @@
+✔ native prompt captures only broker status while WeChat identity replies stay out of PA records (74.41225ms)
+✔ local authenticated registration uses stored profile without reopening a native popup (76.035541ms)
+✔ a restarted service only clears a submitted legacy hold after the broker proves it safe (39.198125ms)
+✔ a restart does not reopen a missing native prompt, and a stale safety check cannot remove a newer hold (50.894666ms)
+✔ legacy wake recovery is claimed once per queued task and paused users get only read-only checks (27.446666ms)
+✔ generic holds use the bound app safety proof and accept the attached USB despite a Wi-Fi default (42.838833ms)
+✔ cancelling the registration aborts an active native prompt and ignores a late save result (61.882292ms)
+✔ private ingress recognizes labeled values without intercepting ordinary privacy language (0.233333ms)
+✔ 自然回复兼容模板表头、全角分隔、带标签、换行和复姓，不需要口令 (1.68275ms)
+✖ 全角、混排、空格分隔、零宽字符的证件号码与带标签私密值都要被识别 (3.964209ms)
+✔ parseIdentity 接受 ⇒ looksLikePrivateIdentity 必为 true（生成器往返性质） (2.437125ms)
+✔ 普通中文对话（含全角数字、零宽字符与分散数字）不被误判为私密资料 (2.198375ms)
+✔ 全角证件号码的私信同样被拦在事件落库之前 (32.994625ms)
+ℹ tests 13
+ℹ suites 0
+ℹ pass 12
+ℹ fail 1
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 765.351334
+
+✖ failing tests:
+
+test at test/private-inbox.test.ts:325:1
+✖ 全角、混排、空格分隔、零宽字符的证件号码与带标签私密值都要被识别 (3.964209ms)
+  AssertionError [ERR_ASSERTION]: 应识别：软 hyphen 分隔
+      at TestContext.<anonymous> (test/private-inbox.test.ts:352:56)
+      at Test.runInAsyncScope (node:async_hooks:226:14)
+      at Test.run (node:internal/test_runner/test:1382:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:960:18)
+      at Test.postRun (node:internal/test_runner/test:1522:19)
+      at Test.run (node:internal/test_runner/test:1447:12)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:960:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: false,
+    expected: true,
+    operator: '==',
+    diff: 'simple'
+  }

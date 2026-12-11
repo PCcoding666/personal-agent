@@ -11,7 +11,8 @@
       "counterexamples": [
         "'证件号码：' + 全角18位（无姓名）→ looksLike=false，ingest 结果 routed 而非 filtered_out",
         "全角/半角混排18位、空格分隔18位、零宽字符(\\u200b\\u200c\\u200d\\ufeff)分隔18位 → looksLike=false",
-        "标签内夹零宽字符（证件\\u200b号码：）→ looksLike=false"
+        "标签内夹零宽字符（证件\\u200b号码：）→ looksLike=false",
+        "独立安全审查补充（Low）：软 hyphen(\\u00ad)、word joiner(\\u2060)、LTR/RTL 标记(\\u200e/\\u200f)、variation selectors(\\ufe00-\\ufe0f) 分隔18位 → looksLike=false（fix1b-before.txt）"
       ],
       "before": {
         "log": "fix1-before.txt",
@@ -22,16 +23,22 @@
         "summary": "tests 13, pass 11, fail 2"
       },
       "after": {
-        "log": "fix1-after.txt",
-        "summary": "tests 13, pass 13, fail 0",
+        "log": "fix1-after.txt / fix1b-after.txt",
+        "summary": "tests 13, pass 13, fail 0（含审查补充变体）",
         "coverage": [
-          "16 个 evasion 变体全部识别（全角带标签/裸号、混排、逐位空格、四种零宽字符、标签夹零宽、全角手机号/护照号标签）",
+          "24 个 evasion 变体全部识别（全角带标签/裸号、混排、逐位空格、零宽系列、软 hyphen、word joiner、LTR/RTL 标记、variation selectors FE00/FE0F、混合不可见字符、标签夹零宽/word joiner、全角手机号/护照号标签）",
           "往返性质生成器：parseIdentity 接受 ⇒ looksLike=true（144/144 变体可解析且全部命中，非空转）",
-          "普通文本生成器：14 主题 × 24 片段 × 3 形态 + 6 边界句 = 1014 句，误判 0",
+          "普通文本生成器：14 主题 × 24 片段 × 3 形态 + 6 边界句 + 14×7 不可见字符主题句 + 7×3 不可见字符数字组句 = 1133 句，误判 0",
           "ingest 级：全角/空格变体私信 filtered_out 且不落库"
-        ]
+        ],
+        "reviewRound": {
+          "finding": "Low：零宽剥离清单遗漏 \\u00ad/\\u2060/\\u200e/\\u200f/\\ufe00-\\ufe0f",
+          "before": "fix1b-before.txt：AssertionError: 应识别：软 hyphen 分隔 (actual: false, expected: true)",
+          "after": "fix1b-after.txt：tests 13, pass 13, fail 0；weixin.test.ts 12/12；生成器 1133 句误判 0",
+          "fix": "剥离类扩展为 /[\\u00ad\\u200b-\\u200f\\u2060\\ufeff\\ufe00-\\ufe0f]/gu（\\u200b-\\u200f 覆盖 200b/200c/200d/200e/200f）；原文分支保留，检测单调不减"
+        }
       },
-      "designNotes": "NFKC 归一化 + 去零宽后跑全部分支；原文分支保留（NFKC 会把全角逗号折叠成半角，可能丢掉原文已命中的边界）；去空白副本只用于裸18位分支，避免普通文本过度命中。过滤方向是 fail-safe（宁可多拦进私密通道）。"
+      "designNotes": "NFKC 归一化 + 去不可见字符（软 hyphen、零宽系列含 LTR/RTL 标记、word joiner、BOM、variation selectors）后跑全部分支；原文分支保留（NFKC 会把全角逗号折叠成半角，可能丢掉原文已命中的边界）；去空白副本只用于裸18位分支，避免普通文本过度命中。过滤方向是 fail-safe（宁可多拦进私密通道）。"
     },
     {
       "id": 2,
@@ -110,7 +117,7 @@
           "其他访客不受影响；CLI pa invite revoke 在服务运行时转发给服务"
         ]
       },
-      "designNotes": "Access 层不导入 ControlService；吊销入口收敛到服务层 revokeInvite，Web 管理端点与 CLI 均走它。竞态处理：取消前重读任务状态，跳过已终态任务，不覆盖已落定结果；worker 完成先于吊销时任务已 done，不在 activeTasks 中，不会被误取消。残留边界：直接调用 access.revokeInvite（绕过服务层，如旧测试/外部脚本）仍只影响排队/等待任务，不会 abort 在跑 worker——这是分层约束下的已知边界。"
+      "designNotes": "Access 层不导入 ControlService；吊销入口收敛到服务层 revokeInvite，Web 管理端点与 CLI 均走它。竞态边界（精确）：取消前重读任务状态，完成早于该重读的任务被跳过；完成发生在重读之后、cancel 命令之前的任务仍会 done→cancelled——与既有用户主动取消语义一致（cancel 命令本身没有终态守卫）。worker 迟到结果在 cancelled 后被 runTask 丢弃。残留边界：直接调用 access.revokeInvite（绕过服务层，如旧测试/外部脚本）仍只影响排队/等待任务，不会 abort 在跑 worker——这是分层约束下的已知边界。"
     },
     {
       "id": 5,
@@ -179,8 +186,8 @@
     "docs/pr-reports/data/issue-64/"
   ],
   "risks": [
-    "NFKC 过度匹配：归一化只增加命中（原文分支保留，单调不减）；去空白副本仅用于裸18位分支。1014 句普通文本生成器误判 0。固有歧义：任何 18 位且第7-8位为19/20的数字串（无论是否真实证件）都会被拦——这是 fail-safe 方向（导入私密通道而非丢弃），与既有 ASCII 行为一致。",
-    "revoke→cancel 竞态：取消前重读状态跳过终态任务；worker 结果在 cancelled 后被 runTask 丢弃。若 worker 恰在吊销前完成，任务已 done 不会被取消（动作已发生，取消无意义）。绕过服务层直接 access.revokeInvite 不 abort 在跑 worker（分层约束，入口已收敛到服务层/管理端点/CLI 转发）。",
+    "NFKC 过度匹配：归一化只增加命中（原文分支保留，单调不减）；去空白副本仅用于裸18位分支。1133 句普通文本生成器（含不可见字符变体）误判 0。固有歧义：任何 18 位且第7-8位为19/20的数字串（无论是否真实证件）都会被拦——这是 fail-safe 方向（导入私密通道而非丢弃），与既有 ASCII 行为一致。",
+    "revoke→cancel 竞态（精确边界）：取消前重读状态，完成早于重读的任务被跳过；完成发生在重读之后、cancel 命令之前的任务仍会 done→cancelled（与既有用户主动取消一致，cancel 命令本身无终态守卫）。worker 迟到结果在 cancelled 后被 runTask 丢弃。绕过服务层直接 access.revokeInvite 不 abort 在跑 worker（分层约束，入口已收敛到服务层/管理端点/CLI 转发）。",
     "requestId 重试上限 5 次：连续 5 次碰撞概率约 2^-240；耗尽返回 null 与修复前行为一致，不会死循环。",
     "clearAgentLeases 仅在 recover() 调用：进程不重启则崩溃租约仍不会过期（本修复范围是重启恢复；运行中崩溃由进程重启覆盖）。"
   ]

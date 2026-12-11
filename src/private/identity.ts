@@ -27,9 +27,10 @@ const LABELED_SECRET=/(?:验证码|(?:登录|账户|账号)?密码|银行卡号|
 const PRIVATE_CMD=/^\s*(?:私密保存\s+)?private\.[a-z_]{1,40}\s*[=＝]\s*\S/iu;
 
 export function looksLikePrivateIdentity(text:string){
-  // 全角数字/字母/冒号经 NFKC 折叠成 ASCII；零宽字符不得拆开号码或标签。
+  // 全角数字/字母/冒号经 NFKC 折叠成 ASCII；不可见字符不得拆开号码或标签。
+  // 覆盖：软 hyphen(U+00AD)、零宽系列(U+200B-200F，含 LTR/RTL 标记)、word joiner(U+2060)、BOM(U+FEFF)、variation selectors(U+FE00-FE0F)。
   // 原文分支保留：NFKC 会改变个别边界字符（如全角逗号→半角），原文命中不能被归一化弄丢。
-  const normalized=text.normalize('NFKC').replace(/[\u200b\u200c\u200d\ufeff]/gu,'');
+  const normalized=text.normalize('NFKC').replace(/[\u00ad\u200b-\u200f\u2060\ufeff\ufe00-\ufe0f]/gu,'');
   // 空格分隔的 18 位号码：去掉全部空白后再查裸号分支（只用于裸号，避免普通文本过度命中）。
   const compact=normalized.replace(/\s+/gu,'');
   const match=(s:string)=>BARE_ID.test(s)||LABELED_DOC.test(s)||LABELED_SECRET.test(s)||PRIVATE_CMD.test(s);

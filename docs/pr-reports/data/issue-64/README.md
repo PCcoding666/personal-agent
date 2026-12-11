@@ -4,6 +4,7 @@
 
 - `counterexample-repro.json` — 结构化汇总：每项修复的反例、before 失败断言摘录、after 通过结果、定向测试计数、变更文件与风险分析。
 - `fix<N>-before.txt` / `fix<N>-after.txt` — 各修复的定向测试原始输出（before 为未修复代码上的失败输出）。
+- `fix1b-before.txt` / `fix1b-after.txt` — 独立安全审查 Low 项补充轮：不可见字符剥离类扩展（软 hyphen、word joiner、LTR/RTL 标记、variation selectors）的反例先失败后通过证据。
 - `fix4-repro-before.txt` / `fix4-repro-after.txt` — 访客任务执行中吊销邀请码的独立复现脚本输出（修复前任务继续跑且结果被采纳；修复后立即 cancelled 且 abort 触发）。
 - `repro-guest-revoke.ts` — 上述复现脚本（合成夹具；`node --no-warnings docs/pr-reports/data/issue-64/repro-guest-revoke.ts`）。
 - `run-<suite>.txt` — 14 个定向测试套件的完整输出（154 通过 / 0 失败）。

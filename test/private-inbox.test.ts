@@ -334,6 +334,14 @@ test('全角、混排、空格分隔、零宽字符的证件号码与带标签�
   '零宽非连接符分隔':zeroWidth(FIXTURE_ID,'\u200c'),
   '零宽连接符分隔':zeroWidth(FIXTURE_ID,'\u200d'),
   'BOM 分隔':zeroWidth(FIXTURE_ID,'\ufeff'),
+  '软 hyphen 分隔':zeroWidth(FIXTURE_ID,'\u00ad'),
+  'word joiner 分隔':zeroWidth(FIXTURE_ID,'\u2060'),
+  'LTR 标记分隔':zeroWidth(FIXTURE_ID,'\u200e'),
+  'RTL 标记分隔':zeroWidth(FIXTURE_ID,'\u200f'),
+  'variation selector FE0F 分隔':zeroWidth(FIXTURE_ID,'\ufe0f'),
+  'variation selector FE00 分隔':zeroWidth(FIXTURE_ID,'\ufe00'),
+  '混合不可见字符分隔':[...FIXTURE_ID].map((c,i)=>c+['\u00ad','\u2060','\u200e','\u200f','\ufe0f','\u200b'][i%6]).join(''),
+  '带标签数字夹 word joiner':'证件号码：'+zeroWidth(FIXTURE_ID,'\u2060'),
   '标签里夹零宽字符':'证件\u200b号码：'+FIXTURE_ID,
   '全角标签冒号与数字':'证件号码：'+fullWidth(FIXTURE_ID),
   '身份证号标签全角':'身份证号：'+fullWidth(FIXTURE_ID),
@@ -379,6 +387,14 @@ test('普通中文对话（含全角数字、零宽字符与分散数字）不�
   ordinary.push(fullWidth(`${t}，${n}`));
  }
  ordinary.push('验证码： ','密码：','手机号：','证件号码：','private.email 是什么','怎么取消排队');
+ // 不可见字符夹在普通文本/普通数字组里：去掉后也不得拼出证件号形态。
+ const invisibles=['\u00ad','\u200b','\u200e','\u200f','\u2060','\ufeff','\ufe0f'];
+ for(const t of topics)for(const zw of invisibles)ordinary.push([...t].join(zw)+'，123456');
+ for(const zw of invisibles){
+  ordinary.push(`订单号 12${zw}34${zw}56${zw}78${zw}90${zw}12 共 3 件`);
+  ordinary.push(`138${zw}0000${zw}0000`);
+  ordinary.push(`前面 5 桌，预计 ${zw}30 分钟`);
+ }
  assert.ok(ordinary.length>500,'生成器规模不足');
  const falsePositives=ordinary.filter(t=>looksLikePrivateIdentity(t));
  assert.deepEqual(falsePositives,[],`普通文本误判 ${falsePositives.length}/${ordinary.length}`);

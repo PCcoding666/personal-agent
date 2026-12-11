@@ -1,16 +1,16 @@
-✔ native prompt captures only broker status while WeChat identity replies stay out of PA records (25.805416ms)
-✔ local authenticated registration uses stored profile without reopening a native popup (14.257042ms)
-✔ a restarted service only clears a submitted legacy hold after the broker proves it safe (11.573459ms)
-✔ a restart does not reopen a missing native prompt, and a stale safety check cannot remove a newer hold (10.546083ms)
-✔ legacy wake recovery is claimed once per queued task and paused users get only read-only checks (13.628375ms)
-✔ generic holds use the bound app safety proof and accept the attached USB despite a Wi-Fi default (11.118291ms)
-✔ cancelling the registration aborts an active native prompt and ignores a late save result (12.338667ms)
-✔ private ingress recognizes labeled values without intercepting ordinary privacy language (0.138ms)
-✔ 自然回复兼容模板表头、全角分隔、带标签、换行和复姓，不需要口令 (1.117208ms)
-✔ 全角、混排、空格分隔、零宽字符的证件号码与带标签私密值都要被识别 (0.267459ms)
-✔ parseIdentity 接受 ⇒ looksLikePrivateIdentity 必为 true（生成器往返性质） (0.80325ms)
-✔ 普通中文对话（含全角数字、零宽字符与分散数字）不被误判为私密资料 (1.903667ms)
-✔ 全角证件号码的私信同样被拦在事件落库之前 (23.803208ms)
+✔ native prompt captures only broker status while WeChat identity replies stay out of PA records (25.763125ms)
+✔ local authenticated registration uses stored profile without reopening a native popup (14.265542ms)
+✔ a restarted service only clears a submitted legacy hold after the broker proves it safe (11.700542ms)
+✔ a restart does not reopen a missing native prompt, and a stale safety check cannot remove a newer hold (12.135708ms)
+✔ legacy wake recovery is claimed once per queued task and paused users get only read-only checks (13.046292ms)
+✔ generic holds use the bound app safety proof and accept the attached USB despite a Wi-Fi default (11.2155ms)
+✔ cancelling the registration aborts an active native prompt and ignores a late save result (14.100792ms)
+✔ private ingress recognizes labeled values without intercepting ordinary privacy language (0.171917ms)
+✔ 自然回复兼容模板表头、全角分隔、带标签、换行和复姓，不需要口令 (1.174ms)
+✔ 全角、混排、空格分隔、零宽字符的证件号码与带标签私密值都要被识别 (0.321958ms)
+✔ parseIdentity 接受 ⇒ looksLikePrivateIdentity 必为 true（生成器往返性质） (0.87575ms)
+✔ 普通中文对话（含全角数字、零宽字符与分散数字）不被误判为私密资料 (2.424833ms)
+✔ 全角证件号码的私信同样被拦在事件落库之前 (10.921584ms)
 ℹ tests 13
 ℹ suites 0
 ℹ pass 13
@@ -18,4 +18,4 @@
 ℹ cancelled 0
 ℹ skipped 0
 ℹ todo 0
-ℹ duration_ms 280.999334
+ℹ duration_ms 266.977291
