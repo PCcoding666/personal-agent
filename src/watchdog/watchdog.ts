@@ -7,8 +7,8 @@ import type { Task } from '../core/types.ts';
 
 export interface WatchdogFinding {
   taskId: string;
-  issue: 'stalled_running' | 'stuck_queued' | 'user_waiting_long' | 'overdue_wake';
-  action: 'redispatched' | 'reminded' | 'reported';
+  issue: 'stalled_running' | 'stuck_queued' | 'user_waiting_long' | 'overdue_wake' | 'expired_null_wake_followup';
+  action: 'redispatched' | 'reminded' | 'reported' | 'closed';
 }
 
 /** 可选的模型复核：判断任务是否偏离目标。默认不启用。 */
@@ -65,6 +65,14 @@ export class Watchdog {
       } else if (t.state === 'waiting_event' && t.wakeAt && minutesSince(t.wakeAt) > this.opts.stallMinutes) {
         this.control.wakeDue();
         findings.push({ taskId: t.id, issue: 'overdue_wake', action: 'redispatched' });
+      } else if (t.state === 'waiting_event' && t.kind === 'follow_up' && !t.wakeAt && minutesSince(t.createdAt) >= 24 * 60) {
+        this.store.updateTask(t.id, {
+          state: 'done',
+          waitingFor: undefined,
+          result: '历史跟进未设到期时间，已超过 24 小时自动归档关闭。',
+        });
+        this.store.unsubscribeTask(t.id);
+        findings.push({ taskId: t.id, issue: 'expired_null_wake_followup', action: 'closed' });
       }
 
       if (this.reviewer && t.state !== 'queued') {

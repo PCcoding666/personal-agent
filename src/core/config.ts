@@ -86,7 +86,7 @@ export const DEFAULT_CONFIG: AppConfig = {
       openclaw: { enabled: 'auto' },
     },
     watchPaths: [],
-    routeSignals: ['session_idle'],
+    routeSignals: [],
     idleMinutes: 20,
     scanIntervalSec: 10,
     batchLimit: 4000,

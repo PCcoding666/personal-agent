@@ -17,6 +17,7 @@ import { ComputerService } from '../src/computer/service.ts';
 import { DEFAULT_DAEMON_CONFIG, type DaemonConfig, type Run } from '../src/computer/types.ts';
 import { mobileTask } from '../src/plugins/workers/mobile.ts';
 import { BuiltinWorker, builtinWorkerPlugin } from '../src/plugins/workers/builtin.ts';
+import { DEFAULT_CONFIG } from '../src/core/config.ts';
 import { KeywordRouter } from '../src/router/router.ts';
 import type { WorkerTools } from '../src/core/plugin.ts';
 import type { MobileOptions, MobileRequest, MobileResult } from '../src/mobile/runtime.ts';
@@ -269,7 +270,7 @@ test('高频失败模式 2 回归：follow_up 保持 expiresAt 到期收敛、�
   // 2) ControlService 在首个 follow_up 仍处于 queued（尚未首次执行填 cp.args，仅在 task_inbox 关联原始事件）时同样去重
   let routerCalls = 0;
   const app = await setup(
-    { approval: { auto: true } },
+    { approval: { auto: true }, context: { ...structuredClone(DEFAULT_CONFIG.context), routeSignals: ['session_idle'] } },
     [
       builtinWorkerPlugin({ defaultCwd: '/tmp', handoffDir: '/tmp', followUpHours: 24 }),
       {
@@ -317,6 +318,40 @@ test('高频失败模式 2 回归：follow_up 保持 expiresAt 到期收敛、�
     assert.equal(routerCalls, 0, 'queued 阶段的同话题 follow_up 必须经 task_inbox 命中去重，禁止重复调 Router');
   } finally {
     await app.control.idle();
+    await app.close();
+  }
+});
+
+test('默认配置剥离编码巡检噪音：routeSignals 默认为空（仅入库供检索、不自动建 follow_up），且 Watchdog 自动清理历史空 wakeAt 僵尸单', async () => {
+  assert.deepEqual(DEFAULT_CONFIG.context.routeSignals, []);
+  const app = await setup({ approval: { auto: true } });
+  try {
+    await app.ingestor.scan();
+    const sid = 'bbbbbbbb-0000-0000-0000-000000000002';
+    const file = app.fx.ccFile.replace('11111111-2222-3333-4444-555555555555', sid);
+    app.append(file, [
+      { type: 'user', sessionId: sid, cwd: '/Users/me/MyProject/x', timestamp: app.now().toISOString(), message: { role: 'user', content: '排查默认不打扰的编译报错 keyword_quiet_probe' } },
+      { type: 'user', sessionId: sid, timestamp: app.now().toISOString(), message: { role: 'user', content: [{ type: 'tool_result', is_error: true, content: 'ERR failed' }] } },
+    ]);
+    await app.ingestor.scan();
+    app.advance(25);
+    await app.ingestor.checkIdle();
+    await app.control.idle();
+
+    // 会话已静默入库可被 MCP / context 检索，但默认不派生任何 follow_up 任务
+    assert.ok(app.control.context.search('keyword_quiet_probe', { limit: 5 }).length >= 1);
+    assert.equal(app.store.activeTasks('me').length, 0);
+
+    // 模拟历史遗留 wake_at IS NULL 的 waiting_event follow_up 僵尸单：超过 24 小时后由 Watchdog 自动收敛归档
+    const zombie = app.store.createTask('me', '历史无到期跟进单', 'follow_up', 'harness');
+    app.store.updateTask(zombie.id, { state: 'waiting_event', waitingFor: 'event', wakeAt: undefined });
+    app.store.subscribe('me', 'qoder:legacy-zombie', zombie.id);
+    app.advance(25 * 60);
+    const findings = await app.watchdog.check();
+    assert.ok(findings.some((f) => f.taskId === zombie.id && f.issue === 'expired_null_wake_followup' && f.action === 'closed'));
+    assert.equal(app.store.getTask(zombie.id)!.state, 'done');
+    assert.equal(app.store.findSubscriber('me', 'qoder:legacy-zombie'), undefined);
+  } finally {
     await app.close();
   }
 });
