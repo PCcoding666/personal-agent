@@ -1,0 +1,17 @@
+✔ checkSigttinReadline 真实仓库通过，拦截未守卫的 readline 与单 isTTY 判定 (2.947ms)
+✔ checkFts5Launcher 真实仓库通过，拦截缺失 FTS5 探测的启动器 (0.928042ms)
+✔ checkTestsWeixinIsolation 真实仓库通过，拦截 setup/createApp 绑定真实微信与 helpers 漂移 (31.20525ms)
+✔ checkTestsWeixinIsolation 拦截嵌套对象之后的 weixin enabled:true（配平括号递归扫描，#74a） (2.018875ms)
+✔ checkSigttinReadline 双 isTTY 必须绑定到 interactive 赋值，未使用的双 isTTY 表达式不能顶替（#74b） (0.726209ms)
+✔ checkFts5Launcher 对无害空白重格式保持语义针（保守空白归一化，#74c） (0.628959ms)
+✔ stripCode 正则字面量感知：含引号正则不吞后续真实违规；正则内违规样例不误报；除法不被当正则（#74d） (1.415125ms)
+✔ runAllGuards 真实仓库全绿且包含新增三层护栏 (59.330833ms)
+ℹ tests 8
+ℹ suites 0
+ℹ pass 8
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 207.349041
+tests exit=0
