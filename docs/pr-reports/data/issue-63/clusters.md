@@ -215,7 +215,7 @@
 | 7213 | router.ts 取号 ack 删「只取一次」 | `{shop:0}` |
 | 7214 | router.ts 删取号否定词检查 | `{shop:0, neg:'取号'}` |
 | 7221 | redact.ts kv 替换追加新可脱敏密钥（二遍再改写） | `{text:'api-key:R9m3I-Ol'}` |
-| 7222 | redact.ts 注释掉 AKIA 模式 | `{text:'AKIAMLV9Y88FQLJ79N03', secrets:[aws]}` |
+| 7222 | redact.ts 注释掉 AKIA 模式 | `{text:'AKIA[已脱敏]', secrets:[aws]}`（AWS key 形反例，值已脱敏） |
 | 7223 | redact.ts 加 `token` 单词过度脱敏 | `'token'` |
 | 7224 | redact.ts kv 正则去 /i（大小写敏感） | `{key:'Secret', sep:':', value:'NxxgRI4a'}` |
 | 7231 | runners dshUsesDashscope 删 `cfg.dashscope !== false` | `{dashscope:'present', disabled:true, …}` |
