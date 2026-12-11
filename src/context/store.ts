@@ -54,7 +54,12 @@ export interface SearchHit extends ContextRecord {
 
 export class ContextStore {
   private db: DatabaseSync;
-  /** 预编译语句缓存：同一条 SQL 只 prepare 一次。add() 原来每条记录 prepare 两条，批量采集时是主要开销。 */
+  /**
+   * 预编译语句缓存：同一条 SQL 只 prepare 一次。add() 原来每条记录 prepare 两条，批量采集时是主要开销。
+   * 注意：动态 SQL 的形状数不受控——search 的 LIKE 条数随查询词数变化（词数由用户/模型决定，
+   * 无 recall 那样的词数上限），records 的 role IN 条数随角色列表变化；每种新形状缓存一条，
+   * 无淘汰，长期运行会随不同查询形状缓慢增长。后续可考虑词数上限或 LRU 淘汰（本次不做）。
+   */
   private stmts = new Map<string, StatementSync>();
   constructor(db: DatabaseSync) {
     this.db = db;

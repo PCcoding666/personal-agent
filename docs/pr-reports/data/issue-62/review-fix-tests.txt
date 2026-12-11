@@ -1,0 +1,48 @@
+=== test/computer-web.test.ts ===
+exit: 0
+ℹ tests 5
+ℹ pass 5
+ℹ fail 0
+ℹ duration_ms 734.564667
+=== test/computer-daemon.test.ts ===
+exit: 0
+ℹ tests 12
+ℹ pass 12
+ℹ fail 0
+ℹ duration_ms 1488.192792
+=== test/connectors.test.ts ===
+exit: 0
+ℹ tests 6
+ℹ pass 6
+ℹ fail 0
+ℹ duration_ms 680.158292
+=== test/control.test.ts ===
+exit: 0
+ℹ tests 22
+ℹ pass 22
+ℹ fail 0
+ℹ duration_ms 1395.309708
+=== test/recall-perf.test.ts ===
+exit: 0
+ℹ tests 2
+ℹ pass 2
+ℹ fail 0
+ℹ duration_ms 217.870833
+=== typecheck ===
+
+> personal-agent@0.2.0 typecheck
+> tsc --noEmit
+
+typecheck: OK
+=== verify:guards ===
+
+> personal-agent@0.2.0 verify:guards
+> node --no-warnings src/main.ts verify guards
+
+✓ [architecture-imports] 已检查 92 个 TS 文件，跨层导入边界干净
+✓ [hygiene-and-secrets] 已检查 92 个源码文件与 16 个报告/CI 文件，零逃生舱与敏感泄露
+✓ [feature-map] 已校验 7 项特性契约（源码、测试、HTTP、CLI、冒烟题号全部对齐）
+verify:guards: OK
+=== desk probe re-measure (scrubbed capture) ===
+steadyAvgMs: 13.92 totalMs: 2197.4
+fallback: {"snapshotFailed":true,"firstExecOk":true,"secondExecOk":true} snapshot: {"multilineRoundTrip":true,"homePresent":true,"pathPresent":true}

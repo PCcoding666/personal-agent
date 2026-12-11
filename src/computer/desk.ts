@@ -47,16 +47,19 @@ export class LocalDesk implements Desk {
   /**
    * 首次 exec 时懒取一次登录 shell 环境：bash -lc 每次启动都要跑一遍 profile（本机 ~1s），
    * 每条命令都付一遍太贵。取到后改用 bash -c + 快照环境，登录时设置的 PATH 等仍然生效。
+   * 采集本身也带 scrubEnv(process.env)：登录 profile 和第三方钩子（nvm/conda/direnv 等）
+   * 在捕获期同样看不到密钥，与原来每条 -lc 命令的脱敏边界一致。
    * 快照失败（报错、超时、输出解析不出 PATH）时退回原来的 -lc 行为。
    * 边界：快照冻结在首次 exec 时刻，此后父进程新增/修改的环境变量不会进入 shell；
-   * 密钥类变量在快照时就经 scrubEnv 过滤，之后父进程新增的密钥也进不来。
+   * 快照只还原「导出的环境变量」，profile 的非环境副作用（umask、ulimit、shell 函数、
+   * shopt、未导出变量）相对 -lc 会丢失。密钥在捕获前与缓存时各过滤一次，之后父进程新增的密钥也进不来。
    */
   private loginEnv(): { env: NodeJS.ProcessEnv; login: boolean } {
     if (this.loginEnvCache) return this.loginEnvCache;
     let state = { env: scrubEnv(process.env), login: true };
     try {
       if (!existsSync(this.opts.workDir)) mkdirSync(this.opts.workDir, { recursive: true });
-      const r = spawnSync('bash', ['-lc', 'env'], { cwd: this.opts.workDir, encoding: 'utf8', timeout: 10_000 });
+      const r = spawnSync('bash', ['-lc', 'env'], { cwd: this.opts.workDir, encoding: 'utf8', timeout: 10_000, env: scrubEnv(process.env) });
       if (!r.error && r.status === 0 && r.stdout) {
         const captured: NodeJS.ProcessEnv = {};
         let lastKey: string | undefined;

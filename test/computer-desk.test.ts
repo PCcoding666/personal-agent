@@ -161,6 +161,29 @@ esac`);
   await assert.rejects(new LocalDesk({ workDir: dir, vncDisplay: ':7', xinput: join(dir, 'missing'), vncconfig }).setVncInput(true), /切换桌面输入失败/);
 });
 
+test('桌面侧：登录环境快照采集时 profile 看不到密钥（捕获前先 scrubEnv）', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'pa-desk-home-'));
+  // 登录 profile 把当时的环境 dump 到文件：采集快照的 spawnSync 若带着未脱敏的环境，
+  // 密钥就会在捕获期暴露给 profile（及 nvm/conda/direnv 一类第三方钩子）并落进这个文件。
+  writeFileSync(join(home, '.bash_profile'), 'env > "$HOME/profile-env.txt"\n');
+  const oldHome = process.env.HOME;
+  process.env.HOME = home;
+  process.env.PA_TEST_API_KEY = 'fixture-api-key-value'; // 命中 scrubEnv 的 API_?KEY 模式
+  try {
+    const desk = new LocalDesk({ workDir: home });
+    const r = await desk.exec('true'); // 首次 exec 触发快照采集
+    assert.equal(r.code, 0);
+    const dump = readFileSync(join(home, 'profile-env.txt'), 'utf8');
+    assert.match(dump, /PATH=/, 'profile 应该真的执行过并 dump 了环境');
+    assert.ok(!dump.includes('fixture-api-key-value'), '快照采集时登录 profile 不应看到密钥值');
+    assert.ok(!dump.includes('PA_TEST_API_KEY'), '密钥变量名也不应出现在采集环境里');
+  } finally {
+    if (oldHome === undefined) delete process.env.HOME;
+    else process.env.HOME = oldHome;
+    delete process.env.PA_TEST_API_KEY;
+  }
+});
+
 function fakeFetch(replies: { status: number; body: unknown }[]) {
   const requests: any[] = [];
   const fn = (async (_url: unknown, init?: { body?: unknown }) => {

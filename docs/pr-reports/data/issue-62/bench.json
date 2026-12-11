@@ -13,36 +13,43 @@
   "optimizations": {
     "1_desk_login_env_snapshot": {
       "files": ["src/computer/desk.ts"],
-      "change": "LocalDesk lazily captures the login environment once per instance via spawnSync('bash', ['-lc', 'env'], { cwd: workDir, timeout: 10s }), parses KEY=VALUE lines (multi-line values re-joined), applies scrubEnv, caches it; subsequent execs use spawn('bash', ['-c', command], { env: cachedEnv }) with detached process group, stdio, timeout and SIGTERM+2s SIGKILL semantics unchanged. Snapshot failure (error/non-zero exit/timeout/no PATH) caches a permanent fallback to the original '-lc' + scrubEnv(process.env) behavior.",
+      "change": "LocalDesk lazily captures the login environment once per instance via spawnSync('bash', ['-lc', 'env'], { cwd: workDir, timeout: 10s, env: scrubEnv(process.env) }), parses KEY=VALUE lines (multi-line values re-joined), applies scrubEnv again to the captured env, caches it; subsequent execs use spawn('bash', ['-c', command], { env: cachedEnv }) with detached process group, stdio, timeout and SIGTERM+2s SIGKILL semantics unchanged. Snapshot failure (error/non-zero exit/timeout/no PATH) caches a permanent fallback to the original '-lc' + scrubEnv(process.env) behavior. The capture-time env: scrubEnv(process.env) was added by the independent-review security fix (see reviewFixes): the initial implementation inherited unscrubbed process.env at capture, exposing secrets to the login profile and third-party hooks.",
       "probe": "probe-desk.mjs: 20 sequential desk.exec('echo ok') with a tmp workDir",
       "before": { "firstMs": 995.23, "totalMs": 13846.4, "avgMs": 692.32, "medianMs": 678.43, "steadyAvgMs": 676.38, "raw": "before-desk.json" },
-      "after": { "firstMs": 983.44, "totalMs": 1035.9, "avgMs": 51.79, "medianMs": 2.76, "steadyAvgMs": 2.76, "raw": "after-desk.json" },
-      "speedup": { "steadyStatePerExec": "245x (676.38ms -> 2.76ms)", "total20Execs": "13.4x (13846ms -> 1036ms, includes one-time ~1s snapshot)" },
+      "after": { "firstMs": 669.53, "totalMs": 721.4, "avgMs": 36.07, "medianMs": 2.68, "steadyAvgMs": 2.73, "raw": "after-desk.json", "note": "re-measured after the review security fix (scrubbed capture env); steady-state unchanged (pre-fix measurement: 2.76ms steady / 1035.9ms total). One transient 13.92ms steady reading was machine load (load avg 18); a quiet re-run reproduced 2.73ms." },
+      "speedup": { "steadyStatePerExec": "~248x (676.38ms -> 2.73ms)", "total20Execs": "19.2x (13846ms -> 721ms, includes one-time snapshot whose cost varies with machine load)" },
       "vncTestTiming": {
         "note": "VNC toggle test lives in test/computer-desk.test.ts (桌面输入开关); it issues ~30 shell execs across 5 LocalDesk instances.",
         "before": { "vncTestInFileMs": 41436.6, "wholeDeskFileMs": 49437.2, "vncOnlyPatternRunMs": 65673.1, "vncOnlyNote": "standalone pattern run was inflated by machine load; in-file duration is the cleaner comparison" },
         "after": { "vncTestInFileMs": 9735.0, "wholeDeskFileMs": 15763.7, "vncOnlyPatternRunMs": 8869.8 },
         "speedup": { "vncTestInFile": "4.3x", "wholeDeskFile": "3.1x (remaining time is intentional sleep/timeout/kill-wait assertions plus one ~1s snapshot per new LocalDesk instance)" }
       },
-      "edgeCaseProbe": { "raw": "after-desk-fallback.json", "snapshotFailureFallsBackToLc": true, "fallbackExecsSucceed": true, "multilineEnvValueRoundTrip": true, "homePresent": true, "pathPresent": true },
+      "edgeCaseProbe": { "raw": "after-desk-fallback.json", "snapshotFailureFallsBackToLc": true, "fallbackExecsSucceed": true, "multilineEnvValueRoundTrip": true, "homePresent": true, "pathPresent": true, "note": "re-run after the review security fix; all checks still pass" },
+      "securityCounterexampleTest": {
+        "test": "test/computer-desk.test.ts: 桌面侧：登录环境快照采集时 profile 看不到密钥（捕获前先 scrubEnv）",
+        "design": "HOME pointed at a tmp dir whose .bash_profile runs `env > \"$HOME/profile-env.txt\"`; PA_TEST_API_KEY (matches scrubEnv's API_?KEY pattern) set to a fixture value; first exec on a fresh LocalDesk triggers capture; asserts the profile dump contains neither the secret value nor the variable name.",
+        "beforeFix": { "result": "FAIL (as required)", "tests": 7, "pass": 6, "fail": 1, "assertion": "快照采集时登录 profile 不应看到密钥值", "raw": "review-fix-test-before.log" },
+        "afterFix": { "result": "PASS", "tests": 7, "pass": 7, "fail": 0, "raw": "review-fix-test-after.log" }
+      },
       "tradeoffs": [
         "Environment snapshot is frozen at first exec per LocalDesk instance: env vars added/changed in the parent process afterwards are not visible to later execs (daemons are long-lived; login profile changes need a restart).",
-        "Secrets scrubbed at capture time; secrets added to the parent env later never reach the shell (strictly safer than before).",
+        "Secrets: agent commands never see secret-looking vars (unchanged from origin/main's per-command scrubEnv). After the review fix, the capture-time spawnSync also runs with scrubEnv(process.env), so the login profile and third-party hooks (nvm/conda/direnv) no longer see secrets at capture either — restoring origin/main's exposure boundary. The initial snapshot implementation DID expose unscrubbed env at capture (a regression vs origin/main, caught by independent review, fixed and covered by the counterexample test above); the earlier 'strictly safer than before' claim was false and is retracted. Secrets added to the parent env after capture never reach the shell.",
+        "bash -c + env snapshot reproduces only EXPORTED environment variables; non-env login-profile side effects (umask, ulimit, shell functions, shopt options, non-exported variables) are lost compared to -lc.",
         "One-time spawnSync blocks the event loop ~1s on first exec (same cost previously paid per command).",
-        "Multi-line env values are re-joined heistically from env output; a continuation line that itself looks like KEY=VALUE is inherently ambiguous in `env` output.",
+        "Multi-line env values are re-joined heuristically from env output; a continuation line that itself looks like KEY=VALUE is inherently ambiguous in `env` output.",
         "Snapshot failure is cached per instance (no retry): correctness preserved via -lc fallback, speed not recovered until a new instance."
       ]
     },
     "2_statement_caching": {
       "files": ["src/context/store.ts"],
-      "change": "Private Map<string, StatementSync> cache with a prepare(sql) helper; all 13 ContextStore prepare sites (add x2, setSessionMeta, batchCursor, setBatchCursor, session, recentSessions, records, stats, search x2, bundle errors, cursor, setCursor) routed through it. SQL text unchanged in meaning; dynamic SQL variants (role lists, filters) are cached per distinct string.",
+      "change": "Private Map<string, StatementSync> cache with a prepare(sql) helper; all 14 origin/main ContextStore prepare sites (add x2, setSessionMeta, batchCursor, setBatchCursor, session, recentSessions, records, stats, search x2, bundle errors, cursor, setCursor) routed through it, plus 1 new MAX(id) query added by the search-window change = 15 cached sites. (Earlier revision of this file said 13 — miscount, corrected per independent review.) SQL text unchanged in meaning; dynamic SQL variants are cached per distinct string.",
       "probe": "probe-ingest.mjs: in-memory DatabaseSync, transaction-wrapped add() of 20,000 records (200 sessions, mixed roles, ~100-char Chinese texts); run twice, second reported",
       "before": { "first": { "ms": 1069, "recordsPerSec": 18708 }, "second_reported": { "ms": 1045, "recordsPerSec": 19138 }, "raw": "before-ingest.json" },
       "after": { "first": { "ms": 635.7, "recordsPerSec": 31460 }, "second_reported": { "ms": 517.6, "recordsPerSec": 38642 }, "raw": "after-ingest.json" },
       "speedup": { "reportedRun": "2.0x (1045ms -> 517.6ms; 19,138 -> 38,642 records/s)" },
       "note": "Issue quoted 3-4.4x from a slower baseline machine (5,926-8,619 records/s); this Mac's baseline was already faster, so the same change yields 2.0x here. Direction and mechanism identical.",
       "tradeoffs": [
-        "Cache lives for the ContextStore lifetime; distinct dynamic SQL strings (role-count/filter variants) each get one entry — bounded in practice by the small set of query shapes.",
+        "Cache lives for the ContextStore lifetime with NO eviction and NO term cap. The number of distinct dynamic SQL shapes is NOT a small fixed set: search()'s LIKE-clause count equals the query term count, which is user/model-controlled (unlike recall, which caps short terms at MAX_SHORT_TERMS=6), and records()'s role IN clause varies with the caller's role list. Each distinct shape adds one cached statement, so a long-lived store grows slowly and without bound as new query shapes arrive. Possible follow-up (NOT implemented in this change): cap term count and/or add LRU eviction.",
         "Statements are prepared against the same DatabaseSync the store was constructed with; no cross-db reuse."
       ]
     },
@@ -85,21 +92,44 @@
       "total": { "tests": 53, "pass": 53, "fail": 0 },
       "note": "No load-related reruns needed; all files passed on first attempt after the change."
     },
-    "logs": "before-<file>.log / after-<file>.log, summaries in before-tests.txt / after-tests.txt"
+    "logs": "before-<file>.log / after-<file>.log, summaries in before-tests.txt / after-tests.txt",
+    "reviewFixRerun": {
+      "note": "Re-verification after the independent-review security fix + doc corrections. computer-desk now has 7 tests (added the capture-time scrub counterexample). All files re-run; typecheck and verify:guards re-run. Summary: review-fix-tests.txt; per-file logs: review-fix-<file>.log.",
+      "computer-desk": { "tests": 7, "pass": 7, "fail": 0, "durationMs": 16965.9, "raw": "review-fix-test-after.log" },
+      "computer-web": { "tests": 5, "pass": 5, "fail": 0, "durationMs": 734.6 },
+      "computer-daemon": { "tests": 12, "pass": 12, "fail": 0, "durationMs": 1488.2 },
+      "connectors": { "tests": 6, "pass": 6, "fail": 0, "durationMs": 680.2 },
+      "control": { "tests": 22, "pass": 22, "fail": 0, "durationMs": 1395.3 },
+      "recall-perf": { "tests": 2, "pass": 2, "fail": 0, "durationMs": 217.9 },
+      "total": { "tests": 54, "pass": 54, "fail": 0 }
+    }
   },
   "checks": {
-    "npm run typecheck": { "before": "pass", "after": "pass" },
-    "npm run verify:guards": { "before": "pass (92 TS files, 7 feature contracts)", "after": "pass (92 TS files, 7 feature contracts)" }
+    "npm run typecheck": { "before": "pass", "after": "pass", "reviewFixRerun": "pass" },
+    "npm run verify:guards": { "before": "pass (92 TS files, 7 feature contracts)", "after": "pass (92 TS files, 7 feature contracts)", "reviewFixRerun": "pass (92 TS files, 16 report/CI files, 7 feature contracts)" }
+  },
+  "reviewFixes": {
+    "source": "independent review of codex/issue-62 (parent agent), per AGENTS.md 'fix valid review opinions then re-verify'",
+    "items": [
+      { "severity": "MEDIUM", "finding": "loginEnv() capture spawnSync inherited UNSCRUBBED process.env: login profile and third-party hooks saw secrets at capture time, and `env` printed them to stdout — a relaxation vs origin/main where every -lc exec ran with scrubEnv(process.env).", "fix": "pass env: scrubEnv(process.env) to the capture spawnSync (src/computer/desk.ts).", "evidence": "counterexample test added FIRST and verified to FAIL before the fix (review-fix-test-before.log: 6 pass / 1 fail, assertion '快照采集时登录 profile 不应看到密钥值'), PASS after (review-fix-test-after.log: 7/7)." },
+      { "severity": "LOW", "finding": "missing tradeoff doc: bash -c + snapshot reproduces only exported env; non-env profile side effects lost.", "fix": "added to loginEnv() doc comment and to optimization 1 tradeoffs (umask, ulimit, shell functions, shopt, non-exported vars)." },
+      { "severity": "LOW", "finding": "bench.json 'small fixed set' caveat inaccurate: search term count is user/model-controlled, no term cap, no eviction.", "fix": "corrected optimization 2 tradeoffs and risks to disclose slow unbounded growth per distinct query shape; term-cap/LRU noted as possible follow-up, NOT implemented. Also documented in the stmts Map code comment." },
+      { "severity": "NIT", "finding": "prepare-site count wrong (13).", "fix": "corrected to 14 origin/main sites + 1 new MAX(id) query = 15. (Commit 49d2bd8's message also says 13; kept unamended per no-amend constraint, correction recorded here.)" },
+      { "severity": "claim-correction", "finding": "'strictly safer than before' was false as written.", "fix": "retracted and replaced with accurate statement: agent commands never see secrets (unchanged); capture-time profile env is scrubbed too AFTER the fix; the initial implementation had a capture-time exposure regression vs origin/main, now fixed and regression-tested." }
+    ]
   },
   "filesChanged": [
     "src/computer/desk.ts",
     "src/context/store.ts",
     "src/context/recall.ts",
+    "test/computer-desk.test.ts (capture-time scrub counterexample test)",
+    ".gitignore (data/ -> /data/ so this evidence dir is committable)",
     "docs/pr-reports/data/issue-62/ (probes + before/after evidence)"
   ],
   "risks": [
-    "Desk: frozen env snapshot may surprise commands that relied on parent-env mutations after the first exec (no such usage found in repo; scrubEnv test still passes). Fallback path verified with a failing fake bash.",
+    "Desk: frozen env snapshot may surprise commands that relied on parent-env mutations after the first exec (no such usage found in repo; scrubEnv test still passes). Fallback path verified with a failing fake bash. Capture-time secret exposure regression found by review is fixed and covered by a counterexample test.",
+    "Desk: non-exported login-profile side effects (umask/ulimit/functions/shopt) are not reproduced by the env snapshot; commands needing them would behave differently than under -lc.",
     "Search: short-term queries lose very old matches outside the 20k window (documented, mirrors recall). since/harness/limit/ordering verified by probe.",
-    "Statement cache: unbounded only in theory via arbitrary dynamic SQL shapes; actual query shapes are a small fixed set."
+    "Statement cache: grows slowly without bound as new dynamic SQL shapes arrive (search term count is user/model-controlled; no cap, no eviction). Term-cap/LRU is a possible follow-up, not implemented here."
   ]
 }

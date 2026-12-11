@@ -21,3 +21,12 @@ node --no-warnings docs/pr-reports/data/issue-62/probe-search-semantics.mjs # ha
 ## 定向测试
 
 `node --no-warnings --test test/<file>.test.ts`，文件：computer-desk、computer-web、computer-daemon、connectors、control、recall-perf。前后均 53/53 通过；日志 `*-<file>.log`，耗时 `*-<file>.time`，汇总 `before-tests.txt` / `after-tests.txt`。VNC 开关测试位于 computer-desk.test.ts，另用 `--test-name-pattern='桌面输入开关'` 单独计时（`*-vnc-only.*`）。
+
+## 独立审查修复（review fix）
+
+审查发现快照采集的 spawnSync 继承了未脱敏环境（捕获期 profile 可见密钥）。按「先反例后修复」流程处理：
+
+- 反例测试先行：`review-fix-test-before.log` —— 修复前 7 测 6 过 **1 败**（profile dump 含密钥值）。
+- 修复后：`review-fix-test-after.log` —— computer-desk 7/7 通过；其余五个文件复跑全过（合计 54/54），typecheck 与 verify:guards 复跑通过，汇总 `review-fix-tests.txt`、日志 `review-fix-<file>.log`。
+- desk 探针在修复后复测（`after-desk.json` 已更新），steady 2.73ms 与修复前一致，无性能回归。
+- bench.json 同步更正：prepare 位点计数（14+1=15）、语句缓存无上限增长披露、「strictly safer」不实表述撤回、补充「快照只还原导出环境变量」的取舍。详见 bench.json 的 `reviewFixes`。
