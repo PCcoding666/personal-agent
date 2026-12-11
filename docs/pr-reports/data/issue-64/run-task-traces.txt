@@ -1,0 +1,19 @@
+✔ task list pages all sources, filters state, and excludes other owners (60.49325ms)
+✔ same-session tasks have isolated spans, messages and mobile runs without DB writes (31.755917ms)
+✔ legacy tasks explicitly lack detailed spans; ambiguous shared traces fail closed (21.670916ms)
+✔ evidence belongs to exact task; rejects request/log paths, symlinks and traversal (31.7175ms)
+✔ a completed protected run cannot reveal its historical captures or internal summary after the hold clears (23.420084ms)
+✔ read endpoints reject nonlocal Host, cross-origin and mutations before serving content (24.689375ms)
+✔ public task text redacts credentials and never exports checkpoint or raw event payload (20.65975ms)
+✔ standalone viewer reads legacy DB without schema writes or action endpoints (172.241042ms)
+✔ traces endpoints reject invalid ids, isolate owners, fail closed on ambiguous traceId and redact router logs (27.617125ms)
+✔ pre-migration legacy DB without request_id columns works read-only with 0 writes (162.332ms)
+✔ task trace forwards sanitized errorCause, drops unsafe causes, and summarizes provider_connection_error (19.10475ms)
+ℹ tests 11
+ℹ suites 0
+ℹ pass 11
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 761.080709

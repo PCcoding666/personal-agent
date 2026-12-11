@@ -1,0 +1,16 @@
+✔ requestId 生成、去重幂等、无任务直接回复与路由失败均可独立查询 (75.470541ms)
+✔ new_task + append 多轮请求：各自保留步骤级 requestId，router.log 与轨迹双向可查 (40.810667ms)
+✔ runMobile 独立运行写 requestId 并保持 runId 为 UUID，可通过 /api/traces/:reqId 查到 (2635.778917ms)
+✔ HTTP chat/ask/lab 入口返回 requestId 与响应头，工作台 snapshot 透出 requestId (41.402ms)
+✔ pa trace CLI 以只读模式查询 requestId 与 --recent，0 DB 写入 (580.387667ms)
+✔ new_task -> waiting_event -> append -> done 续跑将 worker/result_send/消息归因到触发本次续跑的 req2 (16.854458ms)
+✔ 强制相同 requestId 的两条不同事件都要落库，且各自拿到不同的 requestId；真重复仍去重 (0.877917ms)
+✔ ingest 公共入口：requestId 碰撞的第二条消息不被当成 duplicate (10.816125ms)
+ℹ tests 8
+ℹ suites 0
+ℹ pass 8
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 3618.02875

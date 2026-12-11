@@ -1,0 +1,16 @@
+✔ an uncertain image acknowledgement parks the result and prevents a hint or resend (17.403458ms)
+✔ two simultaneous drainers with separate SQLite connections send each result and hint once (17.06775ms)
+✔ a rejected card keeps its hint waiting and a different binding receives neither message (10.842166ms)
+✔ an unknown prompt acknowledgement does not revoke or repeat an accepted result (13.265834ms)
+✔ private and multiline provider fields cannot enter a result card (4.3195ms)
+✔ after prolonged rejection neither an expired card nor its hint gets delivered (10.335875ms)
+✔ a delayed hint expires even when its original image was accepted (9.965792ms)
+✔ after a WeChat rebind the router context omits conversations from the previous binding (10.162958ms)
+ℹ tests 8
+ℹ suites 0
+ℹ pass 8
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 249.024792

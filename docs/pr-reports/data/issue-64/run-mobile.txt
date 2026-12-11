@@ -1,0 +1,27 @@
+✔ 验证码保存为等待人工，明确完成后继续同一只读任务并单独记录等待 (24.918375ms)
+✔ 美团订位走手机任务，明确打电话仍走电话任务 (0.436375ms)
+✔ 淘宝矿泉水测试明确选择购物预览场景 (0.079208ms)
+✔ 手机任务接入控制服务，预览成功只报告表单验证并附证据 (12.218542ms)
+✔ 手机连接失败不能报告任务成功 (10.844834ms)
+✔ queue queries route separately from bookings and carry explicit shop and default party (0.496625ms)
+✔ queue worker preserves target and never reports a number obtained (10.1445ms)
+✔ 取号请求先只读核对，然后直接取号，不再单独确认 (11.232959ms)
+✔ 取号文案与直接取号行为一致：不再承诺单独确认（Issue #64） (0.220042ms)
+✔ 只问排多久时绝不进入取号；距离太远时不发取号确认 (11.660375ms)
+✔ 门店休息中是查完的答复：不报失败、不提取号；要求取号时也不进入取号 (15.432709ms)
+✔ 已点击取号但结果不明时如实报告 (10.5905ms)
+✔ queue worker rejects a fabricated success with no matched shop snapshot (12.075916ms)
+✔ 手机任务轨迹关联接收、路由、审批等待、执行及回传，等待单独计时 (12.661291ms)
+✔ 今晚想吃具体门店的自然查询无需美团关键词，个人也解析人数 (0.10475ms)
+✔ 规则拒绝在任务轨迹保持 blocked，不变成设备故障 (10.546ms)
+✔ 真实页面信息不完整时回传缺口，保留 incomplete 且不冒充订位成功 (10.355458ms)
+✔ booking request carries an absolute date anchored to the original task instead of losing 明天 (10.893833ms)
+✔ mobileTask synthesizes goal from nearbyQuery and still fails when all goal sources are empty (15.763917ms)
+ℹ tests 19
+ℹ suites 0
+ℹ pass 19
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 330.175875

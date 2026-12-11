@@ -1,0 +1,4 @@
+before revoke: {"id":"task_ed7cd150","state":"running"}
+mode: service-level revokeInvite
+after revoke: {"id":"task_ed7cd150","state":"cancelled","result":"邀请码已失效，任务已取消。","abortSignalFired":true}
+final: {"state":"cancelled","result":"邀请码已失效，任务已取消。"}

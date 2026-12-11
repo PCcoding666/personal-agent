@@ -1,0 +1,30 @@
+✖ 重启恢复清掉崩溃遗留的 agent 操作权，人工接管保留（Issue #64） (17.428209ms)
+ℹ tests 1
+ℹ suites 0
+ℹ pass 0
+ℹ fail 1
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 218.386583
+
+✖ failing tests:
+
+test at test/control.test.ts:199:1
+✖ 重启恢复清掉崩溃遗留的 agent 操作权，人工接管保留（Issue #64） (17.428209ms)
+  AssertionError [ERR_ASSERTION]: agent 租约应被清除
+  + actual - expected
+  
+  + 'agent:t-crash'
+  - undefined
+  
+      at TestContext.<anonymous> (test/control.test.ts:210:10)
+      at async Test.run (node:internal/test_runner/test:1389:7)
+      at async startSubtestAfterBootstrap (node:internal/test_runner/harness:387:3) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: 'agent:t-crash',
+    expected: undefined,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
