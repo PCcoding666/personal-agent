@@ -70,7 +70,7 @@ before(async () => {
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   downloads = mkdtempSync(join(tmpdir(), 'pa-dl-'));
   chrome = await launchChrome();
-  browser = await CdpBrowser.connect(chrome.debugUrl, { downloadDir: downloads, canAct: () => agentTurn });
+  browser = await CdpBrowser.connect(chrome.debugUrl, { downloadDir: downloads, allowPrivateHosts: ['127.0.0.1'], canAct: () => agentTurn });
 });
 
 after(async () => {

@@ -1,4 +1,4 @@
-// 打电话任务（phone_call）：调用 voice-bot 的电话工具接口（~/MyProject/voice-bot/TOOL_API.md）。
+// 打电话任务（phone_call）：调用本地 voice-bot 电话桥接 HTTP 接口（POST /calls、GET /calls/:id）。
 // 流程：整理拨打计划 → 审批（与计划绑定）→ 登记操作（重启后不重拨）→ POST /calls → 定时查 GET /calls/{id} → 回报结论。
 import { createHash } from 'node:crypto';
 import type { WorkerTools } from '../../core/plugin.ts';

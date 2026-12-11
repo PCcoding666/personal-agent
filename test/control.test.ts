@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { redact } from '../src/context/redact.ts';
 import { queryTerms } from '../src/context/recall.ts';
 import { renderBundle } from '../src/context/store.ts';
+import { DEFAULT_CONFIG } from '../src/core/config.ts';
 import type { WorkerRuntime } from '../src/core/plugin.ts';
 
 test('采集：Claude Code 与 Codex 会话归一入库，脱敏，历史回灌不产生事件', async () => {
@@ -128,8 +129,8 @@ test('接续：整理 claude-code 会话的上下文并交给 codex 继续（审
   await app.close();
 });
 
-test('会话空闲且有错误 → 跟进任务；恢复并正常结束 → 自动关闭', async () => {
-  const app = await setup();
+test('会话空闲且有错误（显式开启 routeSignals: session_idle 时） → 跟进任务；恢复并正常结束 → 自动关闭', async () => {
+  const app = await setup({ context: { ...structuredClone(DEFAULT_CONFIG.context), routeSignals: ['session_idle'] } });
   await app.ingestor.scan();
   // 新会话出现（文件刚修改）
   const file = app.fx.ccFile.replace(CC_SESSION, 'aaaaaaaa-0000-0000-0000-000000000001');

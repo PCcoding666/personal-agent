@@ -4,7 +4,7 @@
 //   pa status          显示已接入的 harness、会话数、可用执行器
 //   pa approve <审批ID> / pa reject <审批ID>
 //   pa weixin login    扫码把「微信 ClawBot」绑定到本服务（凭证存 data/weixin/）；weixin status / logout
-//   pa computer …      云电脑：在云端 Linux 桌面执行任务、看实时画面、手动接管（见 docs/computer.md）
+//   pa computer …      云电脑：在云端 Linux 桌面执行任务、看实时画面、手动接管（deploy/computer/deploy.sh）
 // 可选参数：--config <路径>（默认 config/config.json，不存在则用内置默认值）
 import { createInterface } from 'node:readline';
 import { randomUUID } from 'node:crypto';

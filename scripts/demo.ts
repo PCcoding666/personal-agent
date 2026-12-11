@@ -1,9 +1,10 @@
 // 端到端演示（不依赖本机真实会话与模型）：
 // 模拟 Claude Code / Codex 会话 → 采集入库 → 跨 harness 召回 → 派任务审批执行 → 接续 → 会话跟进。
 //   npm run demo
+import { DEFAULT_CONFIG } from '../src/core/config.ts';
 import { setup, dm, CC_SESSION } from '../test/helpers.ts';
 
-const app = await setup();
+const app = await setup({ context: { ...structuredClone(DEFAULT_CONFIG.context), routeSignals: ['session_idle'] } });
 const step = (s: string) => console.log(`\n━━ ${s}`);
 const show = () => console.log(`📨 ${app.last()?.text.split('\n').slice(0, 6).join('\n   ')}`);
 

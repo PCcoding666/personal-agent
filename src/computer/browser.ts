@@ -1,5 +1,6 @@
 // 用 CDP 操作一个真实的 Chrome：读页面（元素编号 + 文字）、点击、输入、按键、滚动、标签页、截图。
 // 鼠标键盘走 Input 域，页面收到的是和真人操作一样的可信事件。
+import { BLOCKED_NAVIGATION_PREFIX, neutralize } from './neutralize.ts';
 import { CdpConnection, CdpError, browserWsUrl } from './cdp.ts';
 import { FOCUS_JS, JS_CLICK, LOCATE_JS, MARK_JS, SELECT_JS, SNAPSHOT_JS, UNMARK_JS } from './page-scripts.ts';
 import type { BrowserLike, PageSnapshot, ScrollDirection, TabInfo } from './types.ts';
@@ -74,10 +75,71 @@ export function normalizeUrl(raw: string): string {
   try {
     url = new URL(withScheme);
   } catch {
-    throw new BrowserActionError(`网址格式不对：${text}`);
+    throw new BrowserActionError(`网址格式不对：${neutralize(text)}`);
   }
-  if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new BrowserActionError(`只能打开 http 或 https 网址，不能打开 ${url.protocol}`);
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new BrowserActionError(`只能打开 http 或 https 网址，不能打开 ${neutralize(url.protocol)}`);
   return url.href;
+}
+
+function isBlockedIpv4(parts: number[]): boolean {
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+  const [a, b] = parts;
+  return (
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    a >= 224 ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 169 && b === 254)
+  );
+}
+
+/** 仅按规范化主机名字面拦截本机回环、私网、tailnet（100.64.0.0/10）与链路本地/云元数据地址。 */
+export function assertPublicBrowserUrl(raw: string, opts: { allowPrivateHosts?: string[] } = {}): string {
+  const url = normalizeUrl(raw);
+  if (url === 'about:blank') return url;
+  const host = new URL(url).hostname.toLowerCase();
+  const bare = host.replace(/^\[|\]$/g, '');
+  let blocked =
+    bare === 'localhost' ||
+    bare.endsWith('.localhost') ||
+    bare === 'localhost.' ||
+    bare.endsWith('.localhost.');
+
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(bare)) {
+    blocked ||= isBlockedIpv4(bare.split('.').map(Number));
+  } else if (bare.includes(':')) {
+    const halves = bare.split('::');
+    const left = halves[0] ? halves[0].split(':') : [];
+    const right = halves[1] ? halves[1].split(':') : [];
+    const fillCount = halves.length === 2 ? 8 - left.length - right.length : 0;
+    if (halves.length > 2 || fillCount < 0) {
+      blocked = true;
+    } else {
+      const words = [...left, ...Array(fillCount).fill('0'), ...right].map((x) => parseInt(x, 16));
+      if (words.length !== 8 || words.some((w) => Number.isNaN(w) || w < 0 || w > 0xffff)) {
+        blocked = true;
+      } else {
+        const first = words[0];
+        blocked ||= words.slice(0, 7).every((n) => n === 0) && (words[7] === 0 || words[7] === 1);
+        blocked ||= (first & 0xfe00) === 0xfc00 || (first & 0xffc0) === 0xfe80;
+        if (words.slice(0, 5).every((n) => n === 0) && (words[5] === 0xffff || (words[5] === 0 && (words[6] !== 0 || words[7] > 1)))) {
+          blocked ||= isBlockedIpv4([words[6] >> 8, words[6] & 0xff, words[7] >> 8, words[7] & 0xff]);
+        }
+      }
+    }
+  }
+
+  const allowed = opts.allowPrivateHosts?.some((h) => {
+    const clean = h.trim().toLowerCase().replace(/^\[|\]$/g, '');
+    return clean === bare || clean === host;
+  });
+  if (blocked && !allowed) {
+    throw new BrowserActionError(`${BLOCKED_NAVIGATION_PREFIX}${neutralize(url)}`);
+  }
+  return url;
 }
 
 interface TargetInfo {
@@ -91,6 +153,8 @@ interface TargetInfo {
 export interface CdpBrowserOptions {
   /** 浏览器下载文件的保存目录；不设置则不改浏览器的下载行为 */
   downloadDir?: string;
+  /** 显式放行的本地/私网主机名（仅供受控本机测试启用） */
+  allowPrivateHosts?: string[];
   /** 现在是不是轮到 Agent 操作。用户手动接管期间返回 false，这时页面弹窗留给用户自己处理 */
   canAct?: () => boolean;
 }
@@ -128,6 +192,10 @@ export class CdpBrowser implements BrowserLike {
 
   get connected(): boolean {
     return !this.cdp.closed;
+  }
+
+  get allowPrivateHosts(): string[] | undefined {
+    return this.opts.allowPrivateHosts;
   }
 
   private async init(): Promise<void> {
@@ -288,11 +356,11 @@ export class CdpBrowser implements BrowserLike {
   }
 
   async navigate(raw: string): Promise<void> {
-    const url = normalizeUrl(raw);
+    const url = assertPublicBrowserUrl(raw, { allowPrivateHosts: this.opts.allowPrivateHosts });
     const session = await this.page();
     const r = await this.cdp.send<{ errorText?: string }>('Page.navigate', { url }, session);
     // 下载链接会报 ERR_ABORTED，这不算打开失败。
-    if (r.errorText && r.errorText !== 'net::ERR_ABORTED') throw new BrowserActionError(`打不开 ${url}：${r.errorText}`);
+    if (r.errorText && r.errorText !== 'net::ERR_ABORTED') throw new BrowserActionError(`打不开 ${neutralize(url)}：${neutralize(r.errorText)}`);
     await this.settle(15_000);
   }
 
@@ -390,11 +458,12 @@ export class CdpBrowser implements BrowserLike {
   }
 
   async newTab(url?: string): Promise<void> {
+    const targetUrl = url ? assertPublicBrowserUrl(url, { allowPrivateHosts: this.opts.allowPrivateHosts }) : undefined;
     const { targetId } = await this.cdp.send<{ targetId: string }>('Target.createTarget', { url: 'about:blank' });
     if (!this.order.includes(targetId)) this.order.push(targetId);
     this.current = targetId;
     this.opened = [];
-    if (url) await this.navigate(url);
+    if (targetUrl) await this.navigate(targetUrl);
   }
 
   private async tabAt(index: number): Promise<TargetInfo> {

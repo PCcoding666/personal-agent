@@ -42,6 +42,7 @@ export interface PageSnapshot {
 export type ScrollDirection = 'up' | 'down' | 'top' | 'bottom';
 
 export interface BrowserLike {
+  readonly allowPrivateHosts?: string[];
   snapshot(opts?: { textOffset?: number; maxText?: number }): Promise<PageSnapshot>;
   screenshot(opts?: { marks?: boolean }): Promise<Buffer>;
   navigate(url: string): Promise<void>;

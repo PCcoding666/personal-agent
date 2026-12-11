@@ -47,7 +47,7 @@ export interface AppConfig {
   };
   phone: { baseUrl: string; dialer?: string; pollSec: number; maxMinutes: number }; // voice-bot 电话工具接口
   mobile: MobileOptions;
-  computer: ComputerOptions; // 云电脑：云端 Linux 桌面，经 SSH 隧道访问（见 docs/computer.md）
+  computer: ComputerOptions; // 云电脑：云端 Linux 桌面，经 SSH 隧道访问（部署脚本 deploy/computer/deploy.sh）
   approvalTtlMinutes: number;
   /** 测试阶段：auto=true 时任务不再发审批卡直接执行（真拨电话除外，仍要审批） */
   approval: { auto: boolean };
@@ -86,7 +86,7 @@ export const DEFAULT_CONFIG: AppConfig = {
       openclaw: { enabled: 'auto' },
     },
     watchPaths: [],
-    routeSignals: ['session_idle'],
+    routeSignals: [],
     idleMinutes: 20,
     scanIntervalSec: 10,
     batchLimit: 4000,
