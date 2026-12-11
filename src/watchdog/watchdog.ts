@@ -36,6 +36,13 @@ export class Watchdog {
     this.opts = opts;
     this.now = now;
     this.reviewer = reviewer;
+    // 重启恢复（或任何 flush）成功投递等待提醒时同步记入节流记忆：新进程的 reminded 表虽随进程
+    // 重置，但恢复投递的提醒已算「本进程已提醒」，watchdog 紧接着的 tick 不应再对同一片段重复投递
+    // （#73 W-1）。节流窗口仍用本 watchdog 的 remindMinutes，超过窗口的周期性再提醒不受影响。
+    this.control.onWaitReminderDelivered((taskId, deliveredAt) => {
+      const prev = this.reminded.get(taskId);
+      if (!prev || new Date(prev).getTime() < deliveredAt.getTime()) this.reminded.set(taskId, deliveredAt.toISOString());
+    });
   }
 
   async check(): Promise<WatchdogFinding[]> {
