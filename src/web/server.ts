@@ -20,6 +20,19 @@ export function serverInfoPath(dbPath: string): string {
   return resolve(dirname(resolve(dbPath)), 'server.json');
 }
 
+/**
+ * server.json 在册且记录的服务进程还活着，但 HTTP 探测可能失败（例如历史回灌占住事件循环数秒）。
+ * 命令行据此区分“服务没开”和“服务在跑但暂时无响应”，后者不能静默走本地直连路径。
+ */
+export function recordedServerAlive(dbPath: string): boolean {
+  try {
+    const info = JSON.parse(readFileSync(serverInfoPath(dbPath), 'utf8'));
+    if (typeof info.pid !== 'number' || !Number.isInteger(info.pid) || info.pid <= 0) return false;
+    try { process.kill(info.pid, 0); return true; }
+    catch (e) { return (e as NodeJS.ErrnoException).code === 'EPERM'; /* 进程存在但属其他用户 */ }
+  } catch { return false; }
+}
+
 function weixinStatus(app: App): { bound: boolean; status?: string; lastPollAt?: string; lastError?: string } {
   const w = app.ctx.sources.get('weixin') as any;
   return w ? { bound: !!w.bound, status: w.status, lastPollAt: w.lastPollAt, lastError: w.lastError } : { bound: false };

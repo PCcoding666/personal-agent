@@ -1,0 +1,21 @@
+✔ native prompt captures only broker status while WeChat identity replies stay out of PA records (25.835375ms)
+✔ local authenticated registration uses stored profile without reopening a native popup (13.44225ms)
+✔ a restarted service only clears a submitted legacy hold after the broker proves it safe (9.704916ms)
+✔ a restart does not reopen a missing native prompt, and a stale safety check cannot remove a newer hold (10.221083ms)
+✔ legacy wake recovery is claimed once per queued task and paused users get only read-only checks (10.374917ms)
+✔ generic holds use the bound app safety proof and accept the attached USB despite a Wi-Fi default (9.236958ms)
+✔ cancelling the registration aborts an active native prompt and ignores a late save result (10.421125ms)
+✔ private ingress recognizes labeled values without intercepting ordinary privacy language (0.135417ms)
+✔ 自然回复兼容模板表头、全角分隔、带标签、换行和复姓，不需要口令 (1.118958ms)
+✔ 全角、混排、空格分隔、零宽字符的证件号码与带标签私密值都要被识别 (0.412458ms)
+✔ parseIdentity 接受 ⇒ looksLikePrivateIdentity 必为 true（生成器往返性质） (0.849084ms)
+✔ 普通中文对话（含全角数字、零宽字符与分散数字）不被误判为私密资料 (2.998041ms)
+✔ 全角证件号码的私信同样被拦在事件落库之前 (8.906ms)
+ℹ tests 13
+ℹ suites 0
+ℹ pass 13
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 279.157542

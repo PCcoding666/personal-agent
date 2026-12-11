@@ -342,6 +342,33 @@ test('全角、混排、空格分隔、零宽字符的证件号码与带标签�
   'variation selector FE00 分隔':zeroWidth(FIXTURE_ID,'\ufe00'),
   '混合不可见字符分隔':[...FIXTURE_ID].map((c,i)=>c+['\u00ad','\u2060','\u200e','\u200f','\ufe0f','\u200b'][i%6]).join(''),
   '带标签数字夹 word joiner':'证件号码：'+zeroWidth(FIXTURE_ID,'\u2060'),
+  // fix1c（独立审查 Medium）：更多不可见字符家族，性质完备剥离前先失败
+  'math invisible U+2061 分隔':zeroWidth(FIXTURE_ID,'\u2061'),
+  'math invisible U+2062 分隔':zeroWidth(FIXTURE_ID,'\u2062'),
+  'math invisible U+2063 分隔':zeroWidth(FIXTURE_ID,'\u2063'),
+  'math invisible U+2064 分隔':zeroWidth(FIXTURE_ID,'\u2064'),
+  'bidi isolate U+2066 分隔':zeroWidth(FIXTURE_ID,'\u2066'),
+  'bidi isolate U+2069 分隔':zeroWidth(FIXTURE_ID,'\u2069'),
+  'bidi embed U+202A 分隔':zeroWidth(FIXTURE_ID,'\u202a'),
+  'bidi override U+202E 分隔':zeroWidth(FIXTURE_ID,'\u202e'),
+  'Arabic letter mark U+061C 分隔':zeroWidth(FIXTURE_ID,'\u061c'),
+  'combining grapheme joiner U+034F 分隔':zeroWidth(FIXTURE_ID,'\u034f'),
+  'VS supplement U+E0100 分隔':zeroWidth(FIXTURE_ID,'\u{e0100}'),
+  'tag U+E0020 分隔':zeroWidth(FIXTURE_ID,'\u{e0020}'),
+  'Hangul filler U+115F 分隔':zeroWidth(FIXTURE_ID,'\u115f'),
+  'Hangul filler U+1160 分隔':zeroWidth(FIXTURE_ID,'\u1160'),
+  'Hangul filler U+3164 分隔':zeroWidth(FIXTURE_ID,'\u3164'),
+  'Hangul filler U+FFA0 分隔':zeroWidth(FIXTURE_ID,'\uffa0'),
+  'braille blank U+2800 分隔':zeroWidth(FIXTURE_ID,'\u2800'),
+  'Mongolian vowel separator U+180E 分隔':zeroWidth(FIXTURE_ID,'\u180e'),
+  'Mongolian FVS U+180B 分隔':zeroWidth(FIXTURE_ID,'\u180b'),
+  'shorthand format U+1BCA0 分隔':zeroWidth(FIXTURE_ID,'\u{1bca0}'),
+  'musical format U+1D173 分隔':zeroWidth(FIXTURE_ID,'\u{1d173}'),
+  'Khmer inherent vowel U+17B4 分隔':zeroWidth(FIXTURE_ID,'\u17b4'),
+  '护照标签夹 U+2062':'护照\u2062号：E12345678',
+  '验证码标签夹 U+180E':'验证\u180e码：834921',
+  'private 命令夹 U+2062':'private.email\u2062＝x',
+  '全角数字夹 tag 字符':[...fullWidth(FIXTURE_ID)].join('\u{e0020}'),
   '标签里夹零宽字符':'证件\u200b号码：'+FIXTURE_ID,
   '全角标签冒号与数字':'证件号码：'+fullWidth(FIXTURE_ID),
   '身份证号标签全角':'身份证号：'+fullWidth(FIXTURE_ID),
@@ -391,6 +418,14 @@ test('普通中文对话（含全角数字、零宽字符与分散数字）不�
  const invisibles=['\u00ad','\u200b','\u200e','\u200f','\u2060','\ufeff','\ufe0f'];
  for(const t of topics)for(const zw of invisibles)ordinary.push([...t].join(zw)+'，123456');
  for(const zw of invisibles){
+  ordinary.push(`订单号 12${zw}34${zw}56${zw}78${zw}90${zw}12 共 3 件`);
+  ordinary.push(`138${zw}0000${zw}0000`);
+  ordinary.push(`前面 5 桌，预计 ${zw}30 分钟`);
+ }
+ // fix1c 诱饵：更多不可见家族夹在普通文本/普通数字组里，剥离后仍不得拼出证件号形态。
+ const decoys=['\u2062','\u2066','\u202a','\u061c','\u034f','\u{e0100}','\u{e0020}','\u3164','\u2800','\u180e','\u{1bca0}','\u{1d173}','\u17b4'];
+ for(const t of topics)for(const zw of decoys)ordinary.push([...t].join(zw)+'，123456');
+ for(const zw of decoys){
   ordinary.push(`订单号 12${zw}34${zw}56${zw}78${zw}90${zw}12 共 3 件`);
   ordinary.push(`138${zw}0000${zw}0000`);
   ordinary.push(`前面 5 桌，预计 ${zw}30 分钟`);

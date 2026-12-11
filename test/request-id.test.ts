@@ -8,6 +8,8 @@ import { randomUUID } from 'node:crypto';
 import { setup, dm } from './helpers.ts';
 import { startWeb } from '../src/web/server.ts';
 import { Store } from '../src/control/store.ts';
+import { Access } from '../src/control/access.ts';
+import { serverInfoPath } from '../src/web/server.ts';
 import { isRequestId, newRequestId } from '../src/control/trace.ts';
 import { LlmRouter } from '../src/router/router.ts';
 import { runMobile } from '../src/mobile/runtime.ts';
@@ -441,4 +443,53 @@ test('ingest 公共入口：requestId 碰撞的第二条消息不被当成 dupli
   } finally {
     await app.close();
   }
+});
+
+// ---- Issue #64 审查补充（Low）：服务进程在跑但探测不到时，CLI 不得静默本地吊销 ----
+
+test('pa invite revoke：server.json 在册且进程活着但探测失败时退出 1 并提示重试，不静默本地吊销', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pa-cli-revoke-'));
+  const dbPath = join(dir, 'pa.db');
+  const configPath = join(dir, 'config.json');
+  // 45999 起的探测端口在测试环境无人监听：连接立即被拒，模拟“服务事件循环被占住、HTTP 无响应”。
+  writeFileSync(configPath, JSON.stringify({ dbPath, owner: { id: 'me', name: '我' }, web: { port: 45999 }, mobile: { artifactsDir: join(dir, 'runs') } }));
+  const makeInvite = (label: string) => {
+    const s = new Store(dbPath);
+    try { return new Access(s.db).createInvite({ label }); } finally { s.close(); }
+  };
+  const revokedAt = (id: string) => {
+    const s = new Store(dbPath);
+    try { return (s.db.prepare('SELECT revoked_at FROM invites WHERE id=?').get(id) as any)?.revoked_at ?? null; } finally { s.close(); }
+  };
+  const run = (id: string) => spawnSync(process.execPath, ['--no-warnings', resolve('src/main.ts'), 'invite', 'revoke', id, '--config', configPath], { encoding: 'utf8', timeout: 60000 });
+
+  // 1) 没有 server.json：服务没开，直接本地吊销成功。
+  const a = makeInvite('无服务');
+  const noServer = run(a.id);
+  assert.equal(noServer.status, 0, noServer.stderr);
+  assert.match(noServer.stdout, /已吊销/);
+  assert.ok(revokedAt(a.id));
+
+  // 2) server.json 在册、pid 活着（本测试进程），但端口无人应答：必须退出 1 提示重试，邀请不得被本地吊销。
+  const b = makeInvite('服务阻塞');
+  writeFileSync(serverInfoPath(dbPath), JSON.stringify({ url: 'http://127.0.0.1:45999', pid: process.pid, startedAt: new Date().toISOString(), adminToken: 'fixture-token' }));
+  const blocked = run(b.id);
+  assert.equal(blocked.status, 1, `应退出 1，实际 stdout=${blocked.stdout} stderr=${blocked.stderr}`);
+  assert.match(blocked.stderr, /服务进程在跑但暂时无响应，请稍后重试/);
+  assert.equal(revokedAt(b.id), null, '探测失败时不得静默本地吊销');
+
+  // 3) pid 已死（进程不存在）：回退本地吊销。
+  writeFileSync(serverInfoPath(dbPath), JSON.stringify({ url: 'http://127.0.0.1:45999', pid: 2147483647, startedAt: new Date().toISOString(), adminToken: 'fixture-token' }));
+  const dead = run(b.id);
+  assert.equal(dead.status, 0, dead.stderr);
+  assert.match(dead.stdout, /已吊销/);
+  assert.ok(revokedAt(b.id));
+
+  // 4) 旧版 server.json 没有 pid 字段：按无服务记录处理，本地吊销。
+  const c = makeInvite('旧记录');
+  writeFileSync(serverInfoPath(dbPath), JSON.stringify({ url: 'http://127.0.0.1:45999', adminToken: 'fixture-token' }));
+  const legacy = run(c.id);
+  assert.equal(legacy.status, 0, legacy.stderr);
+  assert.match(legacy.stdout, /已吊销/);
+  assert.ok(revokedAt(c.id));
 });

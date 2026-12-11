@@ -12,7 +12,8 @@
         "'证件号码：' + 全角18位（无姓名）→ looksLike=false，ingest 结果 routed 而非 filtered_out",
         "全角/半角混排18位、空格分隔18位、零宽字符(\\u200b\\u200c\\u200d\\ufeff)分隔18位 → looksLike=false",
         "标签内夹零宽字符（证件\\u200b号码：）→ looksLike=false",
-        "独立安全审查补充（Low）：软 hyphen(\\u00ad)、word joiner(\\u2060)、LTR/RTL 标记(\\u200e/\\u200f)、variation selectors(\\ufe00-\\ufe0f) 分隔18位 → looksLike=false（fix1b-before.txt）"
+        "独立安全审查补充（Low）：软 hyphen(\\u00ad)、word joiner(\\u2060)、LTR/RTL 标记(\\u200e/\\u200f)、variation selectors(\\ufe00-\\ufe0f) 分隔18位 → looksLike=false（fix1b-before.txt）",
+        "独立安全审查第二轮（Medium，fix1c）：26 个活体探针全部漏检——U+2061-2064 math invisibles、U+180E、U+2066-2069 bidi isolates、U+202A-202E bidi embeds/overrides、U+061C、U+034F、U+E0100 VS supplement、U+E0020 tags、U+115F/1160/3164/FFA0 Hangul fillers、U+2800 braille blank、U+180B、U+17B4、U+1BCA0、U+1D173，以及 '护照\\u2062号：E12345678'、'验证\\u180e码：834921'、'private.email\\u2062＝x'、全角数字+tag 字符（fix1c-probe-before.txt：total 26, evaded 26）"
       ],
       "before": {
         "log": "fix1-before.txt",
@@ -23,22 +24,29 @@
         "summary": "tests 13, pass 11, fail 2"
       },
       "after": {
-        "log": "fix1-after.txt / fix1b-after.txt",
-        "summary": "tests 13, pass 13, fail 0（含审查补充变体）",
+        "log": "fix1-after.txt / fix1b-after.txt / fix1c-after.txt",
+        "summary": "tests 13, pass 13, fail 0（含两轮审查补充变体）",
         "coverage": [
-          "24 个 evasion 变体全部识别（全角带标签/裸号、混排、逐位空格、零宽系列、软 hyphen、word joiner、LTR/RTL 标记、variation selectors FE00/FE0F、混合不可见字符、标签夹零宽/word joiner、全角手机号/护照号标签）",
+          "50 个 evasion 变体全部识别（全角带标签/裸号、混排、逐位空格、零宽系列、软 hyphen、word joiner、LTR/RTL 标记、variation selectors FE00/FE0F、混合不可见字符、标签夹零宽/word joiner、全角手机号/护照号标签；fix1c 新增 math invisibles、bidi isolates/embeds/overrides、U+061C、U+034F、VS supplement、tags、Hangul fillers、braille blank、U+180E/180B、U+17B4、U+1BCA0、U+1D173、标签夹不可见、全角+tag）",
           "往返性质生成器：parseIdentity 接受 ⇒ looksLike=true（144/144 变体可解析且全部命中，非空转）",
-          "普通文本生成器：14 主题 × 24 片段 × 3 形态 + 6 边界句 + 14×7 不可见字符主题句 + 7×3 不可见字符数字组句 = 1133 句，误判 0",
-          "ingest 级：全角/空格变体私信 filtered_out 且不落库"
+          "普通文本生成器：14 主题 × 24 片段 × 3 形态 + 6 边界句 + 14×7 不可见字符主题句 + 7×3 数字组句 + 14×13 fix1c 诱饵主题句 + 13×3 fix1c 数字组句 = 1354 句，误判 0",
+          "ingest 级：全角/空格变体私信 filtered_out 且不落库",
+          "fix1c 探针复核：26/26 CAUGHT，evaded 0（fix1c-probe-after.txt）"
         ],
         "reviewRound": {
           "finding": "Low：零宽剥离清单遗漏 \\u00ad/\\u2060/\\u200e/\\u200f/\\ufe00-\\ufe0f",
           "before": "fix1b-before.txt：AssertionError: 应识别：软 hyphen 分隔 (actual: false, expected: true)",
           "after": "fix1b-after.txt：tests 13, pass 13, fail 0；weixin.test.ts 12/12；生成器 1133 句误判 0",
           "fix": "剥离类扩展为 /[\\u00ad\\u200b-\\u200f\\u2060\\ufeff\\ufe00-\\ufe0f]/gu（\\u200b-\\u200f 覆盖 200b/200c/200d/200e/200f）；原文分支保留，检测单调不减"
+        },
+        "reviewRound2": {
+          "finding": "Medium：枚举黑名单仍不完备，26 个新家族活体探针全部漏检（fix1c-probe-before.txt）",
+          "before": "fix1c-before.txt：AssertionError: 应识别：math invisible U+2061 分隔 (actual: false, expected: true)",
+          "after": "fix1c-after.txt：tests 13, pass 13, fail 0；weixin 12/12、access 22/22、control 23/23；生成器 1354 句误判 0；探针 26/26 CAUGHT",
+          "fix": "改用性质完备的 /[\\p{Default_Ignorable_Code_Point}\\u2800\\ufff9-\\ufffb]/gu（NFKC 之后剥离）。性质核验（fix1c-property-check.txt）：审查清单 27 个码点中 26 个属 Default_Ignorable；U+2800 实测不属该性质（审查描述有误），U+FFF9-FFFB 亦不属——两者作为显式例外并入。范围核验 2060-206F/180B-180E/E0000-E007F/E0100-E01EF/FE00-FE0F/200B-200F/202A-202E/00AD 全覆盖；FFA0/3164 经 NFKC 折叠为 U+1160 后仍被剥离。原文分支与去空白副本保留，检测单调不减。"
         }
       },
-      "designNotes": "NFKC 归一化 + 去不可见字符（软 hyphen、零宽系列含 LTR/RTL 标记、word joiner、BOM、variation selectors）后跑全部分支；原文分支保留（NFKC 会把全角逗号折叠成半角，可能丢掉原文已命中的边界）；去空白副本只用于裸18位分支，避免普通文本过度命中。过滤方向是 fail-safe（宁可多拦进私密通道）。"
+      "designNotes": "NFKC 归一化 + 按 Unicode 性质 Default_Ignorable_Code_Point 剥离不可见字符（显式例外 U+2800、U+FFF9-FFFB）后跑全部分支；不再维护枚举黑名单。原文分支保留（NFKC 会把全角逗号折叠成半角，可能丢掉原文已命中的边界）；去空白副本只用于裸18位分支，避免普通文本过度命中。过滤方向是 fail-safe（宁可多拦进私密通道）。"
     },
     {
       "id": 2,
@@ -145,12 +153,39 @@
         ]
       },
       "designNotes": "仅文案变更，行为不变（行为已被 test/mobile.test.ts pin 住）。"
+    },
+    {
+      "id": 6,
+      "title": "CLI GUARD（审查第二轮 Low）：服务进程在跑但探测失败时 pa invite revoke 静默本地吊销并谎报成功",
+      "files": ["src/web/server.ts", "src/main.ts", "test/request-id.test.ts"],
+      "counterexamples": [
+        "server.json 在册、pid 活着（测试进程），但记录 URL 与端口扫描均无应答（模拟历史回灌占住事件循环）：CLI 仍走本地 Access 吊销，打印『已吊销』且退出 0——登录失效但在跑访客任务不会被中止"
+      ],
+      "before": {
+        "log": "cli-guard-before.txt",
+        "failingAssertions": [
+          "AssertionError: 应退出 1，实际 stdout=已吊销 inv_71339f84 stderr=（0 !== 1）"
+        ],
+        "summary": "targeted 1 test, fail 1（真实 CLI spawn 复现）"
+      },
+      "after": {
+        "log": "cli-guard-after.txt",
+        "summary": "request-id.test.ts 全量 9/9（原 8 个 pinned 行为不变）",
+        "coverage": [
+          "无 server.json → 直接本地吊销成功（服务未运行路径保留）",
+          "server.json 在册 + 活 pid + 探测失败 → 退出 1，stderr『服务进程在跑但暂时无响应，请稍后重试』，邀请 revoked_at 仍为 NULL",
+          "pid 已死（ESRCH）→ 回退本地吊销",
+          "旧版 server.json 无 pid 字段 → 按无服务记录处理，本地吊销",
+          "recordedServerAlive 对 EPERM（进程存在但属其他用户）按活着处理"
+        ]
+      },
+      "designNotes": "新增 web/server.ts recordedServerAlive(dbPath)：读 server.json 的 pid（serve() 启动时已写入 process.pid），process.kill(pid,0) 判活。main.ts revoke 分支在 findServer() 失败后先查它：活着则退出 1 提示重试，不做本地吊销。残留边界：pid 复用（记录进程已死、pid 恰被其他进程占用）会误判为活着而提示重试——方向安全（不会误吊销）；findServer 探测本身耗时不变（记录 URL 8s/端口 1.5s 超时）。"
     }
   ],
   "targetedTestResults": [
     {"file": "test/control.test.ts", "tests": 23, "pass": 23, "fail": 0},
     {"file": "test/private-inbox.test.ts", "tests": 13, "pass": 13, "fail": 0},
-    {"file": "test/request-id.test.ts", "tests": 8, "pass": 8, "fail": 0},
+    {"file": "test/request-id.test.ts", "tests": 9, "pass": 9, "fail": 0},
     {"file": "test/access.test.ts", "tests": 22, "pass": 22, "fail": 0},
     {"file": "test/mobile.test.ts", "tests": 19, "pass": 19, "fail": 0},
     {"file": "test/weixin.test.ts", "tests": 12, "pass": 12, "fail": 0},
@@ -163,7 +198,7 @@
     {"file": "test/weixin-card.test.ts", "tests": 5, "pass": 5, "fail": 0},
     {"file": "test/nearby-outbox.test.ts", "tests": 8, "pass": 8, "fail": 0}
   ],
-  "totals": {"suites": 14, "tests": 154, "pass": 154, "fail": 0},
+  "totals": {"suites": 14, "tests": 155, "pass": 155, "fail": 0},
   "verification": {
     "npm run typecheck": "pass",
     "npm run verify:guards": "pass (architecture-imports / hygiene-and-secrets / feature-map)",
@@ -186,9 +221,10 @@
     "docs/pr-reports/data/issue-64/"
   ],
   "risks": [
-    "NFKC 过度匹配：归一化只增加命中（原文分支保留，单调不减）；去空白副本仅用于裸18位分支。1133 句普通文本生成器（含不可见字符变体）误判 0。固有歧义：任何 18 位且第7-8位为19/20的数字串（无论是否真实证件）都会被拦——这是 fail-safe 方向（导入私密通道而非丢弃），与既有 ASCII 行为一致。",
+    "NFKC 过度匹配：归一化只增加命中（原文分支保留，单调不减）；去空白副本仅用于裸18位分支。1354 句普通文本生成器（含两轮不可见字符诱饵）误判 0。剥离改用 Default_Ignorable_Code_Point 性质类 + 显式例外 U+2800/U+FFF9-FFFB（实测二者不属该性质，审查清单对 U+2800 的描述有误，已用探针核验）。固有歧义：任何 18 位且第7-8位为19/20的数字串（无论是否真实证件）都会被拦——这是 fail-safe 方向（导入私密通道而非丢弃），与既有 ASCII 行为一致。",
     "revoke→cancel 竞态（精确边界）：取消前重读状态，完成早于重读的任务被跳过；完成发生在重读之后、cancel 命令之前的任务仍会 done→cancelled（与既有用户主动取消一致，cancel 命令本身无终态守卫）。worker 迟到结果在 cancelled 后被 runTask 丢弃。绕过服务层直接 access.revokeInvite 不 abort 在跑 worker（分层约束，入口已收敛到服务层/管理端点/CLI 转发）。",
     "requestId 重试上限 5 次：连续 5 次碰撞概率约 2^-240；耗尽返回 null 与修复前行为一致，不会死循环。",
-    "clearAgentLeases 仅在 recover() 调用：进程不重启则崩溃租约仍不会过期（本修复范围是重启恢复；运行中崩溃由进程重启覆盖）。"
+    "clearAgentLeases 仅在 recover() 调用：进程不重启则崩溃租约仍不会过期（本修复范围是重启恢复；运行中崩溃由进程重启覆盖）。",
+    "CLI 吊销守卫按 server.json 的 pid 判活：pid 复用会误判为活着而提示重试（方向安全，不会误吊销）；服务进程活着但 web 监听从未建立（如端口被占）时同样提示重试而非本地吊销。"
   ]
 }

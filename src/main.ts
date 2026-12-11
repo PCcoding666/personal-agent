@@ -21,7 +21,7 @@ import { TaskTraces } from './web/tasks.ts';
 import { DatabaseSync } from 'node:sqlite';
 import { Access, parseApps } from './control/access.ts';
 import {REVIEW_INTERVAL_MS} from './events/cases.ts';
-import { startWeb, serverInfoPath } from './web/server.ts';
+import { startWeb, serverInfoPath, recordedServerAlive } from './web/server.ts';
 import { resolveHarnesses } from './plugins/harness/index.ts';
 import type { OutboundMessage } from './core/plugin.ts';
 import { WeixinState, loginWithQr } from './plugins/channels/weixin.ts';
@@ -176,6 +176,11 @@ async function inviteCommand(args: string[]): Promise<void> {
         const data = await r.json().catch(() => ({})) as { revoked?: boolean; cancelled?: string[]; error?: string };
         if (!r.ok || data.error) { console.error(data.error ?? '吊销失败'); process.exitCode = 1; }
         else console.log(data.revoked ? `已吊销 ${words[0]}${data.cancelled?.length ? `，并取消 ${data.cancelled.length} 个进行中的访客任务` : ''}` : `没有可吊销的邀请：${words[0]}`);
+      } else if (recordedServerAlive(config.dbPath)) {
+        // 服务进程在跑但 HTTP 探测失败（例如历史回灌占住事件循环）：本地吊销只会失效登录，
+        // 不会中止该访客正在执行的任务，还会谎报成功。宁可让管理员稍后重试。
+        console.error('服务进程在跑但暂时无响应，请稍后重试');
+        process.exitCode = 1;
       } else {
         console.log(access.revokeInvite(words[0]) ? `已吊销 ${words[0]}` : `没有可吊销的邀请：${words[0]}`);
       }

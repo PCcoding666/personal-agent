@@ -28,9 +28,12 @@ const PRIVATE_CMD=/^\s*(?:私密保存\s+)?private\.[a-z_]{1,40}\s*[=＝]\s*\S/i
 
 export function looksLikePrivateIdentity(text:string){
   // 全角数字/字母/冒号经 NFKC 折叠成 ASCII；不可见字符不得拆开号码或标签。
-  // 覆盖：软 hyphen(U+00AD)、零宽系列(U+200B-200F，含 LTR/RTL 标记)、word joiner(U+2060)、BOM(U+FEFF)、variation selectors(U+FE00-FE0F)。
+  // 用 Unicode 性质 Default_Ignorable_Code_Point 做性质完备的剥离（Cf 格式字符、零宽系列、双向嵌入/隔离、
+  // variation selectors 含补充区、tags、combining grapheme joiner、Hangul 填充符、Khmer 固有元音、蒙文 FVS 等），
+  // 不再维护易漏的枚举黑名单。两个显式例外：U+2800（braille blank，渲染为空白但非 Default_Ignorable）、
+  // U+FFF9-FFFB（interlinear annotation，可夹在数字间）。
   // 原文分支保留：NFKC 会改变个别边界字符（如全角逗号→半角），原文命中不能被归一化弄丢。
-  const normalized=text.normalize('NFKC').replace(/[\u00ad\u200b-\u200f\u2060\ufeff\ufe00-\ufe0f]/gu,'');
+  const normalized=text.normalize('NFKC').replace(/[\p{Default_Ignorable_Code_Point}\u2800\ufff9-\ufffb]/gu,'');
   // 空格分隔的 18 位号码：去掉全部空白后再查裸号分支（只用于裸号，避免普通文本过度命中）。
   const compact=normalized.replace(/\s+/gu,'');
   const match=(s:string)=>BARE_ID.test(s)||LABELED_DOC.test(s)||LABELED_SECRET.test(s)||PRIVATE_CMD.test(s);
