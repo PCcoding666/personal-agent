@@ -75,12 +75,16 @@ interface ParsedImport {
 
 function extractImports(code: string): ParsedImport[] {
   const results: ParsedImport[] = [];
-  const fromRe = /\bimport\s+(type\s+)?[\s\S]*?\bfrom\s+['"]([^'"]+)['"]/g;
+  const fromRe = /\b(?:import|export)\s+(type\s+)?[\s\S]*?\bfrom\s+['"]([^'"]+)['"]/g;
   for (const m of code.matchAll(fromRe)) {
     results.push({ typeOnly: Boolean(m[1]), target: m[2] });
   }
   const bareRe = /(?:^|\n)\s*import\s+['"]([^'"]+)['"]/g;
   for (const m of code.matchAll(bareRe)) {
+    results.push({ typeOnly: false, target: m[1] });
+  }
+  const dynRe = /\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
+  for (const m of code.matchAll(dynRe)) {
     results.push({ typeOnly: false, target: m[1] });
   }
   return results;

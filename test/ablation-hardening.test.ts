@@ -47,6 +47,9 @@ test('云电脑网络边界：拦截回环、RFC1918、Tailscale CGNAT 100.64/10
     'http://[fe80::1]/',
     'http://[::ffff:127.0.0.1]/',
     'http://[::ffff:100.100.100.200]/',
+    'http://[::127.0.0.1]/',
+    'http://224.0.0.1/',
+    'http://255.255.255.255/',
   ]) {
     assert.throws(() => assertPublicBrowserUrl(blocked), BrowserActionError, `应拦截私网地址: ${blocked}`);
   }

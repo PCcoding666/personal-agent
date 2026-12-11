@@ -146,8 +146,8 @@ export function createDaemon(deps: DaemonDeps): Server {
             controlMode: control.get().mode,
             steps: run.steps,
             blockedNavigations,
-            result: run.result === undefined ? null : neutralize(run.result),
-            error: run.error === undefined ? null : neutralize(run.error),
+            result: typeof run.result === 'string' ? neutralize(run.result) : null,
+            error: typeof run.error === 'string' ? neutralize(run.error) : null,
             usage: run.usage,
           });
         }

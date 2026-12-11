@@ -88,6 +88,7 @@ function isBlockedIpv4(parts: number[]): boolean {
     a === 0 ||
     a === 10 ||
     a === 127 ||
+    a >= 224 ||
     (a === 172 && b >= 16 && b <= 31) ||
     (a === 192 && b === 168) ||
     (a === 100 && b >= 64 && b <= 127) ||
@@ -124,7 +125,7 @@ export function assertPublicBrowserUrl(raw: string, opts: { allowPrivateHosts?: 
         const first = words[0];
         blocked ||= words.slice(0, 7).every((n) => n === 0) && (words[7] === 0 || words[7] === 1);
         blocked ||= (first & 0xfe00) === 0xfc00 || (first & 0xffc0) === 0xfe80;
-        if (words.slice(0, 5).every((n) => n === 0) && words[5] === 0xffff) {
+        if (words.slice(0, 5).every((n) => n === 0) && (words[5] === 0xffff || (words[5] === 0 && (words[6] !== 0 || words[7] > 1)))) {
           blocked ||= isBlockedIpv4([words[6] >> 8, words[6] & 0xff, words[7] >> 8, words[7] & 0xff]);
         }
       }
