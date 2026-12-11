@@ -1,0 +1,60 @@
+✔ native prompt captures only broker status while WeChat identity replies stay out of PA records (29.947958ms)
+✔ local authenticated registration uses stored profile without reopening a native popup (21.468458ms)
+✔ a restarted service only clears a submitted legacy hold after the broker proves it safe (12.591ms)
+✔ a restart does not reopen a missing native prompt, and a stale safety check cannot remove a newer hold (11.938291ms)
+✔ legacy wake recovery is claimed once per queued task and paused users get only read-only checks (14.489708ms)
+✔ generic holds use the bound app safety proof and accept the attached USB despite a Wi-Fi default (16.738625ms)
+✔ cancelling the registration aborts an active native prompt and ignores a late save result (12.629ms)
+✔ private ingress recognizes labeled values without intercepting ordinary privacy language (0.465583ms)
+✔ 自然回复兼容模板表头、全角分隔、带标签、换行和复姓，不需要口令 (1.140209ms)
+✖ 全角、混排、空格分隔、零宽字符的证件号码与带标签私密值都要被识别 (3.195958ms)
+✔ parseIdentity 接受 ⇒ looksLikePrivateIdentity 必为 true（生成器往返性质） (1.111792ms)
+✔ 普通中文对话（含全角数字、零宽字符与分散数字）不被误判为私密资料 (1.508125ms)
+✖ 全角证件号码的私信同样被拦在事件落库之前 (14.411042ms)
+ℹ tests 13
+ℹ suites 0
+ℹ pass 11
+ℹ fail 2
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 341.392292
+
+✖ failing tests:
+
+test at test/private-inbox.test.ts:325:1
+✖ 全角、混排、空格分隔、零宽字符的证件号码与带标签私密值都要被识别 (3.195958ms)
+  AssertionError [ERR_ASSERTION]: 应识别：全角18位带标签无姓名
+      at TestContext.<anonymous> (test/private-inbox.test.ts:344:56)
+      at Test.runInAsyncScope (node:async_hooks:226:14)
+      at Test.run (node:internal/test_runner/test:1382:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:960:18)
+      at Test.postRun (node:internal/test_runner/test:1522:19)
+      at Test.run (node:internal/test_runner/test:1447:12)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:960:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: false,
+    expected: true,
+    operator: '==',
+    diff: 'simple'
+  }
+
+test at test/private-inbox.test.ts:387:1
+✖ 全角证件号码的私信同样被拦在事件落库之前 (14.411042ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  + actual - expected
+  
+  + 'routed'
+  - 'filtered_out'
+  
+      at TestContext.<anonymous> (test/private-inbox.test.ts:393:10)
+      at async Test.run (node:internal/test_runner/test:1389:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:960:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: 'routed',
+    expected: 'filtered_out',
+    operator: 'strictEqual',
+    diff: 'simple'
+  }

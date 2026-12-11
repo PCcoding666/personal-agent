@@ -196,6 +196,30 @@ test('同一工作目录同时只允许一个任务执行 harness', async () => 
   await app.close();
 });
 
+test('重启恢复清掉崩溃遗留的 agent 操作权，人工接管保留（Issue #64）', async () => {
+  const app = await setup();
+  const s = app.store;
+  // 模拟崩溃前：agent 持有工作目录操作权没释放，人工接管另一目录。
+  const agentToken = s.acquireLease('workspace:/crashed', 'agent:t-crash');
+  assert.ok(agentToken);
+  const humanToken = s.acquireLease('workspace:/human', 'human:me');
+  assert.ok(humanToken);
+  assert.equal(s.acquireLease('workspace:/crashed', 'agent:t-other'), null, '崩溃遗留的锁仍然挡路');
+  // 重启：没有任何 agent worker 活下来，recover() 必须清掉 agent:* 租约。
+  await app.control.recover();
+  assert.equal(s.leaseHolder('workspace:/crashed'), undefined, 'agent 租约应被清除');
+  assert.equal(s.checkLease('workspace:/crashed', agentToken!), false);
+  assert.ok(s.acquireLease('workspace:/crashed', 'agent:t-other'), '重启后其他任务可以拿到操作权');
+  assert.equal(s.leaseHolder('workspace:/human'), 'human:me', '人工接管不能被重启清掉');
+  assert.equal(s.checkLease('workspace:/human', humanToken!), true);
+  // clearAgentLeases 只删 agent:*，返回删除数量。
+  s.acquireLease('workspace:/crashed2', 'agent:t-2');
+  assert.equal(s.clearAgentLeases(), 2);
+  assert.equal(s.leaseHolder('workspace:/human'), 'human:me');
+  assert.equal(s.clearAgentLeases(), 0);
+  await app.close();
+});
+
 test('审批与内容绑定、有效期；操作记录幂等', async () => {
   const app = await setup({ approvalTtlMinutes: 10 });
   const s = app.store;

@@ -1,0 +1,19 @@
+✖ 吊销邀请码立即取消正在执行的访客手机任务（Issue #64） (55.840708ms)
+ℹ tests 1
+ℹ suites 0
+ℹ pass 0
+ℹ fail 1
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 236.7195
+
+✖ failing tests:
+
+test at test/access.test.ts:336:1
+✖ 吊销邀请码立即取消正在执行的访客手机任务（Issue #64） (55.840708ms)
+  TypeError: f.app.control.revokeInvite is not a function
+      at TestContext.<anonymous> (test/access.test.ts:361:33)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.run (node:internal/test_runner/test:1389:7)
+      at async startSubtestAfterBootstrap (node:internal/test_runner/harness:387:3)

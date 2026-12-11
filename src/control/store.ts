@@ -148,15 +148,21 @@ export class Store {
   // ---------- 事件 ----------
   /** 写入事件。重复（source + externalId 已存在）返回 null。 */
   insertEvent(e: InboundEvent): StoredEvent | null {
-    const requestId = isRequestId(e.requestId) ? e.requestId : newRequestId();
-    const r = this.db
-      .prepare(
-        `INSERT OR IGNORE INTO events (source, external_id, owner_id, topic_key, body, received_at, request_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(e.source, e.externalId, e.ownerId, e.topicKey ?? null, JSON.stringify(e), this.ts(), requestId);
-    if (r.changes === 0) return null;
-    return this.getEvent(Number(r.lastInsertRowid))!;
+    let requestId = isRequestId(e.requestId) ? e.requestId : newRequestId();
+    // INSERT OR IGNORE 可能命中两个唯一约束之一：(source, external_id) 或 request_id 部分索引。
+    // requestId 只有 48 位，碰撞时不能把一条全新事件当成重复静默丢弃：换号重试（有界）。
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const r = this.db
+        .prepare(
+          `INSERT OR IGNORE INTO events (source, external_id, owner_id, topic_key, body, received_at, request_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(e.source, e.externalId, e.ownerId, e.topicKey ?? null, JSON.stringify(e), this.ts(), requestId);
+      if (r.changes > 0) return this.getEvent(Number(r.lastInsertRowid))!;
+      if (this.getEventByExternalId(e.source, e.externalId)) return null; // 真重复
+      requestId = newRequestId(); // 命中的是 request_id 索引：换一个重试
+    }
+    return null;
   }
 
   getEvent(id: number): StoredEvent | undefined {
@@ -396,6 +402,11 @@ export class Store {
 
   leaseHolder(resource: string): string | undefined {
     return (this.db.prepare('SELECT holder FROM leases WHERE resource = ?').get(resource) as Row | undefined)?.holder;
+  }
+
+  /** 进程重启后没有任何 Agent 执行者还活着：清掉崩溃遗留的 agent:* 操作权；人工接管（human:*）保留。 */
+  clearAgentLeases(): number {
+    return Number(this.db.prepare("DELETE FROM leases WHERE holder LIKE 'agent:%'").run().changes);
   }
 
   // ---------- 待发消息（落库后再发，失败可重试） ----------

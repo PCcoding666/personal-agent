@@ -1,0 +1,37 @@
+U+2061 covered
+U+2062 covered
+U+2063 covered
+U+2064 covered
+U+180E covered
+U+2066 covered
+U+2067 covered
+U+2068 covered
+U+2069 covered
+U+202A covered
+U+202B covered
+U+202C covered
+U+202D covered
+U+202E covered
+U+061C covered
+U+034F covered
+U+E0100 covered
+U+E0020 covered
+U+115F covered
+U+1160 covered
+U+3164 covered
+U+FFA0 covered
+U+2800 NOT covered
+U+180B covered
+U+17B4 covered
+U+1BCA0 covered
+U+1D173 covered
+range 2060-206f: all covered
+range 180b-180e: all covered
+range fff0-fffb: missing U+FFF9,U+FFFA,U+FFFB
+range e0000-e007f: all covered
+range e0100-e01ef: all covered
+range fe00-fe0f: all covered
+range 200b-200f: all covered
+range 202a-202e: all covered
+range ad-ad: all covered
+结论：审查清单中仅 U+2800 非 Default_Ignorable（另有 U+FFF9-FFFB 非该性质），两者作为显式例外并入剥离类。

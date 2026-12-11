@@ -333,6 +333,52 @@ test('邀请码吊销后，还在排队的访客任务不再执行',async()=>{
  }finally{await f.close();}
 });
 
+test('吊销邀请码立即取消正在执行的访客手机任务（Issue #64）',async()=>{
+ const f=await mobileFixture();
+ let started!:()=>void;const gate=new Promise<void>(r=>started=r);
+ let release!:()=>void;const block=new Promise<void>(r=>release=r);
+ let aborted=false;
+ try{
+  const g=await f.guest('甲');
+  f.app.ctx.workers.set('builtin',{name:'builtin',run:async(_t:any,_i:any,tools:any)=>{
+   const signal:AbortSignal|undefined=tools.mobileSignal;
+   signal?.addEventListener('abort',()=>{aborted=true;},{once:true});
+   started();
+   await new Promise<void>(resolve=>{
+    if(signal?.aborted)return resolve();
+    signal?.addEventListener('abort',()=>resolve(),{once:true});
+    void block.then(resolve);
+   });
+   return {status:'done',summary:'不应被采纳'};
+  }} as any);
+  f.app.ctx.router={decide:async()=>({action:'new_task',kind:'mobile_task',title:'访客的任务',args:{goal:'查一下'}})};
+  await f.call(`/api/lab/sessions/${g.session}/chat`,{cookie:g.cookie,data:{text:'查一下',clientId:'revoke-live-001'}});
+  await gate;
+  const task:any=f.app.store.db.prepare("SELECT id FROM tasks WHERE title='访客的任务'").get();
+  assert.equal(f.app.store.getTask(task.id)!.state,'running');
+  // 访客自己不能吊销邀请码
+  assert.equal((await f.call('/api/invite/revoke',{cookie:g.cookie,data:{id:g.id}})).status,403);
+  const res=await f.app.control.revokeInvite(g.id);
+  assert.equal(res.revoked,true);
+  assert.deepEqual(res.cancelled,[task.id]);
+  assert.equal(aborted,true,'取消必须触发 abort 信号');
+  const after=f.app.store.getTask(task.id)!;
+  assert.equal(after.state,'cancelled');
+  assert.match(after.result!,/邀请码已失效/);
+  release();
+  await f.app.control.idle();
+  assert.equal(f.app.store.getTask(task.id)!.state,'cancelled','worker 迟到的结果不能被采纳');
+  assert.equal(f.app.store.getTask(task.id)!.result,after.result);
+  // 管理员 HTTP 入口：重复吊销返回 revoked=false；缺参数 400
+  const again=await f.call('/api/invite/revoke',{data:{id:g.id}});
+  assert.equal(again.status,200);assert.equal(again.body.revoked,false);
+  assert.equal((await f.call('/api/invite/revoke',{data:{}})).status,400);
+  // 其他访客不受影响
+  const b=await f.guest('乙');
+  assert.equal(f.app.control.access.guestById(b.id).active,true);
+ }finally{release?.();await f.close();}
+});
+
 test('本机管理员的判定：代理头、重复 Host、端口不符都不算；localAdmin 可关；管理员写请求要同源',async()=>{
  const {request}=await import('node:http');const {connect}=await import('node:net');
  const raw=(url:string,path:string,headers:Record<string,string|string[]>,method='GET',body?:string)=>new Promise<number>((resolve,reject)=>{

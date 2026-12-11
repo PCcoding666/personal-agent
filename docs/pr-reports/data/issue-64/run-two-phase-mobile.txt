@@ -1,0 +1,11 @@
+✔ 统一两阶段受限写入协议：预览截图审批卡绝不自动放行，审批后执行受限写入并幂等保护 (72.342041ms)
+✔ generic_mobile 在线透传 switchAppNames 且访客无法写入或越权切 App (18.666417ms)
+✔ runMobile 拒绝不合法的 commit_action 与 switchAppNames 参数 (0.5745ms)
+ℹ tests 3
+ℹ suites 0
+ℹ pass 3
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 249.747417

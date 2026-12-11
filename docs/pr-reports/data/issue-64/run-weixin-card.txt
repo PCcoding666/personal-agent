@@ -1,0 +1,13 @@
+✔ iLink uploads encrypted PNG, uses the CDN receipt, and sends one image with the outbox ID (8.760583ms)
+✔ renderer and CDN failures fall back to one numbered text, acknowledged with the same ID (4.319292ms)
+✔ session expiry before media upload never attempts a fallback send (1.694125ms)
+✔ card image and separate hint distinguish rejected delivery from an unknown acknowledgement (14.252625ms)
+✔ renderer rejects an unavailable Python without disclosing the invocation or input (2.427875ms)
+ℹ tests 5
+ℹ suites 0
+ℹ pass 5
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 134.914666

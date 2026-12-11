@@ -1,0 +1,4 @@
+before revoke: {"id":"task_5d08e8db","state":"running"}
+mode: access-only revokeInvite (pre-fix)
+after revoke: {"id":"task_5d08e8db","state":"running","result":null,"abortSignalFired":false}
+final: {"state":"done","result":"不应被采纳"}

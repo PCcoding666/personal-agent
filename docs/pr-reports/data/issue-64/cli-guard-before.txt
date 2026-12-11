@@ -1,0 +1,31 @@
+✖ pa invite revoke：server.json 在册且进程活着但探测失败时退出 1 并提示重试，不静默本地吊销 (336.554166ms)
+ℹ tests 1
+ℹ suites 0
+ℹ pass 0
+ℹ fail 1
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 496.600834
+
+✖ failing tests:
+
+test at test/request-id.test.ts:450:1
+✖ pa invite revoke：server.json 在册且进程活着但探测失败时退出 1 并提示重试，不静默本地吊销 (336.554166ms)
+  AssertionError [ERR_ASSERTION]: 应退出 1，实际 stdout=已吊销 inv_71339f84
+   stderr=
+  
+  0 !== 1
+  
+      at TestContext.<anonymous> (test/request-id.test.ts:477:10)
+      at Test.runInAsyncScope (node:async_hooks:226:14)
+      at Test.run (node:internal/test_runner/test:1382:25)
+      at Test.start (node:internal/test_runner/test:1242:17)
+      at startSubtestAfterBootstrap (node:internal/test_runner/harness:387:17) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: 0,
+    expected: 1,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }

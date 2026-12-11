@@ -1,0 +1,52 @@
+✔ requestId 生成、去重幂等、无任务直接回复与路由失败均可独立查询 (99.830708ms)
+✔ new_task + append 多轮请求：各自保留步骤级 requestId，router.log 与轨迹双向可查 (52.482584ms)
+✔ runMobile 独立运行写 requestId 并保持 runId 为 UUID，可通过 /api/traces/:reqId 查到 (1265.216ms)
+✔ HTTP chat/ask/lab 入口返回 requestId 与响应头，工作台 snapshot 透出 requestId (173.410709ms)
+✔ pa trace CLI 以只读模式查询 requestId 与 --recent，0 DB 写入 (944.751041ms)
+✔ new_task -> waiting_event -> append -> done 续跑将 worker/result_send/消息归因到触发本次续跑的 req2 (30.193291ms)
+✖ 强制相同 requestId 的两条不同事件都要落库，且各自拿到不同的 requestId；真重复仍去重 (1.356416ms)
+✖ ingest 公共入口：requestId 碰撞的第二条消息不被当成 duplicate (18.491125ms)
+ℹ tests 8
+ℹ suites 0
+ℹ pass 6
+ℹ fail 2
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 2786.308083
+
+✖ failing tests:
+
+test at test/request-id.test.ts:397:1
+✖ 强制相同 requestId 的两条不同事件都要落库，且各自拿到不同的 requestId；真重复仍去重 (1.356416ms)
+  AssertionError [ERR_ASSERTION]: 碰撞不是重复：第二条事件不能被静默丢弃
+      at TestContext.<anonymous> (test/request-id.test.ts:407:12)
+      at Test.runInAsyncScope (node:async_hooks:226:14)
+      at Test.run (node:internal/test_runner/test:1382:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:960:18)
+      at Test.postRun (node:internal/test_runner/test:1522:19)
+      at Test.run (node:internal/test_runner/test:1447:12)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:960:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: null,
+    expected: true,
+    operator: '==',
+    diff: 'simple'
+  }
+
+test at test/request-id.test.ts:424:1
+✖ ingest 公共入口：requestId 碰撞的第二条消息不被当成 duplicate (18.491125ms)
+  AssertionError [ERR_ASSERTION]: 不同 externalId 的消息不能因 requestId 碰撞被去重丢弃
+      at TestContext.<anonymous> (test/request-id.test.ts:434:12)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.run (node:internal/test_runner/test:1389:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:960:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: 'duplicate',
+    expected: 'duplicate',
+    operator: 'notStrictEqual',
+    diff: 'simple'
+  }

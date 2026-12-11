@@ -114,6 +114,19 @@ test('取号请求先只读核对，然后直接取号，不再单独确认', as
   } finally {await app.close();}
 });
 
+test('取号文案与直接取号行为一致：不再承诺单独确认（Issue #64）', async () => {
+  const { ROUTER_SYSTEM_PROMPT } = await import('../src/router/router.ts');
+  assert.ok(ROUTER_SYSTEM_PROMPT.includes('然后直接取号（用户明确要求取号即为同意）'), 'prompt 应写明直接取号');
+  assert.ok(ROUTER_SYSTEM_PROMPT.includes('结果不明不自动重试'), 'prompt 应写明结果不明不自动重试');
+  assert.ok(!ROUTER_SYSTEM_PROMPT.includes('再单独发确认卡'), 'prompt 不得再承诺单独确认卡');
+  const d = await new KeywordRouter().decide(dm(`美团帮我取个号，门店：${SHOP}，4个人`), [], { search: () => [], recentSessions: () => [], runners: () => [] });
+  assert.equal(d.action, 'new_task');
+  const ack = String((d as any).ack ?? '');
+  assert.match(ack, /核对后直接取号/);
+  assert.ok(!ack.includes('确认'), 'ack 不得再承诺取号前确认');
+  assert.doesNotMatch(ack, /确认在美团取号/);
+});
+
 test('只问排多久时绝不进入取号；距离太远时不发取号确认', async () => {
   const calls:any[]=[];
   const app=await setup({approval:{auto:true}},[builtinWorkerPlugin({defaultCwd:'/tmp',handoffDir:'/tmp/pa-handoffs',mobile:{enabled:true,device:'fixture',run:async(req:any)=>{calls.push(req);return preview(calls.length>1?{ticketAvailability:'distance_limited'}:{});}}} as any)]);

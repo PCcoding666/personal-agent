@@ -1,0 +1,15 @@
+✔ Router sees prior same-channel user request and own reply after a short answer (26.762375ms)
+✔ time/headcount answers may append to one active mobile task without asking intent again (0.403792ms)
+✔ time/headcount arriving during search is consumed before the final reply (16.557125ms)
+✔ 验证码等待保留执行期间补充的人数时间，完成验证才继续 (13.167459ms)
+✔ explicit app correction stays with the running phone task (0.222458ms)
+✔ new details do not replay an uncertain phone action automatically (13.280541ms)
+✔ GUI model questions use current runtime facts without model recall or a new task (12.04675ms)
+ℹ tests 7
+ℹ suites 0
+ℹ pass 7
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 258.537833

@@ -1,0 +1,10 @@
+✔ 同一工作目录同时只允许一个任务执行 harness (16.435375ms)
+✔ 重启恢复清掉崩溃遗留的 agent 操作权，人工接管保留（Issue #64） (12.463292ms)
+ℹ tests 2
+ℹ suites 0
+ℹ pass 2
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 280.120875

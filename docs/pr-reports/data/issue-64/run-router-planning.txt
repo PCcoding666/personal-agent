@@ -1,0 +1,14 @@
+✔ 规划层未命中预设场景时，可自主为 generic_mobile 选择 appName，并自动加上 privateViewOnly 保护 (2.454209ms)
+✔ generic_mobile 丢弃猜测包名、网址域名和非法/冲突目标，保留合法目标 (0.677584ms)
+✔ 安全边界保留：私密填表防绕过、前台页面和非 dm 事件均受限 (1.97725ms)
+✔ append 切换目标方式或从非 generic_mobile 切入时，清理旧目标字段不残留冲突 (24.161875ms)
+✔ 端到端：规划层自主选美团直达手机端，审批卡显示目标 App，且访客仍受白名单兜底 (18.059833ms)
+✔ 既有预设场景与直通规则回归不受影响 (0.312791ms)
+ℹ tests 6
+ℹ suites 0
+ℹ pass 6
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 202.239

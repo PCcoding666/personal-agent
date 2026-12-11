@@ -1,0 +1,41 @@
+✔ native prompt captures only broker status while WeChat identity replies stay out of PA records (25.413167ms)
+✔ local authenticated registration uses stored profile without reopening a native popup (14.725542ms)
+✔ a restarted service only clears a submitted legacy hold after the broker proves it safe (11.896083ms)
+✔ a restart does not reopen a missing native prompt, and a stale safety check cannot remove a newer hold (10.1255ms)
+✔ legacy wake recovery is claimed once per queued task and paused users get only read-only checks (10.921ms)
+✔ generic holds use the bound app safety proof and accept the attached USB despite a Wi-Fi default (10.866375ms)
+✔ cancelling the registration aborts an active native prompt and ignores a late save result (11.034208ms)
+✔ private ingress recognizes labeled values without intercepting ordinary privacy language (0.508917ms)
+✔ 自然回复兼容模板表头、全角分隔、带标签、换行和复姓，不需要口令 (1.287709ms)
+✖ 全角、混排、空格分隔、零宽字符的证件号码与带标签私密值都要被识别 (0.936209ms)
+✔ parseIdentity 接受 ⇒ looksLikePrivateIdentity 必为 true（生成器往返性质） (0.928916ms)
+✔ 普通中文对话（含全角数字、零宽字符与分散数字）不被误判为私密资料 (3.095916ms)
+✔ 全角证件号码的私信同样被拦在事件落库之前 (9.442834ms)
+ℹ tests 13
+ℹ suites 0
+ℹ pass 12
+ℹ fail 1
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 275.434625
+
+✖ failing tests:
+
+test at test/private-inbox.test.ts:325:1
+✖ 全角、混排、空格分隔、零宽字符的证件号码与带标签私密值都要被识别 (0.936209ms)
+  AssertionError [ERR_ASSERTION]: 应识别：math invisible U+2061 分隔
+      at TestContext.<anonymous> (test/private-inbox.test.ts:379:56)
+      at Test.runInAsyncScope (node:async_hooks:226:14)
+      at Test.run (node:internal/test_runner/test:1382:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:960:18)
+      at Test.postRun (node:internal/test_runner/test:1522:19)
+      at Test.run (node:internal/test_runner/test:1447:12)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:960:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: false,
+    expected: true,
+    operator: '==',
+    diff: 'simple'
+  }
