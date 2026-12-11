@@ -1,5 +1,6 @@
 // Agent 能用的工具：浏览器、shell、文件、向用户提问、结束任务。命名参照常见的云电脑 Agent（browser_* / shell_* / file_*）。
-import { BrowserActionError } from './browser.ts';
+import { assertPublicBrowserUrl, BrowserActionError } from './browser.ts';
+import { neutralize } from './neutralize.ts';
 import { clip } from './desk.ts';
 import type { ToolDef } from './model.ts';
 import type { BrowserLike, Desk, ElementInfo, PageSnapshot, ScrollDirection } from './types.ts';
@@ -44,10 +45,7 @@ function describeElement(e: ElementInfo): string {
   return parts.join(' ');
 }
 
-/** 网页能控制的文字里不能出现我们自己的边界标签，否则它可以提前「关上」资料区，把后面的字伪装成系统说明。 */
-export function neutralize(text: string): string {
-  return text.replace(/<(\/?)page>/gi, '＜$1page＞');
-}
+export { neutralize };
 
 /**
  * 把页面观察结果写成给模型看的文字。凡是网页能控制的内容（标题、网址、弹窗文字、下载文件名、
@@ -81,6 +79,7 @@ export interface ToolContext {
   browser: BrowserLike;
   desk: Desk;
   vision: boolean;
+  allowPrivateHosts?: string[];
   signal?: AbortSignal;
   /** 用户请求接管、而当前动作迟迟不结束时触发：终端命令据此提前结束 */
   interrupt?: AbortSignal;
@@ -106,10 +105,11 @@ const int = (v: unknown, name: string): number => {
 /** 执行一次工具调用。操作类错误（元素过期、打不开）作为结果文字返回给模型，由它调整。 */
 export async function executeTool(name: string, args: Record<string, unknown>, ctx: ToolContext): Promise<ToolOutcome> {
   const { browser, desk } = ctx;
+  const urlPolicy = { allowPrivateHosts: ctx.allowPrivateHosts ?? browser.allowPrivateHosts };
   try {
     switch (name) {
       case 'browser_navigate':
-        await browser.navigate(str(args.url, 'url'));
+        await browser.navigate(assertPublicBrowserUrl(str(args.url, 'url'), urlPolicy));
         return { kind: 'observe', note: '已打开。' };
       case 'browser_view':
         return { kind: 'observe', note: '', textOffset: args.offset === undefined ? 0 : int(args.offset, 'offset') };
@@ -140,7 +140,10 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
         return { kind: 'observe', note: '已返回上一页。' };
       case 'browser_tab': {
         const action = str(args.action, 'action');
-        if (action === 'new') await browser.newTab(typeof args.url === 'string' && args.url.trim() ? args.url : undefined);
+        if (action === 'new') {
+          const tabUrl = typeof args.url === 'string' && args.url.trim() ? assertPublicBrowserUrl(args.url, urlPolicy) : undefined;
+          await browser.newTab(tabUrl);
+        }
         else if (action === 'switch') await browser.switchTab(int(args.index, 'index'));
         else if (action === 'close') await browser.closeTab(int(args.index, 'index'));
         else throw new BrowserActionError('action 只能是 new、switch、close');
@@ -187,6 +190,6 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
   } catch (error) {
     if (ctx.signal?.aborted) throw error;
     const prefix = error instanceof BrowserActionError ? '' : '操作出错：';
-    return { kind: 'text', ok: false, text: `${prefix}${(error as Error).message}` };
+    return { kind: 'text', ok: false, text: neutralize(`${prefix}${(error as Error).message}`) };
   }
 }

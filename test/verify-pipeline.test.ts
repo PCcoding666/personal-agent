@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { DEFAULT_CONFIG } from '../src/core/config.ts';
 import {
   checkArchitectureImports,
+  checkArchiveAndDocReferences,
   checkBenchmarkSuites,
   checkFeatureMap,
   checkHygieneAndSecrets,
@@ -149,6 +150,28 @@ test('checkToolchainAndConfigContract 真实仓库通过，拦截 Node 版本降
     assert.equal(bad.ok, false);
     assert.ok(bad.details.some(d => d.includes('Node >=24.0.0')));
     assert.ok(bad.details.some(d => d.includes('obsoleteKey')));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('checkArchiveAndDocReferences 真实仓库通过，拦截缺失归档字段与悬空文档引用', () => {
+  const real = checkArchiveAndDocReferences(REPO_ROOT);
+  assert.equal(real.ok, true, real.details.join('\n'));
+
+  const dir = mkdtempSync(join(tmpdir(), 'pa-docrefs-'));
+  try {
+    mkdirSync(join(dir, 'docs', 'pr-reports'), { recursive: true });
+    mkdirSync(join(dir, 'src'), { recursive: true });
+    writeFileSync(join(dir, 'docs', 'pr-reports', 'README.md'), '# 仅标题缺少必填元数据\n');
+    writeFileSync(join(dir, 'src', 'dangling.ts'), 'export const msg = "见 docs/deleted-guide.md";\n');
+    writeFileSync(join(dir, 'README.md'), '详见 [旧文档](docs/missing.md)\n');
+
+    const bad = checkArchiveAndDocReferences(dir);
+    assert.equal(bad.ok, false);
+    assert.ok(bad.details.some(d => d.includes('缺少必填字段')));
+    assert.ok(bad.details.some(d => d.includes('docs/deleted-guide.md')));
+    assert.ok(bad.details.some(d => d.includes('docs/missing.md')));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

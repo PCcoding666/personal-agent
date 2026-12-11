@@ -29,6 +29,9 @@ export function resolveMobileGoal(task: Pick<Task, 'title'>, args?: Record<strin
 }
 
 export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: MobileOptions): Promise<WorkerOutcome> {
+  if (tools.guestTask === true && (cp.args?.privateFormOnly === true || isValidWriteAction(cp.args?.writeAction))) {
+    return { status: 'failed', error: '访客手机任务仅支持只读查询，不能填写私密表单或执行写入操作。' };
+  }
   if (!opts.enabled) return { status: 'failed', error: '手机工具未启用，请先配置 mobile.enabled 和 mobile.device' };
   const goal = resolveMobileGoal(task, cp.args);
   if (!goal) return { status: 'failed', error: '缺少手机任务目标' };

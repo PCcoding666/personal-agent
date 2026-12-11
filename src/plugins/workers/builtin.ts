@@ -30,6 +30,7 @@ interface Checkpoint {
   plan?: RunArgs;
   actionId?: string;
   errors?: number;
+  expiresAt?: string;
 }
 
 export interface BuiltinWorkerOptions {
@@ -63,7 +64,7 @@ export class BuiltinWorker implements WorkerRuntime {
         if (!this.opts.mobile) return { status: 'failed', error: '没有配置手机工具（config.mobile）' };
         return mobileTask(task, cp, tools, this.opts.mobile);
       case 'computer_task':
-        if (!this.opts.computer) return { status: 'failed', error: '云电脑没有启用。在 config/config.json 里配置 computer.enabled 和 computer.ssh.target（见 docs/computer.md）。' };
+        if (!this.opts.computer) return { status: 'failed', error: '云电脑没有启用。在 config/config.json 里配置 computer.enabled 和 computer.ssh.target（部署见 deploy/computer/deploy.sh）。' };
         return computerTask(task, cp as any, cmds.filter((c) => c?.type === 'answer' && c.text).map((c) => String(c.text)), tools, this.opts.computer);
       case 'run':
         return this.runTask(task, cp, tools);
@@ -191,6 +192,7 @@ export class BuiltinWorker implements WorkerRuntime {
       if (!p.harness || !p.sessionId) return { status: 'done', summary: '没有可跟进的会话。' };
       cp.args = { ...cp.args, harness: p.harness, sessionId: p.sessionId };
       cp.stage = 'watching';
+      cp.expiresAt = new Date(now + (this.opts.followUpHours ?? 24) * 3600_000).toISOString();
       cp.errors = p.errors ?? 0;
       tools.subscribe(`${p.harness}:${p.sessionId}`);
       const b = tools.context.bundle(p.harness, p.sessionId, 6);
@@ -198,17 +200,22 @@ export class BuiltinWorker implements WorkerRuntime {
       await tools.notify(
         `**${p.harness}** 会话「${b?.session.title?.slice(0, 40) ?? p.sessionId}」已空闲，还有 ${cp.errors} 个未解决的错误${lastErr ? `，最近一个：${lastErr}` : ''}。\n可以说「接续 ${p.harness} 到 codex 继续修」让另一个 harness 接手，或者回到原会话继续。`,
       );
-      return { status: 'waiting_event', checkpoint: cp, wakeAt: new Date(now + (this.opts.followUpHours ?? 24) * 3600_000).toISOString() };
+      return { status: 'waiting_event', checkpoint: cp, wakeAt: cp.expiresAt };
     }
     const idle = inbox.filter((e) => e.signal === 'session_idle');
-    if (idle.length) {
-      const last = idle.at(-1)!.payload as { errors?: number };
-      if (!last.errors) return { status: 'done', summary: `${cp.args?.harness} 会话已恢复并正常结束，跟进关闭。` };
-      cp.errors = last.errors;
-      return { status: 'waiting_event', checkpoint: cp, note: '会话再次空闲，仍有错误' };
+    const last = idle.at(-1)?.payload as { errors?: number } | undefined;
+    if (last?.errors === 0) return { status: 'done', summary: `${cp.args?.harness} 会话已恢复并正常结束，跟进关闭。` };
+    cp.expiresAt ??= task.wakeAt ?? new Date(now + (this.opts.followUpHours ?? 24) * 3600_000).toISOString();
+    if (now >= Date.parse(cp.expiresAt)) {
+      return { status: 'done', summary: `跟进已到期（${this.opts.followUpHours ?? 24} 小时），会话「${task.title}」未恢复。` };
     }
-    if (!inbox.length) return { status: 'done', summary: `跟进已到期（${this.opts.followUpHours ?? 24} 小时），会话「${task.title}」未恢复。` };
-    return { status: 'waiting_event', checkpoint: cp };
+    if (typeof last?.errors === 'number') cp.errors = last.errors;
+    return {
+      status: 'waiting_event',
+      checkpoint: cp,
+      wakeAt: cp.expiresAt,
+      ...(idle.length ? { note: '会话再次空闲，仍有错误' } : {}),
+    };
   }
 }
 

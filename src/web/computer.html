@@ -122,7 +122,7 @@ function renderState() {
   const agentBtn = $('mode-agent'), humanBtn = $('mode-human');
   if (!s || s.enabled === false) {
     $('dot').className = 'dot'; $('conn').textContent = '未启用'; agentBtn.disabled = humanBtn.disabled = true;
-    setNotice('云电脑还没有启用。按 docs/computer.md 部署一台，并在 config/config.json 里配置 computer.enabled 和 computer.ssh.target，然后重启 PA。', 'warn');
+    setNotice('云电脑还没有启用。用 deploy/computer/deploy.sh 部署一台，并在 config/config.json 里配置 computer.enabled 和 computer.ssh.target，然后重启 PA。', 'warn');
     $('veil').hidden = false; $('veil').textContent = '云电脑未启用'; return;
   }
   $('name').textContent = s.name || '云电脑';

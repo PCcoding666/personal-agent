@@ -159,7 +159,7 @@ test('generic_mobile 在线透传 switchAppNames 且访客无法写入或越权�
     'fixture',
   );
   try {
-    // 访客调用带 writeAction 的任务：只做预览，绝不进入 commitPhase
+    // 访客调用带 writeAction 的任务：在触碰手机或建审批卡前即按只读契约拒绝
     const invite = app.control.access.createInvite({ label: '访客', perms: { apps: ['com.sankuai.meituan'] } });
     const sid = 'guest-write-1';
     app.store.db.prepare('INSERT INTO lab_sessions(id,title,created_at,updated_at,principal) VALUES (?,?,?,?,?)')
@@ -167,13 +167,11 @@ test('generic_mobile 在线透传 switchAppNames 且访客无法写入或越权�
     const res: any = await app.control.ingest({ ...dm('在美团和淘宝比价买纸巾'), source: `lab:${sid}` });
     await app.control.idle();
 
-    assert.equal(calls.length, 1);
-    assert.equal(calls[0].mode, 'preview');
-    assert.deepEqual(calls[0].switchAppNames, ['淘宝']);
-    assert.deepEqual(calls[0].allowedPackages, ['com.sankuai.meituan']);
+    assert.equal(calls.length, 0);
     const task = app.store.getTask(res.taskId)!;
-    assert.equal(task.state, 'done');
-    assert.match(task.result ?? '', /只做只读查询，未执行写入操作/);
+    assert.equal(task.state, 'failed');
+    assert.match(task.result ?? '', /只读/);
+    assert.equal((app.store.db.prepare('SELECT COUNT(*) AS n FROM approvals').get() as { n: number }).n, 0);
   } finally {
     await app.close();
   }

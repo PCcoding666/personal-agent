@@ -373,6 +373,26 @@ export class ControlService {
       }
     }
 
+    // 同一 harness 会话若已有活跃或排队中的 follow_up 任务（含尚未首次调度落订阅表的 queued 任务），直接并入而非重复走 Router 新建
+    if (ev.kind === 'harness' && ev.signal === 'session_idle' && ev.topicKey) {
+      const topicKey = ev.topicKey;
+      const existing = this.store.activeTasks(ev.ownerId).find((task) => {
+        if (task.kind !== 'follow_up' || !['queued', 'running', 'waiting_event'].includes(task.state)) return false;
+        const args = (task.checkpoint as { args?: { harness?: string; sessionId?: string } } | undefined)?.args;
+        if (args?.harness && args?.sessionId && `${args.harness}:${args.sessionId}` === topicKey) return true;
+        return Boolean(
+          this.store.db
+            .prepare('SELECT 1 FROM task_inbox i JOIN events e ON e.id = i.event_id WHERE i.task_id = ? AND e.topic_key = ? LIMIT 1')
+            .get(task.id, topicKey),
+        );
+      });
+      if (existing) {
+        this.deliver(existing, ev);
+        this.log(`${reqTag}复用活跃跟进：${topicKey} -> ${existing.id}`);
+        return { outcome: 'passthrough', taskId: existing.id, requestId: reqId };
+      }
+    }
+
     const f = programFilter(ev, this.config);
     if (!f.pass) {
       this.store.setEventStatus(ev.id, 'filtered_out');

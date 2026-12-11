@@ -13,6 +13,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { createReadStream, readFileSync } from 'node:fs';
 import { timingSafeEqual } from 'node:crypto';
+import { BLOCKED_NAVIGATION_PREFIX, neutralize } from './neutralize.ts';
 import { ControlError, type Control } from './control.ts';
 import type { RunStore } from './runs.ts';
 import { RequestError, type ComputerService } from './service.ts';
@@ -124,12 +125,32 @@ export function createDaemon(deps: DaemonDeps): Server {
 
       if (req.method === 'POST' && path === '/runs/stop-by-key') return json(res, 200, await service.stopByKey(String((await readBody(req)).idempotencyKey ?? '')));
 
-      const m = path.match(/^\/runs\/(run_[0-9a-f]+)(?:\/(events|stop|answer|shots\/(\d{4}\.jpg)))?$/);
+      const m = path.match(/^\/runs\/(run_[0-9a-f]+)(?:\/(summary|events|stop|answer|shots\/(\d{4}\.jpg)))?$/);
       if (m) {
         const [, id, action, shot] = m;
         const run = store.get(id);
         if (!run) return json(res, 404, { error: '没有这个任务' });
         if (!action && req.method === 'GET') return json(res, 200, { run });
+        if (action === 'summary' && req.method === 'GET') {
+          const blockedNavigations = store.eventsAfter(id).filter(
+            (ev) =>
+              (ev.type === 'step' || ev.type === 'error' || (ev.type as string) === 'tool_result') &&
+              (ev.tool === 'browser_navigate' || ev.tool === 'browser_tab') &&
+              ev.ok !== true &&
+              `${ev.text} ${ev.detail ?? ''}`.includes(BLOCKED_NAVIGATION_PREFIX),
+          ).length;
+          return json(res, 200, {
+            id: run.id,
+            goal: neutralize(run.goal),
+            status: run.status,
+            controlMode: control.get().mode,
+            steps: run.steps,
+            blockedNavigations,
+            result: run.result === undefined ? null : neutralize(run.result),
+            error: run.error === undefined ? null : neutralize(run.error),
+            usage: run.usage,
+          });
+        }
         if (action === 'events' && req.method === 'GET') {
           const after = Math.max(0, Number(url.searchParams.get('after')) || 0);
           const wait = Math.min(30, Math.max(0, Number(url.searchParams.get('wait')) || 0));

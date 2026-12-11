@@ -46,7 +46,7 @@ export function formatComputerResult(run: Run, name: string): string {
 export async function computerTask(task: Task, cp: Checkpoint, answers: string[], tools: WorkerTools, opts: ComputerWorkerOptions): Promise<WorkerOutcome> {
   const { computer } = opts;
   const name = computer.opts.name;
-  if (!computer.opts.enabled) return { status: 'failed', error: '云电脑没有启用。在 config/config.json 里配置 computer.enabled 和 computer.ssh.target（见 docs/computer.md）。' };
+  if (!computer.opts.enabled) return { status: 'failed', error: '云电脑没有启用。在 config/config.json 里配置 computer.enabled 和 computer.ssh.target（部署见 deploy/computer/deploy.sh）。' };
   const goal = String(cp.args?.goal ?? '').trim();
   if (!goal) return { status: 'failed', error: '缺少要在云电脑上完成的目标' };
   const pollMs = (opts.pollSec ?? 8) * 1000;

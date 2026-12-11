@@ -168,6 +168,7 @@ export function checkArchitectureImports(root: string): GuardCheckResult {
 
 /** 倒金字塔第二层：禁止类型抑制逃生舱、个人绝对路径、疑似密钥泄露与公司侧系统耦合。 */
 export function checkHygieneAndSecrets(root: string, opts: { scanAllMarkdown?: boolean } = {}): GuardCheckResult {
+  const scanAllMd = opts.scanAllMarkdown ?? true;
   const details: string[] = [];
   const tsFiles = walkFiles(join(root, 'src'), ['.ts']);
 
@@ -195,7 +196,7 @@ export function checkHygieneAndSecrets(root: string, opts: { scanAllMarkdown?: b
   const agentsMd = join(root, 'AGENTS.md');
   if (existsSync(agentsMd)) scanDirs.push(agentsMd);
 
-  if (opts.scanAllMarkdown) {
+  if (scanAllMd) {
     const extraMd = [
       join(root, 'README.md'),
       ...walkFiles(join(root, 'docs'), ['.md']),
@@ -421,6 +422,63 @@ export function checkToolchainAndConfigContract(root: string): GuardCheckResult 
   };
 }
 
+/** 归档目录说明与失效文档引用护栏：校验 docs/pr-reports/README.md 结构并拦截源码或文档指向已删除的 .md 路径。 */
+export function checkArchiveAndDocReferences(root: string): GuardCheckResult {
+  const details: string[] = [];
+
+  const prReportsDir = join(root, 'docs', 'pr-reports');
+  if (existsSync(prReportsDir)) {
+    const readmePath = join(prReportsDir, 'README.md');
+    if (!existsSync(readmePath)) {
+      details.push('缺少 docs/pr-reports/README.md 归档目录说明');
+    } else {
+      const content = readFileSync(readmePath, 'utf8');
+      for (const section of ['用途', '来源', '时间', '保留策略', '维护者']) {
+        if (!content.includes(section)) details.push(`docs/pr-reports/README.md 缺少必填字段：${section}`);
+      }
+    }
+  }
+
+  const docRefRe = /\bdocs\/[A-Za-z0-9_./-]+\.md\b/g;
+  const codeAndHtml = walkFiles(join(root, 'src'), ['.ts', '.js', '.html']);
+  for (const file of codeAndHtml) {
+    const rel = toPosix(relative(root, file));
+    const text = readFileSync(file, 'utf8');
+    for (const m of text.matchAll(docRefRe)) {
+      const target = m[0];
+      if (target.includes('<')) continue;
+      if (!existsSync(join(root, target))) {
+        details.push(`${rel} 引用了不存在的文档路径：${target}`);
+      }
+    }
+  }
+
+  const mdFiles = [
+    join(root, 'AGENTS.md'),
+    join(root, 'README.md'),
+    ...walkFiles(join(root, 'docs'), ['.md']),
+  ].filter((f, i, arr) => existsSync(f) && arr.indexOf(f) === i);
+  const mdLinkRe = /\[[^\]]*\]\(([^)#?\s]+)\)/g;
+  for (const mdFile of mdFiles) {
+    const rel = toPosix(relative(root, mdFile));
+    const text = readFileSync(mdFile, 'utf8');
+    for (const m of text.matchAll(mdLinkRe)) {
+      const href = m[1];
+      if (/^(?:https?:|mailto:|file:|conversation:)/i.test(href) || href.includes('<')) continue;
+      const resolved = resolve(dirname(mdFile), href);
+      if (!existsSync(resolved)) {
+        details.push(`${rel} 含失效的相对链接：${href}`);
+      }
+    }
+  }
+
+  return {
+    name: 'archive-and-doc-refs',
+    ok: details.length === 0,
+    details: details.length ? details : [`已校验归档 README 元数据与 ${codeAndHtml.length + mdFiles.length} 个源码/文档文件的零悬空文档引用`],
+  };
+}
+
 /** 第三层契约防漂移：校验 docs/feature-map.json 中的入口文件、路由、CLI 与冒烟题号。 */
 export function checkFeatureMap(root: string): GuardCheckResult {
   const details: string[] = [];
@@ -557,6 +615,7 @@ export function runAllGuards(root: string): { ok: boolean; checks: GuardCheckRes
     checkSafetyInvariants(root),
     checkBenchmarkSuites(root),
     checkToolchainAndConfigContract(root),
+    checkArchiveAndDocReferences(root),
     checkFeatureMap(root),
   ];
   return { ok: checks.every(c => c.ok), checks };

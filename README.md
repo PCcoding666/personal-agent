@@ -1,20 +1,10 @@
 # Personal Agent
 
-只服务个人本人的跨 Harness 与跨设备助手：统一采集本机多编码助手会话上下文（只读入库并自动脱敏），并通过本地工作台（`/lab`）、命令行（`./bin/pa`）或微信 ClawBot 调度本机 Harness、安卓真机（Portal）与云端 Linux 电脑（`src/computer/`）。绝不接入钉钉、公司邮箱等公司侧系统。
-
-## 快速开始
-
-需 Node.js 24+（自带 SQLite FTS5）及可选 Python 3.13 虚拟环境（手机执行端）：
+只服务个人本人的跨 Harness 与跨设备助手：统一只读采集本机编码助手会话上下文（入库前脱敏），通过本地工作台（`/lab`）、命令行（`./bin/pa`）或微信 ClawBot 调度本机 Harness、安卓真机（Portal）与云端 Linux 电脑（`src/computer/`）。禁止接入钉钉、公司邮箱等公司侧系统。
 
 ```bash
-./bin/pa                 # 启动常驻服务与本地工作台 http://127.0.0.1:8787/lab
-npm run verify           # 运行类型检查、静态架构与安全护栏、冒烟计划及 Node 单元测试
+./bin/pa          # 启动常驻服务与本地工作台 http://127.0.0.1:8787/lab
+npm run verify    # 运行类型检查、架构/安全/契约护栏、冒烟计划与 Node 测试
 ```
 
-配置项与默认值以 `src/core/config.ts`（样例 `config/config.example.json`）为准；模型密钥仅从环境变量或 `.env` 读取。
-
-## 权限与安全边界
-
-- **本机与反向代理**：默认仅 `127.0.0.1` 直连且无代理转发头时免登录为管理员；若本机端口存在任何外部隧道转发，必须将 `web.localAdmin` 设为 `false`，或仅开放独立的 `web.public` 访客监听。
-- **受邀访客（`pa invite`）**：访客仅可查看自身会话并运行邀请码白名单应用的**只读**手机查询；禁止操作「手机当前应用」、禁止取号/加购/结算预览/填私密表单，不能自动批准本机 Harness、电话或云电脑任务，默认隔离宿主会话上下文与私人档案。
-- **交易红线**：手机端对所有人禁止自动点击付款、密码输入、正式下单提交或取消排队。
+配置契约见 `src/core/config.ts` 与 `config/config.example.json`；特性与入口映射见 `docs/feature-map.json`。
