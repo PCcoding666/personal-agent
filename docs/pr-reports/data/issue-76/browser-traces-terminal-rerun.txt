@@ -1,0 +1,30 @@
+✔ 真实浏览器：读页面得到编号元素和文字，密码不外露 (9599.531834ms)
+✔ 真实浏览器：输入中文并回车提交表单，返回上一页 (2752.927542ms)
+✔ 真实浏览器：点击按钮、复选框、下拉框、影子 DOM 和被遮住的元素 (3931.569125ms)
+✔ 真实浏览器：屏幕外的元素先滚进来再点；页面变了之后旧编号被拒绝 (1389.722333ms)
+✔ 真实浏览器：长页面分段读取，滚动改变位置，截图是 JPEG 且不留下编号标记 (3520.989125ms)
+✔ 真实浏览器：新标签页自动跟进，可切换和关闭；交还时以可见标签页为准 (7642.41875ms)
+✔ 真实浏览器：弹窗自动确认并告知，下载完成后告知文件位置 (2270.024541ms)
+✔ 真实浏览器：确认框默认取消；用户接管期间的弹窗留给用户，交还后才处理 (4443.362916ms)
+✔ 真实浏览器：打不开的地址给出原因；不允许的协议被拒绝 (442.469375ms)
+✔ 真实浏览器：Agent 循环在真实页面上按编号完成搜索任务 (3905.650583ms)
+✔ task list pages all sources, filters state, and excludes other owners (329.112875ms)
+✔ same-session tasks have isolated spans, messages and mobile runs without DB writes (138.980042ms)
+✔ legacy tasks explicitly lack detailed spans; ambiguous shared traces fail closed (48.24825ms)
+✔ evidence belongs to exact task; rejects request/log paths, symlinks and traversal (40.356916ms)
+✔ a completed protected run cannot reveal its historical captures or internal summary after the hold clears (109.167125ms)
+✔ read endpoints reject nonlocal Host, cross-origin and mutations before serving content (76.029958ms)
+✔ public task text redacts credentials and never exports checkpoint or raw event payload (64.006667ms)
+✔ standalone viewer reads legacy DB without schema writes or action endpoints (400.675792ms)
+✔ traces endpoints reject invalid ids, isolate owners, fail closed on ambiguous traceId and redact router logs (87.254791ms)
+✔ pre-migration legacy DB without request_id columns works read-only with 0 writes (493.549791ms)
+✔ task trace forwards sanitized errorCause, drops unsafe causes, and summarizes provider_connection_error (96.606583ms)
+ℹ tests 21
+ℹ suites 0
+ℹ pass 21
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 44323.195583
+exit=0
