@@ -1,0 +1,11 @@
+
+> personal-agent@0.2.0 typecheck
+> tsc --noEmit
+
+
+> personal-agent@0.2.0 verify:guards
+> node --no-warnings src/main.ts verify guards
+
+✓ [architecture-imports] 已检查 93 个 TS 文件，跨层导入边界干净
+✓ [hygiene-and-secrets] 已检查 93 个源码文件与 15 个报告/CI 文件，零逃生舱与敏感泄露
+✓ [feature-map] 已校验 7 项特性契约（源码、测试、HTTP、CLI、冒烟题号全部对齐）

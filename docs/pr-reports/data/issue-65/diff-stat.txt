@@ -1,0 +1,22 @@
+ config/preferences.example.md                      |   5 -
+ docs/workbench-examples/inbox-mobile.png           | Bin 25452 -> 0 bytes
+ docs/workbench-examples/task-detail.png            | Bin 122976 -> 0 bytes
+ reports/personal-agent-progress-2026-11-23.html    | 649 ---------------------
+ reports/workbench-2026-12-02/01-expanded-light.jpg | Bin 24089 -> 0 bytes
+ .../workbench-2026-12-02/02-collapsed-light.jpg    | Bin 16471 -> 0 bytes
+ .../workbench-2026-12-02/03-phone-panel-docked.jpg | Bin 27537 -> 0 bytes
+ .../workbench-2026-12-02/04-task-detail-docked.jpg | Bin 34001 -> 0 bytes
+ reports/workbench-2026-12-02/05-new-chat-dark.jpg  | Bin 19940 -> 0 bytes
+ .../06-new-chat-dark-collapsed.jpg                 | Bin 11815 -> 0 bytes
+ reports/workbench-2026-12-02/07-mobile.jpg         | Bin 27954 -> 0 bytes
+ reports/workbench-2026-12-02/08-mobile-sidebar.jpg | Bin 26043 -> 0 bytes
+ src/bench/classify.ts                              |  22 +-
+ src/context/connector.ts                           |   5 -
+ src/mobile/artifacts.ts                            |  41 ++
+ src/mobile/phone-health.ts                         |  48 +-
+ src/mobile/runtime.ts                              |  13 +-
+ src/verify/smoke.ts                                |  13 +-
+ src/web/lab.ts                                     |  12 +-
+ src/web/tasks.ts                                   |   6 +-
+ 20 files changed, 82 insertions(+), 732 deletions(-)
+insertions=82 deletions=732

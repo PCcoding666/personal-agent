@@ -1,0 +1,26 @@
+✔ dsh：zstd 压缩的事件流，整文件解压，标题与 cwd 来自 session 事件 (54.691458ms)
+✔ codex：zstd 归档 rollout 可读；SQLite thread_history 优先并带线程标题 (38.492416ms)
+✔ codebuddy / workbuddy：Responses item JSONL (3.965583ms)
+✔ cursor：无时间戳的 transcripts，目录从路径推断 (2.921166ms)
+✔ qoder：复用 Claude Code 连接器，ai-title 成为标题，api-request 等行被跳过 (3.701041ms)
+✔ hermes / opencode / openclaw：SQLite 只读分批拉取 (26.09775ms)
+✔ a routing placeholder retains its position and identity through worker completion and later messages (98.145792ms)
+✔ a cross-session inbox points back to the current question and stale responses cannot reopen or answer another wait (48.605791ms)
+✔ imported work stays read-only and cross-session inbox includes only current actionable waits of this owner (22.458542ms)
+✔ cancelling a pending approval removes it from the inbox and a stale approval button cannot dispatch the task (33.168875ms)
+✔ an old running phone record cannot claim a live worker or a verified device connection (15.305834ms)
+✔ routine workspace snapshots omit historical evidence while the selected task retains it on demand (28.544084ms)
+✔ running tasks surface sanitized semantic progress and step count, and hide progress on private runs (37.4515ms)
+✔ checkArchitectureImports 真实仓库全绿且拦截跨层违规导入 (43.722917ms)
+✔ checkHygieneAndSecrets 真实仓库通过，拦截逃生舱与敏感信息且忽略 base64 图片串 (135.900375ms)
+✔ checkFeatureMap 真实 docs/feature-map.json 通过并拦截失效契约 (7.283958ms)
+✔ checkPrReportGate 拦截缺少报告与失败断言的 PR，放行自包含合规 HTML (2.35275ms)
+✔ inspectSmokePlan 校验 4 题标准真机冒烟集与缺失题号报错，且 runAllGuards 全部通过 (40.452708ms)
+ℹ tests 18
+ℹ suites 0
+ℹ pass 18
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 621.890542
