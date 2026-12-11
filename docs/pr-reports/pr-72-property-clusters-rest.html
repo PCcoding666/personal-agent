@@ -25,20 +25,41 @@ table{border-collapse:collapse;width:100%;font-size:13px}td,th{border:1px solid 
 <div class="top"><b>personal-agent · PR 验收报告</b><span>Issue #72 · 分支 codex/issue-72 · 基线 origin/main 175505a · 2026-12-11</span></div>
 <main>
 <h1>PR #72 剩余历史修复簇 i–p：8 簇 25 个零依赖生成式属性</h1>
-<div class="sub">52 提交审计中 PR #71 未覆盖的修复簇补齐：取号单次/脱敏幂等/执行器回退/zstd多帧/空闲去重/检索降级/Router无效输出/微信quiet与暂存。纯增量测试，无产品代码改动，无新发现。</div>
+<div class="sub">52 提交审计中 PR #71 未覆盖的修复簇补齐：取号单次/脱敏幂等/执行器回退/zstd多帧/空闲去重/检索降级/Router无效输出/微信quiet与暂存。纯增量测试，无产品代码改动，无新发现。Qoder 异家族独立审查 GO（25/25、双向变异反例逐字匹配、非重言式核验），F1/F2/F4 文档准确性 nit 已修正。</div>
 <div class="boundary"><strong>实测边界</strong><ul><li>纯增量：+1145/-0，仅 8 个 test/property/*.test.ts + clusters.md 附录；无产品代码、无协议/schema 改动。</li><li>种子 72xx 族避开已交付 8 簇；迭代 200 为主，含真实进程/完整 setup 的取小（20–80）；PA_PROP_SEED/PA_PROP_ITERATIONS 覆盖实测有效。</li><li>7 簇延期且原因正当：service.ts 本轮禁改（phone_call 重审，待 #73 合并后可排）、真实设备/截屏、Python mobilerun 本机不可解析、真实网络探测、已被其他簇覆盖（Router接续→簇a、执行器→簇k、takeTicket→簇i）。</li><li>收缩质量：kit 只认 AssertionError，谓词对非法收缩输入抛 TypeError 前置守卫防退化反例；7262 用记录型 trace 暴露 errorDetail 泄密（组合错误丢 detail 的盲区）。</li><li>无新发现（findings.md 不变）；W-1 由 #73 修复（本分支基于 85609a3，全量 1 跳过=既有 W-1，正确）。</li><li>本地全量需 CI=true；E2E 为合成 mobile run（真实 app + HTTP API + 无头 Chrome），无真实设备/微信/模型调用。</li></ul></div>
 <div class="kpi-grid"><div class="kpi"><div class="label">新增修复簇</div><div class="val mono">8 簇（i–p）</div><div class="hint">变更前：PR #71 覆盖 a–h　52 提交审计补齐</div></div><div class="kpi"><div class="label">新增生成式属性</div><div class="val mono">25</div><div class="hint">变更前：22（已交付）　合计 47 prop；种子 72xx 族</div></div><div class="kpi"><div class="label">变异证明</div><div class="val mono">24（实现者）+1（编排者）</div><div class="hint">变更前：—　全部失败+收缩+手工复原；编排者反例与实现者表逐字一致</div></div><div class="kpi"><div class="label">全量套件 前/后</div><div class="val mono">370/369过/0败/1跳 → 395/394过/0败/1跳</div><div class="hint">CI=true 串行；1 跳过=既有 W-1（#73 未合并）</div></div><div class="kpi"><div class="label">延期簇</div><div class="val mono">7（原因正当）</div><div class="hint">变更前：—　禁改文件/设备/网络/Python 边界/已被覆盖</div></div></div>
-<div class="assertions-panel"><h3>断言（payload 同步归档）</h3><div class="as-grid"><div class="as-row pass"><span>纯增量 +1145/-0，仅 test/property + clusters.md，无产品代码</span><span class="mono">PASS</span></div><div class="as-row pass"><span>编排者自跑 25/25 新 props 全过（8 文件）</span><span class="mono">PASS</span></div><div class="as-row pass"><span>PA_PROP_SEED=777 PA_PROP_ITERATIONS=15 覆盖 8/8 过</span><span class="mono">PASS</span></div><div class="as-row pass"><span>编排者亲手变异 7241：zstd 单帧化 → 4/4 zstd props 败，收缩反例 {lines:[774487181],cuts:[2133]} 与实现者表逐字一致</span><span class="mono">PASS</span></div><div class="as-row pass"><span>变异 edit 手工复原，git diff 干净、grep MUTATION=0、4/4 复绿</span><span class="mono">PASS</span></div><div class="as-row pass"><span>全量基线 370 测试 0 败（CI=true 串行）</span><span class="mono">PASS</span></div><div class="as-row pass"><span>全量变更后串行 395 测试 0 败 1 跳过（既有 W-1）</span><span class="mono">PASS</span></div><div class="as-row pass"><span>E2E 变更前：真实任务 + 轨迹关联 + 三页渲染</span><span class="mono">PASS</span></div><div class="as-row pass"><span>E2E 变更后：真实任务 + 轨迹关联 + 三页渲染</span><span class="mono">PASS</span></div></div></div>
+<div class="assertions-panel"><h3>断言（payload 同步归档）</h3><div class="as-grid"><div class="as-row pass"><span>纯增量 +1145/-0，仅 test/property + clusters.md，无产品代码</span><span class="mono">PASS</span></div><div class="as-row pass"><span>编排者自跑 25/25 新 props 全过（8 文件）</span><span class="mono">PASS</span></div><div class="as-row pass"><span>PA_PROP_SEED=777 PA_PROP_ITERATIONS=15 覆盖 3 文件 12/12 过（zstd+redaction+take-once，与附录/审查者复现一致）</span><span class="mono">PASS</span></div><div class="as-row pass"><span>编排者亲手变异 7241：zstd 单帧化 → 4/4 zstd props 败，收缩反例 {lines:[774487181],cuts:[2133]} 与实现者表逐字一致</span><span class="mono">PASS</span></div><div class="as-row pass"><span>变异 edit 手工复原，git diff 干净、grep MUTATION=0、4/4 复绿</span><span class="mono">PASS</span></div><div class="as-row pass"><span>全量基线 370 测试 0 败（CI=true 串行）</span><span class="mono">PASS</span></div><div class="as-row pass"><span>全量变更后串行 395 测试 0 败 1 跳过（既有 W-1）</span><span class="mono">PASS</span></div><div class="as-row pass"><span>E2E 变更前：真实任务 + 轨迹关联 + 三页渲染</span><span class="mono">PASS</span></div><div class="as-row pass"><span>E2E 变更后：真实任务 + 轨迹关联 + 三页渲染</span><span class="mono">PASS</span></div><div class="as-row pass"><span>Qoder 异家族独立审查 GO：25/25、双向变异反例逐字匹配（7241 {lines:[774487181],cuts:[2133]}、7223 token）、串行 395/394/0/1、非重言式逐行核验、17 fix SHA/种子唯一/零依赖；F1/F2/F4 文档准确性已修正（phone_call 延期理由/7222 continue 守卫/seed 计数），F3/F5 Info</span><span class="mono">PASS</span></div></div></div>
 <section class="scenario"><h2>簇枚举与契约（clusters.md 附录）</h2><p>8 簇 i–p，锚点提交与契约：<b>i 取号单次</b>(765d101+7b08597) 明确取号才带 takeTicket、任何环境/权限/次数无跟进、只读 retry 绝不加 takeTicket；<b>j 脱敏幂等</b>(c00a4b5) redact(redact(t))===redact(t)、8 类密钥整体消失留标记、安全文本零误伤、kv 变体全脱敏；<b>k 执行器回退</b>(fd9055b+56800a7+b4c7fbf+a9009c5) 密钥/禁用全组合判定、resolveDsh 幂等、glob 取最新、cwd 先创建、ENOENT 可读提示；<b>l zstd多帧</b>(fd9055b) 任意切分逐字节还原、尾部半帧/垃圾静默丢弃、可跳过帧穿插、magic/扩展名任一命中；<b>m 空闲去重</b>(24a0915) externalId 用会话最后记录时间、重启不重复、新活动新键；<b>n 检索降级</b>(dbb8928) 仅 429/5xx/超时/网络/额度403 降级、序列恰一次、双败写两原因、密钥绝不残留（含轨迹）；<b>o Router无效输出</b>(24a0915) 非 dm 一律 ignore 绝不回原始 JSON、dm 无效固定提示、kind-in-action 归一、append 仅已知 taskId；<b>p 微信quiet与暂存</b>(24a0915+4c55f4a) quiet 永不进微信、无令牌问题全留普通通知留最近3条、入站按序补发带 context_token。</p></section><section class="scenario"><h2>变异证明（编排者亲手 7241）</h2><pre class="term">
 | 要求 | 故意改错 | 失败测试与反例 | 复原 |
 |---|---|---|---|
 | zstd 多帧拼接逐字节还原（7241） | connector.ts zstdDecompressAll 首帧后插 break（单帧化） | ✖ 4/4 zstd props 全败；7241 收缩反例 **{lines:[774487181],cuts:[2133]} 与实现者表逐字一致**（确定性重放真实性信号） | edit 手工复原，git diff 干净、grep MUTATION=0、4/4 复绿 |
 
+</pre></section><section class="scenario"><h2>独立审查（Qoder 异家族 GO）与文档准确性修正</h2><pre class="term">1 warning loading skill configs. Use /skills to see details.
+# Independent Review — PR #72 (property clusters i–p)
+
+## 1. Verdict
+
+**GO.** Pure test/docs addition, no product code. All 25 new properties pass, typecheck is clean, the full serial suite is 395/394/0-fail/1-preexisting-skip, and I independently reproduced two mutations with counterexamples matching the archive **verbatim**. Findings are documentation/justification nits only; no product or test defect found.
+
+Scope verified: `git diff 85609a3..9d0d271` = **9 files, +1145/−0** (8 × `test/property/*.test.ts` + clusters.md appendix); full `origin/main..HEAD` = 15 files, +1447/−0 (adds orchestrator evidence commit). No deletions, no product change.
+
+## 2. Findings
+
+| # | Severity | Location | Finding |
+|---|---|---|---|
+| F1 | Low | `docs/pr-reports/data/issue-63/clusters.md:244` | The `phone_call` deferral says “核心在 `src/control/service.ts`”. `eaa91c9` touches only `src/plugins/workers/phone.ts`, `builtin.ts`, `router.ts` and `test/phone.test.ts`; `service.ts` is untouched. The behavior is already exercised end-to-end by `test/phone.test.ts:76` (missing phone → question → answer merged → approval card), so coverage is not lost — but the stated reason is inaccurate and `applyAnswers`/`phoneCall` look property-testable without forbidden files. |
+| F2 | Low | `clusters.md:238` vs `test/property/redaction-idempotency.test.ts:85` | The appendix lists **7222** among properties with a `TypeError` pre-guard; the code uses a `continue` skip instead (`if (!s.value \|\| !text.includes(s.value)) continue`). Green/violation detection is unaffected; only the “minimal counterexample always a valid secret” claim is overstated for 7222. |
+| F3 | Info | `test/property/zstd-multiframe.test.ts:55` | 7242 only places garbage **after** complete frames. Inter-frame garbage and truncated skippable tails were untested; my supplementary probes for both pass (product holds the prefix contract), so this is an under-pin, not a defect. |
+| F4 | Info | `docs/pr-reports/data/issue-72/worker-report.md:12` vs `clusters.md:257` | Evidence inconsistency: worker report says seed override “覆盖 8/8”; appendix says “3 文件：12 属性”. I reproduced the appendix version exactly (zstd + redaction + take-once = 12/12 at seed=777, iterations=15). |
+| F5 | Info | `test/property/executor-fallback.test.ts:116` | 7234 varies only `runToken` across 20 iterations, so semantic coverage equals one iteration. Harmless (test is ~55 ms), just not adding diversity. |
+
+No Medium/High findings. No new defects; nothing meets the “TODO+skip” bar.
+
 </pre></section><section class="scenario"><h2>E2E 前后对比（真实 app + HTTP API + 无头 Chrome 实拍）</h2><pre class="term">变更前（origin/main 85609a3）
   任务 task_0f2a4225，轨迹关联 undefined
   轨迹页摘录：PERSONAL AGENT / OBSERVATORY | PA 任务轨迹 | 只读历史记录 | 云电脑 ↗ | 返回工作台 ↗ | 刷新 | 查询 | 任务 | 全部请求 | 全部来源的任务 | 全部状态 | 等待执行 | 执行中 | 等待处理 | 等待事件 | 已完成 | 未完成 | 已取消 | 共 1 个任务 · 按最近更新排序 | 找附近的粤菜 | 已完成 | 本地工作台 · 2026/11/1 09:00:00 | req_7bd904f709f6 · task_0f2a4225 | ← 上一页 | 1 / 1 | 下一页
 
-变更后（property-clusters-rest @9d0d271）
+变更后（property-clusters-rest @98376eb，含审查文档修正）
   任务 task_5f8d1585，轨迹关联 undefined
   轨迹页摘录：PERSONAL AGENT / OBSERVATORY | PA 任务轨迹 | 只读历史记录 | 云电脑 ↗ | 返回工作台 ↗ | 刷新 | 查询 | 任务 | 全部请求 | 全部来源的任务 | 全部状态 | 等待执行 | 执行中 | 等待处理 | 等待事件 | 已完成 | 未完成 | 已取消 | 共 1 个任务 · 按最近更新排序 | 找附近的粤菜 | 已完成 | 本地工作台 · 2026/11/1 09:00:00 | req_01ac42e72049 · task_5f8d1585 | ← 上一页 | 1 / 1 | 下一页
 
@@ -78,7 +99,7 @@ exit=0</pre></section>
    "passed": true
   },
   {
-   "name": "PA_PROP_SEED=777 PA_PROP_ITERATIONS=15 覆盖 8/8 过",
+   "name": "PA_PROP_SEED=777 PA_PROP_ITERATIONS=15 覆盖 3 文件 12/12 过（zstd+redaction+take-once，与附录/审查者复现一致）",
    "passed": true
   },
   {
@@ -103,6 +124,10 @@ exit=0</pre></section>
   },
   {
    "name": "E2E 变更后：真实任务 + 轨迹关联 + 三页渲染",
+   "passed": true
+  },
+  {
+   "name": "Qoder 异家族独立审查 GO：25/25、双向变异反例逐字匹配（7241 {lines:[774487181],cuts:[2133]}、7223 token）、串行 395/394/0/1、非重言式逐行核验、17 fix SHA/种子唯一/零依赖；F1/F2/F4 文档准确性已修正（phone_call 延期理由/7222 continue 守卫/seed 计数），F3/F5 Info",
    "passed": true
   }
  ],
