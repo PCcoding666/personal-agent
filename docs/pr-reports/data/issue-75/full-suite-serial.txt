@@ -1,0 +1,8 @@
+# 编排者串行全量（verify3，CI=true，--test-concurrency=1）
+ℹ tests 379
+ℹ pass 378
+ℹ fail 0
+ℹ skipped 1
+ℹ duration_ms 185732.539083
+exit=0
+1 跳过=既有 W-1（分支基于 85609a3，#73 未合并，正确）

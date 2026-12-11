@@ -1,0 +1,106 @@
+== BEFORE (verify2 @#72, store.ts == baseline 85609a3) ==
+{
+  "probe": "ingest-20k-transaction",
+  "node": "v26.4.0",
+  "records": 20000,
+  "sessions": 200,
+  "first": {
+    "ms": 1335.7,
+    "recordsPerSec": 14974
+  },
+  "second": {
+    "ms": 1334.1,
+    "recordsPerSec": 14991
+  },
+  "reported": {
+    "ms": 1334.1,
+    "recordsPerSec": 14991
+  }
+}
+{
+  "probe": "ingest-20k-transaction",
+  "node": "v26.4.0",
+  "records": 20000,
+  "sessions": 200,
+  "first": {
+    "ms": 977.4,
+    "recordsPerSec": 20463
+  },
+  "second": {
+    "ms": 1225,
+    "recordsPerSec": 16326
+  },
+  "reported": {
+    "ms": 1225,
+    "recordsPerSec": 16326
+  }
+}
+{
+  "probe": "search-window-semantics",
+  "node": "v26.4.0",
+  "checks": {
+    "tsDescOrder": true,
+    "harnessFilter": true,
+    "sinceFilter": true,
+    "limit": true,
+    "andOfShortTerms": true,
+    "mixedLongShortAnd": true,
+    "harnessAndSince": true,
+    "ftsPathUnchanged": true,
+    "emptyQuery": true
+  },
+  "failed": []
+}
+== AFTER (verify3 @#75 0fb2966) ==
+{
+  "probe": "ingest-20k-transaction",
+  "node": "v26.4.0",
+  "records": 20000,
+  "sessions": 200,
+  "first": {
+    "ms": 925.6,
+    "recordsPerSec": 21609
+  },
+  "second": {
+    "ms": 623.7,
+    "recordsPerSec": 32066
+  },
+  "reported": {
+    "ms": 623.7,
+    "recordsPerSec": 32066
+  }
+}
+{
+  "probe": "ingest-20k-transaction",
+  "node": "v26.4.0",
+  "records": 20000,
+  "sessions": 200,
+  "first": {
+    "ms": 686.4,
+    "recordsPerSec": 29139
+  },
+  "second": {
+    "ms": 686.2,
+    "recordsPerSec": 29144
+  },
+  "reported": {
+    "ms": 686.2,
+    "recordsPerSec": 29144
+  }
+}
+{
+  "probe": "search-window-semantics",
+  "node": "v26.4.0",
+  "checks": {
+    "tsDescOrder": true,
+    "harnessFilter": true,
+    "sinceFilter": true,
+    "limit": true,
+    "andOfShortTerms": true,
+    "mixedLongShortAnd": true,
+    "harnessAndSince": true,
+    "ftsPathUnchanged": true,
+    "emptyQuery": true
+  },
+  "failed": []
+}
