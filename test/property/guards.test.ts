@@ -230,6 +230,38 @@ test('stripCode 正则字面量感知：含引号正则不吞后续真实违规�
   }
 });
 
+test('stripCode 属性名为关键字时其后的除号不是正则（obj.return / 2 不吞同行违规，#74-F1）', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pa-propdiv-'));
+  try {
+    mkdirSync(join(dir, 'test'), { recursive: true });
+    writeFileSync(join(dir, 'test', 'helpers.ts'), GOOD_HELPERS);
+    // obj.return 是属性访问而非 return 关键字：其后的 / 是除号，不得把同行后续真实违规当正则吞掉。
+    writeFileSync(join(dir, 'test', 'prop-division.test.ts'),
+      "import { setup } from './helpers.ts';\nconst r = obj.return / 2; await setup({ weixin: { enabled: true } }); const q = z / 2;\n");
+    const bad = checkTestsWeixinIsolation(dir);
+    assert.equal(bad.ok, false, 'obj.return 除号之后的同行真实 weixin 违规必须被拦截');
+    assert.ok(bad.details.some((d) => d.includes('prop-division.test.ts')));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('checkSigttinReadline 接受带类型注解的双 isTTY interactive 绑定（#74-F2）', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pa-sigttin-annot-'));
+  try {
+    mkdirSync(join(dir, 'src'), { recursive: true });
+    // idiomatic 带类型注解形式：interactive 与 = 之间有 : boolean，仍应视为合法绑定。
+    writeFileSync(join(dir, 'src', 'main.ts'),
+      "import { createInterface } from 'node:readline';\n" +
+      'const interactive: boolean = Boolean(process.stdin.isTTY && process.stdout.isTTY);\n' +
+      'const rl = interactive ? createInterface({ input: process.stdin }) : null;\n');
+    const ok = checkSigttinReadline(dir);
+    assert.equal(ok.ok, true, ok.details.join('\n'));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('runAllGuards 真实仓库全绿且包含新增三层护栏', () => {
   const res = runAllGuards(REPO_ROOT);
   assert.equal(res.ok, true, res.checks.map((c) => `${c.name}: ${c.details.join('；')}`).join('\n'));

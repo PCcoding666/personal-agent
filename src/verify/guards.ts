@@ -287,7 +287,8 @@ export function checkSigttinReadline(root: string): GuardCheckResult {
   const content = readFileSync(mainPath, 'utf8');
   // 双 isTTY 必须绑定到 interactive 的赋值：仅“存在一个未使用的双 isTTY 表达式”不算数，
   // 否则可用 unused 双 isTTY + 单 isTTY 的 interactive 赋值绕过。
-  const interactiveBound = /\binteractive\s*=\s*Boolean\(\s*process\.stdin\.isTTY\s*&&\s*process\.stdout\.isTTY\s*\)/;
+  // 允许 interactive 与 = 之间的可选类型注解（如 `const interactive: boolean = …`）。
+  const interactiveBound = /\binteractive(?:\s*:[^=;\n]*)?\s*=\s*Boolean\(\s*process\.stdin\.isTTY\s*&&\s*process\.stdout\.isTTY\s*\)/;
   if (!interactiveBound.test(content)) {
     details.push('src/main.ts 必须把 stdin 与 stdout 双 isTTY 判定绑定到 interactive 赋值（未使用的双 isTTY 表达式不算；仅 stdin 会在输出被重定向时误判）');
   }
@@ -370,9 +371,12 @@ function stripCode(code: string): string {
   // 用于区分正则字面量的 '/' 与除号 '/'：正则只能出现在“表达式开头”的位置。
   let prevSig = '';
   let prevWord = '';
+  let afterDot = false; // 最近一个非空白字符是 '.'（属性访问）
+  let identIsProperty = false; // prevWord 当前标识符是属性名（紧跟 '.'），而非语句关键字
   const regexKeywords = new Set(['return', 'typeof', 'case', 'in', 'of', 'new', 'delete', 'void', 'throw', 'do', 'else', 'yield', 'await', 'instanceof']);
   const regexAllowed = (): boolean => {
-    if (prevWord && regexKeywords.has(prevWord)) return true;
+    // 关键字作属性名（obj.return）不是语句关键字，其后的 '/' 是除号，不能当正则起始。
+    if (prevWord && regexKeywords.has(prevWord) && !identIsProperty) return true;
     if (/[A-Za-z0-9_$]/.test(prevSig)) return false; // 标识符/数字之后是除号
     if (prevSig === ')' || prevSig === ']') return false; // 值结尾之后是除号
     if ((prevSig === '+' || prevSig === '-') && /(?:\+\+|--)\s*$/.test(out)) return false; // 后缀 ++/-- 之后是除号
@@ -382,11 +386,17 @@ function stripCode(code: string): string {
     out += ch;
     if (/\s/.test(ch)) return;
     prevSig = ch;
-    if (/[A-Za-z0-9_$]/.test(ch)) prevWord += ch;
-    else prevWord = '';
+    if (/[A-Za-z0-9_$]/.test(ch)) {
+      if (prevWord === '') identIsProperty = afterDot; // 标识符起点：判定是否属性名
+      prevWord += ch;
+    } else {
+      prevWord = '';
+      identIsProperty = false;
+    }
+    afterDot = ch === '.';
   };
   // 字符串/正则字面量本身是一个“值”，其后若出现 '/' 应视为除号。
-  const endValue = (): void => { out += ' '; prevSig = ')'; prevWord = ''; };
+  const endValue = (): void => { out += ' '; prevSig = ')'; prevWord = ''; identIsProperty = false; afterDot = false; };
   while (i < n) {
     const c = code[i];
     const next = code[i + 1];
