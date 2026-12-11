@@ -27,13 +27,37 @@ table{border-collapse:collapse;width:100%;font-size:13px}td,th{border:1px solid 
 <h1>PR #73 W-1 修复：重启恢复投递同步初始化提醒节流</h1>
 <div class="sub">维护者判定 W-1 为真实缺陷。方案①投递钩子（单一方案两端，~25 行产品代码）；W-1 prop unskip 转绿，新增周期再提醒区分 prop 钉住不过度抑制。</div>
 <div class="boundary"><strong>实测边界</strong><ul><li>钩子仅在提醒真正投递成功（markMessage true，含重启恢复补投）时触发；渠道暂存(deferred)/失败不算已提醒，不会错误抑制后续提醒。</li><li>周期再提醒（跨过 remindMinutes）是设计行为，修复不抑制：新增 prop 钉住每窗口恰好一条、窗口内不重复、重启窗口后周期照常。</li><li>watchdog 构造时注册订阅（返回的退订未使用）：生产单 watchdog 单 control；测试 harness 每次 restart 新建 control，无监听器累积。</li><li>本地全量需 CI=true；并行负载下 browser/desk 环境性抖动（串行隔离全绿）；Python mobilerun 本机不可解析，本 PR 不触碰 scripts/mobile，CI 覆盖。</li><li>E2E 为合成 mobile run（真实 app + HTTP API + 无头 Chrome），无真实设备/微信/模型调用；W-1 场景本身由 property 套件以模拟时钟/重启精确复现。</li></ul></div>
-<div class="kpi-grid"><div class="kpi"><div class="label">W-1 严格 prop</div><div class="val mono">绿（unskip）</div><div class="hint">变更前：skip（TODO 待判定）　契约精确化：同片段同进程相邻投递间隔 ≥ remindMinutes</div></div><div class="kpi"><div class="label">wait-reminders props</div><div class="val mono">3</div><div class="hint">变更前：2　+周期性再提醒区分 prop（钉住不过度抑制）</div></div><div class="kpi"><div class="label">定向测试</div><div class="val mono">11/11 · 0 跳过</div><div class="hint">变更前：10/10 · 1 跳过　wait-reminders prop + wait-reminder 锚点</div></div><div class="kpi"><div class="label">全量套件 前/后</div><div class="val mono">370/369过/0败/1跳 → 371/371过/0败/0跳</div><div class="hint">CI=true；W-1 转绿 + 新增周期 prop</div></div><div class="kpi"><div class="label">产品代码</div><div class="val mono">~25 行（service.ts +19 / watchdog.ts +7）</div><div class="hint">方案①投递钩子，单一方案两端实现</div></div></div>
-<div class="assertions-panel"><h3>断言（payload 同步归档）</h3><div class="as-grid"><div class="as-row pass"><span>typecheck 通过</span><span class="mono">PASS</span></div><div class="as-row pass"><span>定向 11/11 过、0 跳过（W-1 已 unskip）</span><span class="mono">PASS</span></div><div class="as-row pass"><span>W-1 prop 修复前失败：编排者移除钩子后收缩反例恰为原始发现 steps=[wait-long,restart,tick]/seedLegacy=1/seedStale=0/seed5001</span><span class="mono">PASS</span></div><div class="as-row pass"><span>周期区分 prop 同败于钩子移除（应 3 条实 4 条）→ 钉住修复必要性</span><span class="mono">PASS</span></div><div class="as-row pass"><span>手工复原后 git diff 干净、11/11 复绿</span><span class="mono">PASS</span></div><div class="as-row pass"><span>全量基线 370 测试 0 败（CI=true 串行）</span><span class="mono">PASS</span></div><div class="as-row pass"><span>全量变更后（CI=true）：串行全量（--test-concurrency=1，CI=true）371/371 过/0 败/0 跳过。此前并行首跑/复跑各 1 败，均为同一已知环境 flaky 新标签页测试（computer-browser:190），该文件单独串行复跑两次均 10/10 绿（data/issue-73/browser-serial-rerun.txt）。</span><span class="mono">PASS</span></div><div class="as-row pass"><span>E2E 变更前：真实任务 + 轨迹关联 + 三页渲染</span><span class="mono">PASS</span></div><div class="as-row pass"><span>E2E 变更后：真实任务 + 轨迹关联 + 三页渲染</span><span class="mono">PASS</span></div></div></div>
+<div class="kpi-grid"><div class="kpi"><div class="label">W-1 严格 prop</div><div class="val mono">绿（unskip）</div><div class="hint">变更前：skip（TODO 待判定）　契约精确化：同片段同进程相邻投递间隔 ≥ remindMinutes</div></div><div class="kpi"><div class="label">wait-reminders props</div><div class="val mono">3</div><div class="hint">变更前：2　+周期性再提醒区分 prop（钉住不过度抑制）</div></div><div class="kpi"><div class="label">定向测试</div><div class="val mono">11/11 · 0 跳过</div><div class="hint">变更前：10/10 · 1 跳过　wait-reminders prop + wait-reminder 锚点</div></div><div class="kpi"><div class="label">全量套件 前/后</div><div class="val mono">370/369过/0败/1跳 → 371/371过/0败/0跳</div><div class="hint">CI=true；W-1 转绿 + 新增周期 prop</div></div><div class="kpi"><div class="label">产品代码</div><div class="val mono">~25 行（service.ts +19 / watchdog.ts +7）</div><div class="hint">方案①投递钩子，单一方案两端实现</div></div><div class="kpi"><div class="label">独立审查（Qoder 异家族）</div><div class="val mono">GO</div><div class="hint">变更前：—　双向变异+12 对抗探针+28/28 property；F1–F4 Low/Info/Nit 先存或生产安全，无需修复</div></div></div>
+<div class="assertions-panel"><h3>断言（payload 同步归档）</h3><div class="as-grid"><div class="as-row pass"><span>typecheck 通过</span><span class="mono">PASS</span></div><div class="as-row pass"><span>定向 11/11 过、0 跳过（W-1 已 unskip）</span><span class="mono">PASS</span></div><div class="as-row pass"><span>W-1 prop 修复前失败：编排者移除钩子后收缩反例恰为原始发现 steps=[wait-long,restart,tick]/seedLegacy=1/seedStale=0/seed5001</span><span class="mono">PASS</span></div><div class="as-row pass"><span>周期区分 prop 同败于钩子移除（应 3 条实 4 条）→ 钉住修复必要性</span><span class="mono">PASS</span></div><div class="as-row pass"><span>手工复原后 git diff 干净、11/11 复绿</span><span class="mono">PASS</span></div><div class="as-row pass"><span>全量基线 370 测试 0 败（CI=true 串行）</span><span class="mono">PASS</span></div><div class="as-row pass"><span>全量变更后（CI=true）：串行全量（--test-concurrency=1，CI=true）371/371 过/0 败/0 跳过。此前并行首跑/复跑各 1 败，均为同一已知环境 flaky 新标签页测试（computer-browser:190），该文件单独串行复跑两次均 10/10 绿（data/issue-73/browser-serial-rerun.txt）。</span><span class="mono">PASS</span></div><div class="as-row pass"><span>E2E 变更前：真实任务 + 轨迹关联 + 三页渲染</span><span class="mono">PASS</span></div><div class="as-row pass"><span>E2E 变更后：真实任务 + 轨迹关联 + 三页渲染</span><span class="mono">PASS</span></div><div class="as-row pass"><span>Qoder 异家族独立审查 GO：复现 W-1 反例、双向变异（欠抑制 iter34 原始反例 / 过抑制周期 2≠3）、12 对抗探针全过、定向 11/11 + 全 property 28/28；F1–F4 均 Low/Info/Nit（先存或生产安全），无中等及以上新缺陷</span><span class="mono">PASS</span></div></div></div>
 <section class="scenario"><h2>根因与修复（方案①投递钩子）</h2><p><b>根因</b>：watchdog 的 reminded 节流表是内存 Map，随进程重置；control.send 的 waitReminder 去重只查发件箱 pending。重启恢复投递 legacy 提醒（已 sent）后，新进程节流表为空、idle 仍超阈，紧接的 tick 对同一片段再投递一条 → 窗口内重复。<b>修复</b>：service.ts 增加 <code>onWaitReminderDelivered</code> 订阅，flush 路径仅在提醒<b>真正投递成功</b>（markMessage true，含恢复补投；暂存/失败不算）时通知；watchdog 构造时注册，把投递时刻同步记入 reminded 表（仅当更新时覆盖）。节流窗仍用 remindMinutes，超窗周期再提醒不受影响。订阅者出错吞掉不影响投递。</p></section><section class="scenario"><h2>契约精确化与周期区分 prop</h2><p>W-1 prop 从「同片段同进程至多一条」精确化为「相邻两条投递间隔 ≥ remindMinutes」——窗口内重复是缺陷，跨窗周期再提醒是设计。harness 按片段键记录 lastDelivered，restart 时与 perProcess 双清（新进程语义）。新增第三 prop：windows 1–4 / restartAt 0–4 / seedLegacy 0–1，断言每窗口恰好一条、窗口内小推进+tick 不重复、重启窗口恢复投递后 tick 不重复、后续窗口周期照常、标签 since=T0/reason 当前/文本属该任务。</p></section><section class="scenario"><h2>变异证明（编排者亲手）</h2><pre class="term">
 | 要求 | 故意改错 | 失败测试与反例 |
 |---|---|---|
 | 恢复投递必须同步初始化节流（W-1 核心） | watchdog.ts 构造器移除 onWaitReminderDelivered 注册 | ✖ W-1 严格 prop：seed=5001 第 34/150 迭代，**收缩最小反例恰为原始发现 steps=[wait-long,restart,tick], seedLegacy=1, seedStale=0**，「窗口内重复投递（间隔 1 分钟 &lt; 5）」；✖ 周期 prop：原错误「应 3 条实际 4 条」（重启窗口重复）；核心去重 prop 不受影响（1 过 2 败） |
 | 复原 | edit 手工改回（未用 git 操作） | git diff 干净、grep MUTATION=0、typecheck 干净、11/11 复绿 0 跳过 |
+
+</pre></section><section class="scenario"><h2>独立审查（Qoder 异家族 GO）</h2><pre class="term">1 warning loading skill configs. Use /skills to see details.
+# Independent review report — #73 W-1 reminder-throttle fix
+
+## 1. Verdict
+
+**GO.**
+
+I reproduced the W-1 counterexample, proved the fix removes it, and proved the tests fail in both directions (under-suppression and over-suppression). Typecheck is clean, targeted tests are 11/11, all property clusters are green (28/28), and 12 independent adversarial probes pass. No new defect of medium or higher severity was found. The two low/informational observations below do not block merge.
+
+Scope reviewed: `git diff origin/main..HEAD` for `src/control/service.ts`, `src/watchdog/watchdog.ts`, `test/property/wait-reminders.test.ts` (HEAD `57878f6`; the extra docs commit touches only `docs/`, and the scoped files are identical to `0e22efa`). The worktree ended clean; only pre-existing untracked `node_modules` remains.
+
+## 2. Findings (severity, location, scenario)
+
+**Diff assessment (summary).** The hook fires inside the success branch immediately after `markMessage(...true)` (`service.ts:1277-1286`). The deferred branch (`:1287-1290`), retry/backoff skips, discard paths, and the `catch` (`:1291-1303`) never notify. Legacy reminders are upgraded to a tagged `body` at `:1222` via `currentWaitReminder`, so recovery re-delivery of a persisted legacy reminder does notify. Subscriber exceptions are isolated per listener. Seeding is monotonic (`watchdog.ts:42-45`, only-if-newer). Startup ordering is safe: `createApp` constructs the Watchdog (`app.ts:180`) before `main.ts:500` calls `control.recover()`, and both outbox and watchdog timers are armed afterwards. Restart creates a new ControlService + new Watchdog, so per-process throttle state resets as intended.
+
+| # | Severity | Location | Finding |
+|---|---|---|---|
+| F1 | Low (informational) | `src/watchdog/watchdog.ts:42-45`, `src/control/service.ts:140-145` | The unsubscribe handle returned by `onWaitReminderDelivered` is discarded. If multiple `Watchdog`s are ever constructed on one live `ControlService`, listeners accumulate (probe P7: 2→5) and old watchdogs stay reachable. Production constructs exactly one Watchdog per process (`app.ts:180`) and restart creates a new ControlService, so no production leak. Behaviour stays correct with multiple watchdogs (probe P7: still one in-window delivery). |
+| F2 | Info | `src/control/service.ts:1277-1286`, `src/plugins/channels/weixin.ts:495` | A `{status:'skipped'}` receipt (Weixin `data.quiet`, i.e. non-dm-origin tasks) is treated as delivery: `markMessage(true)` and the hook both fire although the channel sent nothing (probe P9). This exactly mirrors pre-existing delivery accounting (the outbox already never retried such rows), so it is not a regression introduced by #73—but "delivered" here is nominal. |
+| F3 | Nit (test quality) | `test/property/wait-reminders.test.ts:319-353` | The periodic prop's shrinker can collapse the input to `{}`, producing a confusing diagnostic `共 undefined 条，实际 0 条`. The original counterexample (`{windows:3, restartAt:2, seedLegacy:1}`, 4≠3 / 2≠3) is still reported and is the meaningful one. No assertion weakness found. |
+| F4 | Info | `src/watchdog/watchdog.ts:20,86-90` | Throttle key remains `taskId` only (not episode). Pre-existing, unchanged. Analysis + probes P4/P4b/P11 show no over-suppression for a new episode: `lastProgressAt` is bumped on progress and stale reminders are discarded by `currentWaitReminder`, so "time since delivery" and "idle time" cannot diverge enough to suppress a legitimate reminder. |
+
+No path was found where a **tagged** wait reminder is delivered without the hook firing: `send`, `flushMessages` (periodic timer), `remindersOnly` flush in `withInboundReply` (probe P8), `resumeOutbox`/force, and recovery all route through the same `deliverMessages` success branch. Early `markMessage(true)` paths (`screenUnlockNotice`, nearby-card accept, `events/cases.ts:134`) never carry `waitReminder` (probe P6). Conversely, the only "hook without channel send" cases are pre-existing delivery-accounting semantics: `skipped`/quiet (F2) and `localOnly` lab sessions (marked accepted).
 
 </pre></section><section class="scenario"><h2>E2E 前后对比（真实 app + HTTP API + 无头 Chrome 实拍）</h2><pre class="term">变更前（origin/main 85609a3）
   任务 task_0f2a4225，轨迹关联 undefined
@@ -105,6 +129,10 @@ exit=0</pre></section>
   {
    "name": "E2E 变更后：真实任务 + 轨迹关联 + 三页渲染",
    "passed": true
+  },
+  {
+   "name": "Qoder 异家族独立审查 GO：复现 W-1 反例、双向变异（欠抑制 iter34 原始反例 / 过抑制周期 2≠3）、12 对抗探针全过、定向 11/11 + 全 property 28/28；F1–F4 均 Low/Info/Nit（先存或生产安全），无中等及以上新缺陷",
+   "passed": true
   }
  ],
  "kpis": [
@@ -135,6 +163,12 @@ exit=0</pre></section>
    "label": "产品代码",
    "value": "~25 行（service.ts +19 / watchdog.ts +7）",
    "hint": "方案①投递钩子，单一方案两端实现"
+  },
+  {
+   "label": "独立审查（Qoder 异家族）",
+   "after": "GO",
+   "before": "—",
+   "hint": "双向变异+12 对抗探针+28/28 property；F1–F4 Low/Info/Nit 先存或生产安全，无需修复"
   }
  ],
  "environment": "node v26.4.0 · Darwin arm64 (Apple M2 Pro) · CI=true · 基线 85609a3"
