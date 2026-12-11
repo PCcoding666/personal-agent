@@ -3,16 +3,22 @@ import { test } from 'node:test';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
+import { Script } from 'node:vm';
 import type { MobileOptions, MobileRequest, MobileResult } from '../src/mobile/runtime.ts';
 import { infraCause, rawFromRun } from '../src/bench/classify.ts';
 import { completeGrade } from '../src/bench/cli.ts';
 import { importLegacy } from '../src/bench/legacy.ts';
-import { buildReport, loadRunView } from '../src/bench/report.ts';
+import { buildHtml } from '../src/bench/html.ts';
+import { buildReport, loadRunView, overlayViews } from '../src/bench/report.ts';
 import { defaultRunId, pendingAttempts, runBench, type BenchDeps, type BenchRunOptions } from '../src/bench/runner.ts';
 import { appendGrades, readAttempts, readGrades, readManifest, SCHEMA, type GradeRow } from '../src/bench/store.ts';
 import { caseGoal, loadSuite, selectCases } from '../src/bench/suite.ts';
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'pa-bench-'));
+/** The data block of a `pa bench report --html` page. */
+const htmlPayload = (html: string) => JSON.parse(html.match(/<script type="application\/json" id="payload">(.*?)<\/script>/s)![1]);
+/** Compiles the page's own script, so a syntax error in it fails the test instead of leaving a blank page. */
+const pageScript = (html: string) => new Script(html.match(/<script>([\s\S]*?)<\/script>/)![1]);
 
 function makeSuite(root: string) {
   const dir = join(root, 'suite');
@@ -30,7 +36,7 @@ function makeSuite(root: string) {
 
 let folderSeq = 0;
 /** Writes what scripts/mobile/run.py leaves behind, then answers like runMobile does. */
-function fakePhone(script: Record<string, Array<{ status: string; summary?: string; steps?: number; reason?: string; submitted?: boolean; throws?: boolean; extra?: object }>>) {
+function fakePhone(script: Record<string, Array<{ status: string; summary?: string; steps?: number; reason?: string; submitted?: boolean; throws?: boolean; extra?: object; trace?: object[] }>>) {
   const calls: MobileRequest[] = [];
   const env: Array<string | undefined> = [];
   const run = async (req: MobileRequest): Promise<MobileResult> => {
@@ -48,6 +54,7 @@ function fakePhone(script: Record<string, Array<{ status: string; summary?: stri
     const t = '2026-11-26T00:00:00.000Z';
     writeFileSync(join(dir, 'trajectory.jsonl'), [
       { runId: 'r', event: 'start', phase: 'run', name: 'execute', timestamp: t },
+      ...(next.trace ?? []).map(row => ({ runId: 'r', timestamp: t, ...row })),
       { runId: 'r', event: 'end', phase: 'run', name: 'execute', timestamp: t, status: 'error', reasonCode: next.reason ?? 'ok' },
     ].map(r => JSON.stringify(r)).join('\n') + '\n');
     writeFileSync(join(dir, 'final-ui.json'), '{}');
@@ -250,12 +257,75 @@ test('grades are validated against the run, the newest grade wins, and the repor
   assert.match(report, /\| cross_app \| 2 \|/);
   assert.match(report, /\| 基础设施故障 \| provider 1 \|/);
 
+  // The HTML page scores every repetition the same way, and keeps each repetition's own grade and evidence.
+  const page = htmlPayload(buildHtml([loadRunView(dir)], loadSuite(o.suiteDir), { outDir: join(root, 'bench'), embed: false }));
+  const a01 = page.results.r0['A-01'];
+  assert.deepEqual([a01.state, a01.graded, a01.repeats, a01.opShare, a01.fullShare], ['graded', 2, 2, 1, 0.5]);
+  assert.deepEqual(a01.reps.map((x: { repeat: number; op: string; ans: string }) => [x.repeat, x.op, x.ans]), [[0, 'passed', 'passed'], [1, 'passed', 'failed']]);
+  assert.equal(new Set(a01.reps.map((x: { dir: string }) => x.dir)).size, 2, 'each repetition links its own evidence');
+  const b01 = page.results.r0['B-01'];
+  assert.deepEqual([b01.state, b01.graded, b01.repeats, b01.fullShare], ['graded', 1, 2, 1], 'an ungraded repetition does not count against the case');
+  assert.equal(b01.reps[1].state, 'ungraded');
+
   // A planned case with no scored attempt yet (stopped early, or only infra failures) is "not run", never a failure.
   const view = loadRunView(dir);
   view.scored.delete('B-01');
   const partial = buildReport([view], loadSuite(o.suiteDir));
   assert.match(partial, /\| Beta \| 1 \| 未跑 \|/);
   assert.match(partial, /\| 全部 \| 3 \| [^|]*（跑 2） \|/);
+});
+
+test('a rerun laid over its run replaces only the cases it scored, in the report and the HTML page', async () => {
+  const root = tmp();
+  const phone = fakePhone({ 'A-01': [{ status: 'preview_ready' }], 'B-01': [{ status: 'blocked', summary: '屏幕上没有识别到「热搜」；未点击。可以先用 read_screen_text 看屏幕上的文字。' }],
+    'A-02': [{ status: 'blocked', summary: '已离开本题涉及的应用。', trace: [
+      ...[1, 2].map(() => ({ event: 'end', phase: 'verification', name: 'tool_policy', status: 'blocked', reasonCode: 'policy_rejected', ruleCode: 'stale_target' })),
+      { event: 'end', phase: 'observe', name: 'get_state', status: 'blocked', reasonCode: 'policy_rejected', ruleCode: 'policy_rejected' },
+      { event: 'end', phase: 'orchestration', name: 'agent_run', status: 'blocked', reasonCode: 'policy_rejected', ruleCode: 'policy_rejected' },
+    ] }, { status: 'preview_ready', summary: "跨 App 答复</script><b> $' $&" }] });
+  const o = opts(root);
+  await runBench(o, deps(root, phone).d);
+  await runBench({ ...o, runId: 'r2', cases: ['A-02'] }, deps(root, phone).d);
+  const [d1, d2] = ['r1', 'r2'].map(r => join(root, 'bench', r));
+  for (const dir of [d1, d2]) appendGrades(dir, readAttempts(dir).map(a => {
+    const grade = dir === d1 && a.caseId === 'A-02' ? 'failed' : 'passed';
+    return { schema: SCHEMA, caseId: a.caseId, attempt: a.attempt, operation: grade, answer: grade, reason: '核对', evidence: ['final-ui.json'],
+      grader: { kind: 'manual', id: 't' }, gradedAt: '2026-11-27T00:00:00Z' } as GradeRow;
+  }));
+  const suite = loadSuite(o.suiteDir);
+  const merged = overlayViews([loadRunView(d1), loadRunView(d2)]);
+  assert.equal(merged.manifest.runId, 'r1+r2');
+  assert.deepEqual([...merged.overlay!], [['A-02', 'r2']]);
+  assert.match(buildReport([loadRunView(d1), merged], suite), /\| 全部 \| 3 \| 2 \/ 2 \| 3 \/ 3 \|/);
+  const other = loadRunView(d2);
+  other.manifest.model = 'n';
+  assert.throws(() => overlayViews([loadRunView(d1), other]), /不能叠加/);
+
+  const html = buildHtml([merged], suite, { outDir: join(root, 'bench'), embed: false });
+  assert.ok(!html.includes('</script><b>'), 'text from the phone cannot close the payload block');
+  pageScript(html);
+  const payload = htmlPayload(html);
+  assert.equal(payload.cases[0].query, 'A-01 的问题 $&', 'replacement patterns in the suite are kept as written');
+  const r02 = payload.results.r0['A-02'], a02 = r02.reps[0];
+  assert.equal(a02.reply, "跨 App 答复</script><b> $' $&", 'replacement patterns in a reply are kept as written');
+  assert.equal(r02.from, 'r2');
+  assert.equal(a02.ans, 'passed');
+  assert.match(a02.dir, /^r2\/attempts\/A-02\//, 'evidence links are relative to the page');
+  assert.equal(payload.results.r0['B-01'].reps[0].op, 'passed');
+  assert.equal(payload.results.r0['B-01'].reps[0].stopRule.name, '可恢复拦截超过 4 次', 'a recoverable refusal only ends a run once the budget is spent');
+  assert.deepEqual(a02.rules, []);
+  assert.equal(a02.stopRule, null, 'an answered attempt was not stopped by a rule');
+
+  // The base run's A-02 was ended by a rule: the page names it and counts each refusal once, where it fired.
+  const base = htmlPayload(buildHtml([loadRunView(d1)], suite, { outDir: join(root, 'bench'), embed: false })).results.r0['A-02'].reps[0];
+  assert.equal(base.status, 'blocked');
+  assert.equal(base.stopRule.name, '允许包名规则');
+  assert.deepEqual(base.rules, [{ code: 'stale_target', where: '动作前核对', n: 2 }, { code: 'policy_rejected', where: '读取页面时', n: 1 }]);
+
+  // Like the Markdown report, the page refuses runs of another suite instead of giving them this suite's questions.
+  const foreign = loadRunView(d2);
+  foreign.manifest.suite = { ...foreign.manifest.suite, id: 'other' };
+  assert.throws(() => buildHtml([loadRunView(d1), foreign], suite, { outDir: join(root, 'bench'), embed: false }), /属于题集 other，不能和 mini 放在一起比较/);
 });
 
 test('legacy import keeps the reviewed attempt, marks replayed ones as infra, and skips stale evidence', () => {

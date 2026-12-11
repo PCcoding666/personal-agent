@@ -1,4 +1,5 @@
 // `pa bench report`: one Markdown comparison for any number of runs of the same suite.
+import { resolve } from 'node:path';
 import { loadSuite, crossApp, type BenchCase, type Suite } from './suite.ts';
 import {
   attemptKey, latestGrades, readAttempts, readGrades, readManifest, scoredAttempts,
@@ -12,12 +13,39 @@ export interface RunView {
   grades: Map<string, GradeRow>;
   scored: Map<string, Attempt[]>;
   label: string;
+  /** Set on a run with reruns laid over it: case id → the rerun whose attempts replaced the base's. */
+  overlay?: Map<string, string>;
 }
 
 export function loadRunView(dir: string): RunView {
   const manifest = readManifest(dir);
   const attempts = readAttempts(dir);
   return { dir, manifest, attempts, grades: latestGrades(readGrades(dir)), scored: scoredAttempts(attempts), label: manifest.model };
+}
+
+/**
+ * One run with later reruns of some of its cases laid over it (`pa bench report base+rerun`): for every case a rerun
+ * scored, the rerun's attempts and grades replace the base's. Artifact paths become absolute so they still resolve.
+ */
+export function overlayViews(views: RunView[]): RunView {
+  const [base, ...reruns] = views;
+  const absolute = (v: RunView, a: Attempt): Attempt => ({ ...a, artifact: resolve(v.dir, a.artifact) });
+  const attempts = base.attempts.map(a => absolute(base, a));
+  const scored = new Map([...base.scored].map(([id, as]) => [id, as.map(a => absolute(base, a))]));
+  const grades = new Map(base.grades);
+  const overlay = new Map<string, string>();
+  for (const v of reruns) {
+    if (v.manifest.suite.id !== base.manifest.suite.id || v.manifest.model !== base.manifest.model)
+      throw Error(`${v.manifest.runId} 的题集或模型和 ${base.manifest.runId} 不同，不能叠加`);
+    attempts.push(...v.attempts.map(a => absolute(v, a)));
+    for (const [id, as] of v.scored) { scored.set(id, as.map(a => absolute(v, a))); overlay.set(id, v.manifest.runId); }
+    for (const [key, g] of v.grades) grades.set(key, g);
+  }
+  const manifest: Manifest = {
+    ...base.manifest, runId: views.map(v => v.manifest.runId).join('+'), sessions: views.flatMap(v => v.manifest.sessions),
+    options: { ...base.manifest.options, cases: [...new Set(views.flatMap(v => v.manifest.options.cases))] },
+  };
+  return { dir: base.dir, manifest, attempts, grades, scored, label: base.label, overlay };
 }
 
 /** Per case: how many repeats were scored and graded, and the share that passed. */
@@ -115,9 +143,14 @@ function paired(base: RunView, other: RunView, suite: Suite, pick: (s: CaseScore
   return { wins, losses, ties };
 }
 
-export function buildReport(views: RunView[], suite: Suite = loadSuite(views[0].manifest.suite.path)): string {
+/** Runs can only be compared on the suite they ran: another suite's cases would get this one's questions. */
+export function assertSameSuite(views: RunView[], suite: Suite) {
   if (!views.length) throw Error('至少需要一个运行');
   for (const v of views) if (v.manifest.suite.id !== suite.id) throw Error(`${v.manifest.runId} 属于题集 ${v.manifest.suite.id}，不能和 ${suite.id} 放在一起比较`);
+}
+
+export function buildReport(views: RunView[], suite: Suite = loadSuite(views[0].manifest.suite.path)): string {
+  assertSameSuite(views, suite);
   const labels = views.map(v => v.label + (v.manifest.variant !== 'default' && v.manifest.variant !== 'legacy' ? ` · ${v.manifest.variant}` : ''));
   const dup = labels.map((l, i) => labels.indexOf(l) !== i || labels.lastIndexOf(l) !== i);
   const names = labels.map((l, i) => dup[i] ? `${l}（${views[i].manifest.runId}）` : l);

@@ -1,10 +1,11 @@
 // `pa bench …`: run a suite on the phone, list and record grades, compare runs, import 2026-11 folders.
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join, relative, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import type { AppConfig } from '../core/config.ts';
 import { runMobile } from '../mobile/runtime.ts';
 import { importLegacy } from './legacy.ts';
-import { buildReport, loadRunView } from './report.ts';
+import { buildReport, loadRunView, overlayViews } from './report.ts';
+import { buildHtml } from './html.ts';
 import { adbExec, gitHarness, pendingAttempts, runBench } from './runner.ts';
 import {
   BLOCKERS, GRADER_KINDS, SCHEMA, appendGrades, attemptPath, latestGrades, locateRun, readAttempts, readGrades, readManifest, scoredAttempts,
@@ -25,7 +26,8 @@ export const BENCH_HELP = `用法：
   pa bench grade <运行> --file 评分.json     批量写入评分（JSON 数组或 JSONL）
   pa bench grade <运行> <题号> --operation passed --answer failed --reason 理由 --evidence final-ui.json,result.json
                [--attempt 尝试] [--blocker ${BLOCKERS.join('|')}] [--grader manual:名字]
-  pa bench report <运行>... [--out 文件.md]   对照一个或多个运行
+  pa bench report <运行>... [--out 文件.md] [--html 文件.html]
+                                             对照一个或多个运行；「运行A+运行B」把 B 重跑的题叠加到 A 上
   pa bench import <旧目录> [--name 运行名]     导入 data/mobile 下 2026-11 的手工评测目录
   pa bench list                              列出已有运行
 <运行> 可以是 data/bench 下的运行名，或运行目录路径。等级：passed / partial / failed / unassessed。`;
@@ -160,9 +162,18 @@ export async function benchCommand(args: string[], config: AppConfig): Promise<v
     return;
   }
   if (action === 'report') {
-    const { values: o, rest } = takeOptions(words, ['--out']);
+    const { values: o, rest } = takeOptions(words, ['--out', '--html']);
     if (!rest.length) throw Error(BENCH_HELP);
-    const views = rest.map(ref => loadRunView(locateRun(root, ref)));
+    // `base+rerun` lays a rerun of some cases over the run it repeats.
+    const views = rest.map(ref => {
+      const parts = ref.split('+').map(part => loadRunView(locateRun(root, part)));
+      return parts.length > 1 ? overlayViews(parts) : parts[0];
+    });
+    if (o['--html']) {
+      writeFileSync(o['--html'], buildHtml(views, loadSuite(views[0].manifest.suite.path), { outDir: dirname(resolve(o['--html'])) }), { mode: 0o600 });
+      console.log(`已写入 ${o['--html']}`);
+      if (!o['--out']) return;
+    }
     const markdown = buildReport(views);
     if (o['--out']) { writeFileSync(o['--out'], markdown); console.log(`已写入 ${o['--out']}`); } else process.stdout.write(markdown);
     return;

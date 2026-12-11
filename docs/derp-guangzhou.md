@@ -1,5 +1,7 @@
 # 自建广州 DERP 中转（2026-11-27）
 
+**状态（2026-12-01）**：已上线。Mac 和手机的默认中转都已是 `gz`，手机不在同一 Wi-Fi 时显示 `relay "gz"`；`tailscale debug derp gz` 的 IPv4 连接和 STUN 都正常，只报了没有 IPv6 和 80 端口没开，这两项都在预期之内。经广州中转的延迟还没测。
+
 ## 为什么要做
 
 Mac 和手机大多数时候不在同一个 Wi-Fi 下，这时 Tailscale 打不通直连，只能走中转（DERP）。2026-11-27 实测：手机用移动网络时连续 30 次 `tailscale ping` 都没建立直连，全部经过洛杉矶中转（`DERP(lax)`），往返 380–650 ms。Mac 默认用旧金山，手机默认用洛杉矶，都不是香港。[portal_connection.py](../scripts/mobile/portal_connection.py) 里记的“中转降到约 10 KB/s、卡 20 秒以上”就是这个原因。同一个 Wi-Fi 下是直连，约 10 ms。
@@ -15,7 +17,7 @@ Mac 和手机大多数时候不在同一个 Wi-Fi 下，这时 Tailscale 打不�
 ## 1. 买服务器（本人操作）
 
 - 阿里云或腾讯云，**广州或深圳**，选 **BGP 多线**机房。
-- 最低配置就够：1 核、1 GB 内存、带宽 3 Mbps 以上，系统选 Ubuntu 24.04 或 Debian 12，x86_64。流量很小：一张截图约 0.4 MB，虚拟屏空闲时不到 1 KB/s。
+- 低配置就够：1 核、2 GB 内存（第 3 步要在服务器上编译，1 GB 可能不够）、带宽 3 Mbps 以上，系统选 Ubuntu 24.04 或 Debian 12，x86_64。流量很小：一张截图约 0.4 MB，虚拟屏空闲时不到 1 KB/s。
 - 安全组入方向只放行：
   - TCP `33445`（DERP）
   - UDP `3478`（STUN，客户端用来测延迟、选节点）
@@ -38,24 +40,34 @@ sudo tailscale up --hostname=derp-gz
 
 安装脚本在国内偶尔很慢；慢的话可以从 `pkgs.tailscale.com/stable/` 下载对应的静态包手动安装。
 
-## 3. 在 Mac 上编译 derper
+## 3. 在服务器上编译 derper
 
-Tailscale 没有发布 derper 的二进制，需要自己编译。Mac 上已有 Go，直接交叉编译 Linux 版本，版本和客户端保持一致（目前 1.104.7）：
+Tailscale 没有发布 derper 的二进制，需要自己编译，版本和客户端保持一致（目前 1.104.7）。这个版本要求 **Go 1.27.4 以上**。Mac 上的 Go 是 1.25.6，2026-11-27 在 Mac 上试编译时，Go 自动下载新版本的过程中途断开，卡了两个多小时，所以改在服务器上编译：服务器在国内云机房，从阿里云镜像下载更稳，也不用改 Mac 的 Go。写文档时这一步还没跑过，实际部署用的编译方式没有记录在这里。
+
+以下命令以 root 身份执行（先 `sudo -i`）。服务器是 ARM 的话，把下载地址里的 `amd64` 换成 `arm64`。
 
 ```bash
-GOPROXY=https://goproxy.cn,direct GOOS=linux GOARCH=amd64 GOBIN= go install tailscale.com/cmd/derper@v1.104.7
+curl -fLO https://mirrors.aliyun.com/golang/go1.27.4.linux-amd64.tar.gz
 ```
 
-产物在 `~/go/bin/linux_amd64/derper`。服务器是 ARM 的话把 `GOARCH` 换成 `arm64`，产物在 `~/go/bin/linux_arm64/`。
+```bash
+rm -rf /usr/local/go && tar -C /usr/local -xzf go1.27.4.linux-amd64.tar.gz
+```
 
 ```bash
-scp ~/go/bin/linux_amd64/derper root@GZ_IP:/tmp/derper
+GOTOOLCHAIN=local GOPROXY=https://goproxy.cn,direct /usr/local/go/bin/go install tailscale.com/cmd/derper@v1.104.7
+```
+
+产物在 `/root/go/bin/derper`。如果编译时出现 `signal: killed`，多半是内存不够，加 2 GB swap 后重试：
+
+```bash
+fallocate -l 2G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
 ```
 
 ## 4. 在服务器上运行 derper
 
 ```bash
-sudo install -m 0755 /tmp/derper /usr/local/bin/derper
+install -m 0755 /root/go/bin/derper /usr/local/bin/derper
 ```
 
 ```bash
@@ -170,5 +182,5 @@ sudo journalctl -u derper -f
 
 ## 维护
 
-- 客户端大版本升级后，按第 3、4 步用新版本号重新编译并替换 `/usr/local/bin/derper`，然后 `sudo systemctl restart derper`。证书不变，derpMap 不用改。
+- 客户端大版本升级后，按第 3、4 步用新版本号重新编译并替换 `/usr/local/bin/derper`，然后 `sudo systemctl restart derper`。新版本如果要求更高的 Go，编译时会报 `requires go >= …`，按提示换对应版本的 Go 安装包。证书不变，derpMap 不用改。
 - Mac 睡眠导致的断线和中转无关，仍按 [mobile.md](mobile.md) 的“Mac 睡眠”一节处理。
