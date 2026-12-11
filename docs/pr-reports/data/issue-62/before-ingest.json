@@ -1,0 +1,18 @@
+{
+  "probe": "ingest-20k-transaction",
+  "node": "v26.4.0",
+  "records": 20000,
+  "sessions": 200,
+  "first": {
+    "ms": 1069,
+    "recordsPerSec": 18708
+  },
+  "second": {
+    "ms": 1045,
+    "recordsPerSec": 19138
+  },
+  "reported": {
+    "ms": 1045,
+    "recordsPerSec": 19138
+  }
+}

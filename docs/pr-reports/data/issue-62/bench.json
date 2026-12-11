@@ -1,0 +1,105 @@
+{
+  "issue": 62,
+  "topic": "performance: desk login-shell tax, ContextStore statement caching, bounded short-term search",
+  "branch": "codex/issue-62",
+  "baseCommit": "175505a (origin/main)",
+  "environment": {
+    "node": "v26.4.0",
+    "os": "Darwin arm64 (Apple M2 Pro, this Mac)",
+    "measuredAtUtc": "2026-12-11T11:50:26Z",
+    "note": "bash -lc true ≈ 0.94s vs bash -c true ≈ 0.009s on this machine at baseline (login-shell tax confirmed)."
+  },
+  "method": "Baseline probes and targeted tests were run on the unmodified origin/main worktree BEFORE any source edit; after-measurements use the identical committed probe scripts on the same machine. Raw outputs: before-*.json / after-*.json / before-*.log / after-*.log in this directory. Ingest probe runs twice and reports the second run, per issue spec.",
+  "optimizations": {
+    "1_desk_login_env_snapshot": {
+      "files": ["src/computer/desk.ts"],
+      "change": "LocalDesk lazily captures the login environment once per instance via spawnSync('bash', ['-lc', 'env'], { cwd: workDir, timeout: 10s }), parses KEY=VALUE lines (multi-line values re-joined), applies scrubEnv, caches it; subsequent execs use spawn('bash', ['-c', command], { env: cachedEnv }) with detached process group, stdio, timeout and SIGTERM+2s SIGKILL semantics unchanged. Snapshot failure (error/non-zero exit/timeout/no PATH) caches a permanent fallback to the original '-lc' + scrubEnv(process.env) behavior.",
+      "probe": "probe-desk.mjs: 20 sequential desk.exec('echo ok') with a tmp workDir",
+      "before": { "firstMs": 995.23, "totalMs": 13846.4, "avgMs": 692.32, "medianMs": 678.43, "steadyAvgMs": 676.38, "raw": "before-desk.json" },
+      "after": { "firstMs": 983.44, "totalMs": 1035.9, "avgMs": 51.79, "medianMs": 2.76, "steadyAvgMs": 2.76, "raw": "after-desk.json" },
+      "speedup": { "steadyStatePerExec": "245x (676.38ms -> 2.76ms)", "total20Execs": "13.4x (13846ms -> 1036ms, includes one-time ~1s snapshot)" },
+      "vncTestTiming": {
+        "note": "VNC toggle test lives in test/computer-desk.test.ts (桌面输入开关); it issues ~30 shell execs across 5 LocalDesk instances.",
+        "before": { "vncTestInFileMs": 41436.6, "wholeDeskFileMs": 49437.2, "vncOnlyPatternRunMs": 65673.1, "vncOnlyNote": "standalone pattern run was inflated by machine load; in-file duration is the cleaner comparison" },
+        "after": { "vncTestInFileMs": 9735.0, "wholeDeskFileMs": 15763.7, "vncOnlyPatternRunMs": 8869.8 },
+        "speedup": { "vncTestInFile": "4.3x", "wholeDeskFile": "3.1x (remaining time is intentional sleep/timeout/kill-wait assertions plus one ~1s snapshot per new LocalDesk instance)" }
+      },
+      "edgeCaseProbe": { "raw": "after-desk-fallback.json", "snapshotFailureFallsBackToLc": true, "fallbackExecsSucceed": true, "multilineEnvValueRoundTrip": true, "homePresent": true, "pathPresent": true },
+      "tradeoffs": [
+        "Environment snapshot is frozen at first exec per LocalDesk instance: env vars added/changed in the parent process afterwards are not visible to later execs (daemons are long-lived; login profile changes need a restart).",
+        "Secrets scrubbed at capture time; secrets added to the parent env later never reach the shell (strictly safer than before).",
+        "One-time spawnSync blocks the event loop ~1s on first exec (same cost previously paid per command).",
+        "Multi-line env values are re-joined heistically from env output; a continuation line that itself looks like KEY=VALUE is inherently ambiguous in `env` output.",
+        "Snapshot failure is cached per instance (no retry): correctness preserved via -lc fallback, speed not recovered until a new instance."
+      ]
+    },
+    "2_statement_caching": {
+      "files": ["src/context/store.ts"],
+      "change": "Private Map<string, StatementSync> cache with a prepare(sql) helper; all 13 ContextStore prepare sites (add x2, setSessionMeta, batchCursor, setBatchCursor, session, recentSessions, records, stats, search x2, bundle errors, cursor, setCursor) routed through it. SQL text unchanged in meaning; dynamic SQL variants (role lists, filters) are cached per distinct string.",
+      "probe": "probe-ingest.mjs: in-memory DatabaseSync, transaction-wrapped add() of 20,000 records (200 sessions, mixed roles, ~100-char Chinese texts); run twice, second reported",
+      "before": { "first": { "ms": 1069, "recordsPerSec": 18708 }, "second_reported": { "ms": 1045, "recordsPerSec": 19138 }, "raw": "before-ingest.json" },
+      "after": { "first": { "ms": 635.7, "recordsPerSec": 31460 }, "second_reported": { "ms": 517.6, "recordsPerSec": 38642 }, "raw": "after-ingest.json" },
+      "speedup": { "reportedRun": "2.0x (1045ms -> 517.6ms; 19,138 -> 38,642 records/s)" },
+      "note": "Issue quoted 3-4.4x from a slower baseline machine (5,926-8,619 records/s); this Mac's baseline was already faster, so the same change yields 2.0x here. Direction and mechanism identical.",
+      "tradeoffs": [
+        "Cache lives for the ContextStore lifetime; distinct dynamic SQL strings (role-count/filter variants) each get one entry — bounded in practice by the small set of query shapes.",
+        "Statements are prepared against the same DatabaseSync the store was constructed with; no cross-db reuse."
+      ]
+    },
+    "3_search_rare_word_window": {
+      "files": ["src/context/store.ts", "src/context/recall.ts"],
+      "change": "search() short-term (<3 chars) LIKE path now scans only the most recent SHORT_SCAN_WINDOW=20,000 ids (floor = MAX(id) - window), mirroring recall's existing bounded fallback; SHORT_SCAN_WINDOW exported from recall.ts as the single source of truth. harness filter uses +r.harness to prevent SQLite mis-selecting the UNIQUE(harness,session_id,seq) index (same guard as recall). opts.harness/since/limit and ts DESC ordering preserved; LIKE patterns unchanged.",
+      "probe": "probe-search.mjs: 100k records (500 sessions), zero-hit queries '量子' and '量子 纠缠', 1 warmup + 5 timed runs each",
+      "before": { "量子": { "avgMs": 44.66, "medianMs": 44.8 }, "量子 纠缠": { "avgMs": 45.0, "medianMs": 45.04 }, "raw": "before-search.json" },
+      "after": { "量子": { "avgMs": 12.5, "medianMs": 12.48 }, "量子 纠缠": { "avgMs": 12.2, "medianMs": 12.19 }, "raw": "after-search.json" },
+      "speedup": { "量子": "3.6x (44.66ms -> 12.5ms)", "量子 纠缠": "3.7x (45.0ms -> 12.2ms)", "scaling": "cost now bounded by the 20k window instead of growing linearly with table size" },
+      "semanticsEvidence": {
+        "recentHitFound": { "before": true, "after": true },
+        "oldRecordOutsideWindowFound": { "before": true, "after": false, "setup": "id 1 of 30,000 records; outside the 20k recent-id window" },
+        "windowSemanticsProbe": { "raw": "after-search-semantics.json", "tsDescOrder": true, "harnessFilter": true, "sinceFilter": true, "limit": true, "andOfShortTerms": true, "mixedLongShortAnd": true, "harnessAndSince": true, "ftsPathUnchanged": true, "emptyQuery": true }
+      },
+      "tradeoffs": [
+        "Very old records outside the most recent 20,000 ids may be missed for short (<3 char) terms — the same tradeoff recall already makes; documented in the search() doc comment.",
+        "Long-term (>=3 char) queries still use the trigram FTS index over the full history, unchanged."
+      ]
+    }
+  },
+  "targetedTests": {
+    "command": "node --no-warnings --test test/<file>.test.ts (per file; full npm test intentionally not run per task constraints)",
+    "before": {
+      "computer-desk": { "tests": 6, "pass": 6, "fail": 0, "durationMs": 49437.2 },
+      "computer-web": { "tests": 5, "pass": 5, "fail": 0, "durationMs": 1423.7 },
+      "computer-daemon": { "tests": 12, "pass": 12, "fail": 0, "durationMs": 2254.5 },
+      "connectors": { "tests": 6, "pass": 6, "fail": 0, "durationMs": 714.3 },
+      "control": { "tests": 22, "pass": 22, "fail": 0, "durationMs": 1268.4 },
+      "recall-perf": { "tests": 2, "pass": 2, "fail": 0, "durationMs": 143.3 },
+      "total": { "tests": 53, "pass": 53, "fail": 0 }
+    },
+    "after": {
+      "computer-desk": { "tests": 6, "pass": 6, "fail": 0, "durationMs": 15763.7 },
+      "computer-web": { "tests": 5, "pass": 5, "fail": 0, "durationMs": 357.9 },
+      "computer-daemon": { "tests": 12, "pass": 12, "fail": 0, "durationMs": 731.3 },
+      "connectors": { "tests": 6, "pass": 6, "fail": 0, "durationMs": 154.3 },
+      "control": { "tests": 22, "pass": 22, "fail": 0, "durationMs": 532.1 },
+      "recall-perf": { "tests": 2, "pass": 2, "fail": 0, "durationMs": 136.3 },
+      "total": { "tests": 53, "pass": 53, "fail": 0 },
+      "note": "No load-related reruns needed; all files passed on first attempt after the change."
+    },
+    "logs": "before-<file>.log / after-<file>.log, summaries in before-tests.txt / after-tests.txt"
+  },
+  "checks": {
+    "npm run typecheck": { "before": "pass", "after": "pass" },
+    "npm run verify:guards": { "before": "pass (92 TS files, 7 feature contracts)", "after": "pass (92 TS files, 7 feature contracts)" }
+  },
+  "filesChanged": [
+    "src/computer/desk.ts",
+    "src/context/store.ts",
+    "src/context/recall.ts",
+    "docs/pr-reports/data/issue-62/ (probes + before/after evidence)"
+  ],
+  "risks": [
+    "Desk: frozen env snapshot may surprise commands that relied on parent-env mutations after the first exec (no such usage found in repo; scrubEnv test still passes). Fallback path verified with a failing fake bash.",
+    "Search: short-term queries lose very old matches outside the 20k window (documented, mirrors recall). since/harness/limit/ordering verified by probe.",
+    "Statement cache: unbounded only in theory via arbitrary dynamic SQL shapes; actual query shapes are a small fixed set."
+  ]
+}
