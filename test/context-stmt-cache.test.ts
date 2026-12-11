@@ -173,6 +173,34 @@ test('iterate() 调用即抛错（参数过多）时不留下占用，语句仍�
   db.close();
 });
 
+test('全占用时新准备语句不被立即淘汰（Qoder F1）：暂时超出上限，释放后恢复', () => {
+  const db = new DatabaseSync(':memory:');
+  const ctx = new ContextStore(db);
+  add(ctx, 'pin', 1, 'user', 'pinU1');
+  // 用 LIMIT 个不同 role-IN 形状填满缓存，并逐一打开迭代器钉住（不 drain、不 next）。
+  const iterators: any[] = [];
+  for (let n = 1; n <= LIMIT; n++) {
+    const s = prepare(ctx, recordsSql(n));
+    iterators.push(s.iterate('h', 'pin', ...Array(n).fill('user'), 50));
+  }
+  assert.equal(size(ctx), LIMIT);
+
+  // 全部条目被占用：刚 prepare 的新形状必须存活（视为使用中），size 暂时 = LIMIT+1。
+  const newSql = recordsSql(LIMIT + 1);
+  const sNew = prepare(ctx, newSql);
+  assert.ok(cache(ctx).has(newSql), '全占用时刚准备的新形状被立即淘汰（F1）');
+  assert.equal(cache(ctx).get(newSql)!.stmt, sNew);
+  assert.equal(size(ctx), LIMIT + 1, '全占用时应暂时超出上限 1 条而非淘汰新条目');
+  // 新语句仍可正常执行（未来 Node 暴露 close() 时不得在 prepare 内被 finalize）。
+  assert.deepEqual(sNew.all('h', 'pin', ...Array(LIMIT + 1).fill('user'), 50).map((r: any) => r.text), ['pinU1']);
+
+  // 释放全部迭代器 → 再 prepare 触发淘汰，回到 ≤LIMIT。
+  for (const it of iterators) it.return();
+  prepare(ctx, recordsSql(LIMIT + 2));
+  assert.ok(size(ctx) <= LIMIT, `释放后应恢复有界，实际 ${size(ctx)}`);
+  db.close();
+});
+
 test('records() role-IN 变体有界且过滤正确（200 种长度，唯一文本校验）', () => {
   const db = new DatabaseSync(':memory:');
   const ctx = new ContextStore(db);

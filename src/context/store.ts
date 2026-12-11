@@ -82,7 +82,8 @@ export class ContextStore {
    * 预编译语句缓存：同一条 SQL 只 prepare 一次。add() 原来每条记录 prepare 两条，批量采集时是主要开销。
    * 动态 SQL 的形状数受控：search 词数封顶 MAX_SEARCH_TERMS（LIKE 形状 ≤ 词数 × 过滤组合），
    * records 的 role IN 形状由 LRU 兜底。缓存随 ContextStore 生命周期存活，上限 STATEMENT_CACHE_LIMIT，
-   * 超出时按 lastUsed 淘汰最旧的闲置语句；带打开迭代器的语句视为使用中，绝不淘汰。
+   * 超出时按 lastUsed 淘汰最旧的闲置语句；带打开迭代器的语句与刚准备的新条目视为使用中，绝不淘汰
+   * （全占用时暂时超出上限至多 1 条，释放后恢复）。
    * 内部所有调用都是 prepare 后立即同步执行（.run/.get/.all），语句引用不外泄，
    * 且本库未注册 UDF/authorizer，执行期间不会重入 JS——淘汰只发生在 prepare 时刻，此时候选必然闲置。
    * 数据库由持有方 close()（如 ControlStore.close）；close 后本缓存不再被使用（#62 约束不变）。
@@ -104,7 +105,7 @@ export class ContextStore {
     const entry: CachedStatement = { stmt, lastUsed: ++this.stmtClock, openIterators: 0 };
     this.pinOpenIterators(entry);
     this.stmts.set(sql, entry);
-    this.evictIdleStatements();
+    this.evictIdleStatements(sql);
     return stmt;
   }
 
@@ -151,11 +152,17 @@ export class ContextStore {
     }) as StatementSync['iterate'];
   }
 
-  /** 超出上限时淘汰最旧的闲置语句；全部被占用时暂时超出上限（超出量 = 占用数），不淘汰使用中语句。 */
-  private evictIdleStatements(): void {
+  /**
+   * 超出上限时淘汰最旧的闲置语句。excludeSql = 刚准备的新条目：本次视为使用中，绝不淘汰
+   * （否则全占用时它是唯一闲置候选，会被立即淘汰；未来 Node 暴露 close() 时还会在调用方
+   * 执行前 finalize 它）。其余条目全部被占用时暂时超出上限（至多 1 条，即受保护的新条目），
+   * 释放迭代器后的下一次 prepare 恢复淘汰。openIterators > 0 的条目同样绝不淘汰。
+   */
+  private evictIdleStatements(excludeSql: string): void {
     while (this.stmts.size > STATEMENT_CACHE_LIMIT) {
       let oldest: { sql: string; entry: CachedStatement } | undefined;
       for (const [sql, entry] of this.stmts) {
+        if (sql === excludeSql) continue; // 刚准备的新条目：本次不淘汰
         if (entry.openIterators > 0) continue; // 使用中：绝不淘汰
         if (!oldest || entry.lastUsed < oldest.entry.lastUsed) oldest = { sql, entry };
       }
