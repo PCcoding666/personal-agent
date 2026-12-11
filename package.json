@@ -12,7 +12,7 @@
     "status": "node --no-warnings src/main.ts status",
     "mcp": "node --no-warnings src/mcp/server.ts",
     "demo": "node --no-warnings scripts/demo.ts",
-    "test": "node --no-warnings --test test/*.test.ts",
+    "test": "node --no-warnings --test test/*.test.ts test/property/*.test.ts",
     "typecheck": "tsc --noEmit",
     "verify:guards": "node --no-warnings src/main.ts verify guards",
     "verify:smoke": "node --no-warnings src/main.ts verify smoke --dry-run"
