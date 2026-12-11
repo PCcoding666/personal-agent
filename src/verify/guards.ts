@@ -277,11 +277,143 @@ export function checkPrReportGate(
   };
 }
 
+/** 第四层：交互式 readline 必须双 isTTY 守卫，避免后台/管道模式触发 SIGTTIN 停进程。 */
+export function checkSigttinReadline(root: string): GuardCheckResult {
+  const details: string[] = [];
+  const mainPath = join(root, 'src', 'main.ts');
+  if (!existsSync(mainPath)) {
+    return { name: 'sigttin-readline', ok: false, details: ['缺少 src/main.ts'] };
+  }
+  const content = readFileSync(mainPath, 'utf8');
+  if (!/Boolean\(\s*process\.stdin\.isTTY\s*&&\s*process\.stdout\.isTTY\s*\)/.test(content)) {
+    details.push('src/main.ts 必须用 stdin 与 stdout 双 isTTY 判定 interactive（仅 stdin 会在输出被重定向时误判）');
+  }
+  const lines = content.split('\n');
+  lines.forEach((line, idx) => {
+    if (!line.includes('createInterface(')) return;
+    if (/^\s*import\b/.test(line)) return; // 跳过 import 语句
+    if (!/interactive\s*\?\s*createInterface\(/.test(line)) {
+      details.push(`src/main.ts:${idx + 1} createInterface 必须由 interactive ? … : null 守卫`);
+    }
+  });
+  return {
+    name: 'sigttin-readline',
+    ok: details.length === 0,
+    details: details.length ? details : ['src/main.ts 的 readline 仅在 stdin+stdout 均为 TTY 时创建，后台模式安全'],
+  };
+}
+
+/** 第五层：bin/pa 启动器必须探测 FTS5 与版本，避免选到不带 FTS5 的 node 导致运行期崩溃。 */
+export function checkFts5Launcher(root: string): GuardCheckResult {
+  const details: string[] = [];
+  const paPath = join(root, 'bin', 'pa');
+  if (!existsSync(paPath)) {
+    return { name: 'fts5-launcher', ok: false, details: ['缺少 bin/pa 启动器'] };
+  }
+  const content = readFileSync(paPath, 'utf8');
+  const required: [string, string][] = [
+    ['usable()', '缺少 usable() 候选 node 探测函数'],
+    ['node:sqlite', '探测必须使用 node:sqlite'],
+    ['DatabaseSync', '探测必须实例化 DatabaseSync'],
+    ['fts5', '探测必须创建 FTS5 虚拟表以验证能力'],
+    ['a < 22', '缺少主版本 ≥ 22 的版本闸门'],
+    ['b < 18', '缺少 22.18 次版本闸门'],
+    ['if usable "$c"; then NODE="$c"; break', '缺少按探测结果选择 node 的循环'],
+  ];
+  for (const [needle, msg] of required) {
+    if (!content.includes(needle)) details.push(`bin/pa ${msg}`);
+  }
+  return {
+    name: 'fts5-launcher',
+    ok: details.length === 0,
+    details: details.length ? details : ['bin/pa 按版本与 FTS5 能力探测并选择可用 node'],
+  };
+}
+
+/** 去除注释与字符串/模板字面量，仅保留代码骨架（避免护栏测试夹具里的字符串误伤自身）。 */
+function stripCode(code: string): string {
+  let out = '';
+  let i = 0;
+  const n = code.length;
+  while (i < n) {
+    const c = code[i];
+    const next = code[i + 1];
+    if (c === '/' && next === '/') { while (i < n && code[i] !== '\n') i++; out += ' '; continue; }
+    if (c === '/' && next === '*') { i += 2; while (i < n && !(code[i] === '*' && code[i + 1] === '/')) i++; i += 2; out += ' '; continue; }
+    if (c === "'" || c === '"' || c === '`') {
+      const quote = c; i++;
+      while (i < n) {
+        if (code[i] === '\\') { i += 2; continue; }
+        if (code[i] === quote) { i++; break; }
+        i++;
+      }
+      out += ' ';
+      continue;
+    }
+    out += c;
+    i++;
+  }
+  return out;
+}
+
+/** 从开括号位置提取配平括号内的实参串（代码已去字符串）。 */
+function balancedArgs(code: string, openIdx: number): string {
+  let depth = 1;
+  let i = openIdx + 1;
+  const start = i;
+  while (i < code.length && depth > 0) {
+    const c = code[i];
+    if (c === '(') depth++;
+    else if (c === ')') depth--;
+    if (depth === 0) break;
+    i++;
+  }
+  return code.slice(start, i);
+}
+
+/** 第六层：测试绝不绑定真实微信——helpers 强制 console+weixin 关闭，且无测试向 setup/createApp 传 weixin enabled:true。 */
+export function checkTestsWeixinIsolation(root: string): GuardCheckResult {
+  const details: string[] = [];
+  const helpersPath = join(root, 'test', 'helpers.ts');
+  if (!existsSync(helpersPath)) {
+    return { name: 'tests-weixin-isolation', ok: false, details: ['缺少 test/helpers.ts'] };
+  }
+  const helpers = readFileSync(helpersPath, 'utf8');
+  if (!/channel\s*:\s*['"]console['"]/.test(helpers)) {
+    details.push('test/helpers.ts 必须强制 channel: console（内存通道）');
+  }
+  if (!/weixin\s*:\s*\{\s*enabled\s*:\s*false/.test(helpers)) {
+    details.push('test/helpers.ts 必须强制 weixin enabled: false');
+  }
+  const weixinTrue = /weixin\s*:\s*\{[^}]*\benabled\s*:\s*true/;
+  const callRe = /\b(?:setup|createApp)\s*\(/g;
+  for (const file of walkFiles(join(root, 'test'), ['.ts'])) {
+    const rel = toPosix(relative(root, file));
+    const stripped = stripCode(readFileSync(file, 'utf8'));
+    for (const m of stripped.matchAll(callRe)) {
+      const openIdx = (m.index ?? 0) + m[0].length - 1;
+      const args = balancedArgs(stripped, openIdx);
+      if (weixinTrue.test(args)) {
+        details.push(`${rel} 向 setup/createApp 传入 weixin enabled:true（测试禁止绑定真实微信）`);
+        break;
+      }
+    }
+  }
+  return {
+    name: 'tests-weixin-isolation',
+    ok: details.length === 0,
+    details: details.length ? details : ['测试统一走 ConsoleChannel 且 weixin 关闭，无真实微信绑定'],
+  };
+}
+
 export function runAllGuards(root: string): { ok: boolean; checks: GuardCheckResult[] } {
   const checks = [
     checkArchitectureImports(root),
     checkHygieneAndSecrets(root),
     checkFeatureMap(root),
+    checkSigttinReadline(root),
+    checkFts5Launcher(root),
+    checkTestsWeixinIsolation(root),
   ];
   return { ok: checks.every(c => c.ok), checks };
 }
