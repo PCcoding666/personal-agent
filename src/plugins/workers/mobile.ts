@@ -211,7 +211,7 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
   }
 }
 
-/** Taking a ticket always needs the user's explicit yes for this shop, party size and table, even with approval.auto. */
+/** Consent is the user's explicit takeTicket request itself: preview-verified, single-shot, and an unknown result is never auto-retried (no separate confirmation card). */
 async function ticketPhase(cp: any, tools: WorkerTools, opts: MobileOptions, goal: string, queueTarget: QueueTarget, requestId?: string): Promise<WorkerOutcome> {
   const q=cp.queuePreview as QueueSnapshot;
   const plan = { goal, device: opts.device, mode: 'take_ticket' as const, scenario: 'meituan_queue' as const, queueTarget, tableType: q.tableType, peopleRange: q.peopleRange };

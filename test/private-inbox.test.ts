@@ -4,9 +4,9 @@ import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {readFileSync,existsSync,mkdtempSync,writeFileSync} from 'node:fs';
 import {setImmediate} from 'node:timers/promises';
-import {setup} from './helpers.ts';
+import {setup,dm} from './helpers.ts';
 import {DEFAULT_CONFIG} from '../src/core/config.ts';
-import {looksLikePrivateIdentity,ProfileInbox} from '../src/private/inbox.ts';
+import {looksLikePrivateIdentity,parseIdentity,ProfileInbox} from '../src/private/inbox.ts';
 import {holdPath,holdPhone,releasePhone} from '../src/private/broker.ts';
 import {WeixinChannel, WeixinState,type WeixinMessage} from '../src/plugins/channels/weixin.ts';
 
@@ -311,4 +311,89 @@ test('自然回复兼容模板表头、全角分隔、带标签、换行和复�
    assert.deepEqual(parseIdentity(raw),{name:'欧阳测试',document_type:'大陆居民身份证',document_number:id});
  }
  assert.equal(parseIdentity('姓名｜证件类型｜证件号码'),undefined);
+});
+
+// ---- Issue #64 回归：looksLikePrivateIdentity 必须先 NFKC 归一化并去掉零宽字符 ----
+// 合成夹具号码，与既有测试一致，非真实证件。
+const FIXTURE_ID='11010119900212001X';
+/** ASCII 字母/数字 → 全角（U+FF01–U+FF5E 区段）。 */
+const fullWidth=(s:string)=>s.replace(/[0-9A-Za-z]/g,c=>String.fromCharCode(c.charCodeAt(0)+0xfee0));
+/** 隔一个字符转全角，构造全角/半角混排。 */
+const mixedWidth=(s:string)=>[...s].map((c,i)=>i%2===1?fullWidth(c):c).join('');
+const zeroWidth=(s:string,zw='\u200b')=>[...s].join(zw);
+
+test('全角、混排、空格分隔、零宽字符的证件号码与带标签私密值都要被识别',()=>{
+ const cases:Record<string,string>={
+  '全角18位带标签无姓名':'证件号码：'+fullWidth(FIXTURE_ID),
+  '全角18位裸号':fullWidth(FIXTURE_ID),
+  '全角半角混排带标签':'证件号码：'+mixedWidth(FIXTURE_ID),
+  '全角半角混排裸号':mixedWidth(FIXTURE_ID),
+  '空格分隔的18位':'110101 19900212 001X',
+  '逐位空格分隔':'1 1 0 1 0 1 1 9 9 0 0 2 1 2 0 0 1 X',
+  '零宽空格分隔':zeroWidth(FIXTURE_ID),
+  '零宽非连接符分隔':zeroWidth(FIXTURE_ID,'\u200c'),
+  '零宽连接符分隔':zeroWidth(FIXTURE_ID,'\u200d'),
+  'BOM 分隔':zeroWidth(FIXTURE_ID,'\ufeff'),
+  '标签里夹零宽字符':'证件\u200b号码：'+FIXTURE_ID,
+  '全角标签冒号与数字':'证件号码：'+fullWidth(FIXTURE_ID),
+  '身份证号标签全角':'身份证号：'+fullWidth(FIXTURE_ID),
+  '护照号标签全角':'护照号：'+fullWidth('E12345678'),
+  '全角手机号标签':'手机号：'+fullWidth('13800000000'),
+  '全角等号私密命令':'private.email＝fixture@example.test',
+ };
+ for(const [name,text] of Object.entries(cases))assert.ok(looksLikePrivateIdentity(text),`应识别：${name}`);
+});
+
+test('parseIdentity 接受 ⇒ looksLikePrivateIdentity 必为 true（生成器往返性质）',()=>{
+ const names=['欧阳测试','张测试','李测试'];
+ const kinds=['身份证','大陆居民身份证'];
+ const seps=[' ','｜','|','\n'];
+ let accepted=0;
+ for(const name of names)for(const kind of kinds)for(const sep of seps){
+  const base=`${name}${sep}${kind}${sep}${FIXTURE_ID}`;
+  const variants=[base,fullWidth(base),mixedWidth(base),
+   `姓名：${name}，证件类型：${kind}，证件号码：${FIXTURE_ID}`,
+   `姓名：${name}，证件类型：${kind}，证件号码：${fullWidth(FIXTURE_ID)}`,
+   `私密 ${name}|${kind}|${FIXTURE_ID}`];
+  for(const raw of variants){
+   if(parseIdentity(raw)){
+    accepted++;
+    assert.ok(looksLikePrivateIdentity(raw),`looksLike 应覆盖 parseIdentity 接受的输入：${JSON.stringify(raw)}`);
+   }
+  }
+ }
+ assert.ok(accepted>=names.length*kinds.length*seps.length,'生成器必须产生足够多的可解析样本，性质不能空转');
+});
+
+test('普通中文对话（含全角数字、零宽字符与分散数字）不被误判为私密资料',()=>{
+ const topics=['今天天气不错','帮我查一下附近的粤菜馆','明天晚上七点四个人订位','这个功能怎么用',
+  '怎么管理私密资料？','帮我核对网站需要的证件类型','排队要多久','取号怎么操作','验证码是什么',
+  '密码忘了怎么办','收货地址在哪里看','帮我看看这个报名页','演唱会什么时候开票','快递到哪了'];
+ const fragments=['1','12','123','1234','12345','123456','2026','19:00','2026-11-01','１００',
+  '第１名','①②③','3.5','100元','4人','11:30-23:30','138 0000 0000','订单号 123456789012 共 3 件',
+  '前面 5 桌，预计 30 分钟','A23 号','满 200 减 30','第 19 届','20 点开抢','19900212 生日'];
+ const ordinary:string[]=[];
+ for(const t of topics)for(const n of fragments){
+  ordinary.push(`${t}，${n}`);
+  ordinary.push(`${t} ${n}。`);
+  ordinary.push(fullWidth(`${t}，${n}`));
+ }
+ ordinary.push('验证码： ','密码：','手机号：','证件号码：','private.email 是什么','怎么取消排队');
+ assert.ok(ordinary.length>500,'生成器规模不足');
+ const falsePositives=ordinary.filter(t=>looksLikePrivateIdentity(t));
+ assert.deepEqual(falsePositives,[],`普通文本误判 ${falsePositives.length}/${ordinary.length}`);
+});
+
+test('全角证件号码的私信同样被拦在事件落库之前',async()=>{
+ const app=await setup();
+ try{
+  const count=()=>Number(app.store.db.prepare('SELECT COUNT(*) AS n FROM events').get()!.n);
+  const before=count();
+  const r=await app.control.ingest(dm('证件号码：'+fullWidth(FIXTURE_ID)));
+  assert.equal(r.outcome,'filtered_out');
+  assert.equal(count(),before,'私密内容不落库');
+  const r2=await app.control.ingest(dm('110101 19900212 001X'));
+  assert.equal(r2.outcome,'filtered_out');
+  assert.equal(count(),before);
+ }finally{await app.close();}
 });

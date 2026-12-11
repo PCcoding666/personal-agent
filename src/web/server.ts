@@ -154,6 +154,12 @@ export function startWeb(app: App, port: number, opts: {captureScreen?:()=>Promi
         const { taskId } = await body(req);
         return json(res, 200, await control.command(app.config.owner.id, { type: 'cancel', taskId, cmdId: randomUUID() }));
       }
+      // 吊销邀请码（仅管理员）：登录立即失效，并取消该访客名下还在执行/排队的任务。
+      if (req.method === 'POST' && url.pathname === '/api/invite/revoke') {
+        const { id } = await body(req);
+        if (typeof id !== 'string' || !id.trim()) return json(res, 400, { error: '缺少邀请 ID' });
+        return json(res, 200, await control.revokeInvite(id.trim()));
+      }
       if (url.pathname === '/api/state') {
         const tasks = store.db.prepare('SELECT id, title, kind, state, waiting_for, result, updated_at FROM tasks ORDER BY updated_at DESC LIMIT 30').all();
         const approvals = store.db.prepare("SELECT id, task_id, summary, expires_at FROM approvals WHERE state = 'pending' ORDER BY rowid DESC").all();

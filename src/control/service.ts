@@ -2,6 +2,7 @@
 // 按槽位派发 Worker、检查点、审批、操作记录、工作目录操作权互斥、消息发送。
 import type { InboundEvent, StoredEvent, Task, WorkerOutcome, RouterDecision } from '../core/types.ts';
 import { existsSync, readFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import type { PluginContext, OutboundMessage, WorkerTools, RouterContext } from '../core/plugin.ts';
 import type { AppConfig } from '../core/config.ts';
@@ -253,6 +254,27 @@ export class ControlService {
     return true;
   }
 
+  /**
+   * 吊销邀请码：登录立即失效，并复用用户取消路径停掉该访客名下所有活跃任务
+   * （含正在执行的手机任务：abort 信号 + worker.cancel + 状态 cancelled + 退订）。
+   * Access 层不反向依赖控制服务；吊销入口统一走这里。
+   */
+  async revokeInvite(inviteId: string): Promise<{ revoked: boolean; cancelled: string[] }> {
+    const revoked = this.access.revokeInvite(inviteId);
+    if (!revoked) return { revoked: false, cancelled: [] };
+    const cancelled: string[] = [];
+    for (const task of this.store.activeTasks()) {
+      if (this.access.guestOfTask(task.id)?.id !== inviteId) continue;
+      // 吊销与执行是并发的：任务可能刚好跑完，只取消仍活跃的，不覆盖已落定的结果。
+      const current = this.store.getTask(task.id);
+      if (!current || ['done', 'failed', 'cancelled'].includes(current.state)) continue;
+      await this.command(this.config.owner.id, { type: 'cancel', taskId: task.id, cmdId: randomUUID() });
+      this.store.updateTask(task.id, { result: '邀请码已失效，任务已取消。' }, true);
+      cancelled.push(task.id);
+    }
+    return { revoked: true, cancelled };
+  }
+
   hasNewerMobileTask(task:Task):boolean {
     return !!this.store.db.prepare(`SELECT 1 FROM tasks t JOIN task_inbox i ON i.task_id=t.id JOIN events e ON e.id=i.event_id
       WHERE t.owner_id=? AND t.kind='mobile_task' AND t.rowid>(SELECT rowid FROM tasks WHERE id=?)
@@ -322,6 +344,8 @@ export class ControlService {
 
   /** 重启后补处理状态为 new 的事件。 */
   async recover(): Promise<void> {
+    // 重启后没有 agent worker 还活着：崩溃时持有的 workspace 操作权不能永久锁死目录。
+    this.store.clearAgentLeases();
     await this.profiles.reconcile();
     const events = this.store.pendingEvents();
     const recoverEvents = async () => {

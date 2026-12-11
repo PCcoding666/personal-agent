@@ -90,7 +90,7 @@ function HELP_CLI(): string {
   pa events list|track|stop  查看跟踪事项，或按报名任务 ID 开始和停止跟踪
   pa prefs [show|init|path|add <内容>|set <全文>]  查看或编辑个人生活与工具偏好（与私密凭据隔离）
   pa invite create <备注名> [--days N] [--context] [--no-screen] [--apps 美团,淘宝]  生成访客邀请码（只显示一次）
-  pa invite list | revoke <邀请ID>  查看 / 吊销邀请码（吊销后该访客立即掉线）
+  pa invite list | revoke <邀请ID>  查看 / 吊销邀请码（吊销后该访客立即掉线，进行中的任务一并取消）
   pa invite apps <邀请ID> <应用,应用>  改这位访客的手机任务可以打开哪些应用（默认 美团、大众点评、淘宝）
   pa mobile doctor        检查已配置的手机连接
   pa mobile watch-portal  每分钟检查无线 Portal，记录断线和恢复
@@ -169,7 +169,16 @@ async function inviteCommand(args: string[]): Promise<void> {
       const apps = appList(words.slice(1).join(','));
       console.log(access.setApps(words[0], apps) ? `${words[0]} 现在可用：${apps.join('、')}` : `没有这个邀请：${words[0]}`);
     } else if (action === 'revoke' && words[0]) {
-      console.log(access.revokeInvite(words[0]) ? `已吊销 ${words[0]}` : `没有可吊销的邀请：${words[0]}`);
+      // 服务在运行时交给它吊销：只有运行中的服务能中止该访客正在执行的任务。
+      const server = await findServer();
+      if (server) {
+        const r = await fetch(`${server}/api/invite/revoke`, { method: 'POST', headers: adminHeaders(server), body: JSON.stringify({ id: words[0] }) });
+        const data = await r.json().catch(() => ({})) as { revoked?: boolean; cancelled?: string[]; error?: string };
+        if (!r.ok || data.error) { console.error(data.error ?? '吊销失败'); process.exitCode = 1; }
+        else console.log(data.revoked ? `已吊销 ${words[0]}${data.cancelled?.length ? `，并取消 ${data.cancelled.length} 个进行中的访客任务` : ''}` : `没有可吊销的邀请：${words[0]}`);
+      } else {
+        console.log(access.revokeInvite(words[0]) ? `已吊销 ${words[0]}` : `没有可吊销的邀请：${words[0]}`);
+      }
     } else if (!action || action === 'list') {
       const rows = access.listInvites();
       if (!rows.length) console.log('还没有邀请码。用 pa invite create <备注名> 生成。');

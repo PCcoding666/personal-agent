@@ -391,3 +391,54 @@ test('new_task -> waiting_event -> append -> done 续跑将 worker/result_send/�
     await app.close();
   }
 });
+
+// ---- Issue #64 回归：requestId 碰撞不得把不同事件当成重复丢弃 ----
+
+test('强制相同 requestId 的两条不同事件都要落库，且各自拿到不同的 requestId；真重复仍去重', () => {
+  const store = new Store(':memory:');
+  try {
+    const forced = 'req_000000000001';
+    assert.ok(isRequestId(forced));
+    const a = store.insertEvent({ source: 'cli', externalId: 'collide-a', ownerId: 'me', kind: 'dm', senderId: 'me', text: '第一条', requestId: forced });
+    assert.ok(a, '第一条事件应落库');
+    assert.equal(a!.requestId, forced);
+    // 不同 (source, external_id)，但 requestId 撞上了第一条：INSERT OR IGNORE 命中 request_id 唯一索引。
+    const b = store.insertEvent({ source: 'cli', externalId: 'collide-b', ownerId: 'me', kind: 'dm', senderId: 'me', text: '第二条', requestId: forced });
+    assert.ok(b, '碰撞不是重复：第二条事件不能被静默丢弃');
+    assert.ok(isRequestId(b!.requestId));
+    assert.notEqual(b!.requestId, forced, '碰撞后应换一个新的 requestId');
+    assert.notEqual(b!.requestId, a!.requestId);
+    assert.ok(store.getEventByExternalId('cli', 'collide-a'));
+    assert.ok(store.getEventByExternalId('cli', 'collide-b'));
+    assert.equal(store.getEventByRequestId(forced)!.externalId, 'collide-a');
+    assert.equal(store.getEventByRequestId(b!.requestId)!.externalId, 'collide-b');
+    // 真重复（同 source + externalId）仍然返回 null。
+    assert.equal(store.insertEvent({ source: 'cli', externalId: 'collide-a', ownerId: 'me', kind: 'dm', senderId: 'me', text: '第一条重发', requestId: forced }), null);
+    assert.equal(store.insertEvent({ source: 'cli', externalId: 'collide-b', ownerId: 'me', kind: 'dm', senderId: 'me', text: '第二条重发' }), null);
+    assert.equal(Number(store.db.prepare('SELECT COUNT(*) AS n FROM events').get()!.n), 2);
+  } finally {
+    store.close();
+  }
+});
+
+test('ingest 公共入口：requestId 碰撞的第二条消息不被当成 duplicate', async () => {
+  const app = await setup({}, [
+    { name: 'reply-router', apply: (ctx) => { ctx.router = { async decide() { return { action: 'reply', text: '收到' }; } }; } },
+  ]);
+  try {
+    const forced = 'req_000000000002';
+    const r1 = await app.control.ingest({ ...dm('碰撞测试第一条'), externalId: 'ingest-collide-1', requestId: forced });
+    assert.equal(r1.outcome, 'routed');
+    assert.equal(r1.requestId, forced);
+    const r2 = await app.control.ingest({ ...dm('碰撞测试第二条'), externalId: 'ingest-collide-2', requestId: forced });
+    assert.notEqual(r2.outcome, 'duplicate', '不同 externalId 的消息不能因 requestId 碰撞被去重丢弃');
+    assert.equal(r2.outcome, 'routed');
+    assert.ok(isRequestId(r2.requestId));
+    assert.notEqual(r2.requestId, forced);
+    // 真正的重发仍然去重，并返回已落库事件的 requestId。
+    const dup = await app.control.ingest({ ...dm('碰撞测试第二条重发'), externalId: 'ingest-collide-2' });
+    assert.deepEqual(dup, { outcome: 'duplicate', requestId: r2.requestId });
+  } finally {
+    await app.close();
+  }
+});

@@ -21,9 +21,17 @@ export function parseIdentity(text:string):PrivateFields|undefined {
   return {name,document_type:type,document_number:number};
 }
 
+const BARE_ID=/(?:^|[^0-9])[0-9]{6}(?:19|20)[0-9]{9}[0-9Xx](?:$|[^0-9])/u;
+const LABELED_DOC=/(?:身份证(?:号码|号)|证件号码|护照号)\s*[:：=＝]\s*[A-Za-z0-9()\-]{5,35}(?:$|[\s，。])/u;
+const LABELED_SECRET=/(?:验证码|(?:登录|账户|账号)?密码|银行卡号|手机号|联系电话|收货地址|详细地址|门牌号|联系人|邮箱|电子邮件|登录账号)\s*[:：=＝]\s*\S/u;
+const PRIVATE_CMD=/^\s*(?:私密保存\s+)?private\.[a-z_]{1,40}\s*[=＝]\s*\S/iu;
+
 export function looksLikePrivateIdentity(text:string){
-  return /(?:^|[^0-9])[0-9]{6}(?:19|20)[0-9]{9}[0-9Xx](?:$|[^0-9])/u.test(text)||
-    /(?:身份证(?:号码|号)|证件号码|护照号)\s*[:：=＝]\s*[A-Za-z0-9()\-]{5,35}(?:$|[\s，。])/u.test(text)||
-    /(?:验证码|(?:登录|账户|账号)?密码|银行卡号|手机号|联系电话|收货地址|详细地址|门牌号|联系人|邮箱|电子邮件|登录账号)\s*[:：=＝]\s*\S/u.test(text)||
-    /^\s*(?:私密保存\s+)?private\.[a-z_]{1,40}\s*[=＝]\s*\S/iu.test(text)||!!parseIdentity(text);
+  // 全角数字/字母/冒号经 NFKC 折叠成 ASCII；零宽字符不得拆开号码或标签。
+  // 原文分支保留：NFKC 会改变个别边界字符（如全角逗号→半角），原文命中不能被归一化弄丢。
+  const normalized=text.normalize('NFKC').replace(/[\u200b\u200c\u200d\ufeff]/gu,'');
+  // 空格分隔的 18 位号码：去掉全部空白后再查裸号分支（只用于裸号，避免普通文本过度命中）。
+  const compact=normalized.replace(/\s+/gu,'');
+  const match=(s:string)=>BARE_ID.test(s)||LABELED_DOC.test(s)||LABELED_SECRET.test(s)||PRIVATE_CMD.test(s);
+  return match(text)||match(normalized)||BARE_ID.test(compact)||!!parseIdentity(text);
 }
