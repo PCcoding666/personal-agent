@@ -1,7 +1,7 @@
 // 统一上下文库：会话、记录、全文索引、采集游标。与控制服务共用一个 SQLite 文件。
-import type { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import type { ContextBundle, ContextRecord, SessionInfo } from './types.ts';
-import { recall, type RecallHit } from './recall.ts';
+import { recall, SHORT_SCAN_WINDOW, type RecallHit } from './recall.ts';
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS ctx_sessions (
@@ -54,9 +54,20 @@ export interface SearchHit extends ContextRecord {
 
 export class ContextStore {
   private db: DatabaseSync;
+  /** 预编译语句缓存：同一条 SQL 只 prepare 一次。add() 原来每条记录 prepare 两条，批量采集时是主要开销。 */
+  private stmts = new Map<string, StatementSync>();
   constructor(db: DatabaseSync) {
     this.db = db;
     this.db.exec(SCHEMA);
+  }
+
+  private prepare(sql: string): StatementSync {
+    let stmt = this.stmts.get(sql);
+    if (!stmt) {
+      stmt = this.db.prepare(sql);
+      this.stmts.set(sql, stmt);
+    }
+    return stmt;
   }
 
   /** 批量写入时包在一个事务里（首次采集几十万条记录时快一个量级）。 */
@@ -78,55 +89,49 @@ export class ContextStore {
 
   /** 写入一条记录；重复（同会话同序号）返回 false。同时维护会话摘要。 */
   add(r: ContextRecord, source: string): boolean {
-    const res = this.db
-      .prepare(
-        `INSERT OR IGNORE INTO ctx_records (harness, session_id, seq, ts, role, text, tool_name, is_error, meta)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(r.harness, r.sessionId, r.seq, r.ts ?? null, r.role, r.text, r.toolName ?? null, r.isError ? 1 : 0, r.meta ? JSON.stringify(r.meta) : null);
+    const res = this.prepare(
+      `INSERT OR IGNORE INTO ctx_records (harness, session_id, seq, ts, role, text, tool_name, is_error, meta)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(r.harness, r.sessionId, r.seq, r.ts ?? null, r.role, r.text, r.toolName ?? null, r.isError ? 1 : 0, r.meta ? JSON.stringify(r.meta) : null);
     const isNew = res.changes > 0;
     const title = r.role === 'user' || r.role === 'summary' ? r.text.slice(0, 80) : null;
-    this.db
-      .prepare(
-        `INSERT INTO ctx_sessions (harness, session_id, cwd, title, started_at, last_at, records, source)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT (harness, session_id) DO UPDATE SET
-           cwd = COALESCE(ctx_sessions.cwd, excluded.cwd),
-           title = CASE WHEN ? = 'summary' THEN excluded.title ELSE COALESCE(ctx_sessions.title, excluded.title) END,
-           started_at = COALESCE(ctx_sessions.started_at, excluded.started_at),
-           last_at = CASE WHEN excluded.last_at > COALESCE(ctx_sessions.last_at, '') THEN excluded.last_at ELSE ctx_sessions.last_at END,
-           records = ctx_sessions.records + ?`,
-      )
-      .run(r.harness, r.sessionId, r.cwd ?? null, title, r.ts ?? null, r.ts ?? null, isNew ? 1 : 0, source, r.role, isNew ? 1 : 0);
+    this.prepare(
+      `INSERT INTO ctx_sessions (harness, session_id, cwd, title, started_at, last_at, records, source)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (harness, session_id) DO UPDATE SET
+         cwd = COALESCE(ctx_sessions.cwd, excluded.cwd),
+         title = CASE WHEN ? = 'summary' THEN excluded.title ELSE COALESCE(ctx_sessions.title, excluded.title) END,
+         started_at = COALESCE(ctx_sessions.started_at, excluded.started_at),
+         last_at = CASE WHEN excluded.last_at > COALESCE(ctx_sessions.last_at, '') THEN excluded.last_at ELSE ctx_sessions.last_at END,
+         records = ctx_sessions.records + ?`,
+    ).run(r.harness, r.sessionId, r.cwd ?? null, title, r.ts ?? null, r.ts ?? null, isNew ? 1 : 0, source, r.role, isNew ? 1 : 0);
     return isNew;
   }
 
   /** 连接器提供的会话元信息（标题、目录、起止时间）：覆盖从记录推断出的值。 */
   setSessionMeta(harness: string, sessionId: string, meta: { cwd?: string; title?: string; startedAt?: string; lastAt?: string }, source: string): void {
-    this.db
-      .prepare(
-        `INSERT INTO ctx_sessions (harness, session_id, cwd, title, started_at, last_at, records, source)
-         VALUES (?, ?, ?, ?, ?, ?, 0, ?)
-         ON CONFLICT (harness, session_id) DO UPDATE SET
-           cwd = COALESCE(excluded.cwd, ctx_sessions.cwd),
-           title = COALESCE(excluded.title, ctx_sessions.title),
-           started_at = COALESCE(excluded.started_at, ctx_sessions.started_at),
-           last_at = CASE WHEN COALESCE(excluded.last_at, '') > COALESCE(ctx_sessions.last_at, '') THEN excluded.last_at ELSE ctx_sessions.last_at END`,
-      )
-      .run(harness, sessionId, meta.cwd ?? null, meta.title?.slice(0, 120) ?? null, meta.startedAt ?? null, meta.lastAt ?? null, source);
+    this.prepare(
+      `INSERT INTO ctx_sessions (harness, session_id, cwd, title, started_at, last_at, records, source)
+       VALUES (?, ?, ?, ?, ?, ?, 0, ?)
+       ON CONFLICT (harness, session_id) DO UPDATE SET
+         cwd = COALESCE(excluded.cwd, ctx_sessions.cwd),
+         title = COALESCE(excluded.title, ctx_sessions.title),
+         started_at = COALESCE(excluded.started_at, ctx_sessions.started_at),
+         last_at = CASE WHEN COALESCE(excluded.last_at, '') > COALESCE(ctx_sessions.last_at, '') THEN excluded.last_at ELSE ctx_sessions.last_at END`,
+    ).run(harness, sessionId, meta.cwd ?? null, meta.title?.slice(0, 120) ?? null, meta.startedAt ?? null, meta.lastAt ?? null, source);
   }
 
   batchCursor(name: string): string | undefined {
-    const r = this.db.prepare('SELECT cursor FROM ctx_batch_cursors WHERE name = ?').get(name) as Row | undefined;
+    const r = this.prepare('SELECT cursor FROM ctx_batch_cursors WHERE name = ?').get(name) as Row | undefined;
     return r?.cursor;
   }
 
   setBatchCursor(name: string, cursor: string): void {
-    this.db.prepare('INSERT OR REPLACE INTO ctx_batch_cursors (name, cursor) VALUES (?, ?)').run(name, cursor);
+    this.prepare('INSERT OR REPLACE INTO ctx_batch_cursors (name, cursor) VALUES (?, ?)').run(name, cursor);
   }
 
   session(harness: string, sessionId: string): SessionInfo | undefined {
-    const row = this.db.prepare('SELECT * FROM ctx_sessions WHERE harness = ? AND session_id = ?').get(harness, sessionId) as Row | undefined;
+    const row = this.prepare('SELECT * FROM ctx_sessions WHERE harness = ? AND session_id = ?').get(harness, sessionId) as Row | undefined;
     return row ? toSession(row) : undefined;
   }
 
@@ -136,13 +141,12 @@ export class ContextStore {
     if (opts.harness) (where.push('harness = ?'), args.push(opts.harness));
     if (opts.cwd) (where.push('cwd LIKE ?'), args.push(`${opts.cwd}%`));
     const sql = `SELECT * FROM ctx_sessions ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY last_at DESC LIMIT ?`;
-    return (this.db.prepare(sql).all(...args, opts.limit ?? 20) as Row[]).map(toSession);
+    return (this.prepare(sql).all(...args, opts.limit ?? 20) as Row[]).map(toSession);
   }
 
   records(harness: string, sessionId: string, opts: { tail?: number; roles?: string[] } = {}): ContextRecord[] {
     const roles = opts.roles?.length ? `AND role IN (${opts.roles.map(() => '?').join(',')})` : '';
-    const rows = this.db
-      .prepare(`SELECT * FROM ctx_records WHERE harness = ? AND session_id = ? ${roles} ORDER BY seq DESC LIMIT ?`)
+    const rows = this.prepare(`SELECT * FROM ctx_records WHERE harness = ? AND session_id = ? ${roles} ORDER BY seq DESC LIMIT ?`)
       .all(harness, sessionId, ...(opts.roles ?? []), opts.tail ?? 50) as Row[];
     return rows.reverse().map(toRecord);
   }
@@ -153,40 +157,43 @@ export class ContextStore {
   }
 
   stats(): { harness: string; sessions: number; records: number; lastAt: string | null }[] {
-    return this.db
-      .prepare('SELECT harness, COUNT(*) AS sessions, SUM(records) AS records, MAX(last_at) AS lastAt FROM ctx_sessions GROUP BY harness ORDER BY harness')
+    return this.prepare('SELECT harness, COUNT(*) AS sessions, SUM(records) AS records, MAX(last_at) AS lastAt FROM ctx_sessions GROUP BY harness ORDER BY harness')
       .all() as any[];
   }
 
-  /** 全文检索（只覆盖对话记录，不含工具调用/结果）。查询词 ≥ 3 个字符走 trigram 索引，更短的退化为 LIKE。 */
+  /**
+   * 全文检索（只覆盖对话记录，不含工具调用/结果）。查询词 ≥ 3 个字符走 trigram 索引；
+   * 更短的走不了索引，与 recall 的短词回退同一取舍：只在最近 SHORT_SCAN_WINDOW 条记录的
+   * id 窗口内做 LIKE 扫描，避免全表扫描随记录数线性变慢。
+   * 语义边界：窗口之外的很老记录对短词可能漏检（recall 早已如此），排序仍按 ts DESC。
+   */
   search(query: string, opts: { harness?: string; since?: string; limit?: number } = {}): SearchHit[] {
     const terms = query.split(/\s+/).filter(Boolean);
     if (!terms.length) return [];
     const filters: string[] = [];
     const args: (string | number)[] = [];
-    if (opts.harness) (filters.push('r.harness = ?'), args.push(opts.harness));
+    // +r.harness 防止 SQLite 错选 UNIQUE(harness,session_id,seq) 索引引发全历史扫描与临时排序（与 recall 一致）。
+    if (opts.harness) (filters.push('+r.harness = ?'), args.push(opts.harness));
     if (opts.since) (filters.push('r.ts >= ?'), args.push(opts.since));
     const extra = filters.length ? `AND ${filters.join(' AND ')}` : '';
     const limit = opts.limit ?? 10;
     let rows: Row[];
     if (terms.every((t) => [...t].length >= 3)) {
       const match = terms.map((t) => `"${t.replace(/"/g, '""')}"`).join(' AND ');
-      rows = this.db
-        .prepare(
-          `SELECT r.*, s.title FROM ctx_fts f JOIN ctx_records r ON r.id = f.rowid
-           LEFT JOIN ctx_sessions s ON s.harness = r.harness AND s.session_id = r.session_id
-           WHERE ctx_fts MATCH ? ${extra} ORDER BY r.ts DESC LIMIT ?`,
-        )
-        .all(match, ...args, limit) as Row[];
+      rows = this.prepare(
+        `SELECT r.*, s.title FROM ctx_fts f JOIN ctx_records r ON r.id = f.rowid
+         LEFT JOIN ctx_sessions s ON s.harness = r.harness AND s.session_id = r.session_id
+         WHERE ctx_fts MATCH ? ${extra} ORDER BY r.ts DESC LIMIT ?`,
+      ).all(match, ...args, limit) as Row[];
     } else {
+      const maxRow = this.prepare('SELECT COALESCE(MAX(id), 0) AS m FROM ctx_records').get() as { m: number } | undefined;
+      const floorId = Math.max(0, Number(maxRow?.m ?? 0) - SHORT_SCAN_WINDOW);
       const likes = terms.map(() => 'r.text LIKE ?').join(' AND ');
-      rows = this.db
-        .prepare(
-          `SELECT r.*, s.title FROM ctx_records r
-           LEFT JOIN ctx_sessions s ON s.harness = r.harness AND s.session_id = r.session_id
-           WHERE ${likes} ${extra} ORDER BY r.ts DESC LIMIT ?`,
-        )
-        .all(...terms.map((t) => `%${t}%`), ...args, limit) as Row[];
+      rows = this.prepare(
+        `SELECT r.*, s.title FROM ctx_records r
+         LEFT JOIN ctx_sessions s ON s.harness = r.harness AND s.session_id = r.session_id
+         WHERE r.id > ? AND (${likes}) ${extra} ORDER BY r.ts DESC LIMIT ?`,
+      ).all(floorId, ...terms.map((t) => `%${t}%`), ...args, limit) as Row[];
     }
     return rows.map((r) => ({ ...toRecord(r), title: r.title ?? undefined }));
   }
@@ -197,8 +204,7 @@ export class ContextStore {
     if (!session) return undefined;
     const recentTurns = this.records(harness, sessionId, { tail });
     const errors = (
-      this.db
-        .prepare('SELECT * FROM ctx_records WHERE harness = ? AND session_id = ? AND is_error = 1 ORDER BY seq DESC LIMIT 5')
+      this.prepare('SELECT * FROM ctx_records WHERE harness = ? AND session_id = ? AND is_error = 1 ORDER BY seq DESC LIMIT 5')
         .all(harness, sessionId) as Row[]
     )
       .reverse()
@@ -208,13 +214,12 @@ export class ContextStore {
 
   // ---------- 采集游标 ----------
   cursor(path: string): { offset: number; line: number; size: number; mtimeMs: number } | undefined {
-    const r = this.db.prepare('SELECT * FROM ctx_cursors WHERE path = ?').get(path) as Row | undefined;
+    const r = this.prepare('SELECT * FROM ctx_cursors WHERE path = ?').get(path) as Row | undefined;
     return r ? { offset: r.offset, line: r.line, size: r.size, mtimeMs: r.mtime_ms } : undefined;
   }
 
   setCursor(path: string, c: { offset: number; line: number; size: number; mtimeMs: number }): void {
-    this.db
-      .prepare('INSERT OR REPLACE INTO ctx_cursors (path, offset, line, size, mtime_ms) VALUES (?, ?, ?, ?, ?)')
+    this.prepare('INSERT OR REPLACE INTO ctx_cursors (path, offset, line, size, mtime_ms) VALUES (?, ?, ?, ?, ?)')
       .run(path, c.offset, c.line, c.size, c.mtimeMs);
   }
 }
