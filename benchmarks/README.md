@@ -15,7 +15,7 @@
 
 ```sh
 ./bin/pa bench run --dry-run                                   # 只看计划和第一题的题面，不碰手机
-./bin/pa bench run --model qwen4-max --name redmi-40-qwen-1126  # 全部 40 题
+./bin/pa bench run --model qwen4-max --name redmi-40-qwen-1126  # 全部 60 题
 ./bin/pa bench run --cases 'RM-*,OL-05' --repeat 3 --variant masked
 ```
 
