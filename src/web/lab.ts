@@ -11,6 +11,7 @@ import { validNearbyCard } from '../mobile/nearby.ts';
 import { looksLikePrivateIdentity, privateInputNotice } from '../private/inbox.ts';
 import { holdPath } from '../private/broker.ts';
 import { PRIVATE_MOBILE_EVIDENCE, PRIVATE_MOBILE_FILLED, PRIVATE_MOBILE_WAIT } from '../mobile/runtime.ts';
+import { parseJsonlRows, readArtifactJson, readArtifactText } from '../mobile/artifacts.ts';
 import { labEndState, labStatus, labTaskOrigin, labTaskWait, latestRunnerProgress, safeLabText } from './lab-status.ts';
 import { FOLLOW_UP_LIMIT, followUpDecision, followUpOptions, followUpText, type FollowUpOption, type FollowUpTask } from '../control/follow-ups.ts';
 import type { Guest, Principal } from '../control/access.ts';
@@ -142,7 +143,8 @@ export class LocalLab {
     return new Set(rows.flatMap(r=>this.app.control.trace.lookup(`event:${r.id}`)??[]));
   }
   private runTrace(run:string):string|undefined {
-    try{const req=JSON.parse(readFileSync(join(this.artifactRoot,run,'request.json'),'utf8'));return req.traceId??req.runId;}catch{return undefined;}
+    const req=readArtifactJson(join(this.artifactRoot,run,'request.json'));
+    return req?.traceId??req?.runId;
   }
   private requireTaskPerm(guest:Guest):void {
     if(!guest.active||!guest.perms.task)throw new Denied('这个邀请码不能发起或处理任务');
@@ -251,10 +253,12 @@ export class LocalLab {
     for(const name of readdirSync(this.artifactRoot).filter(n=>RUN.test(n)).sort().slice(-250)) {
       const dir=join(this.artifactRoot,name);
       try {
-        const req=JSON.parse(readFileSync(join(dir,'request.json'),'utf8'));
-        if(!traceIds.has(req.traceId??req.runId))continue;
+        const req=readArtifactJson(join(dir,'request.json'));
+        if(!req||!traceIds.has(req.traceId??req.runId))continue;
         const protectedRun=this.protectedRun(dir);
-        const rows=readFileSync(join(dir,'trajectory.jsonl'),'utf8').trim().split('\n').flatMap(line=>{try{return [JSON.parse(line)];}catch{return [];}});
+        const text=readArtifactText(join(dir,'trajectory.jsonl'));
+        if(text===undefined)continue;
+        const rows=parseJsonlRows(text);
         const steps=new Map<string,any>();
         for(const r of rows)if(r.stepId && ['start','end'].includes(r.event))steps.set(r.stepId,{id:`${name}:${r.stepId}`,at:r.startedAt??r.timestamp,endedAt:r.endedAt,name:r.name,phase:r.phase,attempt:r.attempt,status:r.status??'running',durationMs:r.durationMs,reason:r.ruleCode??r.reasonCode,artifacts:protectedRun?[]:(r.artifacts??[]).filter((f:string)=>FRAME.test(f)).map((f:string)=>`/api/lab/evidence/${name}/${f}`)});
         const result=existsSync(join(dir,'result.json'))?JSON.parse(readFileSync(join(dir,'result.json'),'utf8')):null;

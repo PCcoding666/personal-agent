@@ -1,4 +1,5 @@
 import { nearbySummary, validNearbyQuery, validNearbyCandidates, type NearbyCandidate } from './nearby.ts';
+import { parseJsonlRows, readArtifactJson, readArtifactText } from './artifacts.ts';
 import { lastMacWake, MAC_SLEPT } from './mac-power.ts';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs';
@@ -425,12 +426,10 @@ export function summarizeMobileTrace(artifactDir: string, processOutcome: 'compl
   const names=new Set(['wait','inference_attempt','backoff','execute','achat','chat','connect','virtual_display','check_lock','launch_app','get_state','screenshot','click','type','system_button','swipe','tap_text','complete','take_ticket','queue_policy','tool_policy','completion_gate','evidence','agent_run','restore_keyboard','tool_report']);
   const reasons=new Set(['ok','policy_rejected','timeout','cancelled','execution_error','action_unsuccessful','evidence_incomplete','verification_blocked','tool_reported_false','provider_rate_limit','provider_bad_request','provider_connection_error','device_offline','portal_unavailable','screen_locked','screen_unlock','virtual_display_unavailable']);
   const rows:any[]=[];
-  let source='';
-  try { source=readFileSync(join(artifactDir,'trajectory.jsonl'),'utf8'); } catch {}
+  const source=readArtifactText(join(artifactDir,'trajectory.jsonl')) ?? '';
   let invalidRows=0;
-  for(const line of source.split('\n').filter(Boolean)) {
+  for(const r of parseJsonlRows(source, () => { invalidRows++; })) {
     try {
-      const r=JSON.parse(line);
       if(!/^[0-9a-f-]{36}$/.test(r.runId) || !/^\d{4}-\d{2}-\d{2}T[\d:.+Z-]+$/.test(r.timestamp) || !Number.isFinite(r.monotonicMs)) {invalidRows++; continue;}
       if(r.event==='tool_report') {rows.push({event:'tool_report',reportedSuccess:r.reportedSuccess===true}); continue;}
       if(!['start','end'].includes(r.event) || !/^\d+$/.test(r.stepId) || !phases.has(r.phase) || !names.has(r.name)) {invalidRows++; continue;}
@@ -464,10 +463,8 @@ export function summarizeMobileTrace(artifactDir: string, processOutcome: 'compl
   const ends=rows.filter(r=>r.event==='end');
   const finished=new Set(ends.map(r=>`${r.runId}:${r.stepId}`));
   let requestId: string | undefined;
-  try {
-    const req = JSON.parse(readFileSync(join(artifactDir, 'request.json'), 'utf8'));
-    if (isRequestId(req?.requestId)) requestId = req.requestId;
-  } catch {}
+  const req = readArtifactJson(join(artifactDir, 'request.json'));
+  if (isRequestId(req?.requestId)) requestId = req.requestId;
   const summary={processOutcome,...(requestId?{requestId}:{}),slowest:[...ends].sort((a,b)=>b.durationMs-a.durationMs).slice(0,10),failed:ends.filter(r=>r.status==='error'),policyBlocked:ends.filter(r=>r.status==='blocked'),unfinished:rows.filter(r=>r.event==='start'&&!finished.has(`${r.runId}:${r.stepId}`)),reportedToolFailures:rows.filter(r=>r.event==='tool_report'&&!r.reportedSuccess).length,invalidRows};
   writeFileSync(join(artifactDir,'trajectory-summary.json'),JSON.stringify(summary,null,2),{mode:0o600});
   return summary;

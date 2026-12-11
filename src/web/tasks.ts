@@ -9,6 +9,7 @@ import {redact} from '../context/redact.ts';
 import {looksLikePrivateIdentity,privateInputNotice} from '../private/inbox.ts';
 import {holdPath} from '../private/broker.ts';
 import {PRIVATE_MOBILE_EVIDENCE,PRIVATE_MOBILE_FILLED,PRIVATE_MOBILE_WAIT} from '../mobile/runtime.ts';
+import {parseJsonlRows, safeJsonObject as parsed} from '../mobile/artifacts.ts';
 
 const HTML=readFileSync(new URL('./tasks.html',import.meta.url),'utf8');
 const STATES=['queued','running','waiting_user','waiting_event','done','failed','cancelled'];
@@ -30,7 +31,6 @@ const json=(res:ServerResponse,status:number,value:unknown)=>{
 const code=(value:unknown,fallback='unknown'):string=>typeof value==='string'&&CODE.test(value)?value:fallback;
 const date=(value:unknown):string|undefined=>typeof value==='string'&&Number.isFinite(Date.parse(value))?new Date(value).toISOString():undefined;
 const positive=(value:unknown):number|undefined=>typeof value==='number'&&Number.isFinite(value)&&value>=0?value:undefined;
-const parsed=(value:string):Row=>{try{return JSON.parse(value)??{};}catch{return {};}};
 const escapeLike=(s:string)=>s.replace(/[\\%_]/g,'\\$&');
 
 export class TaskTraces {
@@ -243,9 +243,9 @@ export class TaskTraces {
     const runRequestId=isRequestId(reqMeta.requestId)?reqMeta.requestId:undefined;
     try{source=this.file(dir,'trajectory.jsonl').toString('utf8');}catch{notices.push('此手机执行没有可读取的步骤记录。');}
     const steps=new Map<string,Row>();let invalid=0;
-    for(const line of source.split('\n').filter(Boolean)) {
+    for(const r of parseJsonlRows(source, () => { invalid++; })) {
       try {
-        const r=JSON.parse(line),at=date(r.startedAt??r.timestamp);
+        const at=date(r.startedAt??r.timestamp);
         if((expectedTraceId && r.runId!==expectedTraceId)||(!expectedTraceId && runTraceId && r.runId!==runTraceId)||!['start','end','tool_report'].includes(r.event)||!at){invalid++;continue;}
         if(r.event==='tool_report') {
           const id=`report-${steps.size}`;
