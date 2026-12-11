@@ -1,0 +1,10 @@
+✔ exotic Cf（非 Default_Ignorable）夹在数字间必须被识别：裸号/带标签/护照号 (1.997709ms)
+✔ exotic Cf 家族不得过度拦截正常文本（诱饵 + 合法上下文锚点 + 连字符订单号） (1.938083ms)
+ℹ tests 2
+ℹ suites 0
+ℹ pass 2
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 292.474041

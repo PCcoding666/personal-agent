@@ -1,0 +1,14 @@
+✔ exotic Cf 夹在数字间必须被识别（裸号/带标签/护照号） (4.789084ms)
+ℹ prop ok: seed=760001 iterations=300
+✔ exotic Cf 夹在普通文本/连字符订单号里不得误判 (5.128458ms)
+ℹ prop ok: seed=760002 iterations=300
+✔ 整个 Cf 剥离面（含 DICP 与显式例外）夹在数字间必须被识别 (2.781459ms)
+ℹ prop ok: seed=760003 iterations=400
+ℹ tests 3
+ℹ suites 0
+ℹ pass 3
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 149.758334

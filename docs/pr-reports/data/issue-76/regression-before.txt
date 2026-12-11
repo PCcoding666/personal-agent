@@ -1,0 +1,30 @@
+✖ exotic Cf（非 Default_Ignorable）夹在数字间必须被识别：裸号/带标签/护照号 (2.937792ms)
+✔ exotic Cf 家族不得过度拦截正常文本（诱饵 + 合法上下文锚点 + 连字符订单号） (1.909667ms)
+ℹ tests 2
+ℹ suites 0
+ℹ pass 1
+ℹ fail 1
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 239.495917
+
+✖ failing tests:
+
+test at test/private-inbox.test.ts:466:1
+✖ exotic Cf（非 Default_Ignorable）夹在数字间必须被识别：裸号/带标签/护照号 (2.937792ms)
+  AssertionError [ERR_ASSERTION]: U+0600 裸号数字间应识别
+      at file://<worktree>/test/private-inbox.test.ts:471:10
+      at Array.forEach (<anonymous>)
+      at TestContext.<anonymous> (file://<worktree>/test/private-inbox.test.ts:468:19)
+      at Test.runInAsyncScope (node:async_hooks:226:14)
+      at Test.run (node:internal/test_runner/test:1382:25)
+      at Test.start (node:internal/test_runner/test:1242:17)
+      at startSubtestAfterBootstrap (node:internal/test_runner/harness:387:17) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: false,
+    expected: true,
+    operator: '==',
+    diff: 'simple'
+  }

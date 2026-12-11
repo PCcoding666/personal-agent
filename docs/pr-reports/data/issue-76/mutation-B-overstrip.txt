@@ -1,0 +1,18 @@
+### Mutation B: over-strip \p{Pd} (hyphens/dashes) alongside Cf+DICP
+--- no-over-block regression test ---
+✖ exotic Cf 家族不得过度拦截正常文本（诱饵 + 合法上下文锚点 + 连字符订单号） (5.457125ms)
+ℹ tests 1
+ℹ pass 0
+ℹ fail 1
+✖ failing tests:
+✖ exotic Cf 家族不得过度拦截正常文本（诱饵 + 合法上下文锚点 + 连字符订单号） (5.457125ms)
+  AssertionError [ERR_ASSERTION]: exotic Cf 正常文本误判 3/216
+--- property negative test ---
+✔ exotic Cf 夹在数字间必须被识别（裸号/带标签/护照号） (8.177875ms)
+✖ exotic Cf 夹在普通文本/连字符订单号里不得误判 (6.748ms)
+✔ 整个 Cf 剥离面（含 DICP 与显式例外）夹在数字间必须被识别 (2.928541ms)
+ℹ tests 3
+ℹ pass 2
+ℹ fail 1
+✖ failing tests:
+✖ exotic Cf 夹在普通文本/连字符订单号里不得误判 (6.748ms)
