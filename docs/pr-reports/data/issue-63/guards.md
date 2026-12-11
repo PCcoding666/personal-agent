@@ -34,7 +34,7 @@
 
 ```
 ✓ [architecture-imports] 已检查 92 个 TS 文件，跨层导入边界干净
-✓ [hygiene-and-secrets] 已检查 92 个源码文件与 15 个报告/CI 文件，零逃生舱与敏感泄露
+✓ [hygiene-and-secrets] 已检查 92 个源码文件与 20 个报告/CI 文件，零逃生舱与敏感泄露
 ✓ [feature-map] 已校验 7 项特性契约（源码、测试、HTTP、CLI、冒烟题号全部对齐）
 ✓ [sigttin-readline] src/main.ts 的 readline 仅在 stdin+stdout 均为 TTY 时创建，后台模式安全
 ✓ [fts5-launcher] bin/pa 按版本与 FTS5 能力探测并选择可用 node
@@ -42,3 +42,10 @@
 ```
 
 `test/property/guards.test.ts`：4 项通过（3 个护栏各 1 项 + runAllGuards 包含性 1 项）。
+
+## 已知边界（独立审查演示的静态护栏固有局限，非本分支回归，留作后续加固）
+
+- `tests-weixin-isolation`：`weixinTrue` 的 `[^}]*` 不跨嵌套对象——`setup({ weixin: { account: { a: 1 }, enabled: true } })` 这类嵌套配置可绕过检测（审查者临时夹具演示）。主回归形态（平铺 enabled:true、createApp 直绑、helpers 漂移）均被拦截。
+- `sigttin-readline`：双 isTTY 正则只查 main.ts 中存在性，未绑定到 `interactive` 变量—— unused 的双 isTTY 表达式 + 单 isTTY 的 interactive 赋值可绕过（审查者演示）。当前真实代码符合且坏夹具主形态被拦截。
+- `fts5-launcher`：精确子串针（含 `if usable "$c"; then NODE="$c"; break`）对无害重格式脆弱，未来可能误报；与当前 bin/pa 完全匹配。
+- `stripCode` 不理解正则字面量（含引号的正则理论上可能误剥离）——当前无触发样例。

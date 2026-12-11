@@ -2,9 +2,13 @@
 
 状态说明：`pass` = 当前 `origin/main` 代码下属性成立；`skip(finding)` = 发现疑似缺陷，按本轮约束不改产品代码，以 `TODO + skip` 记录待维护者确认。
 
+计数口径：8 簇共 23 个测试（22 pass + 1 skip）；另有 `guards.test.ts` 4 pass、`verify-pipeline.test.ts` 5 pass，合计 32 测试 / 31 pass / 1 skip（guards 的 4 个在 31 之内，不另计）。
+
+基建已知边界（Info）：谓词返回布尔 false 产生普通 Error，能被检出但不收缩（收缩仅认 AssertionError）；本轮 8 簇全部使用 assert.*，无影响。
+
 ## a. 审批内容绑定（#45 / 2a1e682）— `approval-binding.test.ts`
 
-锚点：`test/approval-content-binding.test.ts`。契约：审批与内容哈希绑定，键序/JSON 往返不改变有效性，任何语义变更立即失效；过期边界精确。
+锚点：`test/control.test.ts`（审批测试）。契约：审批与内容哈希绑定，键序/JSON 往返不改变有效性，任何语义变更立即失效；过期边界精确。
 
 | 属性 | 种子 | 迭代 | 状态 |
 | --- | --- | --- | --- |
@@ -17,7 +21,7 @@
 
 ## b. 等待提醒（#5）— `wait-reminders.test.ts`
 
-锚点：`test/wait-reminders.test.ts`。契约：失配/过期提醒不投递；发件箱每任务至多一条当前提醒；重启清理重复。
+锚点：`test/wait-reminder.test.ts`。契约：失配/过期提醒不投递；发件箱每任务至多一条当前提醒；重启清理重复。
 
 | 属性 | 种子 | 迭代 | 状态 |
 | --- | --- | --- | --- |
@@ -28,7 +32,7 @@
 
 ## c. 连接重试退避 + 脱敏（#53）— `retry-redaction.test.ts`
 
-锚点：`test/mobile-connection-retry.test.ts`、`test/redaction.test.ts`。
+锚点：`test/mobile-runtime.test.ts`、`test/task-traces.test.ts`。
 
 | 属性 | 种子 | 迭代 | 状态 |
 | --- | --- | --- | --- |
