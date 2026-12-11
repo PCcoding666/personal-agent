@@ -25,17 +25,35 @@ table{border-collapse:collapse;width:100%;font-size:13px}td,th{border:1px solid 
 <div class="top"><b>personal-agent · PR 验收报告</b><span>Issue #75 · 分支 codex/issue-75 · 基线 origin/main 175505a · 2026-12-11</span></div>
 <main>
 <h1>PR #75 语句缓存上限 128 + LRU 闲置淘汰 + search 词数封顶 12</h1>
-<div class="sub">给 #62 的语句缓存加有界性：形状预算论证上限 128、LRU 仅淘汰闲置、打开迭代器钉住保护、引用释放 GC finalize；search 切词封顶 12 收紧 LIKE 形状族。语义与吞吐无回归。</div>
+<div class="sub">给 #62 的语句缓存加有界性：形状预算论证上限 128、LRU 仅淘汰闲置、打开迭代器钉住保护、引用释放 GC finalize；search 切词封顶 12 收紧 LIKE 形状族。语义与吞吐无回归。Qoder 异家族独立审查 GO，F1（全占用时保护新准备语句不被立即淘汰）已修复并经编排者变异确认（定向 18/18）。</div>
 <div class="boundary"><strong>实测边界</strong><ul><li>上限 128 的形状预算：LIKE ≤12 词数×4 过滤组合=48 + FTS 4 + MAX(id) 1 + recentSessions 4 + 静态 ~10 ≈67，余 60+ 给 role-IN 变体；KB 级/条，最坏几百 KB。</li><li>淘汰仅发生在 prepare 时刻（内部全同步、无 UDF/authorizer、不重入 JS）→ 候选必然闲置；打开迭代器（openIterators&gt;0）绝不淘汰，全占用时暂时超限（已披露）；遗弃迭代器永久钉住（已披露）。</li><li>pinOpenIterators 先创建迭代器再钉住：iterate() 参数错误调用即抛时不留占用（实现者发现的真实泄漏路径，测试钉住）。</li><li>Node 26.4 StatementSync 无显式 finalize：MakeWeak+GC 析构调 sqlite3_finalize（node_sqlite.cc 源码依据）；新版本 close?.() 立即释放。close 语义不变（#62 约束）。</li><li>search 词数封顶 12 与 recall 既有截断同取舍；语义探针 ≤2 词、recall ≤6/≤10 词，现有语义不变（探针 9 项前后全过）。</li><li>吞吐绝对值受机器负载影响：编排者串行前后对比 before 14,991–16,326 / after 29,144–32,066 rec/s（after 段负载下降）；实现者同进程配对 A/B 中位比 1.006、prepare 命中开销 0.1–2.3ns（≤0.15%）证明无回归；#62 空闲 2.0x 缓存收益保持（after 接近 #62 空闲 38,642）。</li><li>本地全量需 CI=true；Python mobilerun 本机不可解析，本 PR 不触碰 scripts/mobile，CI 覆盖；E2E 为合成 mobile run，无真实设备/微信/模型调用。</li></ul></div>
 <div class="kpi-grid"><div class="kpi"><div class="label">语句缓存</div><div class="val mono">上限 128 · LRU 闲置淘汰</div><div class="hint">变更前：无上限（形状族无界增长）　迭代器占用保护 + GC finalize</div></div><div class="kpi"><div class="label">search 词数</div><div class="val mono">封顶 12</div><div class="hint">变更前：无上限　LIKE 形状族 ≤48；与 recall 截断同取舍</div></div><div class="kpi"><div class="label">定向测试</div><div class="val mono">17/17（9 新+2 recall-perf+6 connectors）</div><div class="hint">变更前：—　另有 control 等由全量覆盖</div></div><div class="kpi"><div class="label">全量套件 前/后</div><div class="val mono">370/369过/0败/1跳 → 379/378过/0败/1跳</div><div class="hint">CI=true 串行；1 跳过=既有 W-1（#73 未合并，正确）</div></div><div class="kpi"><div class="label">ingest 吞吐（串行前后）</div><div class="val mono">16,326 → 29,144 rec/s</div><div class="hint">无回归；语义探针 9 项前后全过</div></div></div>
-<div class="assertions-panel"><h3>断言（payload 同步归档）</h3><div class="as-grid"><div class="as-row pass"><span>typecheck 通过</span><span class="mono">PASS</span></div><div class="as-row pass"><span>定向 17/17 过（stmt-cache 9 + recall-perf 2 + connectors 6）</span><span class="mono">PASS</span></div><div class="as-row pass"><span>编排者变异①：移除词数封顶 → 恰「13 词保留前 12」测试失败（8/1）</span><span class="mono">PASS</span></div><div class="as-row pass"><span>编排者变异②：整体禁用 LRU 淘汰 → 7/9 测试失败（对抗形状/LRU顺序/迭代器占用/return释放/参数错不泄漏/role-IN/GC finalize）</span><span class="mono">PASS</span></div><div class="as-row pass"><span>两次变异均 edit 手工复原，git diff 干净、grep MUTATION=0、9/9 复绿</span><span class="mono">PASS</span></div><div class="as-row pass"><span>全量基线 370 测试 0 败（CI=true 串行）</span><span class="mono">PASS</span></div><div class="as-row pass"><span>全量变更后串行 379 测试 0 败 1 跳过（既有 W-1，#73 未合并）</span><span class="mono">PASS</span></div><div class="as-row pass"><span>search 语义探针前后一致（9 项全过，failed=[]）</span><span class="mono">PASS</span></div><div class="as-row pass"><span>ingest 吞吐无回归：after 29144 ≥ before 16326×0.8（负载注记见边界）</span><span class="mono">PASS</span></div><div class="as-row pass"><span>E2E 变更前：真实任务 + 轨迹关联 + 三页渲染</span><span class="mono">PASS</span></div><div class="as-row pass"><span>E2E 变更后：真实任务 + 轨迹关联 + 三页渲染</span><span class="mono">PASS</span></div></div></div>
+<div class="assertions-panel"><h3>断言（payload 同步归档）</h3><div class="as-grid"><div class="as-row pass"><span>typecheck 通过</span><span class="mono">PASS</span></div><div class="as-row pass"><span>定向 18/18 过（stmt-cache 10 含 F1 回归 + recall-perf 2 + connectors 6）</span><span class="mono">PASS</span></div><div class="as-row pass"><span>编排者变异①：移除词数封顶 → 恰「13 词保留前 12」测试失败（8/1）</span><span class="mono">PASS</span></div><div class="as-row pass"><span>编排者变异②：整体禁用 LRU 淘汰 → 7/9 测试失败（对抗形状/LRU顺序/迭代器占用/return释放/参数错不泄漏/role-IN/GC finalize）</span><span class="mono">PASS</span></div><div class="as-row pass"><span>两次变异均 edit 手工复原，git diff 干净、grep MUTATION=0、9/9 复绿</span><span class="mono">PASS</span></div><div class="as-row pass"><span>全量基线 370 测试 0 败（CI=true 串行）</span><span class="mono">PASS</span></div><div class="as-row pass"><span>全量变更后串行 379 测试 0 败 1 跳过（既有 W-1，#73 未合并）</span><span class="mono">PASS</span></div><div class="as-row pass"><span>search 语义探针前后一致（9 项全过，failed=[]）</span><span class="mono">PASS</span></div><div class="as-row pass"><span>ingest 吞吐无回归：after 29144 ≥ before 16326×0.8（负载注记见边界）</span><span class="mono">PASS</span></div><div class="as-row pass"><span>E2E 变更前：真实任务 + 轨迹关联 + 三页渲染</span><span class="mono">PASS</span></div><div class="as-row pass"><span>E2E 变更后：真实任务 + 轨迹关联 + 三页渲染</span><span class="mono">PASS</span></div><div class="as-row pass"><span>Qoder 异家族独立审查 GO；F1 全占用保护修复（excludeSql 跳过新条目）编排者变异确认：移除保护→F1 回归败（新形状被立即淘汰），手工复原 18/18 复绿、guards 6/6</span><span class="mono">PASS</span></div></div></div>
 <section class="scenario"><h2>设计与形状预算</h2><p><b>词数封顶</b>：<code>MAX_SEARCH_TERMS=12</code>，search 切词后 slice(0,12)，把 LIKE 形状族封顶在 12 词数×4 harness/since 组合=48；与 recall 既有词数截断同取舍，语义探针（≤2 词）与 recall（≤6/≤10 词）均不受影响。<b>缓存上限</b>：<code>STATEMENT_CACHE_LIMIT=128</code>，可达形状空间 ≈67（48 LIKE+4 FTS+1 MAX(id)+4 recentSessions+~10 静态），余 60+ 给 role-IN 变体；每条语句 KB 级，最坏几百 KB。<b>LRU</b>：CachedStatement{stmt,lastUsed,openIterators}，stmtClock 单调计数器（非 Date.now）；命中 touch、未命中 prepare+pin+evict；淘汰仅取闲置（openIterators>0 跳过），全占用时暂时超限。<b>占用保护</b>：pinOpenIterators 先创建迭代器再钉住（参数错误调用即抛不留占用）；next done/throw、return finally 释放。<b>finalize</b>：Node26.4 StatementSync 经 MakeWeak+GC 析构调 sqlite3_finalize；新版本 close?.() 立即释放；close 语义不变（#62）。</p></section><section class="scenario"><h2>变异证明（编排者亲手 ×2）</h2><pre class="term">（2 项）
 | 要求 | 故意改错 | 失败测试 | 复原 |
 |---|---|---|---|
 | search 词数封顶 12 | store.ts:268 移除 .slice(0, MAX_SEARCH_TERMS) | ✖「13 词查询保留前 12 词」（8 过 1 败，其余不受影响） | edit 手工复原，git diff 干净，9/9 复绿 |
 | LRU 淘汰必须发生 | evictIdleStatements 首行插 return（整体禁用淘汰） | ✖ 7/9 败：对抗形状≤128、LRU 顺序、迭代器占用、return 释放、参数错不泄漏、role-IN 有界、GC finalize | edit 手工复原，git diff 干净、grep MUTATION=0，9/9 复绿 |
 
-</pre></section><section class="scenario"><h2>探针前后对比（同机串行）</h2><pre class="term">== BEFORE (verify2 @#72, store.ts == baseline 85609a3) ==
+</pre></section><section class="scenario"><h2>独立审查（Qoder 异家族 GO）与 F1 全占用保护修复重新核验</h2><pre class="term"># #75 Qoder 独立审查与 F1 修复重新核验
+
+Qoder（DeepSeek-Flash 异家族）审查 PR #79 给出 **GO**：term cap/LRU/占用保护/GC finalize/close 语义全核验，双向变异精确复现，13/13 对抗探针、shape budget 68（60 headroom）、配对 A/B throughput ratio 1.0176 无回归、search semantics 9/9。完整报告 qoder-review.md。
+
+## 发现处置
+- **F1（Low）已修复**：`evictIdleStatements` 在全 128 条都被占用（openIterators&gt;0）时，刚 prepare 的新条目（openIterators=0）是唯一闲置候选 → 被立即淘汰（size 仍 128），与注释「全部被占用时暂时超出上限」不符；未来 Node 暴露 StatementSync.close() 时 finalizeStatement 会在调用方执行前关闭刚准备的语句。实现者提交 **a3e9797**：`evictIdleStatements(excludeSql)` 跳过刚准备的新条目（`if (sql === excludeSql) continue`），prepare 传入新 sql；全占用时新条目存活、size 暂时=LIMIT+1（与修正后注释一致），释放迭代器后下次 prepare 恢复淘汰。注释同步修正。+28 行回归测试。
+- F2（Info）：被遗弃迭代器永久钉住（已注释），内部无 iterate 调用方，今日不可达。
+- F3（Info）：budget 注释「static≈10」，实测 68（11 static+1 MAX+48 LIKE+4 FTS+4 recentSessions），60 headroom，无语义影响。
+- F4（Info）：`if(!oldest) break;` 在 size&gt;LIMIT 时实际不可达（新条目恒闲置），无害防御代码。
+- F5（Info）：MakeWeak→sqlite3_finalize 由 Node 内部断言，经验证（运行时无 close、WeakRef 子进程证明无残留引用）。
+
+## 编排者重新核验（verify3 @ a3e9797+报告）
+- F1 diff 确认：evictIdleStatements(excludeSql) + `if (sql === excludeSql) continue` + prepare 传 sql + 注释修正 + 28 行回归（2 files, +39/-4）。
+- typecheck exit 0；定向 **18/18**（原 17 + 1 新 F1 回归「全占用时新准备语句不被立即淘汰：暂时超出上限，释放后恢复」，断言 has(newSql) + size===LIMIT+1）；verify:guards **6/6**。
+- **亲手变异**：移除 `if (sql === excludeSql) continue` 保护 → F1 回归 **FAIL**（10/9 过/1 败，「全占用时刚准备的新形状被立即淘汰」）；edit 手工复原、git diff 干净、grep MUTATION=0、18/18 复绿。
+- 此前已独立核验：双向变异（去 slice→cap 败；禁用淘汰→7/9 败）、探针无回归（16,326→29,144 rec/s，semantics 9/9）、串行全量 379/378/0/1。
+
+## 结论
+Qoder GO，F1 全占用保护修复经编排者变异确认（新条目存活、size 暂时+1、释放恢复）；F2–F5 Info 先存/无害/经验证，按披露口径保留。PR #79 审查意见处置完毕，推进 ready-to-merge。</pre></section><section class="scenario"><h2>探针前后对比（同机串行）</h2><pre class="term">== BEFORE (verify2 @#72, store.ts == baseline 85609a3) ==
 {
   "probe": "ingest-20k-transaction",
   "node": "v26.4.0",
@@ -145,7 +163,7 @@ table{border-collapse:collapse;width:100%;font-size:13px}td,th{border:1px solid 
   任务 task_0f2a4225，轨迹关联 undefined
   轨迹页摘录：PERSONAL AGENT / OBSERVATORY | PA 任务轨迹 | 只读历史记录 | 云电脑 ↗ | 返回工作台 ↗ | 刷新 | 查询 | 任务 | 全部请求 | 全部来源的任务 | 全部状态 | 等待执行 | 执行中 | 等待处理 | 等待事件 | 已完成 | 未完成 | 已取消 | 共 1 个任务 · 按最近更新排序 | 找附近的粤菜 | 已完成 | 本地工作台 · 2026/11/1 09:00:00 | req_7bd904f709f6 · task_0f2a4225 | ← 上一页 | 1 / 1 | 下一页
 
-变更后（stmt-cache-lru @0fb2966）
+变更后（stmt-cache-lru @a3e9797，含 F1 审查修复）
   任务 task_bba05b2a，轨迹关联 undefined
   轨迹页摘录：PERSONAL AGENT / OBSERVATORY | PA 任务轨迹 | 只读历史记录 | 云电脑 ↗ | 返回工作台 ↗ | 刷新 | 查询 | 任务 | 全部请求 | 全部来源的任务 | 全部状态 | 等待执行 | 执行中 | 等待处理 | 等待事件 | 已完成 | 未完成 | 已取消 | 共 1 个任务 · 按最近更新排序 | 找附近的粤菜 | 已完成 | 本地工作台 · 2026/11/1 09:00:00 | req_9adfd81e07ca · task_bba05b2a | ← 上一页 | 1 / 1 | 下一页
 
@@ -181,7 +199,7 @@ exit=0</pre></section>
    "passed": true
   },
   {
-   "name": "定向 17/17 过（stmt-cache 9 + recall-perf 2 + connectors 6）",
+   "name": "定向 18/18 过（stmt-cache 10 含 F1 回归 + recall-perf 2 + connectors 6）",
    "passed": true
   },
   {
@@ -218,6 +236,10 @@ exit=0</pre></section>
   },
   {
    "name": "E2E 变更后：真实任务 + 轨迹关联 + 三页渲染",
+   "passed": true
+  },
+  {
+   "name": "Qoder 异家族独立审查 GO；F1 全占用保护修复（excludeSql 跳过新条目）编排者变异确认：移除保护→F1 回归败（新形状被立即淘汰），手工复原 18/18 复绿、guards 6/6",
    "passed": true
   }
  ],
