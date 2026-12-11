@@ -1,7 +1,7 @@
 // 桌面侧能力：shell、文件、VNC 输入开关。
 // 云端分两个进程：常驻服务（持有模型密钥）经 Unix 套接字把请求交给以桌面用户运行的助手，
 // 这样 Agent 的 shell 和它读写的文件都在桌面用户的权限里，读不到密钥。
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createConnection, createServer, type Server, type Socket } from 'node:net';
 import { existsSync, mkdirSync, rmSync, statSync } from 'node:fs';
 import { appendFile, mkdir, open, writeFile } from 'node:fs/promises';
@@ -38,8 +38,48 @@ export interface LocalDeskOptions {
 /** 在当前进程的身份下直接执行。云端由桌面侧助手使用，本机开发和测试也用它。 */
 export class LocalDesk implements Desk {
   private opts: LocalDeskOptions;
+  /** 登录环境快照：undefined 表示还没取过；取失败也缓存（login: true），之后一直退回 -lc，正确性优先。 */
+  private loginEnvCache: { env: NodeJS.ProcessEnv; login: boolean } | undefined;
   constructor(opts: LocalDeskOptions) {
     this.opts = opts;
+  }
+
+  /**
+   * 首次 exec 时懒取一次登录 shell 环境：bash -lc 每次启动都要跑一遍 profile（本机 ~1s），
+   * 每条命令都付一遍太贵。取到后改用 bash -c + 快照环境，登录时设置的 PATH 等仍然生效。
+   * 采集本身也带 scrubEnv(process.env)：登录 profile 和第三方钩子（nvm/conda/direnv 等）
+   * 在捕获期同样看不到密钥，与原来每条 -lc 命令的脱敏边界一致。
+   * 快照失败（报错、超时、输出解析不出 PATH）时退回原来的 -lc 行为。
+   * 边界：快照冻结在首次 exec 时刻，此后父进程新增/修改的环境变量不会进入 shell；
+   * 快照只还原「导出的环境变量」，profile 的非环境副作用（umask、ulimit、shell 函数、
+   * shopt、未导出变量）相对 -lc 会丢失。密钥在捕获前与缓存时各过滤一次，之后父进程新增的密钥也进不来。
+   */
+  private loginEnv(): { env: NodeJS.ProcessEnv; login: boolean } {
+    if (this.loginEnvCache) return this.loginEnvCache;
+    let state = { env: scrubEnv(process.env), login: true };
+    try {
+      if (!existsSync(this.opts.workDir)) mkdirSync(this.opts.workDir, { recursive: true });
+      const r = spawnSync('bash', ['-lc', 'env'], { cwd: this.opts.workDir, encoding: 'utf8', timeout: 10_000, env: scrubEnv(process.env) });
+      if (!r.error && r.status === 0 && r.stdout) {
+        const captured: NodeJS.ProcessEnv = {};
+        let lastKey: string | undefined;
+        for (const line of r.stdout.split('\n')) {
+          const m = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(line);
+          if (m) {
+            captured[m[1]] = m[2];
+            lastKey = m[1];
+          } else if (lastKey !== undefined && line) {
+            // 多行值：env 输出里的续行没有键名，拼回上一个键。
+            captured[lastKey] += `\n${line}`;
+          }
+        }
+        if (captured.PATH) state = { env: scrubEnv(captured), login: false };
+      }
+    } catch {
+      /* 快照失败就用 -lc */
+    }
+    this.loginEnvCache = state;
+    return state;
   }
 
   private path(p: string): string {
@@ -50,8 +90,9 @@ export class LocalDesk implements Desk {
     return new Promise((done) => {
       const cwd = opts.cwd ? this.path(opts.cwd) : this.opts.workDir;
       if (!existsSync(cwd)) mkdirSync(cwd, { recursive: true });
+      const { env, login } = this.loginEnv();
       // 独立进程组：超时或停止时连同它启动的子进程一起结束。
-      const child = spawn('bash', ['-lc', command], { cwd, detached: true, stdio: ['ignore', 'pipe', 'pipe'], env: scrubEnv(process.env) });
+      const child = spawn('bash', [login ? '-lc' : '-c', command], { cwd, detached: true, stdio: ['ignore', 'pipe', 'pipe'], env });
       let stdout = '', stderr = '', timedOut = false, finished = false;
       const kill = () => {
         if (finished || !child.pid) return;

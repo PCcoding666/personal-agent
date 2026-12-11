@@ -1,0 +1,14 @@
+{
+  "probe": "desk-snapshot-edge-cases",
+  "node": "v26.4.0",
+  "fallback": {
+    "snapshotFailed": true,
+    "firstExecOk": true,
+    "secondExecOk": true
+  },
+  "snapshot": {
+    "multilineRoundTrip": true,
+    "homePresent": true,
+    "pathPresent": true
+  }
+}

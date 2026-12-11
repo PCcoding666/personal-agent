@@ -1,0 +1,37 @@
+{
+  "probe": "search-rare-word-100k",
+  "node": "v26.4.0",
+  "records": 100000,
+  "sessions": 500,
+  "queries": {
+    "量子": {
+      "hits": 0,
+      "timesMs": [
+        12.44,
+        12.48,
+        12.21,
+        12.64,
+        12.71
+      ],
+      "avgMs": 12.5,
+      "medianMs": 12.48
+    },
+    "量子 纠缠": {
+      "hits": 0,
+      "timesMs": [
+        12.19,
+        12.14,
+        12.58,
+        12.4,
+        11.7
+      ],
+      "avgMs": 12.2,
+      "medianMs": 12.19
+    }
+  },
+  "semantics": {
+    "recentHitFound": true,
+    "oldRecordFound": false,
+    "oldRecordNote": "old record sits at id 1 of 30k; a 20k recent-id window misses it after the optimization (documented tradeoff, same as recall)"
+  }
+}

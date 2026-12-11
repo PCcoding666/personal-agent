@@ -1,0 +1,14 @@
+✔ dsh：zstd 压缩的事件流，整文件解压，标题与 cwd 来自 session 事件 (41.732958ms)
+✔ codex：zstd 归档 rollout 可读；SQLite thread_history 优先并带线程标题 (85.661042ms)
+✔ codebuddy / workbuddy：Responses item JSONL (18.881709ms)
+✔ cursor：无时间戳的 transcripts，目录从路径推断 (5.893ms)
+✔ qoder：复用 Claude Code 连接器，ai-title 成为标题，api-request 等行被跳过 (4.536459ms)
+✔ hermes / opencode / openclaw：SQLite 只读分批拉取 (92.33625ms)
+ℹ tests 6
+ℹ suites 0
+ℹ pass 6
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 714.26275

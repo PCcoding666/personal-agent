@@ -1,0 +1,16 @@
+{
+  "probe": "search-window-semantics",
+  "node": "v26.4.0",
+  "checks": {
+    "tsDescOrder": true,
+    "harnessFilter": true,
+    "sinceFilter": true,
+    "limit": true,
+    "andOfShortTerms": true,
+    "mixedLongShortAnd": true,
+    "harnessAndSince": true,
+    "ftsPathUnchanged": true,
+    "emptyQuery": true
+  },
+  "failed": []
+}

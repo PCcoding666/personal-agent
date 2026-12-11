@@ -1,0 +1,10 @@
+✔ recall 走 ctx_fts 反向索引且无临时 B-tree，长中文提问不被前缀虚词截断 (7.526459ms)
+✔ recall 在混合查询中保留独立 2 字中文词，平衡强弱词权重并转义 LIKE 通配符 (8.125292ms)
+ℹ tests 2
+ℹ suites 0
+ℹ pass 2
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 217.870833

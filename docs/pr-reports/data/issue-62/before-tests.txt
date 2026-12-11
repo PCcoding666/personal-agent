@@ -1,0 +1,70 @@
+=== test/computer-desk.test.ts ===
+ℹ tests 6
+ℹ pass 6
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ duration_ms 49437.183458
+real 49.52
+user 9.77
+sys 2.98
+=== test/computer-web.test.ts ===
+ℹ tests 5
+ℹ pass 5
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ duration_ms 1423.6635
+real 1.61
+user 0.73
+sys 0.22
+=== test/computer-daemon.test.ts ===
+ℹ tests 12
+ℹ pass 12
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ duration_ms 2254.53925
+real 2.35
+user 0.62
+sys 0.21
+=== test/connectors.test.ts ===
+ℹ tests 6
+ℹ pass 6
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ duration_ms 714.26275
+real 0.93
+user 0.38
+sys 0.10
+=== test/control.test.ts ===
+ℹ tests 22
+ℹ pass 22
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ duration_ms 1268.403792
+real 1.55
+user 0.70
+sys 0.26
+=== test/recall-perf.test.ts ===
+ℹ tests 2
+ℹ pass 2
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ duration_ms 143.3385
+real 0.22
+user 0.20
+sys 0.03
+=== VNC-only (桌面输入开关, --test-name-pattern) ===
+ℹ tests 1
+ℹ pass 1
+ℹ fail 0
+ℹ skipped 0
+ℹ duration_ms 65673.134583
+real 65.77
+user 9.09
+sys 2.98
+=== typecheck: OK / verify:guards: OK (see logs) ===

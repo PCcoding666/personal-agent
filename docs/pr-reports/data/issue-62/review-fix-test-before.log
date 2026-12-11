@@ -1,0 +1,32 @@
+✔ 桌面侧：执行命令、超时和停止时结束整个进程组、读写文件 (4854.632541ms)
+✔ 桌面侧助手：经 Unix 套接字转发请求；调用方中止时结束正在跑的命令 (766.600333ms)
+✔ 桌面输入开关：鼠标走 VNC 参数、键盘走 X 设备，切换后回读确认，没切过去就报错 (7351.203125ms)
+✖ 桌面侧：登录环境快照采集时 profile 看不到密钥（捕获前先 scrubEnv） (18.246792ms)
+✔ 云电脑模型接口：解析工具调用，限流时重试，参数不是 JSON 时保留原文 (4.030333ms)
+✔ 云电脑模型接口：接口不收图片时改为只发文字并继续；鉴权失败不重试 (0.735958ms)
+✔ 云电脑配置：默认值叠加文件，密钥不在配置里 (1.290625ms)
+ℹ tests 7
+ℹ suites 0
+ℹ pass 6
+ℹ fail 1
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 13100.911333
+
+✖ failing tests:
+
+test at test/computer-desk.test.ts:164:1
+✖ 桌面侧：登录环境快照采集时 profile 看不到密钥（捕获前先 scrubEnv） (18.246792ms)
+  AssertionError [ERR_ASSERTION]: 快照采集时登录 profile 不应看到密钥值
+      at TestContext.<anonymous> (file:///Users/chengpeng/MyProject/personal-agent/.worktrees/issue-62/test/computer-desk.test.ts:178:12)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.run (node:internal/test_runner/test:1389:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:960:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: false,
+    expected: true,
+    operator: '==',
+    diff: 'simple'
+  }

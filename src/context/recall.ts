@@ -65,8 +65,8 @@ function chineseGroups(q: string): ChineseGroup[] {
   return groups;
 }
 
-/** 短词（2 字符，无法走 trigram 索引）只在最近窗口内扫描，避免全表扫描卡死主线程。 */
-const SHORT_SCAN_WINDOW = 20_000;
+/** 短词（2 字符，无法走 trigram 索引）只在最近窗口内扫描，避免全表扫描卡死主线程。ContextStore.search 的短词回退共用同一窗口。 */
+export const SHORT_SCAN_WINDOW = 20_000;
 const MAX_FTS_TERMS = 10;
 const MAX_SHORT_TERMS = 6;
 const escapeLike = (term: string) => term.replace(/[\\%_]/g, '\\$&');
