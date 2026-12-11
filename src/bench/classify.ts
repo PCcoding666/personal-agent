@@ -1,6 +1,6 @@
 // Turns one phone run (its result and artifact folder) into an attempts.jsonl row.
-import { existsSync, readFileSync } from 'node:fs';
 import { basename, join, relative } from 'node:path';
+import { parseJsonlRows, readArtifactJson, readArtifactText } from '../mobile/artifacts.ts';
 import { MAC_SLEPT } from '../mobile/mac-power.ts';
 import type { MobileResult } from '../mobile/runtime.ts';
 import { SCHEMA, type Attempt, type InfraCause, type Usage } from './store.ts';
@@ -21,18 +21,11 @@ export interface RawResult {
   elapsedSec?: number;
 }
 
-function readJson(file: string): any {
-  try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return undefined; }
-}
-
 export function trajectoryCodes(artifactDir: string): { reasonCodes: string[]; ruleCodes: string[]; startedAt: string | null; endedAt: string | null } {
   const reasons = new Set<string>(), rules = new Set<string>();
   let startedAt: string | null = null, endedAt: string | null = null;
-  let text = '';
-  try { text = readFileSync(join(artifactDir, 'trajectory.jsonl'), 'utf8'); } catch {}
-  for (const line of text.split('\n')) {
-    let row: any;
-    try { row = JSON.parse(line); } catch { continue; }
+  const text = readArtifactText(join(artifactDir, 'trajectory.jsonl')) ?? '';
+  for (const row of parseJsonlRows(text)) {
     if (typeof row.timestamp === 'string') { startedAt ??= row.timestamp; endedAt = row.timestamp; }
     if (row.event !== 'end') continue;
     if (typeof row.reasonCode === 'string' && row.reasonCode !== 'ok') reasons.add(row.reasonCode);
@@ -72,12 +65,12 @@ export function infraCause(raw: RawResult, reasonCodes: string[]): InfraCause | 
 export function rawFromRun(outcome: { result?: MobileResult; error?: Error }): { raw: RawResult; artifactDir: string | null } {
   if (outcome.result) {
     const r = outcome.result;
-    const file = readJson(join(r.artifactDir, 'result.json')) ?? {};
+    const file = readArtifactJson(join(r.artifactDir, 'result.json')) ?? {};
     return { artifactDir: r.artifactDir, raw: { ...file, status: r.status, summary: r.summary, steps: r.steps, submitted: r.submitted } };
   }
   const message = outcome.error?.message ?? '';
   const artifactDir = message.match(/证据[：:]\s*(\/[^\n]+)/u)?.[1]?.trim() ?? null;
-  const file = artifactDir ? readJson(join(artifactDir, 'result.json')) : undefined;
+  const file = artifactDir ? readArtifactJson(join(artifactDir, 'result.json')) : undefined;
   const timedOut = /手机任务超时/.test(message);
   return {
     artifactDir,
@@ -94,7 +87,7 @@ export function rawFromRun(outcome: { result?: MobileResult; error?: Error }): {
 
 export function attemptRow(runDir: string, caseId: string, repeat: number, artifactDir: string, raw: RawResult, startedAt?: string, endedAt?: string): Attempt {
   const codes = trajectoryCodes(artifactDir);
-  const guard = readJson(join(artifactDir, 'guard-version.json'));
+  const guard = readArtifactJson(join(artifactDir, 'guard-version.json'));
   const usage = raw.usage && typeof raw.usage === 'object' ? raw.usage : null;
   return {
     schema: SCHEMA, caseId, repeat, attempt: basename(artifactDir), artifact: relative(runDir, artifactDir),
@@ -107,6 +100,3 @@ export function attemptRow(runDir: string, caseId: string, repeat: number, artif
   };
 }
 
-export function hasArtifacts(dir: string | null): dir is string {
-  return !!dir && existsSync(dir);
-}

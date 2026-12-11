@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { AppConfig } from '../core/config.ts';
@@ -143,14 +143,3 @@ export async function runSmoke(
   return { ...plan, ok: exitCode === 0, exitCode };
 }
 
-export function listSmokeCasesDefault(): string[] {
-  return [...DEFAULT_SMOKE_CASES];
-}
-
-export function hasLocalChromeBinary(): boolean {
-  try {
-    return execFileSync('test', ['-x', '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'], { stdio: 'ignore' }) !== null;
-  } catch {
-    return false;
-  }
-}

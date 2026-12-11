@@ -140,35 +140,14 @@ export interface ProbeDeps {
   reconnect?: (serial: string) => Promise<void>;
 }
 
-export async function probePhone(config: MobileOptions, deps: ProbeDeps = {}): Promise<PhoneHealth> {
-  const exec = deps.run ?? run;
-  const portalRun = exec(resolve(config.python), ['scripts/mobile/portal_connection.py'], 25_000,
-    JSON.stringify({ device: config.device, tokenFile: config.tokenFile }));
-  const serial = config.adbSerial;
-  let phone: ReturnType<typeof parsePhoneState>;
-  if (serial) {
-    const read = async () => parsePhoneState((await exec('adb', ['-s', serial, 'shell', PHONE_SCRIPT], 15_000)).stdout);
-    phone = await read();
-    if (!phone) {
-      // A Mac sleep leaves a half-open link; redial once before calling adb down.
-      await (deps.reconnect ?? reconnectAdb)(serial);
-      phone = await read();
-    }
-  }
-  const portal = await portalRun;
-  const detail = portal.stdout.trim();
-  return {
-    portal: portal.ok ? 'ok' : 'unreachable',
-    ...(portal.ok ? {} : { portalReason: portal.code ?? (/^\w{1,50}$/.test(detail) ? detail : undefined) }),
-    adb: !serial ? 'not_configured' : phone ? 'ok' : 'unreachable',
-    ...(phone ?? {}),
-  };
+export interface SnapshotProbeDeps extends ProbeDeps {
+  now?: () => Date;
 }
 
-export async function probePhoneSnapshot(
-  config: MobileOptions,
-  deps: ProbeDeps & { now?: () => Date } = {},
-): Promise<PhoneHealthSnapshot> {
+/** One probe for both callers; `snapshot: true` adds checkedAt and the installed known apps. */
+export async function probePhone(config: MobileOptions, deps: SnapshotProbeDeps & { snapshot: true }): Promise<PhoneHealthSnapshot>;
+export async function probePhone(config: MobileOptions, deps?: ProbeDeps): Promise<PhoneHealth>;
+export async function probePhone(config: MobileOptions, deps: SnapshotProbeDeps & { snapshot?: boolean } = {}): Promise<PhoneHealth | PhoneHealthSnapshot> {
   const exec = deps.run ?? run;
   const portalRun = exec(resolve(config.python), ['scripts/mobile/portal_connection.py'], 25_000,
     JSON.stringify({ device: config.device, tokenFile: config.tokenFile }));
@@ -182,21 +161,30 @@ export async function probePhoneSnapshot(
     };
     phone = await read();
     if (!phone) {
+      // A Mac sleep leaves a half-open link; redial once before calling adb down.
       await (deps.reconnect ?? reconnectAdb)(serial);
       phone = await read();
     }
   }
   const portal = await portalRun;
   const detail = portal.stdout.trim();
-  const installedApps = phone ? parseInstalledKnownApps(rawOut) : undefined;
-  return {
-    checkedAt: (deps.now ?? (() => new Date()))().toISOString(),
+  const health: PhoneHealth = {
     portal: portal.ok ? 'ok' : 'unreachable',
     ...(portal.ok ? {} : { portalReason: portal.code ?? (/^\w{1,50}$/.test(detail) ? detail : undefined) }),
     adb: !serial ? 'not_configured' : phone ? 'ok' : 'unreachable',
     ...(phone ?? {}),
+  };
+  if (!deps.snapshot) return health;
+  const installedApps = phone ? parseInstalledKnownApps(rawOut) : undefined;
+  return {
+    checkedAt: (deps.now ?? (() => new Date()))().toISOString(),
+    ...health,
     ...(installedApps?.length ? { installedApps } : {}),
   };
+}
+
+export async function probePhoneSnapshot(config: MobileOptions, deps: SnapshotProbeDeps = {}): Promise<PhoneHealthSnapshot> {
+  return probePhone(config, { ...deps, snapshot: true });
 }
 
 export const A11Y_PATH = '设置 → 更多设置 → 无障碍 → 已下载的应用 → Mobilerun Portal（也可在设置里搜索“无障碍”）';

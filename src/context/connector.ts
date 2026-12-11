@@ -196,11 +196,6 @@ function zstdFrameEnd(buf: Buffer, start: number): number | undefined {
   return p;
 }
 
-/** 把 Claude Code 风格的工作目录编码还原成路径（不可逆，只做尽力推断）。 */
-export function slugToPath(slug: string): string | undefined {
-  if (!slug.startsWith('-')) return undefined;
-  return slug.replace(/^-/, '/').replace(/-/g, '/');
-}
 
 /** 只读打开别的程序正在写的 SQLite。打不开（被锁、文件不存在）返回 undefined。 */
 export function openReadOnly(path: string): DatabaseSync | undefined {
