@@ -73,19 +73,47 @@ interface ParsedImport {
   typeOnly: boolean;
 }
 
+function areAllNamedSpecifiersTypeOnly(clause: string): boolean {
+  const trimmed = clause.trim();
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return false;
+  const inner = trimmed.slice(1, -1).trim();
+  if (!inner) return false;
+  return inner
+    .split(',')
+    .map(s => s.trim())
+    .filter(Boolean)
+    .every(s => /^type\s+[A-Za-z_$]/.test(s));
+}
+
 function extractImports(code: string): ParsedImport[] {
   const results: ParsedImport[] = [];
-  const fromRe = /\b(?:import|export)\s+(type\s+)?[\s\S]*?\bfrom\s+['"]([^'"]+)['"]/g;
-  for (const m of code.matchAll(fromRe)) {
-    results.push({ typeOnly: Boolean(m[1]), target: m[2] });
+  const importFromRe = /(?:^|[;\n])\s*import\s+(type\s+)?([^;'"]+?)\bfrom\s*['"]([^'"]+)['"]/g;
+  for (const m of code.matchAll(importFromRe)) {
+    results.push({
+      typeOnly: Boolean(m[1]) || areAllNamedSpecifiersTypeOnly(m[2]),
+      target: m[3],
+    });
   }
-  const bareRe = /(?:^|\n)\s*import\s+['"]([^'"]+)['"]/g;
+  const exportFromRe =
+    /(?:^|[;\n])\s*export\s+(type\s+)?(\*(?:\s+as\s+[\w$]+)?|\{[^};'"]*\})\s*from\s*['"]([^'"]+)['"]/g;
+  for (const m of code.matchAll(exportFromRe)) {
+    results.push({
+      typeOnly: Boolean(m[1]) || areAllNamedSpecifiersTypeOnly(m[2]),
+      target: m[3],
+    });
+  }
+  const bareRe = /(?:^|[;\n])\s*import\s*['"]([^'"]+)['"]/g;
   for (const m of code.matchAll(bareRe)) {
     results.push({ typeOnly: false, target: m[1] });
   }
   const dynRe = /\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
   for (const m of code.matchAll(dynRe)) {
-    results.push({ typeOnly: false, target: m[1] });
+    const idx = m.index ?? 0;
+    const before = code.slice(Math.max(0, idx - 80), idx);
+    const after = code.slice(idx + m[0].length);
+    const isTypeMemberAccess = /^\s*\.\s*(?!(?:then|catch|finally)\b)[A-Za-z_$][\w$]*/.test(after);
+    const isTypeofQuery = /\btypeof\s+$/.test(before);
+    results.push({ typeOnly: isTypeMemberAccess || isTypeofQuery, target: m[1] });
   }
   return results;
 }

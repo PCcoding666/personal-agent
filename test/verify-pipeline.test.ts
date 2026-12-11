@@ -35,8 +35,28 @@ test('checkArchitectureImports 真实仓库全绿且拦截 core/computer/mcp/con
 
     writeFileSync(join(dir, 'src', 'web', 'server.ts'), 'export const x = 1;\n');
     writeFileSync(join(dir, 'src', 'core', 'types.ts'), 'export const t = 1;\n');
-    writeFileSync(join(dir, 'src', 'control', 'service.ts'), 'export const svc = 1;\n');
+    writeFileSync(join(dir, 'src', 'control', 'service.ts'), 'export interface ControlService { id: string }\nexport const svc = 1;\n');
+    writeFileSync(
+      join(dir, 'src', 'core', 'type-ok.ts'),
+      [
+        'export interface Source {',
+        "  start(c: import('../control/service.ts').ControlService): Promise<void>;",
+        '}',
+        "import { type ControlService } from '../control/service.ts';",
+        "export type { ControlService } from '../control/service.ts';",
+        "export type SvcMod = typeof import('../control/service.ts');",
+        'export type Ref = ControlService;',
+      ].join('\n'),
+    );
     writeFileSync(join(dir, 'src', 'core', 'bad.ts'), "import { x } from '../web/server.ts';\nexport { x };\n");
+    writeFileSync(
+      join(dir, 'src', 'core', 'bad-dyn.ts'),
+      "export const loadSvc = async () => (await import('../control/service.ts')).svc;\n",
+    );
+    writeFileSync(
+      join(dir, 'src', 'core', 'bad-reexport.ts'),
+      "export { svc } from '../control/service.ts';\n",
+    );
     writeFileSync(
       join(dir, 'src', 'computer', 'leak.ts'),
       "import { t } from '../core/types.ts';\nimport 'playwright';\nexport { t };\n",
@@ -46,7 +66,14 @@ test('checkArchitectureImports 真实仓库全绿且拦截 core/computer/mcp/con
 
     const bad = checkArchitectureImports(dir);
     assert.equal(bad.ok, false);
+    assert.equal(
+      bad.details.some(d => d.includes('src/core/type-ok.ts')),
+      false,
+      `type-only inline/named imports should pass: ${bad.details.join('\n')}`,
+    );
     assert.ok(bad.details.some(d => d.includes('src/core/bad.ts') && d.includes('src/web/server.ts')));
+    assert.ok(bad.details.some(d => d.includes('src/core/bad-dyn.ts') && d.includes('src/control/service.ts')));
+    assert.ok(bad.details.some(d => d.includes('src/core/bad-reexport.ts') && d.includes('src/control/service.ts')));
     assert.ok(bad.details.some(d => d.includes('src/computer/leak.ts') && d.includes('src/core/types.ts')));
     assert.ok(bad.details.some(d => d.includes('src/computer/leak.ts') && d.includes('playwright')));
     assert.ok(bad.details.some(d => d.includes('src/mcp/bad.ts') && d.includes('src/control/service.ts')));
