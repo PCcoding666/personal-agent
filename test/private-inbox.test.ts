@@ -464,7 +464,7 @@ const joinWith=(s:string,ch:string)=>[...s].join(ch);
 const cfHex=(cp:number)=>'U+'+cp.toString(16).toUpperCase().padStart(4,'0');
 
 test('exotic Cf（非 Default_Ignorable）夹在数字间必须被识别：裸号/带标签/护照号',()=>{
- assert.ok(exoticCfResidual.length>=29,'残差集枚举规模不足（当前 Unicode 应至少 29 个）');
+ assert.ok(exoticCfResidual.length>=22,'残差集枚举规模不足（Unicode 15.1 基线 22；U+13439–1343F 于 Unicode 16 加入后为 29，CI Node 24）');
  exoticCfResidual.forEach((cp,i)=>{
   const ch=String.fromCodePoint(cp),hex=cfHex(cp);
   const id=syntheticId(i),pp=syntheticPassport(i);
