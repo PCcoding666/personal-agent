@@ -285,8 +285,11 @@ export function checkSigttinReadline(root: string): GuardCheckResult {
     return { name: 'sigttin-readline', ok: false, details: ['缺少 src/main.ts'] };
   }
   const content = readFileSync(mainPath, 'utf8');
-  if (!/Boolean\(\s*process\.stdin\.isTTY\s*&&\s*process\.stdout\.isTTY\s*\)/.test(content)) {
-    details.push('src/main.ts 必须用 stdin 与 stdout 双 isTTY 判定 interactive（仅 stdin 会在输出被重定向时误判）');
+  // 双 isTTY 必须绑定到 interactive 的赋值：仅“存在一个未使用的双 isTTY 表达式”不算数，
+  // 否则可用 unused 双 isTTY + 单 isTTY 的 interactive 赋值绕过。
+  const interactiveBound = /\binteractive\s*=\s*Boolean\(\s*process\.stdin\.isTTY\s*&&\s*process\.stdout\.isTTY\s*\)/;
+  if (!interactiveBound.test(content)) {
+    details.push('src/main.ts 必须把 stdin 与 stdout 双 isTTY 判定绑定到 interactive 赋值（未使用的双 isTTY 表达式不算；仅 stdin 会在输出被重定向时误判）');
   }
   const lines = content.split('\n');
   lines.forEach((line, idx) => {
@@ -311,6 +314,10 @@ export function checkFts5Launcher(root: string): GuardCheckResult {
     return { name: 'fts5-launcher', ok: false, details: ['缺少 bin/pa 启动器'] };
   }
   const content = readFileSync(paPath, 'utf8');
+  // 保守空白归一化：把连续空白折叠为单个空格，容忍无害重格式（缩进/换行/多余空格），
+  // 但保留全部语义针（ token 与标点不变），避免精确子串针对重格式误报。
+  const collapseWs = (s: string): string => s.replace(/\s+/g, ' ');
+  const normalized = collapseWs(content);
   const required: [string, string][] = [
     ['usable()', '缺少 usable() 候选 node 探测函数'],
     ['node:sqlite', '探测必须使用 node:sqlite'],
@@ -321,7 +328,7 @@ export function checkFts5Launcher(root: string): GuardCheckResult {
     ['if usable "$c"; then NODE="$c"; break', '缺少按探测结果选择 node 的循环'],
   ];
   for (const [needle, msg] of required) {
-    if (!content.includes(needle)) details.push(`bin/pa ${msg}`);
+    if (!normalized.includes(collapseWs(needle))) details.push(`bin/pa ${msg}`);
   }
   return {
     name: 'fts5-launcher',
@@ -330,11 +337,56 @@ export function checkFts5Launcher(root: string): GuardCheckResult {
   };
 }
 
-/** 去除注释与字符串/模板字面量，仅保留代码骨架（避免护栏测试夹具里的字符串误伤自身）。 */
+/** 从开 '/' 起扫描正则字面量的收尾（处理字符类 [...] 与反斜杠转义），返回收尾（含 flags）后的位置；不合法返回 -1。 */
+function scanRegexEnd(code: string, start: number): number {
+  let i = start + 1;
+  const n = code.length;
+  let inClass = false;
+  while (i < n) {
+    const ch = code[i];
+    if (ch === '\\') {
+      if (code[i + 1] === '\n') return -1;
+      i += 2; continue;
+    }
+    if (ch === '\n') return -1; // 正则字面量不能跨未转义换行
+    if (inClass) { if (ch === ']') inClass = false; i++; continue; }
+    if (ch === '[') { inClass = true; i++; continue; }
+    if (ch === '/') {
+      i++;
+      while (i < n && /[a-z]/i.test(code[i])) i++; // 消费 flags（g/i/m/s/u/y/d/v）
+      return i;
+    }
+    i++;
+  }
+  return -1;
+}
+
+/** 去除注释与字符串/模板字面量/正则字面量，仅保留代码骨架（避免护栏测试夹具里的字符串误伤自身）。 */
 function stripCode(code: string): string {
   let out = '';
   let i = 0;
   const n = code.length;
+  // prevSig：最近一个非空白代码字符；prevWord：最近记号若为标识符/关键字则为其全文。
+  // 用于区分正则字面量的 '/' 与除号 '/'：正则只能出现在“表达式开头”的位置。
+  let prevSig = '';
+  let prevWord = '';
+  const regexKeywords = new Set(['return', 'typeof', 'case', 'in', 'of', 'new', 'delete', 'void', 'throw', 'do', 'else', 'yield', 'await', 'instanceof']);
+  const regexAllowed = (): boolean => {
+    if (prevWord && regexKeywords.has(prevWord)) return true;
+    if (/[A-Za-z0-9_$]/.test(prevSig)) return false; // 标识符/数字之后是除号
+    if (prevSig === ')' || prevSig === ']') return false; // 值结尾之后是除号
+    if ((prevSig === '+' || prevSig === '-') && /(?:\+\+|--)\s*$/.test(out)) return false; // 后缀 ++/-- 之后是除号
+    return true;
+  };
+  const pushCode = (ch: string): void => {
+    out += ch;
+    if (/\s/.test(ch)) return;
+    prevSig = ch;
+    if (/[A-Za-z0-9_$]/.test(ch)) prevWord += ch;
+    else prevWord = '';
+  };
+  // 字符串/正则字面量本身是一个“值”，其后若出现 '/' 应视为除号。
+  const endValue = (): void => { out += ' '; prevSig = ')'; prevWord = ''; };
   while (i < n) {
     const c = code[i];
     const next = code[i + 1];
@@ -347,28 +399,58 @@ function stripCode(code: string): string {
         if (code[i] === quote) { i++; break; }
         i++;
       }
-      out += ' ';
+      endValue();
       continue;
     }
-    out += c;
+    if (c === '/' && regexAllowed()) {
+      const end = scanRegexEnd(code, i);
+      if (end > i) { i = end; endValue(); continue; }
+      // 未找到合法收尾（如遇换行）→ 回落按除号处理，避免误吞后续代码。
+    }
+    pushCode(c);
     i++;
   }
   return out;
 }
 
-/** 从开括号位置提取配平括号内的实参串（代码已去字符串）。 */
-function balancedArgs(code: string, openIdx: number): string {
+/** 通用配平括号提取：openIdx 指向 open，返回到配对 close 之间的内容（不含 close）。 */
+function balanced(code: string, openIdx: number, open: string, close: string): string {
   let depth = 1;
   let i = openIdx + 1;
   const start = i;
   while (i < code.length && depth > 0) {
     const c = code[i];
-    if (c === '(') depth++;
-    else if (c === ')') depth--;
+    if (c === open) depth++;
+    else if (c === close) depth--;
     if (depth === 0) break;
     i++;
   }
   return code.slice(start, i);
+}
+
+/** 从开括号位置提取配平括号内的实参串（代码已去字符串）。 */
+function balancedArgs(code: string, openIdx: number): string {
+  return balanced(code, openIdx, '(', ')');
+}
+
+/** 检测实参中是否有 weixin 对象“顶层” enabled:true。用配平花括号取 weixin 对象体，跨嵌套对象；
+ *  只保留顶层字符（跳过嵌套子对象），避免把 account.enabled:true 之类误判为开启真实微信。 */
+function weixinEnabledTrue(args: string): boolean {
+  const keyRe = /\bweixin\s*:\s*\{/g;
+  for (const m of args.matchAll(keyRe)) {
+    const openIdx = (m.index ?? 0) + m[0].length - 1;
+    const body = balanced(args, openIdx, '{', '}');
+    let depth = 0;
+    let flat = '';
+    for (let i = 0; i < body.length; i++) {
+      const c = body[i];
+      if (c === '{') { depth++; continue; }
+      if (c === '}') { depth--; continue; }
+      if (depth === 0) flat += c;
+    }
+    if (/\benabled\s*:\s*true\b/.test(flat)) return true;
+  }
+  return false;
 }
 
 /** 第六层：测试绝不绑定真实微信——helpers 强制 console+weixin 关闭，且无测试向 setup/createApp 传 weixin enabled:true。 */
@@ -385,7 +467,6 @@ export function checkTestsWeixinIsolation(root: string): GuardCheckResult {
   if (!/weixin\s*:\s*\{\s*enabled\s*:\s*false/.test(helpers)) {
     details.push('test/helpers.ts 必须强制 weixin enabled: false');
   }
-  const weixinTrue = /weixin\s*:\s*\{[^}]*\benabled\s*:\s*true/;
   const callRe = /\b(?:setup|createApp)\s*\(/g;
   for (const file of walkFiles(join(root, 'test'), ['.ts'])) {
     const rel = toPosix(relative(root, file));
@@ -393,7 +474,7 @@ export function checkTestsWeixinIsolation(root: string): GuardCheckResult {
     for (const m of stripped.matchAll(callRe)) {
       const openIdx = (m.index ?? 0) + m[0].length - 1;
       const args = balancedArgs(stripped, openIdx);
-      if (weixinTrue.test(args)) {
+      if (weixinEnabledTrue(args)) {
         details.push(`${rel} 向 setup/createApp 传入 weixin enabled:true（测试禁止绑定真实微信）`);
         break;
       }
