@@ -43,7 +43,7 @@
           "finding": "Medium：枚举黑名单仍不完备，26 个新家族活体探针全部漏检（fix1c-probe-before.txt）",
           "before": "fix1c-before.txt：AssertionError: 应识别：math invisible U+2061 分隔 (actual: false, expected: true)",
           "after": "fix1c-after.txt：tests 13, pass 13, fail 0；weixin 12/12、access 22/22、control 23/23；生成器 1354 句误判 0；探针 26/26 CAUGHT",
-          "fix": "改用性质完备的 /[\\p{Default_Ignorable_Code_Point}\\u2800\\ufff9-\\ufffb]/gu（NFKC 之后剥离）。性质核验（fix1c-property-check.txt）：审查清单 27 个码点中 26 个属 Default_Ignorable；U+2800 实测不属该性质（审查描述有误），U+FFF9-FFFB 亦不属——两者作为显式例外并入。范围核验 2060-206F/180B-180E/E0000-E007F/E0100-E01EF/FE00-FE0F/200B-200F/202A-202E/00AD 全覆盖；FFA0/3164 经 NFKC 折叠为 U+1160 后仍被剥离。原文分支与去空白副本保留，检测单调不减。"
+          "fix": "改用性质完备的 /[\\p{Default_Ignorable_Code_Point}\\u2800\\ufff9-\\ufffb]/gu（NFKC 之后剥离）。性质核验（fix1c-property-check.txt）：审查清单 27 个码点中 26 个属 Default_Ignorable；U+2800 实测不属该性质（第一轮审查将其列为绕过并建议在 \\p{Cf} 之外显式补入；第二轮复核确认其不属 Default_Ignorable，故作为显式例外并入），U+FFF9-FFFB 亦不属——两者作为显式例外并入。范围核验 2060-206F/180B-180E/E0000-E007F/E0100-E01EF/FE00-FE0F/200B-200F/202A-202E/00AD 全覆盖；FFA0/3164 经 NFKC 折叠为 U+1160 后仍被剥离。原文分支与去空白副本保留，检测单调不减。"
         }
       },
       "designNotes": "NFKC 归一化 + 按 Unicode 性质 Default_Ignorable_Code_Point 剥离不可见字符（显式例外 U+2800、U+FFF9-FFFB）后跑全部分支；不再维护枚举黑名单。原文分支保留（NFKC 会把全角逗号折叠成半角，可能丢掉原文已命中的边界）；去空白副本只用于裸18位分支，避免普通文本过度命中。过滤方向是 fail-safe（宁可多拦进私密通道）。"
