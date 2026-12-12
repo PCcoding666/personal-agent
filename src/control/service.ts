@@ -114,6 +114,7 @@ export class ControlService {
   readonly context: ContextStore;
   private now: Clock;
   private listeners = new Set<(ownerId: string, msg: OutboundMessage) => void>();
+  private waitReminderListeners = new Set<(taskId: string, deliveredAt: Date) => void>();
 
   constructor(ctx: PluginContext, store: Store, config: AppConfig, now: Clock = () => new Date()) {
     this.ctx = ctx;
@@ -134,6 +135,13 @@ export class ControlService {
   onMessage(fn: (ownerId: string, msg: OutboundMessage) => void): () => void {
     this.listeners.add(fn);
     return () => this.listeners.delete(fn);
+  }
+
+  /** 订阅「等待提醒成功投递」：watchdog 据此把重启恢复投递的提醒同步记入节流记忆，
+   *  避免新进程节流表为空时对同一片段紧接着再投递一条（#73 W-1）。 */
+  onWaitReminderDelivered(fn: (taskId: string, deliveredAt: Date) => void): () => void {
+    this.waitReminderListeners.add(fn);
+    return () => this.waitReminderListeners.delete(fn);
   }
 
   routerContext(event?: StoredEvent): RouterContext {
@@ -1286,7 +1294,16 @@ export class ControlService {
         }
         if (span) this.trace.end(span, receipt?.status === 'deferred' ? 'waiting_user' : 'success', receipt?.status === 'deferred' ? 'channel_buffered' : 'channel_accepted');
         if (body.nearbyCard && receipt?.status === 'accepted') this.store.acceptNearbyCard(message.id);
-        else if (!durable || receipt?.status !== 'deferred') this.store.markMessage(message.id, true);
+        else if (!durable || receipt?.status !== 'deferred') {
+          this.store.markMessage(message.id, true);
+          // 等待提醒真正投递成功（含重启恢复补投）才通知节流订阅者；渠道暂存/失败不算已提醒。
+          if (body.waitReminder && body.taskId) {
+            const deliveredAt = this.now();
+            for (const fn of this.waitReminderListeners) {
+              try { fn(body.taskId, deliveredAt); } catch { /* 节流订阅出错不影响投递 */ }
+            }
+          }
+        }
         else {
           this.store.markMessage(message.id, false, { error: '渠道暂存：还没有可用的会话令牌', retryAt: this.outboxRetryAt(message.attempts + 1) });
           if (!body.waitReminder) blockedOwners.add(message.ownerId);
