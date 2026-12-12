@@ -718,9 +718,13 @@ export class ControlService {
         const current = t.kind==='orchestrate' ? (t.checkpoint as any)?.subCheckpoint : t.checkpoint;
         const unsubmitted = cloud && (t.state==='queued' || t.waitingFor?.startsWith('approval:')) &&
           !current?.runId && !this.store.db.prepare("SELECT 1 FROM actions WHERE task_id=? AND kind='computer_run'").get(t.id);
+        // Snapshot before aborting. An in-flight write may already have reached the app.
+        const verifyPhone = !cloud && this.store.hasIssuedMobileWrite(t.id)
+          ? '已停止后续步骤，此前操作可能已处理，请在手机核对。' : undefined;
         this.store.updateTask(t.id,{
           state:'cancelled', waitingFor:undefined,wakeAt:undefined,
           ...(cloud ? {outcome:'stop_pending',result:'本地已停止，尚未确认云端任务是否停下。'} : {}),
+          ...(verifyPhone ? {outcome:'unknown',result:verifyPhone} : {}),
         },true);
         this.store.unsubscribeTask(t.id);
         this.taskCancellations.get(t.id)?.abort();
@@ -738,7 +742,8 @@ export class ControlService {
           const prefix = stop?.state==='stop_pending' ? '已请求停止' : '已取消任务';
           const hint = typeof receipt==='object' && this.messageOrigin(t.id)?.source==='cli' ? receipt.cliHint : undefined;
           const message = hint ? note+hint : note ?? stop?.result;
-          await this.send(ownerId,{type:'text',text:`${prefix}「${t.title}」${message ? '\n'+message : ''}`,taskId:t.id});
+          const text = verifyPhone ? `「${t.title}」${verifyPhone}` : `${prefix}「${t.title}」${message ? '\n'+message : ''}`;
+          await this.send(ownerId,{type:'text',text,taskId:t.id});
         } finally {
           this.checkingStops.delete(t.id);
         }

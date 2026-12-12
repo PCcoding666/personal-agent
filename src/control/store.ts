@@ -117,6 +117,7 @@ function stableStringify(v: unknown): string {
 type Row = Record<string, any>;
 
 const uncertainWrite = "state='unknown' AND kind IN ('phone_call','run_harness','mobile_queue_ticket','mobile_commit_action')";
+const issuedMobileWrite = "state IN ('unknown','committed') AND kind IN ('mobile_queue_ticket','mobile_commit_action')";
 
 // Keep the scheduling state immutable for readers that know only the original lifecycle.
 // The old worker wrote a fixed cancellation sentence for denials. Only a matching approval
@@ -130,6 +131,9 @@ export const taskDisplaySql = `CASE
     THEN CASE WHEN (SELECT state FROM approvals WHERE task_id=tasks.id AND owner_id=tasks.owner_id ORDER BY rowid DESC LIMIT 1)='rejected'
       THEN 'rejected' ELSE 'unknown' END
   WHEN tasks.state='cancelled' AND tasks.outcome IN ('stop_pending','stopped') THEN tasks.outcome
+  WHEN tasks.state='cancelled' AND (tasks.outcome='unknown' OR EXISTS (
+    SELECT 1 FROM actions WHERE task_id=tasks.id AND ${issuedMobileWrite}
+  )) THEN 'unknown'
   WHEN tasks.state='cancelled' AND tasks.kind='computer_task' THEN 'unknown'
   ELSE tasks.state END`;
 
@@ -389,6 +393,10 @@ export class Store {
   // ---------- 操作记录（有副作用的动作） ----------
   hasUncertainWrite(taskId:string):boolean {
     return !!this.db.prepare(`SELECT 1 FROM actions WHERE task_id=? AND ${uncertainWrite} LIMIT 1`).get(taskId);
+  }
+
+  hasIssuedMobileWrite(taskId:string):boolean {
+    return !!this.db.prepare(`SELECT 1 FROM actions WHERE task_id=? AND ${issuedMobileWrite} LIMIT 1`).get(taskId);
   }
 
   prepareAction(taskId: string, kind: string, key: string, detail?: unknown): { id: string; state: string; result?: string } {

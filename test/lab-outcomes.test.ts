@@ -289,6 +289,44 @@ test('模型自报成功但没有点击记录时不假称加购或预订，允�
   } finally {await app.close();}
 });
 
+for (const receipt of ['unknown','committed']) {
+  test('加购发出后取消，提示核对并保留迟到的动作状态 '+receipt,async()=>{
+    const app=await setup({approval:{auto:true}});
+    const started=gate(), release=gate();
+    try {
+      const dir=join(app.fx.root,'runs'),artifactDir=join(dir,'2026-12-10T02-00-00-000Z-1234abcd');
+      mkdirSync(artifactDir,{recursive:true});writeFileSync(join(artifactDir,'final.png'),png);
+      Object.assign(app.config.mobile,{device:'fixture',enabled:true,artifactsDir:dir});
+      await app.ctx.use(builtinWorkerPlugin({defaultCwd:app.fx.root,handoffDir:app.fx.root,mobile:{
+        ...app.config.mobile,run:async req=>{
+          const result={artifactDir,steps:1,model:'fixture',device:'fixture',summary:'一盒牛奶'};
+          if(req.mode==='preview')return {...result,status:'preview_ready',submitted:false};
+          started.resolve();await release.promise;
+          if(receipt==='unknown')throw new Error('lost receipt');
+          return {...result,status:'action_completed',writeAction:req.writeAction,submitted:true};
+        },
+      }}));
+      const id=app.store.createTask('me','加购','mobile_task','dm').id;
+      const args={scenario:'generic_mobile',appName:'测试',goal:'一盒牛奶',writeAction:'add_to_cart'};
+      app.store.updateTask(id,{checkpoint:{args}});
+      app.control.dispatch(id);await app.control.idle();
+      const approvalId=(app.store.getTask(id)!.checkpoint as any).commitApprovalId;
+      await app.control.command('me',{type:'approval',approvalId,approve:true,cmdId:'approve'});
+      await started.promise;
+      await app.control.command('me',{type:'cancel',taskId:id,cmdId:'cancel'});
+      assert.match(app.last()!.text,/已停止后续步骤.*请在手机核对/);
+      assert.doesNotMatch(app.last()!.text,/已取消任务/);
+      release.resolve();await app.control.idle();
+      const task=app.store.getTask(id)!;
+      assert.equal(task.state,'cancelled');assert.equal(labEndState(app,task),'unknown');
+      assert.match(task.result!,/请在手机核对/);
+      assert.equal(app.store.db.prepare("SELECT state FROM actions WHERE task_id=? AND kind='mobile_commit_action'").get(id)?.state,receipt);
+      const legacy=app.store.updateTask(id,{outcome:undefined});
+      assert.equal(labEndState(app,legacy),'unknown');
+    } finally {release.resolve();await app.close();}
+  });
+}
+
 test('手机验证中的编排独占设备，另一编排从公开查询转入手机时也排队',async()=>{
   const calls:string[]=[];
   const app=await setup({approval:{auto:true}});
