@@ -34,7 +34,7 @@ export interface StoredEvent extends InboundEvent {
   requestId?: string;
 }
 
-export type EventStatus = 'new' | 'filtered_out' | 'routed' | 'delivered' | 'ignored' | 'replied';
+export type EventStatus = 'new' | 'filtered_out' | 'routed' | 'delivered' | 'ignored' | 'replied' | 'expired';
 
 export type TaskState =
   | 'queued' // 等待 Worker 槽位或手机
@@ -47,6 +47,9 @@ export type TaskState =
 
 export const ACTIVE_STATES: TaskState[] = ['queued', 'running', 'waiting_user', 'waiting_event'];
 
+/** TaskState controls scheduling. A finished workflow may have been refused, or a remote stop may still need verification. */
+export type TaskOutcome = 'rejected' | 'stop_pending' | 'stopped' | 'unknown';
+
 export interface Task {
   id: string;
   ownerId: string;
@@ -54,6 +57,7 @@ export interface Task {
   kind: string; // handoff / follow_up / generic ...
   origin?: string; // 任务由什么触发：dm（用户直接说的）/ harness（本机会话事件）；只有 dm 来源的进展才发到外部渠道
   state: TaskState;
+  outcome?: TaskOutcome;
   checkpoint?: unknown; // Worker 释放前保存的检查点，恢复时原样带回
   waitingFor?: string; // 审批、补充信息、事件或执行排队的原因
   wakeAt?: string;
@@ -73,8 +77,8 @@ export type RouterDecision =
 
 /** Worker 一次执行（从被派发到释放）的结果。 */
 export type WorkerOutcome =
-  | { status: 'done'; summary: string; nearbyCard?: NearbyCard }
+  | { status: 'done'; summary: string; nearbyCard?: NearbyCard; outcome?: 'rejected' }
   | { status: 'waiting_device'; checkpoint: unknown }
   | { status: 'waiting_user'; reason: 'approval' | 'question'; prompt: string; checkpoint: unknown; approvalId?: string }
   | { status: 'waiting_event'; checkpoint: unknown; wakeAt?: string; note?: string }
-  | { status: 'failed'; error: string; traceStatus?: 'blocked' | 'incomplete' | 'error' };
+  | { status: 'failed'; error: string; traceStatus?: 'blocked' | 'incomplete' | 'error'; outcome?: 'unknown' };

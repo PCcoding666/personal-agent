@@ -1,10 +1,10 @@
-import { existsSync } from 'node:fs';
-import { resolve, join } from 'node:path';
 import type { App } from '../app.ts';
 import type { Task } from '../core/types.ts';
+import type { Guest } from '../control/access.ts';
+import { availableFrame, validWritePreview, type Preview, type WriteCheckpoint } from '../control/mobile-preview.ts';
+import { taskDisplayState } from '../control/store.ts';
 import { redact } from '../context/redact.ts';
-import { PRIVATE_MOBILE_EVIDENCE, type MobileWaitContext } from '../mobile/runtime.ts';
-import { holdPath } from '../private/broker.ts';
+import { isValidWriteAction, writeActionLabel, type MobileWaitContext } from '../mobile/runtime.ts';
 import { looksLikePrivateIdentity, privateInputNotice } from '../private/inbox.ts';
 
 export const safeLabText = (text: unknown) => typeof text === 'string'
@@ -91,14 +91,20 @@ export function labTaskOrigin(app: App, taskId: string) {
     {id:number; source:string} | undefined;
 }
 
-const WAIT_RUN_DIR_RE = /^\d{4}-\d{2}-\d{2}T[\dTZ.-]+-[a-f0-9]{8}$/;
-const WAIT_FRAME_PNG_RE = /^(?:final|\d{3}-[a-z-]+)\.png$/;
+function cleanList(list: unknown, limit: number) {
+  return Array.isArray(list) ? list.map(v => safeLabText(typeof v === 'string' ? v.trim() : undefined))
+    .filter((v): v is string => Boolean(v && v !== privateInputNotice)).slice(0, limit) : [];
+}
 
 // Recomputed immediately before an answer too. Two successive questions can share a millisecond.
-export function labTaskWait(app: App, task: Task) {
+export function labTaskWait(app: App, task: Task, guest?: Guest) {
   if (task.state !== 'waiting_user') return;
-  const cp = task.checkpoint as {waitReason?:string; waitPrompt?:string; waitContext?:MobileWaitContext} | undefined;
-  const reason = cp?.waitReason ?? task.waitingFor;
+  const cp = task.checkpoint as {
+    waitReason?: string; waitPrompt?: string; waitContext?: MobileWaitContext; humanVerification?: boolean;
+    registrationChoices?: string[]; previewResult?: Preview; commitApprovalId?: string;
+    subCheckpoint?: WriteCheckpoint;
+  } | undefined;
+  const reason = cp?.waitReason ?? (cp?.humanVerification ? 'human_verification' : task.waitingFor);
   const approvalId = task.waitingFor?.startsWith('approval:') ? task.waitingFor.slice('approval:'.length) : undefined;
   const approval = approvalId ? app.store.getApproval(approvalId) : undefined;
   const validApproval = approval?.owner_id === task.ownerId && approval.task_id === task.id && approval.state === 'pending'
@@ -116,38 +122,45 @@ export function labTaskWait(app: App, task: Task) {
     .get(task.ownerId,span?.started_at??task.updatedAt,task.id,...(approvalId?[approvalId]:[]));
   const waitPrompt = needsPrivate ? (reason==='private_review'?'请在手机上核对资料。':privateInputNotice)
     : safeLabText(latest?.text ?? (approvalId ? approval?.summary : cp?.waitPrompt));
-  const canAnswer=task.waitingFor==='question' && !needsPrivate && reason!=='screen_unlock';
+  const viewerCanAct = !guest || (guest.active && guest.perms.task && task.kind==='mobile_task' && app.control.access.guestOfTask(task.id)?.id===guest.id);
+  const manual = reason === 'human_verification' || reason === 'manual_takeover';
+  const canAnswer = viewerCanAct && task.waitingFor==='question' && !needsPrivate && reason!=='screen_unlock' && !(guest && manual);
+  const choices = canAnswer && reason === 'registration_choice' ? cleanList(cp?.registrationChoices, 12) : [];
+  const write = task.kind==='orchestrate' ? cp?.subCheckpoint : cp;
+  const requiresPreview = Boolean(validApproval && (cp?.previewResult || write?.previewResult || write?.commitApprovalId));
+  const preview = requiresPreview && !needsPrivate && !guest && write?.commitApprovalId===approvalId &&
+    write && validWritePreview(write,app.config.mobile,traceId) ? write.previewResult : undefined;
+  const actionLabel = isValidWriteAction(preview?.writeAction) ? writeActionLabel(preview.writeAction) : undefined;
 
   let pausedApp: string | undefined;
   let pausedBarrier: string | undefined;
   let visitedApps: string[] | undefined;
   let remainingApps: string[] | undefined;
   let waitImage: string | undefined;
-  if (!needsPrivate && cp?.waitContext && typeof cp.waitContext === 'object') {
+  if (!approvalId && !needsPrivate && cp?.waitContext && typeof cp.waitContext === 'object') {
     const wc = cp.waitContext;
-    const cleanApps = (list: unknown) => Array.isArray(list)
-      ? list.map((v) => safeLabText(typeof v === 'string' ? v.trim() : undefined)).filter((v): v is string => Boolean(v && v !== privateInputNotice)).slice(0, 8)
-      : [];
     const safeApp = safeLabText(typeof wc.pausedApp === 'string' ? wc.pausedApp.trim() : undefined);
     const safeBarrier = safeLabText(typeof wc.pausedBarrier === 'string' ? wc.pausedBarrier.trim() : undefined);
     if (safeApp && safeApp !== privateInputNotice) pausedApp = safeApp;
     if (safeBarrier && safeBarrier !== privateInputNotice) pausedBarrier = safeBarrier;
-    const v = cleanApps(wc.visitedApps);
-    const rem = cleanApps(wc.remainingApps);
+    const v = cleanList(wc.visitedApps, 8);
+    const rem = cleanList(wc.remainingApps, 8);
     if (v.length) visitedApps = v;
     if (rem.length) remainingApps = rem;
-    if (typeof wc.pausedRunDir === 'string' && WAIT_RUN_DIR_RE.test(wc.pausedRunDir)
-      && typeof wc.pausedScreenshotFile === 'string' && WAIT_FRAME_PNG_RE.test(wc.pausedScreenshotFile)) {
-      const dir = resolve(app.config.mobile.artifactsDir, wc.pausedRunDir);
-      const file = join(dir, wc.pausedScreenshotFile);
-      if (existsSync(file) && !existsSync(join(dir, PRIVATE_MOBILE_EVIDENCE)) && !existsSync(holdPath(app.config.mobile))) {
-        waitImage = `/api/lab/evidence/${wc.pausedRunDir}/${wc.pausedScreenshotFile}`;
-      }
+    if ((!guest || (viewerCanAct && guest.perms.screen)) && availableFrame(app.config.mobile, wc.pausedRunDir, wc.pausedScreenshotFile, traceId, !!guest)) {
+      waitImage = `/api/lab/evidence/${wc.pausedRunDir}/${wc.pausedScreenshotFile}`;
     }
+  }
+  // Never substitute a prior login/verification screenshot for a write approval.
+  if (preview) {
+    waitImage = `/api/lab/evidence/${preview.runDirName}/${preview.screenshotFile}`;
   }
 
   return {
     waitPrompt, waitReason:reason, approvalId:validApproval ? approvalId : undefined,
+    canDecide: Boolean(validApproval && viewerCanAct && !(guest && requiresPreview)),
+    ...(requiresPreview ? {requiresPreview, actionLabel, previewSummary:safeLabText(preview?.summary), capturedAt:preview?.capturedAt} : {}),
+    ...(choices.length ? {waitChoices: choices} : {}),
     canAnswer, waitToken:canAnswer ? (span?.step_id ?? (latest ? 'message:'+latest.id : task.updatedAt)) : undefined,
     ...(pausedApp ? { pausedApp } : {}),
     ...(pausedBarrier ? { pausedBarrier } : {}),
@@ -161,7 +174,8 @@ const ACTIVE = new Set(['queued','running','waiting_user','waiting_event']);
 
 /** 结束了的任务在工作台上的状态：失败里再分出被拦下（blocked）和未完成（incomplete）。 */
 export function labEndState(app: App, t: Task): string {
-  if (t.state !== 'failed') return t.state;
+  const display = taskDisplayState(app.store.db,t);
+  if (display !== 'failed') return display;
   const traceId = app.control.trace.lookup(`task:${t.id}`);
   const worker = traceId ? app.store.db.prepare(
     "SELECT status FROM execution_trace WHERE trace_id=? AND name='worker' ORDER BY started_at DESC,rowid DESC LIMIT 1").get(traceId) as {status?:string}|undefined : undefined;
@@ -175,8 +189,7 @@ type WorkItem = {
   id:string; kind:string; state:string; sessionId?:string; originEventId?:number; canAnswer?:boolean; canCancel?:boolean;
 };
 
-// Anchor the card immediately after the initiating message. Later user follow-ups keep their own
-// position, while acknowledgements, prompts and structured results remain attached to the same task.
+// Keep a single stable card after the last instruction for its task, including inline answers.
 function makeTimeline(messages: ChatEntry[], tasks: WorkItem[], requests: WorkItem[], sessionId: string) {
   const tasksById=new Map(tasks.map(t=>[t.id,t]));
   const requestsByEvent=new Map(requests.map(r=>[r.originEventId,r]));
@@ -185,7 +198,7 @@ function makeTimeline(messages: ChatEntry[], tasks: WorkItem[], requests: WorkIt
   for(const message of messages){
     if(!message.taskId || !tasksById.has(message.taskId))continue;
     if(message.role==='user'){
-      if(!anchors.has(message.taskId))anchors.set(message.taskId,message);
+      anchors.set(message.taskId,message);
     } else {
       const replies=taskReplies.get(message.taskId)??[];
       replies.push(message);taskReplies.set(message.taskId,replies);
@@ -208,7 +221,7 @@ function makeTimeline(messages: ChatEntry[], tasks: WorkItem[], requests: WorkIt
 }
 
 // State is grounded in live controller ownership, not unfinished historical spans.
-export function labStatus(app:App, sessionId:string, sessionTaskIds:Set<string>, phone:any, runs:any[], messages: ChatEntry[] = []) {
+export function labStatus(app:App, sessionId:string, sessionTaskIds:Set<string>, phone:any, runs:any[], messages: ChatEntry[] = [], guest?: Guest) {
   const db=app.store.db, now=app.now().toISOString(), owner=app.config.owner.id;
   const workers=new Set(app.control.activeWorkerTaskIds());
   const mobileQueue=app.control.mobileQueuePositions();
@@ -235,10 +248,11 @@ export function labStatus(app:App, sessionId:string, sessionTaskIds:Set<string>,
     // A removed conversation no longer accepts answers; its task is reached through the trace page.
     const session=source?.startsWith('lab:')?source.slice(4):undefined;
     const local=session&&db.prepare('SELECT 1 FROM lab_sessions WHERE id=?').get(session)?session:undefined;
-    const waiting=labTaskWait(app,t);
+    const waiting=labTaskWait(app,t,guest);
     // A terminal outcome can already be persisted while its worker awaits delivery.
-    const state=t.state==='cancelled'&&live?'stopping':t.state==='running'&&!live?'interrupted':
-      t.state==='failed'&&['blocked','incomplete'].includes(worker?.status)?worker.status:t.state;
+    const display=taskDisplayState(db,t);
+    const state=t.state==='cancelled'&&live&&!t.outcome?'stopping':t.state==='running'&&!live?'interrupted':
+      display==='failed'&&['blocked','incomplete'].includes(worker?.status)?worker.status:display;
     const activeRun=currentRun?.status==='running'?currentRun:undefined;
     const anyProtectedRun=live&&worker ? runs.some(r=>r.traceId===traceId&&Date.parse(r.startedAt)>=Date.parse(worker.at)&&r.protected===true) : false;
     const hideProgress=anyProtectedRun||currentRun?.protected===true||(t.kind==='mobile_task'&&phone?.privateProfile===true);
@@ -246,22 +260,23 @@ export function labStatus(app:App, sessionId:string, sessionTaskIds:Set<string>,
       ?(activeRun?.progress??latestTaskProgress(app.control.taskProgressLogs(t.id))):undefined;
     const stepCount=(state==='running'||state==='stopping')&&!hideProgress&&typeof activeRun?.stepCount==='number'&&activeRun.stepCount>0
       ?activeRun.stepCount:undefined;
-    return {id:t.id,kind:'task',title:safeLabText(t.title),state,sessionId:local,source:session?'lab':source??'system',
+    return {id:t.id,kind:'task',taskKind:t.kind,title:safeLabText(t.title),state,rawState:t.state,sessionId:local,source:session?'lab':source??'system',
       originEventId:origin?.id,requestId:t.requestId,traceId,startedAt:t.createdAt,updatedAt:t.updatedAt,
       step:state==='running'?(child??lookupStep??worker):t.state==='waiting_user'?wait:queue,
       ...(progress?{progress}:{}),...(stepCount?{stepCount}:{}),
       queuePosition:mobileQueue.get(t.id),waitingSince:t.state==='waiting_user'?(wait?.at??t.updatedAt):undefined,
       ...waiting,waitingFor:t.waitingFor,waitReason:waiting?.waitReason??t.waitingFor,canAnswer:!!local&&!!waiting?.canAnswer,
+      canCheckStop:!!local&&!guest&&state==='stop_pending',
       canCancel:!!local&&ACTIVE.has(t.state),reason:worker?.reason,result:safeLabText(t.result)};
   };
   // Global badges only need active work. Terminal history is read for the selected session.
-  const tasks=new Map(app.store.activeTasks(owner).map(t=>[t.id,t]));
+  const tasks=new Map([...app.store.activeTasks(owner),...app.store.pendingStops(owner)].map(t=>[t.id,t]));
   for(const id of new Set([...workers,...sessionTaskIds]))if(!tasks.has(id)){
     const t=app.store.getTask(id);
     if(t?.ownerId===owner)tasks.set(id,t);
   }
   const described=[...tasks.values()].map(describeTask);
-  const activity:any[]=described.filter(t=>ACTIVE.has(t.state)||t.state==='stopping'||t.state==='interrupted');
+  const activity:any[]=described.filter(t=>ACTIVE.has(t.state)||t.state==='stopping'||t.state==='interrupted'||t.state==='stop_pending');
   const requests=[];
   for(const active of app.control.activeRequests()) {
     const e=db.prepare('SELECT * FROM events WHERE id=? AND owner_id=?').get(active.eventId,owner) as any;
@@ -273,7 +288,7 @@ export function labStatus(app:App, sessionId:string, sessionTaskIds:Set<string>,
       traceId,startedAt:e.received_at,updatedAt:step?.at??e.received_at,step};
     requests.push(request);activity.push(request);
   }
-  const rank=(state:string)=>({running:0,stopping:0,routing:1,queued:2,waiting_user:3,interrupted:3,waiting_event:4}[state]??5);
+  const rank=(state:string)=>({stop_pending:-1,running:0,stopping:0,routing:1,queued:2,waiting_user:3,interrupted:3,waiting_event:4}[state]??5);
   activity.sort((a,b)=>rank(a.state)-rank(b.state)||a.startedAt.localeCompare(b.startedAt));
   const latest=(name:string)=>mapStep(db.prepare('SELECT * FROM execution_trace WHERE name=? AND ended_at IS NOT NULL ORDER BY ended_at DESC,rowid DESC LIMIT 1').get(name));
   const lastRoute=latest('route');
@@ -281,7 +296,7 @@ export function labStatus(app:App, sessionId:string, sessionTaskIds:Set<string>,
   const inbox=described.filter(t=>t.state==='waiting_user' && (!t.waitingFor?.startsWith('approval:') || t.approvalId))
     .sort((a,b)=>(a.waitingSince??a.updatedAt).localeCompare(b.waitingSince??b.updatedAt));
   const counts={routing:activity.filter(a=>a.state==='routing').length,executing:activity.filter(a=>a.state==='running'||a.state==='stopping').length,
-    queued:activity.filter(a=>a.state==='queued').length,waiting:inbox.length,watching:activity.filter(a=>a.state==='waiting_event').length};
+    queued:activity.filter(a=>a.state==='queued').length,waiting:inbox.length,watching:activity.filter(a=>a.state==='waiting_event'||a.state==='stop_pending').length};
   return {timeline:makeTimeline(messages,ownTasks,requests,sessionId),inbox,activity:activity.filter(a=>a.sessionId===sessionId),
     latestTask:ownTasks.at(-1),system:{at:now,uptimeSec:Math.floor(process.uptime()),
     channel:{localOnly:true,weixinEnabled:app.ctx.sources.has('weixin')},counts,activity,

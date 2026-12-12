@@ -1,0 +1,99 @@
+/* One keyboard target at a time. No overlay over the keyboard, screenshots or earlier messages. */
+#chat-view:has(#inquiry-dock .inquiry-card) .composer { display: none; }
+#inquiry-dock {
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: calc(100% - 76px);
+  padding: 6px max(20px, calc((100% - var(--col)) / 2)) max(14px, env(safe-area-inset-bottom));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scroll-padding: 12px;
+}
+.inquiry-card, .inquiry-collapsed {
+  border: 1px solid var(--line-strong);
+  border-radius: 16px;
+  background: var(--raise);
+  padding: 12px 18px 16px;
+  overflow-wrap: anywhere;
+}
+.inquiry-card:focus-visible { outline-offset: -2px; }
+.inquiry-head, .inquiry-collapsed, .approval-actions, .inbox-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.inquiry-collapsed { padding: 5px 12px; border-color: var(--amber); }
+.inquiry-title { flex: 1; min-width: 0; font-size: 16px; font-weight: 600; }
+.inquiry-collapsed .inquiry-title { font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#inquiry-dock :is(.inquiry-skip, .inquiry-switch, .inquiry-expand) {
+  flex: none;
+  color: var(--accent);
+  border-color: transparent;
+  padding: 6px;
+  font-size: 14px;
+}
+#inquiry-dock button, #messages button, #inbox-list :is(button, .inbox-go), #detail-panel button {
+  min-height: 44px;
+  min-width: 44px;
+  white-space: normal;
+}
+#inquiry-dock .wait-context:empty, #messages .wait-context:empty { display: none; }
+#chat-view .wait-context { align-items: flex-start; }
+#chat-view .wait-chip { max-width: 100%; height: auto; white-space: normal; }
+#chat-view .wait-chip--app { border-color: var(--amber); color: var(--amber); font-weight: 600; }
+.inquiry-card .task-result { font-size: 16px; line-height: 1.55; white-space: pre-wrap; }
+.approval-object { font-weight: 550; }
+.approval-scope { white-space: pre-wrap; font-size: 14px; }
+.approval-time { color: var(--muted); font-size: 13px; }
+#inquiry-dock .wait-thumb { display: block; width: fit-content; margin: 10px auto; }
+#inquiry-dock .wait-thumb img { max-height: min(220px, 28dvh); object-fit: contain; }
+.approval-actions { margin-top: 14px; }
+.approval-actions button { flex: 1; align-self: stretch; font-weight: 550; }
+.approval-status { margin: 6px 0; font-size: 14px; color: var(--amber); }
+#inquiry-dock .task-answer { gap: 10px; }
+#inquiry-dock .task-answer textarea { font-size: 16px; min-width: min(100%, 150px); resize: vertical; }
+.inquiry-options { width: 100%; display: grid; gap: 4px; }
+.inquiry-option { display: flex; align-items: center; gap: 10px; padding: 8px; min-height: 44px; border-radius: 10px; cursor: pointer; }
+.inquiry-option:hover { background: var(--hover); }
+.inquiry-option:has(input:checked) { background: var(--accent-wash); }
+#inquiry-dock .inquiry-option input { flex: none; margin: 0; width: 18px; height: 18px; accent-color: var(--accent-solid); }
+.inquiry-submit { margin-left: auto; }
+#chat-view :is(.task-card, .inquiry-card, .msg) code { font: .92em/1.4 ui-monospace, monospace; background: var(--side); padding: 1px 4px; border-radius: 4px; }
+#messages .task-followup { margin: 4px 0; color: var(--muted); font-size: 13px; }
+#messages .task-actions, .inbox-actions { flex-wrap: wrap; gap: 10px; }
+#messages .task-open-inquiry { color: var(--accent); font-size: 14px; }
+#messages .task-card:is([data-state=rejected],[data-state=cancelled],[data-state=stopped]) .task-state { color: var(--muted); }
+#messages .task-card:is([data-state=stop_pending],[data-state=stopping],[data-state=unknown],[data-state=interrupted],[data-state=incomplete]) .task-state { color: var(--amber); }
+#messages .task-card[data-state=stop_pending] { border-color: var(--amber); }
+#inbox-list .inbox-go { display: inline-flex; align-items: center; }
+#inbox-list .inbox-actions { margin-top: 10px; }
+#detail-panel .detail-meta { overflow-wrap: anywhere; }
+#detail-panel .req-id { padding: 4px 10px; font-size: 13px; }
+#detail-panel .copy-status { display: block; color: var(--muted); }
+@media (max-width: 760px) {
+  #inquiry-dock { padding-inline: 12px; }
+  .inquiry-card { padding: 6px 12px 12px; }
+  .inquiry-head, .inquiry-collapsed { gap: 4px; flex-wrap: wrap; }
+  .inquiry-head:has(.inquiry-switch:not([hidden])) .inquiry-title { flex-basis: 100%; margin-top: 8px; }
+  #inquiry-dock .wait-thumb img { max-height: min(185px, 24dvh); }
+}
+@media (max-height: 480px) {
+  #inquiry-dock { max-height: 100%; }
+}
+
+
+/* While a decision is open, keep just one subject and one prompt on screen. */
+#messages .task-card[data-inquiry] {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
+  padding: 2px 0; border: none; box-shadow: none; background: transparent;
+}
+#messages .task-card[data-inquiry] :is(.task-title, .task-label, .task-controls, .task-step) { display: none; }
+#messages .task-card[data-inquiry] :is(.task-head, .task-actions) { margin: 0; }
+#messages .task-card[data-inquiry] .task-actions button { padding-inline: 8px; border-color: transparent; background: transparent; }
+#messages .task-card[data-inquiry] .task-actions button:hover { background: var(--side); }
+@media (max-height: 630px) {
+  #inquiry-dock { max-height: calc(100% - 38px); padding-bottom: max(8px, env(safe-area-inset-bottom)); }
+  #inquiry-dock .wait-thumb img { max-height: min(110px, 19dvh); }
+  #inquiry-dock .approval-actions { margin-top: 8px; }
+  #chat-view:has(.inquiry-card) #messages { padding-block: 4px; }
+}

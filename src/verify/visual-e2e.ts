@@ -55,11 +55,6 @@ export interface VisualReportPayload {
 }
 
 const SLEEP = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
-const PNG_1X1 = Buffer.from(
-  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
-  'base64',
-);
-
 export function compressScreenshot(rawPngPath: string, jpgOutPath: string): string {
   if (existsSync('/usr/bin/sips')) {
     execFileSync(
@@ -202,7 +197,6 @@ export async function captureWorkbenchScenario(
   const runDirName = '2026-12-08T19-10-00-000Z-e2e5abcd';
   const artifactDir = join(runsRoot, runDirName);
   mkdirSync(artifactDir, { recursive: true });
-  writeFileSync(join(artifactDir, 'final.png'), PNG_1X1);
 
   const imp = (rel: string) => import(pathToFileURL(join(root, rel)).href);
   const { createApp } = await imp('src/app.ts');
@@ -283,20 +277,51 @@ export async function captureWorkbenchScenario(
     'fixture',
   );
 
-  const web = await startWeb(app, 0);
+  const web = await startWeb(app, 0, {
+    deviceBusy: () => false,
+    captureScreen: async () => { throw new Error('模拟环境没有真实手机'); },
+  });
   const browser = new VisualBrowser(tmpRoot);
   await browser.start();
   const shots: VisualShot[] = [];
   let traceDetail: unknown = null;
 
   try {
+    // A recognizable, synthetic preview lets reviewers verify the object and price on the card.
+    const preview = await browser.eval<string>(`(() => {
+      const canvas = document.createElement('canvas');
+      canvas.width = 720; canvas.height = 360;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#eff4ef'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = '#315943'; ctx.font = '24px sans-serif';
+      ctx.fillText('小象超市  ·  测试商品预览', 38, 60);
+      ctx.fillStyle = '#fff'; ctx.fillRect(30, 94, 660, 234);
+      ctx.fillStyle = '#1f3025'; ctx.font = 'bold 34px sans-serif';
+      ctx.fillText('一次性内裤  ·  5 条装', 56, 157);
+      ctx.font = '27px sans-serif'; ctx.fillText('数量 1 份    ·    约 30 分钟送达', 56, 216);
+      ctx.font = 'bold 38px sans-serif'; ctx.fillText('¥19.90', 56, 287);
+      return canvas.toDataURL('image/png').split(',')[1];
+    })()`);
+    writeFileSync(join(artifactDir, 'final.png'), Buffer.from(preview, 'base64'));
     await browser.goto(
       `${web.url}/lab`,
-      () => Boolean(document.getElementById('input') && document.getElementById('service-status')?.textContent?.includes('在线')),
+      () => Boolean(document.getElementById('input') && document.getElementById('service-status')?.dataset.stale === 'false'),
       'lab ready',
     );
     await browser.sendLabPrompt('在小象超市帮我把 5 条一次性内裤加入购物车');
-    await browser.waitFor(() => document.body.innerText.includes('同意这次动作'), 15_000, 'approval card rendered');
+    const modern = await browser.eval<boolean>('!!document.getElementById("inquiry-dock")');
+    await browser.waitFor(modern
+      ? () => Boolean(document.querySelector('.approval-approve:enabled') && document.querySelector<HTMLImageElement>('.approval-preview img')?.naturalWidth === 720)
+      : () => document.body.innerText.includes('同意这次动作'), 15_000, 'approval card rendered');
+    const beforeConsent = calls.filter(c => c.mode === 'commit_action').length;
+    if (modern) {
+      const allowed = await browser.eval<boolean>(`document.querySelector('.approval-approve').dispatchEvent(
+        new KeyboardEvent('keydown', {key:'Enter', bubbles:true, cancelable:true}))`);
+      if (allowed) throw new Error('单独按回车不能默认批准写入');
+      if (await browser.eval('document.querySelectorAll(".inquiry-card img, .task-card img").length !== 1')) {
+        throw new Error('审批必须只呈现一份本次预览');
+      }
+    }
     shots.push(
       await browser.snap(
         scenarioId,
@@ -329,7 +354,8 @@ export async function captureWorkbenchScenario(
     await browser.eval(`document.getElementById('close-drawer')?.click()`);
     await SLEEP(200);
     await browser.eval(`(() => {
-      const btn = [...document.querySelectorAll('button')].find(b => b.textContent?.includes('同意这次动作'));
+      const btn = document.querySelector('.approval-approve:enabled')
+        || [...document.querySelectorAll('button')].find(b => b.textContent?.includes('同意这次动作'));
       if (!btn) throw new Error('missing approve button');
       btn.click();
     })()`);
@@ -365,8 +391,8 @@ export async function captureWorkbenchScenario(
     }
 
     const assertions: VisualAssertion[] = [
-      { id: `${scenarioId}-approval-card`, name: '两阶段预览后停在审批卡', passed: shots.some(s => s.stage === 'process') },
-      { id: `${scenarioId}-commit-run`, name: '审批后触发 commit_action', passed: calls.some(c => c.mode === 'commit_action') },
+      { id: `${scenarioId}-approval-card`, name: '两阶段预览后停在审批卡', passed: beforeConsent === 0 && shots.some(s => s.stage === 'process') },
+      { id: `${scenarioId}-commit-run`, name: '审批后触发 commit_action', passed: calls.filter(c => c.mode === 'commit_action').length === 1 },
       { id: `${scenarioId}-trace`, name: '/tasks 记录完整轨迹步骤', passed: Boolean((traceDetail as any)?.trace?.length >= 4) },
       { id: `${scenarioId}-no-console-err`, name: '浏览器控制台零报错与异常', passed: browser.consoleErrors.length === 0 && browser.pageExceptions.length === 0 },
     ];

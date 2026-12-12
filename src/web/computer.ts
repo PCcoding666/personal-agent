@@ -119,9 +119,15 @@ export class ComputerPage {
           return true;
         }
         if (action === 'answer' && req.method === 'POST') {
-          const text = String((await readJson(req)).text ?? '').trim();
-          if (!text) json(res, 400, { error: '回答不能为空' });
-          else if (local && this.tasks) {
+          const input=await readJson(req);
+          const text = String(input.text ?? '').trim();
+          if(!text){json(res,400,{error:'回答不能为空'});return true;}
+          const current=await client.run(id);
+          if(!current.question||current.status!=='waiting_user'||current.question!==input.question||current.steps!==input.steps||
+            (local&&(local.checkpoint as {question?:string})?.question!==current.question)){
+            json(res,409,{error:'当前问题已变化，请核对后再回答。'});return true;
+          }
+          if (local && this.tasks) {
             await this.tasks.command(this.tasks.ownerId, { type: 'answer', taskId: local.id, text, cmdId: randomUUID() });
             await this.tasks.idle();
             json(res, 200, { run: await client.run(id) });

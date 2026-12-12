@@ -193,7 +193,9 @@ export async function computerCommand(args: string[], opts: ComputerOptions, ext
         const [id, ...words] = rest;
         if (!id || !words.length) throw new Error('用法：pa computer answer <任务ID> <内容>');
         // PA 常驻服务在运行时经它转交：这个云端任务如果是本机任务提交的，直接答云端会让本机任务一直停在「等你回答」。
-        if ((await viaLocal(`runs/${id}/answer`, { text: words.join(' ') })) === undefined) await client.answer(id, words.join(' '));
+        const current=await client.run(id);
+        if(current.status!=='waiting_user'||!current.question)throw new Error('该任务当前没有待答问题。');
+        if ((await viaLocal(`runs/${id}/answer`, { text: words.join(' '),question:current.question,steps:current.steps })) === undefined) await client.answer(id, words.join(' '));
         out('已回答，Agent 继续。');
         break;
       }
@@ -201,7 +203,7 @@ export async function computerCommand(args: string[], opts: ComputerOptions, ext
         const id = rest[0] ?? (await client.health()).activeRun?.id;
         if (!id) return void out('现在没有正在执行的任务。');
         const r = ((await viaLocal(`runs/${id}/stop`, {})) as { run: Run; confirmed: boolean } | undefined) ?? (await client.stop(id));
-        out(r.confirmed ? `${id} 已停止（云端已确认）。` : `${id} 已请求停止，云端还没有确认停下，当前状态：${STATUS[r.run.status] ?? r.run.status}。`);
+        out(r.confirmed ? r.run.status==='stopped' ? `${id} 已停止（云端已确认）。` : `${id} 已结束，云端状态为${STATUS[r.run.status]??r.run.status}。` : `${id} 已请求停止，云端还没有确认停下，当前状态：${STATUS[r.run.status] ?? r.run.status}。`);
         break;
       }
       case 'takeover':

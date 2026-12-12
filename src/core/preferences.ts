@@ -1,6 +1,7 @@
 // 个人生活与工具使用偏好记忆：用户可直接编辑，严格与私密身份信息及密钥凭据隔离。
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { redact } from '../context/redact.ts';
 import { looksLikePrivateIdentity } from '../private/identity.ts';
 
 export const DEFAULT_PREFERENCES_TEMPLATE = `# 个人生活与工具使用偏好（可随时编辑，不放密码、身份证、银行卡或 API Key）
@@ -21,7 +22,9 @@ export function defaultPreferencesPath(dbPath: string, configured?: string): str
 
 export function containsSensitivePreference(text: string): boolean {
   if (!text) return false;
-  return looksLikePrivateIdentity(text) || CREDENTIAL_PATTERN.test(text);
+  const normalized=text.normalize('NFKC').replace(/[\p{Default_Ignorable_Code_Point}\p{Cf}\u2800\ufff9-\ufffb]/gu,'');
+  return looksLikePrivateIdentity(text) || CREDENTIAL_PATTERN.test(normalized) || redact(normalized)!==normalized ||
+    /(?:^|\D)(?:1[3-9]\d{9}|\d{15,19})(?!\d)|[\w.+-]+@[\w.-]+\.[a-z]{2,}/i.test(normalized);
 }
 
 export function sanitizePreferences(raw: string, maxChars = 2000): string {

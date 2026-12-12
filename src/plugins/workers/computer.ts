@@ -2,10 +2,10 @@
 // 提交后任务在云端异步跑，这里只保存 runId 并定时回查，所以本机重启、断网或合盖都不影响云端执行；
 // 提交带幂等键，重复派发拿到的是同一个 run，不会跑第二遍。
 import { createHash } from 'node:crypto';
-import type { WorkerTools } from '../../core/plugin.ts';
+import type { StopReceipt, WorkerTools } from '../../core/plugin.ts';
 import type { Task, WorkerOutcome } from '../../core/types.ts';
 import { ComputerUnreachable, type ComputerLike } from '../../computer/remote.ts';
-import type { Run } from '../../computer/types.ts';
+import { FINAL_STATUSES, type Run } from '../../computer/types.ts';
 
 export interface ComputerWorkerOptions {
   computer: ComputerLike;
@@ -24,6 +24,8 @@ interface Checkpoint {
   runId?: string;
   cursor?: number;
   question?: string;
+  questionStep?: number;
+  questionTakeover?: boolean;
   /** 用户的回答还没送到云端（当时连不上），下次回查时重送 */
   pendingAnswer?: string;
   unreachableSince?: string;
@@ -34,6 +36,12 @@ const short = (s: string, n: number) => (s.length > n ? `${s.slice(0, n)}…` : 
 
 /** 一个任务在云端只对应一个 run：用任务 ID 当幂等键，取消时不知道 run ID 也能按它找到。 */
 export const idempotencyKey = (task: Pick<Task, 'id'>) => `task:${task.id}`;
+
+/** Identical wording can recur in a later step. Refresh older unversioned waits before answering. */
+function sameQuestion(cp:Checkpoint, run:Run):boolean {
+  return run.id===cp.runId && run.status==='waiting_user' && !!cp.question && run.question===cp.question &&
+    cp.questionStep!==undefined && run.steps===cp.questionStep && !!run.takeover===cp.questionTakeover;
+}
 
 export function formatComputerResult(run: Run, name: string): string {
   const seconds = run.startedAt && run.endedAt ? Math.round((Date.parse(run.endedAt) - Date.parse(run.startedAt)) / 1000) : undefined;
@@ -85,13 +93,16 @@ export async function computerTask(task: Task, cp: Checkpoint, answers: string[]
     tools.actions.markUnknown(action.id);
     try {
       const client = await computer.client();
+      tools.mobileSignal?.throwIfAborted();
       const { run } = await client.submit({ goal, maxSteps: plan.maxSteps, timeoutSec: plan.timeoutSec, idempotencyKey: idempotencyKey(task) });
+      tools.mobileSignal?.throwIfAborted();
       cp.runId = run.id;
       cp.actionId = action.id;
       cp.cursor = 0;
       cp.unreachableSince = undefined;
       tools.log(`已提交到${name}：${run.id}`);
     } catch (e) {
+      tools.mobileSignal?.throwIfAborted();
       if (e instanceof ComputerUnreachable) {
         tools.reportHealth?.('computer', false, e.message);
         return unreachable(e);
@@ -102,19 +113,26 @@ export async function computerTask(task: Task, cp: Checkpoint, answers: string[]
   }
 
   let run: Run;
+  // Connecting itself can fail. Keep the answer tied to the original question until we can check it.
+  if (answers.length && cp.question) cp.pendingAnswer = answers.at(-1);
   try {
     const client = await computer.client();
-    // 先记进检查点再送：这时连不上的话，下次回查会重送，回答不会丢。
-    if (answers.length && cp.question) cp.pendingAnswer = answers.at(-1);
+    tools.mobileSignal?.throwIfAborted();
     if (cp.pendingAnswer !== undefined) {
-      // 任务已经不在等回答（比如被停掉）时云端会拒绝，按最新状态处理即可。
-      await client.answer(cp.runId, cp.pendingAnswer).catch((e) => {
-        if (e instanceof ComputerUnreachable) throw e;
-      });
+      const current = await client.run(cp.runId);
+      tools.mobileSignal?.throwIfAborted();
+      if (sameQuestion(cp,current)) {
+        await client.answer(cp.runId, cp.pendingAnswer).catch((e) => {
+          if (e instanceof ComputerUnreachable) throw e;
+        });
+      }
       cp.pendingAnswer = undefined;
       cp.question = undefined;
+      cp.questionStep = undefined;
+      cp.questionTakeover = undefined;
     }
     const page = await client.events(cp.runId, cp.cursor ?? 0);
+    tools.mobileSignal?.throwIfAborted();
     tools.reportHealth?.('computer', true);
     run = page.run;
     cp.cursor = page.events.at(-1)?.seq ?? cp.cursor;
@@ -124,6 +142,7 @@ export async function computerTask(task: Task, cp: Checkpoint, answers: string[]
       tools.log(`已重新连上${name}`);
     }
   } catch (e) {
+    tools.mobileSignal?.throwIfAborted();
     if (e instanceof ComputerUnreachable) {
       tools.reportHealth?.('computer', false, e.message);
       return unreachable(e);
@@ -151,8 +170,10 @@ export async function computerTask(task: Task, cp: Checkpoint, answers: string[]
       return { status: 'failed', traceStatus: run.status === 'failed' ? 'error' : 'incomplete', error: `${name}：${reason}${partial}\n（轨迹：pa computer show ${run.id}）` };
     }
     case 'waiting_user': {
-      if (run.question && run.question !== cp.question) {
+      if (run.question && !sameQuestion(cp,run)) {
         cp.question = run.question;
+        cp.questionStep = run.steps;
+        cp.questionTakeover = !!run.takeover;
         const page = opts.workbenchUrl?.();
         const how = run.takeover
           ? `\n\n需要你到云桌面上亲自操作：${page ? `打开 ${page}` : '运行 pa computer open'}，切到「手动接管」，做完后切回「云端接管」，再回复我「好了」。接管期间 Agent 不操作也不截图。`
@@ -181,19 +202,51 @@ export async function computerTask(task: Task, cp: Checkpoint, answers: string[]
  * 取消可能发生在提交途中或提交的答复丢了之后，这时检查点里还没有 run ID，所以按任务的幂等键去停：
  * 云端已经有对应的 run 就停掉；还没有就记下这个键，之后到达的那次提交不会执行。
  */
-export async function cancelComputerTask(task: Pick<Task, 'id'>, cp: Checkpoint | undefined, opts: ComputerWorkerOptions): Promise<string | undefined> {
+export async function cancelComputerTask(task: Pick<Task, 'id'>, cp: Checkpoint | undefined, opts: ComputerWorkerOptions): Promise<StopReceipt | undefined> {
   const name = opts.computer.opts.name;
   if (!opts.computer.opts.enabled) return undefined;
   try {
     const client = await opts.computer.client();
     const r = cp?.runId ? await client.stop(cp.runId) : await client.stopByKey(idempotencyKey(task));
-    if (!r.run) return `${name}上还没有开始执行，已确保不会再执行。`;
-    return r.confirmed ? `${name}已确认停止。` : `已向${name}发出停止请求，它还没有确认停下。`;
+    if (!r.run && r.confirmed && !cp?.runId) return {confirmed:true,note:`${name}上还没有开始执行，已确保不会再执行。`};
+    if (r.run && ((cp?.runId && cp.runId !== r.run.id) || (r.run.idempotencyKey && r.run.idempotencyKey !== idempotencyKey(task)))) {
+      return {confirmed:false, runId:cp?.runId, note:'停止回执与当前任务不匹配，尚未确认停止。'};
+    }
+    if (r.run && r.confirmed) return stopReceipt(name, r.run);
+    return {confirmed:false,runId:cp?.runId ?? r.run?.id,note:`已向${name}发出停止请求，它还没有确认停下。`};
   } catch (e) {
-    return e instanceof ComputerUnreachable
-      ? `${name}现在连不上，没法确认云端的任务是否停下。连上后用 pa computer runs 查看，需要时运行 pa computer stop${cp?.runId ? ` ${cp.runId}` : ' <任务ID>'}。`
-      : `让${name}停止时出错：${(e as Error).message}`;
+    if (e instanceof ComputerUnreachable) return {
+      confirmed:false, runId:cp?.runId, note:`${name}现在连不上，没法确认云端的任务是否停下。`,
+      cliHint:`连上后用 pa computer runs 查看，需要时运行 pa computer stop${cp?.runId ? ` ${cp.runId}` : ' <任务ID>'}。`,
+    };
+    return {confirmed:false, runId:cp?.runId, note:`未能确认${name}上的任务是否停下，请查看云电脑。`};
   }
+}
+
+function stopReceipt(name: string, run: Run): StopReceipt {
+  const message: Partial<Record<Run['status'], string>> = {
+    stopped: '已确认停止。',
+    done: '上的任务已在停止前结束，请核对已执行的操作。',
+    failed: '上的任务已失败并结束，请核对已执行的操作。',
+    interrupted: '上的任务已中断，之前的操作结果待核对。',
+  };
+  return {
+    confirmed: FINAL_STATUSES.includes(run.status), runId: run.id,
+    note: `${name}${message[run.status] ?? '尚未确认停止，任务可能仍在运行。'}`,
+  };
+}
+
+/** A status check cannot submit or stop a run, including after a lost submission receipt. */
+export async function checkComputerStop(task: Task, opts: ComputerWorkerOptions): Promise<StopReceipt> {
+  const cp = task.checkpoint as {stopRunId?: string; runId?: string; subCheckpoint?: {runId?: string}} | undefined;
+  const runId = cp?.stopRunId ?? (task.kind === 'orchestrate' ? cp?.subCheckpoint?.runId : cp?.runId);
+  const client = await opts.computer.client();
+  const key = idempotencyKey(task);
+  const run = runId ? await client.run(runId) : (await client.runs(100)).find(r => r.idempotencyKey === key);
+  if (!run || (runId && run.id !== runId) || (run.idempotencyKey && run.idempotencyKey !== key)) {
+    return {confirmed:false, note:'尚未找到这次任务的云端记录，无法确认是否停下。'};
+  }
+  return stopReceipt(opts.computer.opts.name, run);
 }
 
 /**
@@ -210,7 +263,7 @@ export async function wakeAnsweredComputerTasks(tasks: Task[], opts: ComputerWor
     for (const t of waiting) {
       const cp = t.checkpoint as Checkpoint;
       const run = await client.run(cp.runId!);
-      if (run.status === 'waiting_user' && run.question === cp.question) continue;
+      if (sameQuestion(cp,run)) continue;
       wake(t.id);
       woken++;
     }

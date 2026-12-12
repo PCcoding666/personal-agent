@@ -2,11 +2,13 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">
   <meta name="color-scheme" content="light dark">
   <title>PA · 工作台</title>
   <script src="/lab/boot.js"></script>
   <link rel="stylesheet" href="/lab/workspace.css">
+  <link rel="stylesheet" href="/lab/cards.css">
+  <link rel="stylesheet" href="/lab/personal.css">
   <script type="module" src="/lab/workspace.js"></script>
 </head>
 <body>
@@ -26,6 +28,8 @@
       <symbol id="i-theme" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 0 0 16z" fill="currentColor" stroke="none"/></symbol>
       <symbol id="i-history" viewBox="0 0 24 24"><path d="M4.5 12a7.5 7.5 0 1 0 2.4-5.5"/><path d="M4.5 4.5v3.8h3.8"/><path d="M12 8.2v4.1l2.8 1.6"/></symbol>
       <symbol id="i-back" viewBox="0 0 24 24"><path d="M14.5 6 8.5 12l6 6"/></symbol>
+      <symbol id="i-chat" viewBox="0 0 24 24"><path d="M5 18a8.5 8.5 0 1 1 4 2L4 21z"/><path d="M8 10h8M8 14h5"/></symbol>
+      <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 7 0 0 1 16 0"/></symbol>
     </defs>
   </svg>
   <div class="app" id="app">
@@ -34,18 +38,18 @@
     <div id="scrim" hidden></div>
     <nav class="sidebar" id="sidebar" aria-label="会话导航">
       <div class="side-inner">
-        <div class="side-head"><span class="brand"><span class="monogram" aria-hidden="true">PA</span>工作台</span></div>
+        <div class="side-head"><span class="brand"><span class="monogram" aria-hidden="true">PA</span>个人助理</span></div>
         <div class="side-nav">
           <button class="nav-item" id="new" type="button"><svg class="i" aria-hidden="true"><use href="#i-compose"/></svg>新对话</button>
-          <button class="nav-item" id="open-inbox" type="button" aria-pressed="false"><svg class="i" aria-hidden="true"><use href="#i-inbox"/></svg>待我处理<b id="inbox-count">—</b></button>
-          <a class="nav-item" href="/computer"><svg class="i" aria-hidden="true"><use href="#i-monitor"/></svg>云电脑</a>
-          <a class="nav-item" href="/tasks"><svg class="i" aria-hidden="true"><use href="#i-route"/></svg>任务轨迹</a>
-          <button class="nav-item" id="open-system" type="button" aria-pressed="false"><svg class="i" aria-hidden="true"><use href="#i-pulse"/></svg>系统状态</button>
+          <button type="button" class="nav-item" id="open-inbox" data-view="inbox" aria-pressed="false"><svg class="i" aria-hidden="true"><use href="#i-inbox"/></svg>今天<b id="inbox-count" hidden></b></button>
+          <button type="button" class="nav-item" id="open-chat" data-view="chat" aria-pressed="false"><svg class="i" aria-hidden="true"><use href="#i-chat"/></svg>对话<b hidden></b></button>
+          <button type="button" class="nav-item" id="open-results" data-view="results" aria-pressed="false"><svg class="i" aria-hidden="true"><use href="#i-route"/></svg>结果<b hidden></b></button>
+          <button type="button" class="nav-item" id="open-personal" data-view="personal" aria-pressed="false"><svg class="i" aria-hidden="true"><use href="#i-user"/></svg>我的<b hidden></b></button>
         </div>
         <label class="side-search"><svg class="i" aria-hidden="true"><use href="#i-search"/></svg><input id="session-search" type="search" placeholder="搜索对话" aria-label="搜索对话" autocomplete="off" spellcheck="false"></label>
         <div id="sessions" role="group" aria-label="我的对话"></div>
         <div class="side-foot">
-          <button class="nav-item" id="import" type="button"><svg class="i" aria-hidden="true"><use href="#i-history"/></svg>接续最近微信对话</button>
+          <button class="nav-item" id="import" type="button"><svg class="i" aria-hidden="true"><use href="#i-history"/></svg>从微信接续…</button>
           <button class="nav-item" id="theme" type="button"><svg class="i" aria-hidden="true"><use href="#i-theme"/></svg><span id="theme-label">外观：跟随系统</span></button>
         </div>
       </div>
@@ -54,32 +58,75 @@
       <header class="main-head">
         <button id="back-chat" class="icon-button" type="button" aria-label="返回对话" hidden><svg class="i" aria-hidden="true"><use href="#i-back"/></svg></button>
         <h1 id="title">工作台</h1>
-        <h1 id="inbox-title" tabindex="-1" hidden>待我处理</h1>
+        <h1 id="inbox-title" tabindex="-1" hidden>今天</h1>
         <span id="service-status" role="status">连接中</span>
         <button id="inbox-chip" class="head-button" type="button" hidden>待处理 <b id="inbox-chip-count"></b></button>
-        <button id="open-phone" class="head-button" type="button" aria-pressed="false"><svg class="i" aria-hidden="true"><use href="#i-phone"/></svg><span>手机画面</span></button>
+        <button id="open-phone" aria-label="手机画面与接管" class="head-button" type="button" aria-pressed="false"><svg class="i" aria-hidden="true"><use href="#i-phone"/></svg><span>手机画面</span></button>
       </header>
+      <button id="return-results" type="button" hidden>返回搜索结果</button>
+      <div id="offline" role="status" hidden></div>
       <section id="chat-view" aria-labelledby="title">
         <div id="welcome" hidden>
           <h2 id="greeting">想让我办点什么？</h2>
-          <p>查信息、在手机 App 里办事，或者交给云电脑的浏览器。</p>
+          <p>告诉我你想办的事，随时回到「今天」看进展。</p>
         </div>
         <div id="messages" aria-label="对话与任务"></div>
+        <div id="inquiry-dock" hidden></div>
         <footer class="composer">
           <form id="compose">
             <textarea id="input" rows="1" maxlength="6000" aria-label="给 PA 的指示" placeholder="告诉 PA 要做什么…" required></textarea>
             <div class="input-bottom"><span id="input-hint" class="hint">Enter 发送 · Shift + Enter 换行</span><button id="send" class="send" aria-label="发送" title="发送"><svg class="i" aria-hidden="true"><use href="#i-send"/></svg></button></div>
           </form>
           <div id="starters" role="group" aria-label="示例指示" hidden>
-            <button type="button">查一下附近的粤菜</button>
-            <button type="button">用携程搜这周三深圳飞杭州最便宜的机票</button>
-            <button type="button">今晚 12306 广州东到深圳还有哪些车次</button>
+            <button type="button">帮我列一份周末出行清单</button>
+            <button data-mobile type="button" hidden>查一下附近的粤菜</button>
+            <button data-mobile type="button" hidden>用携程搜这周三深圳飞杭州最便宜的机票</button>
+            <button data-mobile type="button" hidden>今晚 12306 广州东到深圳还有哪些车次</button>
           </div>
         </footer>
       </section>
       <section id="inbox-view" hidden aria-labelledby="inbox-title">
-        <div id="inbox-list"></div>
+        <div class="read-column">
+          <h2 id="today-heading">今天</h2>
+          <h3>待我处理</h3>
+          <div id="inbox-list"></div>
+          <div id="current-work"></div>
+          <div id="new-results"></div>
+          <button type="button" id="all-results">查看全部结果</button>
+        </div>
       </section>
+      <section id="results-view" hidden aria-label="结果">
+        <div class="read-column">
+          <label class="result-query"><svg class="i" aria-hidden="true"><use href="#i-search"/></svg>
+            <input id="result-search" type="search" maxlength="200" aria-label="搜索结果" placeholder="搜索内容、商家或日期" autocomplete="off"></label>
+          <p id="result-state" role="status"></p>
+          <div id="result-list"></div>
+          <button type="button" hidden id="result-more">显示更多</button>
+        </div>
+      </section>
+      <section id="settings" hidden aria-label="我的">
+        <div id="personal-view"></div>
+        <div class="read-column settings-body">
+          <p id="guest-info" hidden></p>
+          <label class="device-option"><input type="checkbox" id="trust-browser">在这台私人设备保存对话草稿 24 小时</label>
+          <p class="sub device-option">只保留本机普通输入。请勿输入密码和身份信息。关闭时清除已存草稿。</p>
+          <label class="device-option"><input type="checkbox" id="notice-opt">在此页打开时提醒待办和任务完成</label>
+          <details id="diagnostics">
+            <summary>设备与诊断</summary>
+          <a class="nav-item" href="/computer"><svg class="i" aria-hidden="true"><use href="#i-monitor"/></svg>云电脑</a>
+          <a class="nav-item" href="/tasks"><svg class="i" aria-hidden="true"><use href="#i-route"/></svg>任务轨迹</a>
+          <button class="nav-item" id="open-system" type="button" aria-pressed="false"><svg class="i" aria-hidden="true"><use href="#i-pulse"/></svg>系统状态</button>
+          <a class="nav-item" href="/console"><svg class="i" aria-hidden="true"><use href="#i-sidebar"/></svg>管理控制台</a>
+          </details>
+        </div>
+      </section>
+      <nav id="mobile-tabs" aria-label="主导航">
+          <button type="button" class="nav-item" id="mobile-inbox" data-view="inbox" aria-pressed="false"><svg class="i" aria-hidden="true"><use href="#i-inbox"/></svg>今天<b hidden></b></button>
+          <button type="button" class="nav-item" id="mobile-chat" data-view="chat" aria-pressed="false"><svg class="i" aria-hidden="true"><use href="#i-chat"/></svg>对话<b hidden></b></button>
+          <button type="button" class="nav-item" id="mobile-results" data-view="results" aria-pressed="false"><svg class="i" aria-hidden="true"><use href="#i-route"/></svg>结果<b hidden></b></button>
+          <button type="button" class="nav-item" id="mobile-personal" data-view="personal" aria-pressed="false"><svg class="i" aria-hidden="true"><use href="#i-user"/></svg>我的<b hidden></b></button>
+      </nav>
+      <button id="notice" type="button" hidden></button>
       <p id="error" role="alert" hidden></p>
     </main>
     <dialog id="drawer" aria-labelledby="drawer-title">
@@ -89,7 +136,8 @@
         <div class="panel-heading"><h3>Redmi</h3><button id="wake" type="button">点亮</button><button id="refresh-screen" type="button">刷新画面</button></div>
         <div id="phone-wrap"><span id="phone-empty">尚未取得画面</span><img id="screen" alt="Redmi 手机画面" hidden></div>
         <p class="sub" id="screen-time"></p><p id="phone-state"></p>
-        <div class="action-row"><button id="pause" type="button">暂停，手动接管</button><button class="primary" id="resume" type="button" disabled>继续执行</button></div>
+        <p id="pause-scope" class="sub"></p>
+        <div class="action-row"><button id="pause" type="button">暂停，手动接管</button><button class="primary" id="resume" type="button" disabled>交还设备</button></div>
       </section>
       <section id="system-panel" hidden></section>
       <p id="drawer-error" role="alert" hidden></p>

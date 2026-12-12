@@ -1,5 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { builtinWorkerPlugin } from '../src/plugins/workers/builtin.ts';
 import { LlmRouter } from '../src/router/router.ts';
 import type { ComputerLike } from '../src/computer/remote.ts';
@@ -27,8 +30,12 @@ function fakeComputer(runResult: string): ComputerLike {
 
 test('Orchestrate 多步串联：云电脑检索 → 手机加购预览，含上下文传递与二阶段审批恢复', async () => {
   const mobileCalls: any[] = [];
+  const artifactsDir=mkdtempSync(join(tmpdir(),'pa-orch-preview-'));
+  const artifactDir=join(artifactsDir,'2026-12-10T02-00-00-000Z-1234abcd');
+  mkdirSync(artifactDir);
+  writeFileSync(join(artifactDir,'final.png'),Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=','base64'));
   const app = await setup(
-    { approval: { auto: true }, computer: { enabled: true, name: '云电脑' } as any },
+    { approval: { auto: true }, computer: { enabled: true, name: '云电脑' } as any, mobile:{device:'fixture',artifactsDir} as any },
     [
       builtinWorkerPlugin({
         defaultCwd: '/tmp',
@@ -36,11 +43,12 @@ test('Orchestrate 多步串联：云电脑检索 → 手机加购预览，含上
         computer: { computer: fakeComputer('推荐商品：全棉时代 5 条装 M 码，参考价 24.9 元') },
         mobile: {
           enabled: true,
+          artifactsDir,
           device: 'fixture',
           run: async (req: any) => {
             mobileCalls.push(req);
             if (req.mode === 'preview') {
-              return { status: 'preview_ready', summary: '美团小象超市有货 23.9 元', artifactDir: '/tmp/ev', steps: 3, device: 'fixture', model: 'fixture', submitted: false };
+              return { status: 'preview_ready', summary: '美团小象超市有货 23.9 元', artifactDir, steps: 3, device: 'fixture', model: 'fixture', submitted: false };
             }
             return { status: 'action_completed', writeAction: req.writeAction, summary: '已加入购物车 1 份', artifactDir: '/tmp/ev', steps: 2, device: 'fixture', model: 'fixture', submitted: true };
           },
@@ -91,6 +99,7 @@ test('Orchestrate 多步串联：云电脑检索 → 手机加购预览，含上
     assert.match(task.result ?? '', /小象超市加购/);
   } finally {
     await app.close();
+    rmSync(artifactsDir,{recursive:true,force:true});
   }
 });
 

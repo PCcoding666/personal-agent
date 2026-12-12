@@ -1,3 +1,5 @@
+import { labTaskOrigin, labTaskWait } from './lab-status.ts';
+import { taskDisplaySql } from '../control/store.ts';
 // 网页界面：聊天（向 Router 提问）、待审批事项、任务、已接入的 harness 会话。只监听 127.0.0.1。
 // 本机直连是管理员；其余请求凭邀请码登录后按访客处理，只能进自己的工作台会话（见 auth.ts）。
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
@@ -155,12 +157,19 @@ export function startWeb(app: App, port: number, opts: {captureScreen?:()=>Promi
       }
       if (req.method === 'POST' && url.pathname === '/api/approval') {
         const { approvalId, approve } = await body(req);
-        const r = await control.command(app.config.owner.id, { type: 'approval', approvalId, approve: !!approve, cmdId: randomUUID() });
+        if(typeof approvalId!=='string'||typeof approve!=='boolean')return json(res,400,{error:'需要明确的审批决定'});
+        const approval=store.getApproval(approvalId);
+        const task=approval&&store.getTask(approval.task_id);
+        if(task&&(labTaskOrigin(app,task.id)?.source.startsWith('lab:')||labTaskWait(app,task)?.requiresPreview))
+          return json(res,409,{error:'请在原对话核对本次操作并决定。'});
+        const r = await control.command(app.config.owner.id, { type: 'approval', approvalId, approve, cmdId: randomUUID() });
         json(res, 200, r);
         return;
       }
       if (req.method === 'POST' && url.pathname === '/api/answer') {
         const { taskId, text } = await body(req);
+        if(typeof taskId!=='string'||typeof text!=='string')return json(res,400,{error:'回复无效'});
+        if(labTaskOrigin(app,taskId)?.source.startsWith('lab:'))return json(res,409,{error:'请回原对话确认当前问题。'});
         return json(res, 200, await control.command(app.config.owner.id, { type: 'answer', taskId, text, cmdId: randomUUID() }));
       }
       if (req.method === 'POST' && url.pathname === '/api/cancel') {
@@ -174,8 +183,12 @@ export function startWeb(app: App, port: number, opts: {captureScreen?:()=>Promi
         return json(res, 200, await control.revokeInvite(id.trim()));
       }
       if (url.pathname === '/api/state') {
-        const tasks = store.db.prepare('SELECT id, title, kind, state, waiting_for, result, updated_at FROM tasks ORDER BY updated_at DESC LIMIT 30').all();
-        const approvals = store.db.prepare("SELECT id, task_id, summary, expires_at FROM approvals WHERE state = 'pending' ORDER BY rowid DESC").all();
+        const tasks = store.db.prepare(`SELECT id,title,kind,state,${taskDisplaySql} AS displayState,waiting_for,result,updated_at FROM tasks WHERE owner_id=? ORDER BY updated_at DESC LIMIT 30`).all(app.config.owner.id);
+        const approvals = store.db.prepare("SELECT id, task_id, summary, expires_at FROM approvals WHERE state='pending' AND owner_id=? AND expires_at>=? ORDER BY rowid DESC").all(app.config.owner.id,app.now().toISOString()).map(row=>{
+          const task=store.getTask(String(row.task_id));
+          const source=task&&labTaskOrigin(app,task.id)?.source;
+          return {...row,original:source?.startsWith('lab:')?'lab':task&&labTaskWait(app,task)?.requiresPreview?'channel':undefined};
+        });
         return json(res, 200, {
           router: app.routerName,
           harnesses: control.context.stats(),

@@ -7,13 +7,13 @@
 import { createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { Plugin, WorkerRuntime, WorkerTools } from '../../core/plugin.ts';
+import type { Plugin, StopReceipt, WorkerRuntime, WorkerTools } from '../../core/plugin.ts';
 import type { InboundEvent, Task, WorkerOutcome } from '../../core/types.ts';
 import { publicLookupTask, type PublicLookup } from './public-lookup.ts';
 import { phoneCall, type PhoneOptions } from './phone.ts';
 import { mobileTask } from './mobile.ts';
 import type { MobileOptions } from '../../mobile/runtime.ts';
-import { cancelComputerTask, computerTask, type ComputerWorkerOptions } from './computer.ts';
+import { cancelComputerTask, checkComputerStop, computerTask, type ComputerWorkerOptions } from './computer.ts';
 import { cancelOrchestrateTask, orchestrateTask, type OrchestratePlanner } from './orchestrate.ts';
 
 interface RunArgs {
@@ -55,7 +55,8 @@ export class BuiltinWorker implements WorkerRuntime {
   async run(task: Task, inbox: InboundEvent[], tools: WorkerTools): Promise<WorkerOutcome> {
     const cp: Checkpoint = (task.checkpoint as Checkpoint) ?? {};
     const cmds = inbox.filter((e) => e.source === 'control').map((e) => e.payload as any);
-    if (cmds.some((c) => c?.type === 'approval' && c.approve === false)) return { status: 'done', summary: `已按你的要求取消「${task.title}」。` };
+    // A denial queued by a previous version can still be present after restart.
+    if (cmds.some((c) => c?.type === 'approval' && c.approve === false)) return { status: 'done', outcome:'rejected', summary: '已拒绝，未执行这次操作。' };
 
     switch (task.kind) {
       case 'public_lookup':
@@ -89,10 +90,15 @@ export class BuiltinWorker implements WorkerRuntime {
     }
   }
 
-  async cancel(task: Task): Promise<string | undefined> {
+  async cancel(task: Task): Promise<StopReceipt | undefined> {
     if (task.kind === 'computer_task' && this.opts.computer) return cancelComputerTask(task, task.checkpoint as any, this.opts.computer);
     if (task.kind === 'orchestrate') return cancelOrchestrateTask(task, task.checkpoint as any, { computer: this.opts.computer });
     return undefined;
+  }
+
+  async checkStop(task: Task): Promise<StopReceipt> {
+    if (!this.opts.computer?.computer.opts.enabled) return {confirmed:false,note:'云电脑未启用，无法确认是否停下。'};
+    return checkComputerStop(task, this.opts.computer);
   }
 
   // ---------- run ----------
@@ -130,8 +136,7 @@ export class BuiltinWorker implements WorkerRuntime {
     const act = tools.actions.prepare('run_harness', key, plan);
     if (act.state === 'committed') return { status: 'done', summary: act.result ?? '已执行' };
     if (act.state === 'unknown') {
-      // 上次执行结果不明（例如进程中途重启）：不自动重跑，交给用户决定
-      return { status: 'waiting_user', reason: 'question', prompt: `上次执行「${task.title}」的结果不明，为避免重复执行我先暂停。可以在对应 harness 里查看，或取消该任务后重新发起。`, checkpoint: cp };
+      return { status:'failed', outcome:'unknown', traceStatus:'incomplete', error:`「${task.title}」的执行结果不明。请先核对本机记录，不会自动重跑。` };
     }
     tools.actions.markUnknown(act.id); // 先标记为不明，执行完成后再改为已提交
     const r = await tools.runHarness(plan.harness, { prompt: plan.prompt, cwd: plan.cwd!, resumeSessionId: plan.resumeSessionId });
