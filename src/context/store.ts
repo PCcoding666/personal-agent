@@ -48,6 +48,30 @@ CREATE TABLE IF NOT EXISTS ctx_cursors (
 
 type Row = Record<string, any>;
 
+/**
+ * 语句缓存上限（LRU 淘汰）。取 128 的理由：词数封顶后 search 的动态形状族有界
+ * （LIKE 路径 ≤ MAX_SEARCH_TERMS 种词数 × 4 种 harness/since 过滤组合 = 48，FTS 路径 4，
+ * MAX(id) 1，recentSessions 4，静态语句约 10），合计约 67；128 在覆盖全部可达形状之外
+ * 还为 records() 调用方控制的 role IN 变体留出 60+ 槽位，避免正常负载下抖动淘汰。
+ * 每条缓存只是一个预编译语句（KB 级），最坏占用几百 KB；256 翻倍内存而无语义收益。
+ */
+const STATEMENT_CACHE_LIMIT = 128;
+
+/**
+ * search() 词数上限。取 12 的理由：按空白切词后真实查询词数远小于 12（语义探针 ≤ 2 词，
+ * recall 自身也只用 ≤ 6 短词 / ≤ 10 FTS 词），现有语义全部不变；超出时保留前 12 词，
+ * 与 recall 的词数截断同一取舍（极长查询的 AND 条件被截断，结果可能偏宽）。
+ * 由此 LIKE 形状数被封顶（12 种词数 × 4 种过滤组合），配合 LRU 缓存不再无界增长。
+ */
+const MAX_SEARCH_TERMS = 12;
+
+/** 缓存条目：lastUsed 为单调时钟（LRU 依据）；openIterators > 0 表示语句仍被迭代器占用，绝不淘汰。 */
+interface CachedStatement {
+  stmt: StatementSync;
+  lastUsed: number;
+  openIterators: number;
+}
+
 export interface SearchHit extends ContextRecord {
   title?: string;
 }
@@ -56,23 +80,96 @@ export class ContextStore {
   private db: DatabaseSync;
   /**
    * 预编译语句缓存：同一条 SQL 只 prepare 一次。add() 原来每条记录 prepare 两条，批量采集时是主要开销。
-   * 注意：动态 SQL 的形状数不受控——search 的 LIKE 条数随查询词数变化（词数由用户/模型决定，
-   * 无 recall 那样的词数上限），records 的 role IN 条数随角色列表变化；每种新形状缓存一条，
-   * 无淘汰，长期运行会随不同查询形状缓慢增长。后续可考虑词数上限或 LRU 淘汰（本次不做）。
+   * 动态 SQL 的形状数受控：search 词数封顶 MAX_SEARCH_TERMS（LIKE 形状 ≤ 词数 × 过滤组合），
+   * records 的 role IN 形状由 LRU 兜底。缓存随 ContextStore 生命周期存活，上限 STATEMENT_CACHE_LIMIT，
+   * 超出时按 lastUsed 淘汰最旧的闲置语句；带打开迭代器的语句与刚准备的新条目视为使用中，绝不淘汰
+   * （全占用时暂时超出上限至多 1 条，释放后恢复）。
+   * 内部所有调用都是 prepare 后立即同步执行（.run/.get/.all），语句引用不外泄，
+   * 且本库未注册 UDF/authorizer，执行期间不会重入 JS——淘汰只发生在 prepare 时刻，此时候选必然闲置。
+   * 数据库由持有方 close()（如 ControlStore.close）；close 后本缓存不再被使用（#62 约束不变）。
    */
-  private stmts = new Map<string, StatementSync>();
+  private stmts = new Map<string, CachedStatement>();
+  private stmtClock = 0;
   constructor(db: DatabaseSync) {
     this.db = db;
     this.db.exec(SCHEMA);
   }
 
   private prepare(sql: string): StatementSync {
-    let stmt = this.stmts.get(sql);
-    if (!stmt) {
-      stmt = this.db.prepare(sql);
-      this.stmts.set(sql, stmt);
+    const hit = this.stmts.get(sql);
+    if (hit) {
+      hit.lastUsed = ++this.stmtClock; // LRU touch：命中即最近使用
+      return hit.stmt;
     }
+    const stmt = this.db.prepare(sql);
+    const entry: CachedStatement = { stmt, lastUsed: ++this.stmtClock, openIterators: 0 };
+    this.pinOpenIterators(entry);
+    this.stmts.set(sql, entry);
+    this.evictIdleStatements(sql);
     return stmt;
+  }
+
+  /**
+   * 包装 iterate()（每条目一次，冷路径）：迭代器打开期间语句处于使用中（openIterators > 0），
+   * 淘汰时跳过；迭代器 drained/return/抛错后释放占用。内部代码不用 iterate，
+   * 此保护面向未来/白盒调用方。被遗弃（未 drained 即丢弃）的迭代器会一直钉住其语句。
+   */
+  private pinOpenIterators(entry: CachedStatement): void {
+    const stmt = entry.stmt;
+    const iterate = stmt.iterate.bind(stmt);
+    stmt.iterate = ((...args: any[]) => {
+      const it = iterate(...args); // 先创建：参数错误抛错时不留下占用
+      entry.openIterators++;
+      let released = false;
+      const release = () => {
+        if (!released) {
+          released = true;
+          entry.openIterators--;
+        }
+      };
+      const next = it.next.bind(it);
+      it.next = ((...a: [] | [any]) => {
+        try {
+          const r = next(...a);
+          if (r.done) release();
+          return r;
+        } catch (e) {
+          release();
+          throw e;
+        }
+      }) as typeof it.next;
+      if (it.return) {
+        const ret = it.return.bind(it);
+        it.return = ((...a: any[]) => {
+          try {
+            return ret(...a);
+          } finally {
+            release();
+          }
+        }) as typeof it.return;
+      }
+      return it;
+    }) as StatementSync['iterate'];
+  }
+
+  /**
+   * 超出上限时淘汰最旧的闲置语句。excludeSql = 刚准备的新条目：本次视为使用中，绝不淘汰
+   * （否则全占用时它是唯一闲置候选，会被立即淘汰；未来 Node 暴露 close() 时还会在调用方
+   * 执行前 finalize 它）。其余条目全部被占用时暂时超出上限（至多 1 条，即受保护的新条目），
+   * 释放迭代器后的下一次 prepare 恢复淘汰。openIterators > 0 的条目同样绝不淘汰。
+   */
+  private evictIdleStatements(excludeSql: string): void {
+    while (this.stmts.size > STATEMENT_CACHE_LIMIT) {
+      let oldest: { sql: string; entry: CachedStatement } | undefined;
+      for (const [sql, entry] of this.stmts) {
+        if (sql === excludeSql) continue; // 刚准备的新条目：本次不淘汰
+        if (entry.openIterators > 0) continue; // 使用中：绝不淘汰
+        if (!oldest || entry.lastUsed < oldest.entry.lastUsed) oldest = { sql, entry };
+      }
+      if (!oldest) break;
+      this.stmts.delete(oldest.sql);
+      finalizeStatement(oldest.entry.stmt);
+    }
   }
 
   /** 批量写入时包在一个事务里（首次采集几十万条记录时快一个量级）。 */
@@ -171,9 +268,11 @@ export class ContextStore {
    * 更短的走不了索引，与 recall 的短词回退同一取舍：只在最近 SHORT_SCAN_WINDOW 条记录的
    * id 窗口内做 LIKE 扫描，避免全表扫描随记录数线性变慢。
    * 语义边界：窗口之外的很老记录对短词可能漏检（recall 早已如此），排序仍按 ts DESC。
+   * 词数上限 MAX_SEARCH_TERMS：超出保留前 12 词（与 recall 的词数截断同一取舍），
+   * 既封顶动态 LIKE 形状数，也避免用户/模型构造超长查询撑大语句缓存。
    */
   search(query: string, opts: { harness?: string; since?: string; limit?: number } = {}): SearchHit[] {
-    const terms = query.split(/\s+/).filter(Boolean);
+    const terms = query.split(/\s+/).filter(Boolean).slice(0, MAX_SEARCH_TERMS);
     if (!terms.length) return [];
     const filters: string[] = [];
     const args: (string | number)[] = [];
@@ -227,6 +326,16 @@ export class ContextStore {
     this.prepare('INSERT OR REPLACE INTO ctx_cursors (path, offset, line, size, mtime_ms) VALUES (?, ?, ?, ?, ?)')
       .run(path, c.offset, c.line, c.size, c.mtimeMs);
   }
+}
+
+/**
+ * 释放被淘汰的语句。Node 26.4 的 StatementSync 没有显式 finalize/close API：
+ * node_sqlite.cc 对其 MakeWeak()，丢掉最后一个引用后 GC 析构 ~StatementSync()
+ * 会调用 sqlite3_finalize（DatabaseSync.close 也会统一 finalize）。因此淘汰 = 从缓存删除引用；
+ * 在提供 Statement.close() 的更新版本上则显式调用立即释放。调用前提：语句必然闲置（见 evictIdleStatements）。
+ */
+function finalizeStatement(stmt: StatementSync): void {
+  (stmt as StatementSync & { close?: () => void }).close?.();
 }
 
 function toSession(r: Row): SessionInfo {
