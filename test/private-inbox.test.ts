@@ -448,3 +448,50 @@ test('全角证件号码的私信同样被拦在事件落库之前',async()=>{
   assert.equal(count(),before);
  }finally{await app.close();}
 });
+
+// ---- Issue #76 回归：Cf \ (Default_Ignorable ∪ {U+2800,U+FFF9-FFFB}) 的 exotic 格式字符 ----
+// fix1c 用 Default_Ignorable_Code_Point 性质类剥离，但 Kaithi number sign、阿拉伯数字标记、
+// 埃及圣书体连接符等 Cf 并非 Default_Ignorable，残差集漏剥；夹在数字间可绕过全部检测分支。
+// 用性质逃逸动态枚举残差集（自维护，Unicode 升级不遗漏），逐码点用独立合成号码验证。
+const exoticCfResidual=(()=>{const out:number[]=[];for(let cp=0;cp<=0x10ffff;cp++){const ch=String.fromCodePoint(cp);
+ if(/\p{Cf}/u.test(ch)&&!/\p{Default_Ignorable_Code_Point}/u.test(ch)&&cp!==0x2800&&!(cp>=0xfff9&&cp<=0xfffb))out.push(cp);}return out;})();
+/** 独立合成 18 位夹具（非真实证件）：区划码固定，出生年/月/日与顺序码随 i 变化，保证逐条唯一。 */
+const syntheticId=(i:number)=>{const year=1990+(i%30),month=1+(i%12),day=1+(i%28),seq=String(100+i).padStart(3,'0');
+ return `110101${year}${String(month).padStart(2,'0')}${String(day).padStart(2,'0')}${seq}X`;};
+/** 独立合成护照夹具（非真实证件）。 */
+const syntheticPassport=(i:number)=>'E'+String(10000000+i*137).slice(0,8);
+const joinWith=(s:string,ch:string)=>[...s].join(ch);
+const cfHex=(cp:number)=>'U+'+cp.toString(16).toUpperCase().padStart(4,'0');
+
+test('exotic Cf（非 Default_Ignorable）夹在数字间必须被识别：裸号/带标签/护照号',()=>{
+ assert.ok(exoticCfResidual.length>=22,'残差集枚举规模不足（Unicode 15.1 基线 22；U+13439–1343F 于 Unicode 16 加入后为 29，CI Node 24）');
+ exoticCfResidual.forEach((cp,i)=>{
+  const ch=String.fromCodePoint(cp),hex=cfHex(cp);
+  const id=syntheticId(i),pp=syntheticPassport(i);
+  assert.ok(looksLikePrivateIdentity(joinWith(id,ch)),`${hex} 裸号数字间应识别`);
+  assert.ok(looksLikePrivateIdentity('证件号码：'+joinWith(id,ch)),`${hex} 带标签数字间应识别`);
+  assert.ok(looksLikePrivateIdentity('护照号：'+joinWith(pp,ch)),`${hex} 护照号数字间应识别`);
+ });
+});
+
+test('exotic Cf 家族不得过度拦截正常文本（诱饵 + 合法上下文锚点 + 连字符订单号）',()=>{
+ const ordinary:string[]=[];
+ const topics=['今天天气不错','帮我查一下附近的粤菜馆','明天晚上七点四个人订位','排队要多久','快递到哪了'];
+ // 诱饵：exotic Cf 夹在普通文本/普通数字组里，剥离后不得拼出证件号形态。
+ for(const cp of exoticCfResidual){const ch=String.fromCodePoint(cp);
+  for(const t of topics)ordinary.push([...t].join(ch)+'，123456');
+  ordinary.push(`订单号 12${ch}34${ch}56${ch}78${ch}90${ch}12 共 3 件`);
+  ordinary.push(`138${ch}0000${ch}0000`);
+ }
+ // 连字符订单号锚点：合法负样本。过度剥离连字符会把分段数字拼成 18 位证件号 → 误判。
+ ordinary.push('订单 110101-19900212-001X 共3件','快递单号 110101-1990-0212-001X','订单 110101-19900212-0019 共1件');
+ // 合法上下文锚点：这些格式字符在真实文本里与阿拉伯-印度数字/卡伊提数字/埃及圣书体/叙利亚文共用，
+ // 剥离它们不得把普通文本误判为私密资料（这些数字 NFKC 不折叠成 ASCII，故不会拼出证件号）。
+ ordinary.push('\u0600\u0661\u0662\u0663','\u06dd\u0661\u0662','\u{110bd}\u{11066}\u{11067}',
+  '\u{13430}\u{13000}\u{13431}','\u070f\u0710\u0712');
+ // CJK/emoji/全角/合法标点/variation selector 锚点（既有处理不得回归）。
+ ordinary.push('🍜📱✅ 中文测试','第１名，１００元','中文，。！？；：（）【】','e\u0301a\u0308o\u0303','\ufe0f🍜');
+ assert.ok(ordinary.length>150,'生成器规模不足');
+ const falsePositives=ordinary.filter(t=>looksLikePrivateIdentity(t));
+ assert.deepEqual(falsePositives,[],`exotic Cf 正常文本误判 ${falsePositives.length}/${ordinary.length}`);
+});

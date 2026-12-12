@@ -1,0 +1,19 @@
+### Mutation A: revert \p{Cf} extension (strip = DICP + U+2800 + FFF9-FFFB only)
+--- regression detection test ---
+✖ exotic Cf（非 Default_Ignorable）夹在数字间必须被识别：裸号/带标签/护照号 (2.126625ms)
+ℹ tests 1
+ℹ pass 0
+ℹ fail 1
+✖ failing tests:
+✖ exotic Cf（非 Default_Ignorable）夹在数字间必须被识别：裸号/带标签/护照号 (2.126625ms)
+  AssertionError [ERR_ASSERTION]: U+0600 裸号数字间应识别
+--- property tests ---
+✖ exotic Cf 夹在数字间必须被识别（裸号/带标签/护照号） (3.504292ms)
+✔ exotic Cf 夹在普通文本/连字符订单号里不得误判 (5.296167ms)
+✖ 整个 Cf 剥离面（含 DICP 与显式例外）夹在数字间必须被识别 (0.308833ms)
+ℹ tests 3
+ℹ pass 1
+ℹ fail 2
+✖ failing tests:
+✖ exotic Cf 夹在数字间必须被识别（裸号/带标签/护照号） (3.504292ms)
+✖ 整个 Cf 剥离面（含 DICP 与显式例外）夹在数字间必须被识别 (0.308833ms)

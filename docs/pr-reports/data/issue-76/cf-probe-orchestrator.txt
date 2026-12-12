@@ -1,0 +1,4 @@
+# 编排者独立 Cf 绕过探针复跑（合成夹具，非真实证件）
+BEFORE（verify2 @#72，identity.ts == 基线 85609a3）：total: 29 evaded(any-vector): 29
+AFTER（verify3 @#76 2b81e38）：total: 29 evaded(any-vector): 0
+结论：29 个非 DICP 的 Cf 残差码点修复前全部可绕过（裸号/带标签/护照号三向量），修复后全部被识别。与实现者 cf-probe-before/after.txt 一致。
