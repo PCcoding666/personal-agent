@@ -367,7 +367,7 @@ export function createConversation({messages, inbox, inquiryDock, onOpenTask, on
     const canSelect = writable() && !message.imported;
     updateSlot(row, JSON.stringify([message, canSelect]), () => {
       row.className = ['msg', message.role === 'user' ? 'user' : '', message.imported ? 'imported' : ''].filter(Boolean).join(' ');
-      const caption = [message.role === 'user' ? '你' : 'PA', timestamp(message.at), message.imported && '历史对话'].filter(Boolean).join(' · ');
+      const caption = [message.role === 'user' ? '你' : 'PA', timestamp(message.at), message.imported && '微信历史 · 操作请回微信'].filter(Boolean).join(' · ');
       const body = message.nearbyCard ? nearbyResult(message, canSelect, scopedSend(sessionId))
         : message.role === 'user' ? element('div', 'message-text', message.text) : prose('message-text', message.text);
       if (message.status==='expired') return [element('div','who',caption),body,

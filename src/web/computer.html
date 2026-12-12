@@ -191,12 +191,12 @@ function renderRun() {
   const parts = [h('h2', {}, live ? '当前任务' : '任务记录'), h('div', { class: 'row', style: 'margin-top:0;align-items:flex-start' }, h('div', { class: 'goal' }, run.goal), h('span', { class: 'chip ' + run.status }, STATUS[run.status] || run.status))];
   if (run.status === 'waiting_user' && run.question) {
     const input = h('input', { type: 'text', 'aria-label': '你的回答', placeholder: run.takeover ? '在桌面上处理完后，回复「好了」' : '你的回答' });
-    const target=run.id;
+    const target=run.id,question=run.question,steps=run.steps;
     input.dataset.task=target;input.dataset.prompt=run.question;
     const send = async () => {
       if(!input.value.trim()||!canWrite()||answering||target!==selected||pendingStops.has(target))return;
       answering=true;syncControls();
-      try {await api('runs/'+target+'/answer',{text:input.value});input.value='';}
+      try {await api('runs/'+target+'/answer',{text:input.value,question,steps});input.value='';}
       catch {setFlash('回复结果待确认，请先核对当前问题。','warn');}
       finally {await pollRun();answering=false;syncControls();}
     };

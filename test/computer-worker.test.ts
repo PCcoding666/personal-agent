@@ -243,6 +243,49 @@ test('云电脑任务：回答时刚好连不上，回答不会丢，连上后�
   assert.equal(task().state, 'done');
 });
 
+test('云电脑回答在发送前已过期，刷新新问题，不把旧答复送到新问题',async()=>{
+  const {app,cloud,tick,task}=await start({approval:{auto:true}});
+  try {
+    await app.control.ingest(dm('用云电脑查一下需要确认的事情'));
+    await app.control.idle();
+    const id=cloud.only.id;
+    cloud.set(id,'waiting_user',{question:'预览吗？',steps:1});
+    await tick();
+    cloud.set(id,'waiting_user',{question:'继续吗？',steps:1});
+    await app.control.command('me',{type:'answer',taskId:task().id,text:'是',cmdId:'stale'});
+    await app.control.idle();
+    assert.deepEqual(cloud.answers,[]);
+    assert.equal(task().state,'waiting_user');
+    assert.match(app.last()!.text,/继续吗/);
+    await app.control.command('me',{type:'answer',taskId:task().id,text:'否',cmdId:'fresh'});
+    await app.control.idle();
+    assert.deepEqual(cloud.answers,['否']);
+  } finally {await app.close();}
+});
+
+test('云电脑断联重发前核对步骤，文本相同但已换步时丢弃待发回答',async()=>{
+  const {app,cloud,tick,task}=await start({approval:{auto:true}});
+  try {
+    await app.control.ingest(dm('用云电脑查一下需要确认的事情'));
+    await app.control.idle();
+    const id=cloud.only.id;
+    cloud.set(id,'waiting_user',{question:'继续吗？',steps:2});
+    await tick();
+    cloud.down=true;
+    await app.control.command('me',{type:'answer',taskId:task().id,text:'是',cmdId:'offline'});
+    await app.control.idle();
+    const checkpoint=()=>app.store.getTask(task().id)!.checkpoint as any;
+    assert.equal(checkpoint().pendingAnswer,'是');
+    cloud.down=false;
+    cloud.set(id,'waiting_user',{question:'继续吗？',steps:3});
+    await tick();
+    assert.equal(checkpoint().pendingAnswer,undefined);
+    assert.equal(checkpoint().questionStep,3);
+    assert.deepEqual(cloud.answers,[]);
+    assert.equal(task().state,'waiting_user');
+  } finally {await app.close();}
+});
+
 test('云电脑任务：提交的答复丢了之后取消，按任务的幂等键把云端那个 run 停掉', async () => {
   const { app, cloud, task } = await start({ approval: { auto: true } });
   cloud.loseSubmitReply = true;

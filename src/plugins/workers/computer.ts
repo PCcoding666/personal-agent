@@ -24,6 +24,8 @@ interface Checkpoint {
   runId?: string;
   cursor?: number;
   question?: string;
+  questionStep?: number;
+  questionTakeover?: boolean;
   /** 用户的回答还没送到云端（当时连不上），下次回查时重送 */
   pendingAnswer?: string;
   unreachableSince?: string;
@@ -34,6 +36,12 @@ const short = (s: string, n: number) => (s.length > n ? `${s.slice(0, n)}…` : 
 
 /** 一个任务在云端只对应一个 run：用任务 ID 当幂等键，取消时不知道 run ID 也能按它找到。 */
 export const idempotencyKey = (task: Pick<Task, 'id'>) => `task:${task.id}`;
+
+/** Identical wording can recur in a later step. Refresh older unversioned waits before answering. */
+function sameQuestion(cp:Checkpoint, run:Run):boolean {
+  return run.id===cp.runId && run.status==='waiting_user' && !!cp.question && run.question===cp.question &&
+    cp.questionStep!==undefined && run.steps===cp.questionStep && !!run.takeover===cp.questionTakeover;
+}
 
 export function formatComputerResult(run: Run, name: string): string {
   const seconds = run.startedAt && run.endedAt ? Math.round((Date.parse(run.endedAt) - Date.parse(run.startedAt)) / 1000) : undefined;
@@ -105,18 +113,23 @@ export async function computerTask(task: Task, cp: Checkpoint, answers: string[]
   }
 
   let run: Run;
+  // Connecting itself can fail. Keep the answer tied to the original question until we can check it.
+  if (answers.length && cp.question) cp.pendingAnswer = answers.at(-1);
   try {
     const client = await computer.client();
     tools.mobileSignal?.throwIfAborted();
-    // 先记进检查点再送：这时连不上的话，下次回查会重送，回答不会丢。
-    if (answers.length && cp.question) cp.pendingAnswer = answers.at(-1);
     if (cp.pendingAnswer !== undefined) {
-      // 任务已经不在等回答（比如被停掉）时云端会拒绝，按最新状态处理即可。
-      await client.answer(cp.runId, cp.pendingAnswer).catch((e) => {
-        if (e instanceof ComputerUnreachable) throw e;
-      });
+      const current = await client.run(cp.runId);
+      tools.mobileSignal?.throwIfAborted();
+      if (sameQuestion(cp,current)) {
+        await client.answer(cp.runId, cp.pendingAnswer).catch((e) => {
+          if (e instanceof ComputerUnreachable) throw e;
+        });
+      }
       cp.pendingAnswer = undefined;
       cp.question = undefined;
+      cp.questionStep = undefined;
+      cp.questionTakeover = undefined;
     }
     const page = await client.events(cp.runId, cp.cursor ?? 0);
     tools.mobileSignal?.throwIfAborted();
@@ -157,8 +170,10 @@ export async function computerTask(task: Task, cp: Checkpoint, answers: string[]
       return { status: 'failed', traceStatus: run.status === 'failed' ? 'error' : 'incomplete', error: `${name}：${reason}${partial}\n（轨迹：pa computer show ${run.id}）` };
     }
     case 'waiting_user': {
-      if (run.question && run.question !== cp.question) {
+      if (run.question && !sameQuestion(cp,run)) {
         cp.question = run.question;
+        cp.questionStep = run.steps;
+        cp.questionTakeover = !!run.takeover;
         const page = opts.workbenchUrl?.();
         const how = run.takeover
           ? `\n\n需要你到云桌面上亲自操作：${page ? `打开 ${page}` : '运行 pa computer open'}，切到「手动接管」，做完后切回「云端接管」，再回复我「好了」。接管期间 Agent 不操作也不截图。`
@@ -248,7 +263,7 @@ export async function wakeAnsweredComputerTasks(tasks: Task[], opts: ComputerWor
     for (const t of waiting) {
       const cp = t.checkpoint as Checkpoint;
       const run = await client.run(cp.runId!);
-      if (run.status === 'waiting_user' && run.question === cp.question) continue;
+      if (sameQuestion(cp,run)) continue;
       wake(t.id);
       woken++;
     }

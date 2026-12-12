@@ -144,7 +144,11 @@ test('工作台云电脑页：切换控制权、停止和回答只接受本页�
     assert.equal((await p.post('/api/computer/control', { mode: 'robot' }, p.server.url)).status, 400);
     assert.equal((await p.post(`/api/computer/runs/${RUN_ID}/stop`, {}, p.server.url)).body.confirmed, true);
     assert.equal((await p.post(`/api/computer/runs/${RUN_ID}/answer`, { text: ' ' }, p.server.url)).status, 400);
-    await p.post(`/api/computer/runs/${RUN_ID}/answer`, { text: '好了' }, p.server.url);
+    p.cloud.run.status='waiting_user';
+    p.cloud.run.question='可以继续吗？';
+    assert.equal((await p.post(`/api/computer/runs/${RUN_ID}/answer`,{text:'好了',question:'上一题',steps:1},p.server.url)).status,409);
+    assert.equal((await p.post(`/api/computer/runs/${RUN_ID}/answer`,{text:'好了'},p.server.url)).status,409);
+    await p.post(`/api/computer/runs/${RUN_ID}/answer`, { text: '好了',question:'可以继续吗？',steps:1 }, p.server.url);
     assert.deepEqual(p.cloud.calls, ['control human', `stop ${RUN_ID}`, `answer ${RUN_ID} 好了`], '没有本机任务认领的云端任务，直接转给云端');
   } finally {
     p.server.close();
@@ -162,7 +166,7 @@ test('工作台云电脑页：在页面上回答或停止本机任务提交的�
     assert.equal(p.task().state, 'waiting_user');
 
     // 在页面的「回答」框里答，而不是在对话里答。
-    const answered = await p.post(`/api/computer/runs/${RUN_ID}/answer`, { text: '继续' }, p.server.url);
+    const answered = await p.post(`/api/computer/runs/${RUN_ID}/answer`, { text: '继续',question:'要继续吗？',steps:1 }, p.server.url);
     assert.equal(answered.status, 200);
     assert.deepEqual(p.cloud.calls.filter((c) => c.startsWith('answer')), [`answer ${RUN_ID} 继续`], '回答只送到云端一次');
     assert.equal(p.task().state, 'waiting_event', '本机任务不再停在等你回答，会继续回查并把结论带回对话');

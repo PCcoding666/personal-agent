@@ -101,16 +101,19 @@ export class LocalLab {
   private events(id:string):any[] {
     const s=this.session(id);const seed:number[]=JSON.parse(s.seed_events);
     const rows=this.app.store.db.prepare('SELECT * FROM events WHERE source=? AND owner_id=? ORDER BY id').all(`lab:${id}`,this.app.config.owner.id) as any[];
+    const frozen=seed.length?this.app.store.db.prepare('SELECT reply_ids FROM lab_imports WHERE session_id=?').get(id):undefined;
+    const replyIds=frozen?new Set<number>(JSON.parse(String(frozen.reply_ids))):undefined;
     const old=seed.map(n=>this.app.store.db.prepare('SELECT * FROM events WHERE id=? AND owner_id=?').get(n,this.app.config.owner.id)).filter(Boolean) as any[];
+    for(const row of old)if(replyIds){row.replyIds=replyIds;row.task_id=null;}
     return [...old,...rows];
   }
   private replyEntry(row:any, id:string, imported:boolean) {
     const message:OutboundMessage=JSON.parse(row.body);
-    const text=protectedText(message.text);
+    const text=imported&&containsSensitivePreference(message.text??'')?privateInputNotice:protectedText(message.text);
     const approval=message.approvalId&&message.taskId&&!imported&&this.ownsTask(id,message.taskId)
       ?this.app.store.getTask(message.taskId):undefined;
     const wait=approval&&labTaskWait(this.app,approval);
-    const previewImage=(!message.approvalId||!!wait&&wait.approvalId===message.approvalId&&wait.waitImage===message.data?.previewImage)&&typeof message.data?.previewImage==='string'&&/^\/api\/lab\/evidence\/\d{4}-\d{2}-\d{2}T[\dTZ.-]+-[a-f0-9]{8}\/(?:final|\d{3}-[a-z-]+)\.png$/.test(message.data.previewImage)
+    const previewImage=!imported&&(!message.approvalId||!!wait&&wait.approvalId===message.approvalId&&wait.waitImage===message.data?.previewImage)&&typeof message.data?.previewImage==='string'&&/^\/api\/lab\/evidence\/\d{4}-\d{2}-\d{2}T[\dTZ.-]+-[a-f0-9]{8}\/(?:final|\d{3}-[a-z-]+)\.png$/.test(message.data.previewImage)
       ?message.data.previewImage:undefined;
     const entry={id:`m${row.id}`,at:row.created_at,role:'assistant',text,type:message.type,taskId:message.taskId,approvalId:message.approvalId,requestId:isRequestId(message.requestId)?message.requestId:undefined,imported,...(previewImage?{previewImage}:{})};
     const card=message.nearbyCard;
@@ -128,9 +131,12 @@ export class LocalLab {
     for(const e of events) {
       const data=JSON.parse(e.body);const imported=e.source!==`lab:${id}`;
       const requestId=isRequestId(e.request_id)?e.request_id:(isRequestId(data.requestId)?data.requestId:undefined);
-      entries.push({id:`e${e.id}`,at:e.received_at,role:'user',text:protectedText(data.text),status:e.status,imported,taskId:e.task_id,...(!imported?{clientId:e.external_id}:{}),requestId});
+      entries.push({id:`e${e.id}`,at:e.received_at,role:'user',text:imported&&containsSensitivePreference(data.text??'')?privateInputNotice:protectedText(data.text),status:e.status,imported,taskId:e.task_id,...(!imported?{clientId:e.external_id}:{}),requestId});
       const replies=this.app.store.db.prepare('SELECT m.* FROM messages m JOIN execution_trace_messages em ON em.message_id=m.id WHERE em.event_id=? AND m.owner_id=? ORDER BY m.id').all(e.id,this.app.config.owner.id) as any[];
-      for(const r of replies) entries.push(this.replyEntry(r,id,imported));
+      for(const r of replies) {
+        if(imported&&e.replyIds&&!e.replyIds.has(r.id))continue;
+        entries.push(this.replyEntry(r,id,imported));
+      }
     }
     // Control answers can own the final reply; retain them through local metadata.
     const local=this.app.store.db.prepare("SELECT * FROM messages WHERE json_valid(body) AND json_extract(body,'$.data.localSession')=? AND owner_id=? ORDER BY id").all(id,this.app.config.owner.id) as any[];
@@ -307,7 +313,7 @@ export class LocalLab {
     const events=this.events(id);const tasks=[...new Set(events.map(e=>e.task_id).filter(Boolean))]
       .map(t=>this.app.store.getTask(String(t))).filter(t=>t?.ownerId===this.app.config.owner.id);
     const traceIds=new Set<string>();
-    if(!workspace)for(const e of events){const t=this.app.control.trace.lookup(`event:${e.id}`);if(t)traceIds.add(t);}
+    if(!workspace)for(const e of events){if(e.replyIds)continue;const t=this.app.control.trace.lookup(`event:${e.id}`);if(t)traceIds.add(t);}
     const trace=[...traceIds].flatMap(id=>this.app.store.db.prepare('SELECT * FROM execution_trace WHERE trace_id=? ORDER BY started_at').all(id)).map((r:any)=>({id:r.step_id,at:r.started_at,name:r.name,phase:r.category,attempt:r.attempt,status:r.status,durationMs:r.duration_ms,reason:r.reason_code,traceId:r.trace_id}));
     const approvals=(this.app.store.db.prepare(`SELECT a.id,a.task_id,a.summary,a.expires_at FROM approvals a
       JOIN tasks t ON t.id=a.task_id AND t.owner_id=a.owner_id
@@ -389,12 +395,13 @@ export class LocalLab {
           this.requireTaskPerm(guest);
           if(this.guestSessions(guest).size>=SESSION_LIMIT)throw new Denied('对话数量已达上限');
         }
-        let seed:number[]=[],importTitle=NEW_TITLE;
+        let seed:number[]=[],importTitle=NEW_TITLE,replyIds:string|undefined;
         if(input.importWeixin!==undefined||input.resumeRecent===true){
           adminOnly();
           const selected=importWeixin(this.app,input.importWeixin);
           seed=selected.seed;
-          importTitle=selected.title;
+          importTitle=selected.title||NEW_TITLE;
+          replyIds=selected.replyIds;
           if(selected.existing){json(res,200,{id:selected.existing,reused:true,imported:seed.length});return true;}
         }
         if(!seed.length && input.reuseEmpty===true) {
@@ -404,7 +411,15 @@ export class LocalLab {
             AND NOT EXISTS (SELECT 1 FROM events e WHERE e.source='lab:'||s.id) AND s.principal IS ? ORDER BY s.created_at DESC LIMIT 1`).get(NEW_TITLE,guest?.id??null) as {id:string}|undefined;
           if(spare){json(res,200,{id:spare.id,reused:true,imported:0});return true;}
         }
-        this.app.store.db.prepare('INSERT INTO lab_sessions(id,title,created_at,updated_at,seed_events,principal) VALUES (?,?,?,?,?,?)').run(id,seed.length?importTitle:NEW_TITLE,now,now,JSON.stringify(seed),guest?.id??null);json(res,201,{id,imported:seed.length});return true;
+        const db=this.app.store.db;
+        db.exec('BEGIN');
+        try{
+          db.prepare('INSERT INTO lab_sessions(id,title,created_at,updated_at,seed_events,principal) VALUES (?,?,?,?,?,?)')
+            .run(id,seed.length?importTitle:NEW_TITLE,now,now,JSON.stringify(seed),guest?.id??null);
+          if(replyIds)db.prepare('INSERT INTO lab_imports VALUES(?,?)').run(id,replyIds);
+          db.exec('COMMIT');
+        }catch(error){db.exec('ROLLBACK');throw error;}
+        json(res,201,{id,imported:seed.length});return true;
       }
       if(path==='/api/lab/private-profile/request' && req.method==='POST'){
         adminOnly();
@@ -488,6 +503,7 @@ export class LocalLab {
         for(const stale of this.app.store.db.prepare("SELECT id FROM events WHERE source=? AND owner_id=? AND status='new'")
           .all(`lab:${id}`,this.app.config.owner.id) as {id:number}[]) this.app.store.setEventStatus(stale.id,'ignored');
         this.app.store.db.prepare('DELETE FROM lab_sessions WHERE id=?').run(id);
+        this.app.store.db.prepare('DELETE FROM lab_imports WHERE session_id=?').run(id);
         json(res,200,{deleted:true});return true;
       }
       if(action==='wake') {
@@ -514,7 +530,7 @@ export class LocalLab {
         if(guest)this.countChat(guest);
         const existing=this.app.store.getEventByExternalId(`lab:${id}`,input.clientId);
         const requestId=existing?.requestId ?? newRequestId();
-        const context=messages.filter(m=>m.imported).slice(-20).map(m=>({role:m.role,content:m.text}));
+        const context=messages.filter(m=>m.imported&&m.text!==privateInputNotice).slice(-20).map(m=>({role:m.role,content:m.text}));
         const pending=this.app.control.ingest({source:`lab:${id}`,externalId:input.clientId,ownerId:this.app.config.owner.id,senderId:this.app.config.owner.id,kind:'dm',text:text.trim(),requestId,payload:{conversationContext:context,...(nearbySelection?{nearbySelection}:{})}});
         this.app.store.db.prepare("UPDATE lab_sessions SET updated_at=?,title=CASE WHEN title=? THEN ? ELSE title END WHERE id=?").run(this.app.now().toISOString(),NEW_TITLE,text.trim().slice(0,32),id);
         void pending.catch(e=>this.app.control.log(`[${requestId}] 工作台路由失败：${e.message}`));

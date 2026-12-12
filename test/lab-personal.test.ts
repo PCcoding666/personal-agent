@@ -285,9 +285,14 @@ test('微信预览列出关联回复，新回复到达后重看，敏感内容�
   const topic=(await req('personal/weixin')).body.topics[0];
   assert.equal(topic.events[0].replyCount,1);
   assert.equal(topic.events[0].latestReply,'有两班机票');
+  const frozen=await req('sessions',{importWeixin:{token:topic.token,hours:4,ids:[event.id]}});
+  assert.equal(frozen.status,201);
   reply('第一班 9 时出发');
   const stale=await req('sessions',{importWeixin:{token:topic.token,hours:4,ids:[event.id]}});
   assert.equal(stale.status,400);
   reply('密码：仅用于测试');
+  reply('以 test@example.invalid 为首选邮箱');
+  const history=await req('sessions/'+frozen.body.id+'?view=workspace');
+  assert.deepEqual(history.body.messages.map((m:any)=>m.text),['查一班机票','有两班机票']);
   assert.deepEqual((await req('personal/weixin')).body.topics,[]);
 });

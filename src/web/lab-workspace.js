@@ -74,7 +74,7 @@ async function api(path,method='GET',body,timeoutMs=15000) {
   const timer=setTimeout(()=>controller.abort(),timeoutMs);
   try {
     const response=await fetch(path,{method,cache:'no-store',signal:controller.signal,headers:body?{'content-type':'application/json'}:{},body:body?JSON.stringify(body):undefined});
-    if(response.status===401){document.body.replaceChildren();location.assign('/login');throw Object.assign(Error('请先登录'),{status:401});}
+    if(response.status===401){document.body.hidden=true;document.body.inert=true;location.assign('/login');throw Object.assign(Error('请先登录'),{status:401});}
     const result=await response.json();
     if(!response.ok||result.outcome==='error') throw Object.assign(Error(result.error||'请求未成功'),{status:response.status,privateInput:result.privateInput});
     return result;
@@ -298,7 +298,7 @@ async function load() {
     if(version!==generation||epoch!==connectionEpoch)return;
     const identity=JSON.stringify([viewer.role,viewer.subject,viewer.perms]);
     if(viewerIdentity&&identity!==viewerIdentity){
-      document.body.replaceChildren();location.reload();return;
+      document.body.hidden=true;document.body.inert=true;location.reload();return;
     }
     viewerIdentity=identity;
     document.body.classList.toggle('guest',viewer.role==='guest');
@@ -327,7 +327,7 @@ async function load() {
     const data=await api('/api/lab/sessions/'+encodeURIComponent(sessionId)+'?view=workspace');
     if(version!==generation||epoch!==connectionEpoch||data.session.id!==sessionId||!navigator.onLine)return;
     if(JSON.stringify([data.viewer.role,data.viewer.subject,data.viewer.perms])!==viewerIdentity){
-      document.body.replaceChildren();location.reload();return;
+      document.body.hidden=true;document.body.inert=true;location.reload();return;
     }
     snapshot=data;fresh=true;lastSync=Date.now();document.body.inert=false;
     $('today-heading').textContent=new Intl.DateTimeFormat('zh-CN',{timeZone:TIME_ZONE,month:'long',day:'numeric',weekday:'long'}).format(new Date());

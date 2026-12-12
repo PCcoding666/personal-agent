@@ -12,6 +12,9 @@ export function initHome(app:App) {
   app.store.db.exec(`CREATE TABLE IF NOT EXISTS lab_seen (
     viewer TEXT NOT NULL, task_id TEXT NOT NULL, revision TEXT NOT NULL, PRIMARY KEY(viewer,task_id)
   );
+  CREATE TABLE IF NOT EXISTS lab_imports(
+    session_id TEXT PRIMARY KEY, reply_ids TEXT NOT NULL
+  );
   CREATE INDEX IF NOT EXISTS lab_message_task ON messages(owner_id,json_extract(body,'$.taskId')) WHERE json_valid(body);`);
 }
 const clean=(v:unknown)=>typeof v==='string' && !containsSensitivePreference(v) ? safeLabText(v) : undefined;

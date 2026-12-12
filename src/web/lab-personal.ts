@@ -67,9 +67,16 @@ export function importWeixin(app: App, selection: any) {
   if (!Array.isArray(ids) || !ids.length || ids.length > group.events.length) throw new Error('请选择要导入的消息');
   const seed = group.events.filter(e => ids.includes(e.id)).map(e => e.id);
   if (seed.length !== ids.length) throw new Error('只能选择当前微信话题内的消息');
-  const existing = app.store.db.prepare('SELECT id FROM lab_sessions WHERE principal IS NULL AND seed_events=? ORDER BY created_at DESC LIMIT 1')
-    .get(JSON.stringify(seed));
-  return {seed, title: '微信 · ' + group.title, existing: existing && String(existing.id)};
+  // Freeze the set of replies at confirmation. No later channel messages may enter
+  // this conversation or its model context through a shared trace.
+  const replyIds=JSON.stringify(app.store.db.prepare(`SELECT em.message_id AS id
+    FROM execution_trace_messages em JOIN messages m ON m.id=em.message_id
+    WHERE m.owner_id=? AND em.event_id IN (SELECT value FROM json_each(?)) ORDER BY em.message_id`)
+    .all(app.config.owner.id,JSON.stringify(seed)).map(r=>Number(r.id)));
+  const existing = app.store.db.prepare(`SELECT s.id FROM lab_sessions s JOIN lab_imports i ON i.session_id=s.id
+    WHERE s.principal IS NULL AND s.seed_events=? AND i.reply_ids=? ORDER BY s.created_at DESC LIMIT 1`)
+    .get(JSON.stringify(seed),replyIds);
+  return {seed, replyIds, title: '微信 · ' + group.title, existing: existing && String(existing.id)};
 }
 
 function preferences(app: App) {
