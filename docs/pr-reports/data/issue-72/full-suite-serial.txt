@@ -1,0 +1,8 @@
+# 编排者串行全量（verify2，CI=true，--test-concurrency=1，含 test/property/）
+ℹ tests 395
+ℹ pass 394
+ℹ fail 0
+ℹ skipped 1
+ℹ duration_ms 130854.143541
+exit=0
+1 跳过=既有 W-1（分支基于 85609a3，#73 未合并，正确）；实现者并行跑亦 395/394/0/1
