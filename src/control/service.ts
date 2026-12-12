@@ -4,7 +4,8 @@ import type { InboundEvent, StoredEvent, Task, WorkerOutcome, RouterDecision } f
 import { existsSync, readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
-import type { PluginContext, OutboundMessage, WorkerTools, RouterContext } from '../core/plugin.ts';
+import type { PluginContext, OutboundMessage, WorkerTools, RouterContext, StopReceipt } from '../core/plugin.ts';
+import { availableFrame, validWritePreview, type Preview, type WriteCheckpoint } from './mobile-preview.ts';
 import type { AppConfig } from '../core/config.ts';
 import { MESSAGE_DISCARDED, Store, type Clock, type PendingMessage } from './store.ts';
 import { mobileControlPaused, probeScreenUnlock, type UnlockProbe } from '../mobile/screen-unlock.ts';
@@ -12,6 +13,7 @@ import { programFilter } from './filter.ts';
 import { Access } from './access.ts';
 import { ProfileInbox, looksLikePrivateIdentity, privateInputNotice } from '../private/inbox.ts';
 import { holdPath } from '../private/broker.ts';
+import { initPersonal, recordPreferenceRead, recordQueue } from './personal.ts';
 import { CaseManager } from '../events/cases.ts';
 import { ExecutionTrace, isRequestId, newRequestId } from './trace.ts';
 import { NEARBY_SELECTION_TTL_MS, nearbySelectionDecision } from './nearby-selection.ts';
@@ -87,6 +89,26 @@ function usesMobileNow(task?: Task): boolean {
   return Array.isArray(steps) && steps[idx]?.tool === 'mobile_task';
 }
 
+const verificationDone = /^(?:好了|已完成|完成了|验证好了|验证码好了|已验证|ok了)[。！!\s]*$/i;
+
+function resumedCheckpoint(cp: Record<string, any>) {
+  const resumed = {
+    humanVerification:false, waitReason:undefined, waitPrompt:undefined, waitContext:undefined,
+    humanResumeAttempt:(cp.humanResumeAttempt ?? 0)+1,
+  };
+  return { ...cp, ...resumed, ...(cp.subCheckpoint ? {subCheckpoint:{...cp.subCheckpoint,...resumed}} : {}) };
+}
+
+function rejectedSummary(task: Task) {
+  const cp = task.checkpoint as {previewResult?: Preview} | undefined;
+  switch (cp?.previewResult?.writeAction) {
+    case 'add_to_cart': return '已拒绝，未加入购物车。';
+    case 'checkout_preview': return '已拒绝，未进入结算确认页。';
+    case 'free_booking': return '已拒绝，未提交预订。';
+    default: return '已拒绝，未执行这次操作。';
+  }
+}
+
 export class ControlService {
   readonly trace: ExecutionTrace;
   readonly access: Access;
@@ -98,9 +120,10 @@ export class ControlService {
   private sendingUnlockNotice = new Set<number>();
   private running = new Set<string>(); // 运行中的 taskId
   private taskLogs = new Map<string, string[]>(); // 运行中任务的最近进度日志
-  private mobileCancellations = new Map<string,AbortController>();
+  private taskCancellations = new Map<string,AbortController>();
   readonly unavailableRunners = new Map<string, string>(); // 运行时发现不可用的执行器 → 原因
   private inflight = new Set<Promise<void>>();
+  private checkingStops = new Set<string>();
   private localRouting = new Map<string,Promise<IngestResult>>();
   private requests = new Map<number,'queued'|'routing'>();
   private logs: string[] = [];
@@ -126,6 +149,7 @@ export class ControlService {
     this.access = new Access(store.db, now);
     this.profiles = new ProfileInbox(this);
     this.cases = new CaseManager(this);
+    initPersonal(store.db);
     this.preferences = new PreferencesStore(defaultPreferencesPath(config.dbPath, config.preferencesFile));
     const phoneHealthFile = config.dbPath !== ':memory:' ? join(dirname(config.dbPath), 'phone-health.json') : undefined;
     this.health = new RuntimeHealthCache({ phoneHealthFile, now });
@@ -155,7 +179,7 @@ export class ControlService {
       requestId: event?.requestId,
       traceId: event ? this.trace.lookup(`event:${event.id}`) : undefined,
       trackedCases:()=>guest?[]:this.cases.list(),
-      preferences:()=>guest?undefined:(this.preferences.loadForRouter()||undefined),
+      preferences:()=>guest?undefined:recordPreferenceRead(this.store.db,this.config.owner.id,this.now(),this.preferences.loadForRouter()),
       runtimeState:()=>({observedAt:this.now().toISOString(),routerModel:guest?'PA':this.config.router.model,mobileModel:guest?'PA':this.config.mobile.model||this.config.worker.model,mobileEnabled:this.config.mobile.enabled,
         mobileVision:this.config.mobile.vision===true,
         computerEnabled:!guest&&this.config.computer.enabled,...(guest?{allowedMobileApps:guest.perms.apps}:{}),
@@ -220,7 +244,7 @@ export class ControlService {
   private mobileWaitReason(task: Task): MobileWait | undefined {
     if (!usesMobileNow(task)) return;
     if (task.wakeAt && task.wakeAt>this.now().toISOString()) return 'mobile_busy';
-    if ([...this.running].some(id => usesMobileNow(this.store.getTask(id)))) return 'mobile_busy';
+    if ([...this.running].some(id => id!==task.id && usesMobileNow(this.store.getTask(id)))) return 'mobile_busy';
     const mobile=this.config.mobile;
     if (mobile.enabled) {
       if (existsSync(holdPath(mobile))) return 'mobile_paused';
@@ -231,9 +255,10 @@ export class ControlService {
       }
     }
     const otherWaiting=this.store.activeTasks(task.ownerId).some(other => other.id!==task.id &&
-      other.kind==='mobile_task' && other.state==='waiting_user' &&
+      usesMobileNow(other) && other.state==='waiting_user' &&
       (other.checkpoint as {holdMobileQueue?:boolean}|undefined)?.holdMobileQueue===true && !this.closeRevokedGuestTask(other));
     if (otherWaiting) return 'mobile_user_wait';
+    if (this.running.has(task.id)) return; // This step already owns a worker slot.
     const head=this.queuedMobileTasks()[0];
     if (head && head.id!==task.id) return 'mobile_queue';
     if (this.running.size>=this.config.worker.maxConcurrent) return 'worker_capacity';
@@ -358,7 +383,16 @@ export class ControlService {
     const events = this.store.pendingEvents();
     const recoverEvents = async () => {
       await this.closeExpiredApprovals();
-      for (const ev of events) await this.process(ev);
+      for (const ev of events) {
+        // A stale chat that never made it through routing must not silently start
+        // a new real-world action on a later restart. Preserve it in the conversation.
+        if (ev.kind==='dm' && ev.source.startsWith('lab:') && !ev.taskId &&
+            this.now().getTime()-Date.parse(ev.receivedAt)>3600_000) {
+          this.store.setEventStatus(ev.id,'expired');
+          continue;
+        }
+        await this.process(ev);
+      }
     };
     const ownerId = this.config.owner.id;
     if (events.some(ev => ev.ownerId === ownerId && ev.source === 'weixin' && ev.kind === 'dm')) {
@@ -451,13 +485,18 @@ export class ControlService {
 
     // A short completion answer can resume one matching human-verification wait.
     // It never approves a booking/ticket, nor wakes an unrelated waiting task.
-    if(ev.kind==='dm' && /^(?:好了|已完成|完成了|验证好了|验证码好了|已验证|ok了)[。！!\s]*$/i.test(ev.text.trim())) {
+    if(ev.kind==='dm' && verificationDone.test(ev.text.trim())) {
       const waiting=this.tasksForEvent(ev).filter(t=>usesMobileNow(t) && t.state==='waiting_user' && t.waitingFor==='question' && (t.checkpoint as any)?.humanVerification && !this.hasNewerMobileTask(t));
+      if (ev.source.startsWith('lab:') && waiting.length) {
+        this.store.setEventStatus(ev.id,'replied');
+        await this.send(ev.ownerId, {type:'text', text:'请在原任务上确认已完成验证。', requestId:reqId}, this.trace.id(`event:${ev.id}`), ev.id);
+        return {outcome:'routed', decision:'reply', requestId:reqId};
+      }
       if(waiting.length===1) {
         const task=waiting[0],cp=task.checkpoint as any;
         const id=this.trace.lookup(`task:${task.id}`),incoming=this.trace.id(`event:${ev.id}`);
         if(id) {this.trace.merge(incoming,id);this.trace.end(this.trace.start(id,'route','execution',undefined,reqId),'success','human_verification_completed');this.trace.finishWait(id,'success','user_answered');}
-        this.store.updateTask(task.id,{state:'queued',waitingFor:undefined,checkpoint:{...cp,humanVerification:false,waitContext:undefined,humanResumeAttempt:(cp.humanResumeAttempt ?? 0)+1}});
+        this.store.updateTask(task.id,{state:'queued',waitingFor:undefined,checkpoint:resumedCheckpoint(cp)});
         this.deliver(this.store.getTask(task.id)!,ev);
         return {outcome:'routed',decision:'append',taskId:task.id,requestId:reqId};
       }
@@ -561,6 +600,14 @@ export class ControlService {
         if (!task) throw new Error(`Router 指向不存在的任务 ${decision.taskId}`);
         // 访客的指示只能追加到他自己这段对话里的任务，Router 给出别的任务 ID 也不执行。
         if (this.access.guestOfSource(ev.source) && !this.tasksForEvent(ev).some(t => t.id === task.id)) throw new Error('Router 指向了不属于这段对话的任务');
+        const plan=task.checkpoint as any;
+        if (task.kind==='mobile_task' && (plan?.args?.writeAction || decision.args?.writeAction ||
+            plan?.args?.takeTicket || decision.args?.takeTicket || plan?.previewResult || plan?.queuePreview) ||
+            task.kind==='orchestrate' && (plan?.previewResult || plan?.subCheckpoint?.args?.writeAction)) {
+          this.store.setEventStatus(ev.id,'replied');
+          await this.send(ev.ownerId,{type:'text',text:'这次操作的目标已锁定，补充内容没有生效。请先核对原任务，再单独发起新的要求。',requestId:reqId},traceId,ev.id);
+          return {outcome:'routed',decision:'reply',requestId:reqId};
+        }
         const taskTrace=this.trace.lookup(`task:${task.id}`);
         if(traceId && taskTrace) this.trace.merge(traceId,taskTrace);
         else if (reqId && taskTrace) this.trace.link(`request:${reqId}`, taskTrace);
@@ -600,10 +647,58 @@ export class ControlService {
   }
 
   // ---------------- 用户操作 ----------------
+  private saveStop(task: Task, receipt: StopReceipt) {
+    const outcome = receipt.confirmed ? 'stopped' : 'stop_pending';
+    const next = this.store.updateTask(task.id, {
+      outcome, result:receipt.note,
+      wakeAt:receipt.confirmed ? undefined : new Date(this.now().getTime()+30_000).toISOString(),
+      ...(receipt.runId ? {checkpoint:{...(task.checkpoint as object),stopRunId:receipt.runId}} : {}),
+    }, receipt.confirmed);
+    return {state:outcome, result:next.result};
+  }
+
+  /** The local task is terminal. Only a read-only remote status check is allowed now. */
+  async checkStop(ownerId: string, taskId: string) {
+    const task = this.store.getTask(taskId);
+    if (!task || task.ownerId !== ownerId || task.state !== 'cancelled' ||
+      (task.outcome !== 'stop_pending' && task.outcome !== 'stopped')) {
+      return {outcome:'error' as const,error:'没有可查询的停止请求。'};
+    }
+    if (task.outcome === 'stopped' || this.checkingStops.has(taskId)) return {state:task.outcome,result:task.result};
+    this.checkingStops.add(taskId);
+    try {
+      const worker = this.ctx.workers.get(this.config.worker.runtime);
+      const receipt = await worker?.checkStop?.(task).catch(()=>undefined);
+      const status = this.saveStop(task, receipt ?? {confirmed:false,note:'暂时无法确认停止，云端任务可能仍在运行。'});
+      if (receipt?.confirmed) {
+        await this.send(ownerId,{type:'text',text:receipt.note,taskId,requestId:task.requestId,data:quietFor(task)});
+      }
+      return status;
+    } finally {
+      this.checkingStops.delete(taskId);
+    }
+  }
+
   async command(ownerId: string, cmd: UserCommand): Promise<IngestResult | { outcome: 'error'; error: string }> {
     try {
       let taskId: string;
       if (cmd.type === 'approval') {
+        if (typeof cmd.approve!=='boolean') throw new Error('请明确选择批准或拒绝。');
+        const pending = this.store.getApproval(cmd.approvalId);
+        const task = pending && this.store.getTask(pending.task_id);
+        if (!task || task.ownerId!==ownerId || pending.owner_id!==ownerId || pending.state!=='pending' ||
+          pending.expires_at < this.now().toISOString() ||
+          !(task.state==='waiting_user' && task.waitingFor==='approval:'+cmd.approvalId || task.state==='queued' && !task.waitingFor)) {
+          throw new Error('审批已处理或已失效。');
+        }
+        if (this.store.getEventByExternalId('control',cmd.cmdId)) return {outcome:'duplicate'};
+        const cp = task.checkpoint as (WriteCheckpoint & {subCheckpoint?:WriteCheckpoint}) | undefined;
+        const write = task.kind==='orchestrate' ? cp?.subCheckpoint : cp;
+        if (cmd.approve && (cp?.previewResult || write?.previewResult || write?.commitApprovalId) &&
+            (write?.commitApprovalId!==cmd.approvalId || cp?.previewResult?.targetHash!==write.previewResult?.targetHash ||
+             !validWritePreview(write,this.config.mobile,this.trace.lookup('task:'+task.id)))) {
+          throw new Error('操作预览已失效，请重新核对。');
+        }
         const a = this.store.decideApproval(cmd.approvalId, cmd.approve);
         taskId = a.task_id;
         this.log(`审批 ${cmd.approvalId}：${a.state}`);
@@ -612,45 +707,72 @@ export class ControlService {
       } else if (cmd.type === 'cancel') {
         const t = this.store.getTask(cmd.taskId);
         if (!t||t.ownerId!==ownerId) throw new Error(`任务不存在：${cmd.taskId}`);
+        if (['done','failed','cancelled'].includes(t.state)) throw new Error('任务已结束。');
         const traceId=this.trace.lookup(`task:${t.id}`);
         if(traceId) {
           this.trace.finishWait(traceId,'cancelled','user_cancelled');
           const queueStep=this.trace.openStep(traceId,'device_queue');
           if (queueStep) this.trace.end(queueStep,'cancelled','user_cancelled');
         }
-        const cancelled={state:'cancelled' as const};
-        this.store.updateTask(t.id,usesMobileNow(t)?{...cancelled,waitingFor:undefined,wakeAt:undefined}:cancelled,true);
+        const cloud = t.kind==='computer_task' || (t.kind==='orchestrate' && (t.checkpoint as any)?.activeTool==='computer_task');
+        const current = t.kind==='orchestrate' ? (t.checkpoint as any)?.subCheckpoint : t.checkpoint;
+        const unsubmitted = cloud && (t.state==='queued' || t.waitingFor?.startsWith('approval:')) &&
+          !current?.runId && !this.store.db.prepare("SELECT 1 FROM actions WHERE task_id=? AND kind='computer_run'").get(t.id);
+        this.store.updateTask(t.id,{
+          state:'cancelled', waitingFor:undefined,wakeAt:undefined,
+          ...(cloud ? {outcome:'stop_pending',result:'本地已停止，尚未确认云端任务是否停下。'} : {}),
+        },true);
         this.store.unsubscribeTask(t.id);
-        if (t.kind === 'mobile_task' || t.kind === 'orchestrate'){
-          this.mobileCancellations.get(t.id)?.abort();
-          await this.profiles.taskCancelled(t.id);
+        this.taskCancellations.get(t.id)?.abort();
+        if (cloud) this.checkingStops.add(t.id);
+        try {
+          if (t.kind === 'mobile_task' || t.kind === 'orchestrate'){
+            await this.profiles.taskCancelled(t.id);
+          }
+          const receipt:StopReceipt|string|undefined = unsubmitted
+            ? {confirmed:true,note:'云电脑上还没有开始执行，已确保不会再执行。'}
+            : await Promise.resolve().then(() => this.ctx.workers.get(this.config.worker.runtime)?.cancel?.(t)).catch(()=>undefined);
+          const note = typeof receipt==='string' ? receipt : receipt?.note;
+          const stop = cloud ? this.saveStop(t, typeof receipt==='object' ? receipt :
+            {confirmed:false, note:note || '暂时无法确认停止，云端任务可能仍在运行。'}) : undefined;
+          const prefix = stop?.state==='stop_pending' ? '已请求停止' : '已取消任务';
+          const hint = typeof receipt==='object' && this.messageOrigin(t.id)?.source==='cli' ? receipt.cliHint : undefined;
+          const message = hint ? note+hint : note ?? stop?.result;
+          await this.send(ownerId,{type:'text',text:`${prefix}「${t.title}」${message ? '\n'+message : ''}`,taskId:t.id});
+        } finally {
+          this.checkingStops.delete(t.id);
         }
-        // 任务在外部还有在跑的部分（云电脑上的 run）时，让它也停下，并如实说明有没有确认停住。
-        const stopNote = await Promise.resolve().then(() => this.ctx.workers.get(this.config.worker.runtime)?.cancel?.(t)).catch((e: Error) => `停止云端任务时出错：${e.message}`);
-        await this.send(ownerId, { type: 'text', text: `已取消任务「${t.title}」${stopNote ? `\n${stopNote}` : ''}`, taskId: t.id });
         if (usesMobileNow(t)) this.dispatchQueued(ownerId);
         return { outcome: 'routed', decision: 'cancel', taskId: t.id };
       } else {
+        if (this.store.getEventByExternalId('control',cmd.cmdId)) return {outcome:'duplicate'};
         if (looksLikePrivateIdentity(cmd.text)) return { outcome: 'error', error: privateInputNotice };
         taskId = cmd.taskId;
-        if (this.store.getTask(taskId)?.waitingFor==='screen_unlock') {
+        const task=this.store.getTask(taskId),cp=task?.checkpoint as any;
+        if (!task || task.ownerId!==ownerId || task.state!=='waiting_user') throw new Error('没有可回复的任务。');
+        if (task.waitingFor==='screen_unlock') {
           return {outcome:'error',error:'任务正在等待手机解锁，检测到后会自动继续。'};
         }
-        const task=this.store.getTask(taskId),cp=task?.checkpoint as any;
+        if (task.waitingFor!=='question') throw new Error('此任务不接受普通回复。');
         if (cp?.waitReason === 'registration_choice') {
           const name = cmd.text.trim().replace(/^(?:我选|我要|选择|选|要)/u, '').trim();
           if (!cp.registrationChoices?.includes(name)) return { outcome: 'error', error: '请选择报名页上列出的票种。' };
           this.store.updateTask(taskId, { checkpoint: { ...cp, selectedTicket: name, waitReason: undefined } });
         }
-        if((cp?.humanVerification || cp?.waitReason === 'manual_takeover') && task) {
+        if(usesMobileNow(task) && (cp?.humanVerification || cp?.waitReason==='human_verification' || cp?.waitReason==='manual_takeover')) {
           const answer = answerPausedQuestion(cmd.text, cp);
           if (answer) {
             await this.send(ownerId, { type: 'text', text: answer, taskId: task.id, requestId: task.requestId });
             return { outcome: 'routed', decision: 'reply', taskId: task.id };
           }
-        }
-        if(cp?.humanVerification && /^(?:好了|已完成|完成了|验证好了|验证码好了|已验证|ok了)[。！!\s]*$/i.test(cmd.text.trim())) {
-          this.store.updateTask(taskId,{checkpoint:{...cp,humanVerification:false,waitContext:undefined,humanResumeAttempt:(cp.humanResumeAttempt ?? 0)+1}});
+          const text=cmd.text.trim();
+          if (/^(?:取消|算了|不用了|不查了|不做了|放弃|停止|关闭)[。！!\s]*$/u.test(text)) {
+            return this.command(ownerId,{type:'cancel',taskId,cmdId:cmd.cmdId});
+          }
+          if (!verificationDone.test(text) && !(cp.waitReason==='manual_takeover' && text==='继续')) {
+            throw new Error('请先在手机上完成处理，再回复「好了」继续，或取消任务。');
+          }
+          this.store.updateTask(taskId,{checkpoint:resumedCheckpoint(cp)});
         }
         const traceId=this.trace.lookup(`task:${taskId}`);
         if(traceId) this.trace.finishWait(traceId,'success','user_answered');
@@ -666,6 +788,14 @@ export class ControlService {
       });
       if (!ev) return { outcome: 'duplicate' };
       const task = this.store.getTask(taskId)!;
+      if (cmd.type==='approval' && !cmd.approve) {
+        this.store.setEventStatus(ev.id,'delivered',task.id);
+        this.store.enqueueForTask(task.id,ev.id);
+        this.store.takeInbox(task.id);
+        await this.applyOutcome(task,{status:'done',outcome:'rejected',summary:rejectedSummary(task)});
+        this.dispatchQueued(ownerId);
+        return {outcome:'routed',decision:'approval',taskId};
+      }
       this.store.updateTask(task.id, { state: 'queued', waitingFor: undefined });
       this.deliver(this.store.getTask(task.id)!, ev);
       return { outcome: 'routed', decision: cmd.type, taskId };
@@ -700,12 +830,13 @@ export class ControlService {
       return;
     }
     set.add(task.id);
-    this.store.updateTask(task.id, task.kind==='mobile_task' ? {state:'running',waitingFor:undefined,wakeAt:undefined} : {state:'running'}, true);
+    this.store.updateTask(task.id, usesMobileNow(task) ? {state:'running',waitingFor:undefined,wakeAt:undefined} : {state:'running'}, true);
     const traceId=this.trace.lookup(`task:${task.id}`);
     const queueStep=traceId && this.trace.openStep(traceId,'device_queue');
     if (queueStep) this.trace.end(queueStep,'success','device_ready');
     const p = this.runTask(task.id)
       .catch((err) => {
+        if (this.store.getTask(task.id)?.state==='cancelled') return;
         this.log(`${task.requestId ? `[${task.requestId}] ` : ''}Worker 异常：${task.id} ${(err as Error).stack}`);
         this.store.updateTask(task.id, { state: 'failed', result: String(err) });
       })
@@ -744,6 +875,13 @@ export class ControlService {
 
   private async runTask(taskId: string): Promise<void> {
     const task = this.store.getTask(taskId)!;
+    // A crash can leave a dispatched effect without its receipt. A new approval or
+    // plan could change the idempotency key, so stop before invoking any worker.
+    if (this.store.hasUncertainWrite(task.id)) {
+      await this.applyOutcome(task,{status:'failed',outcome:'unknown',traceStatus:'incomplete',
+        error:'上次操作结果不明，请先核对执行记录。不会自动重试。'});
+      return;
+    }
     // 邀请码已吊销或过期：还在排队的访客任务不再执行。
     const revoked = this.access.guestOfTask(taskId);
     if (revoked && !revoked.active) {
@@ -759,7 +897,7 @@ export class ControlService {
       ?? (task.checkpoint as { requestId?: string } | undefined)?.requestId;
     const execTask = requestId && requestId !== task.requestId ? { ...task, requestId } : task;
     this.taskLogs.delete(task.id);
-    if(task.kind==='mobile_task' || task.kind==='orchestrate')this.mobileCancellations.set(task.id,new AbortController());
+    if (['mobile_task','orchestrate','computer_task'].includes(task.kind)) this.taskCancellations.set(task.id,new AbortController());
     const tools = this.makeTools(execTask);
     const reqTag = requestId ? `[${requestId}] ` : '';
     this.log(`${reqTag}Worker 开始：${taskId}（收件 ${inbox.length} 条）`);
@@ -770,7 +908,7 @@ export class ControlService {
       outcome = await runtime.run(execTask, inbox, tools);
       if(span) this.trace.end(span,outcome.status==='failed'?(outcome.traceStatus ?? 'error'):outcome.status==='waiting_user'?'waiting_user':outcome.status==='waiting_device'?'queued':'success',outcome.status);
     } catch(e) {if(span) this.trace.end(span,'error','worker_exception'); throw e;}
-    finally{this.mobileCancellations.delete(task.id);this.taskLogs.delete(task.id);}
+    finally{this.taskCancellations.delete(task.id);this.taskLogs.delete(task.id);}
     // A read-only mobile search may receive time/headcount while it is running.
     // Finish the current read safely, then consume the updated request once.
     const current=this.store.getTask(taskId);
@@ -820,6 +958,9 @@ export class ControlService {
     this.log(`${task.requestId ? `[${task.requestId}] ` : ''}Worker 结束：${task.id} -> ${o.status}`);
     switch (o.status) {
       case 'waiting_device': {
+        // A multi-step task entered a phone step while another task held the device.
+        // The queue owns its wake-up. No device attempt took place and no backoff is needed.
+        if (this.store.getTask(task.id)?.state==='queued') break;
         // The runner confirmed it never acquired the lock, so it is safe to retry.
         const checkpoint=(o.checkpoint??{}) as Record<string,unknown>;
         const latest=this.store.getTask(task.id)?.checkpoint as {args?:unknown}|undefined;
@@ -834,12 +975,12 @@ export class ControlService {
       }
       case 'done':
         if (o.nearbyCard && await this.finishNearbyTask(task, o.summary, o.nearbyCard)) break;
-        this.store.updateTask(task.id, { state: 'done', result: o.summary, checkpoint: undefined }, true);
+        this.store.updateTask(task.id, { state: 'done', outcome:o.outcome, result: o.summary, checkpoint: undefined, waitingFor:undefined, wakeAt:undefined }, true);
         this.store.unsubscribeTask(task.id);
         await this.send(task.ownerId, { type: 'text', text: o.summary, taskId: task.id, requestId: task.requestId, data: quietFor(task) });
         break;
       case 'failed':
-        this.store.updateTask(task.id, { state: 'failed', result: o.error }, true);
+        this.store.updateTask(task.id, { state: 'failed', outcome:o.outcome, result: o.error }, true);
         await this.send(task.ownerId, { type: 'text', text: o.traceStatus==='incomplete' ? o.error : `任务「${task.title}」失败：${o.error}`, taskId: task.id, requestId: task.requestId, data: quietFor(task) });
         break;
       case 'waiting_event':
@@ -866,8 +1007,8 @@ export class ControlService {
         const waitingFor = o.reason === 'approval' ? `approval:${o.approvalId}` : privateWait ? waitReason : o.reason;
         let checkpoint=task.kind==='mobile_task' && (o.checkpoint as any)?.humanVerification
           ? {...(o.checkpoint as any),args:current?.args ?? (o.checkpoint as any).args} : o.checkpoint;
-        if (task.kind==='mobile_task' && o.reason==='question' &&
-          ['human_verification','registration_choice','registration_form'].includes((checkpoint as any)?.waitReason)) {
+        if (usesMobileNow({...task,checkpoint}) && o.reason==='question' &&
+          ['human_verification','manual_takeover','registration_choice','registration_form'].includes((checkpoint as any)?.waitReason)) {
           checkpoint={...(checkpoint as Record<string,unknown>),holdMobileQueue:true};
         }
         if(privateWait)checkpoint={...(checkpoint as Record<string,unknown>),holdMobileQueue:false};
@@ -884,7 +1025,8 @@ export class ControlService {
         if(traceId) this.trace.start(traceId,o.reason==='approval'?'approval_wait':'answer_wait','user_wait',undefined,task.requestId);
         const type = o.reason === 'approval' ? 'approval_card' : 'question';
         const previewMeta = (checkpoint as any)?.previewResult as { runDirName?: string; screenshotFile?: string } | undefined;
-        const previewImage = o.reason === 'approval' && previewMeta?.runDirName && previewMeta?.screenshotFile
+        const previewImage = o.reason === 'approval' && previewMeta?.runDirName && previewMeta?.screenshotFile &&
+          !this.access.guestOfTask(task.id) && availableFrame(this.config.mobile,previewMeta.runDirName,previewMeta.screenshotFile,traceId)
           ? `/api/lab/evidence/${previewMeta.runDirName}/${previewMeta.screenshotFile}`
           : undefined;
         const msgData = task.kind==='mobile_task' && o.reason==='question' && ((o.checkpoint as any)?.humanVerification || (o.checkpoint as any)?.waitReason === 'registration_choice')
@@ -907,7 +1049,17 @@ export class ControlService {
     return {
       publicLookupTrace: publicTraceId ? this.trace.publicLookup(publicTraceId, requestId) : undefined,
       mobilePrivateContext:(task.kind==='mobile_task'||task.kind==='orchestrate')&&task.ownerId===this.config.owner.id&&!guest?{owner:this.profiles.scopeForOwner(),taskId:task.id}:undefined,
-      mobileSignal:this.mobileCancellations.get(task.id)?.signal,
+      recordQueue:task.kind==='mobile_task'&&task.ownerId===this.config.owner.id&&!guest
+        ? queue=>recordQueue(this.store.db,task.ownerId,task.id,this.now(),queue) : undefined,
+      checkpointStep:task.kind==='orchestrate' ? checkpoint=>{
+        if (this.store.getTask(task.id)?.state!=='running') throw new Error('编排已结束');
+        const current=this.store.updateTask(task.id,{checkpoint});
+        const reason=this.mobileWaitReason(current);
+        if (!reason) return true;
+        this.markMobileQueued(current,reason);
+        return false;
+      } : undefined,
+      mobileSignal:this.taskCancellations.get(task.id)?.signal,
       context: {
         search: (q, opts) => useContext ? this.context.search(q, opts) : [],
         recall: (q, opts) => useContext ? this.context.recall(q, opts) : [],
@@ -1003,6 +1155,11 @@ export class ControlService {
   wakeDue(): string[] {
     const nowIso = this.now().toISOString();
     const woken: string[] = [];
+    for (const task of this.store.pendingStops(this.config.owner.id)) {
+      if ((task.wakeAt && task.wakeAt>nowIso) || this.checkingStops.has(task.id)) continue;
+      const check = this.checkStop(task.ownerId,task.id).then(()=>{}).catch(()=>{}).finally(()=>this.inflight.delete(check));
+      this.inflight.add(check);
+    }
     for (const t of this.store.activeTasks()) {
       if (t.state === 'waiting_event' && t.wakeAt && t.wakeAt <= nowIso) {
         this.store.updateTask(t.id, { wakeAt: undefined });

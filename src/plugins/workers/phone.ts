@@ -119,15 +119,14 @@ export async function phoneCall(task: Task, cp: PhoneCheckpoint, answers: string
     const act = tools.actions.prepare('phone_call', cp.approvalId!, plan);
     cp.actionId = act.id;
     if (act.state === 'committed' && act.result) cp.callId = act.result;
-    else if (act.state === 'unknown') return { status: 'waiting_user', reason: 'question', prompt: `上次发起「${task.title}」的结果不明，为避免重复拨打我先暂停。可以取消该任务后重新发起。`, checkpoint: cp };
+    else if (act.state === 'unknown') return { status:'failed', outcome:'unknown', traceStatus:'incomplete', error:'上次拨号结果不明。请先核对通话记录，不会再次拨打。' };
     else {
       tools.actions.markUnknown(act.id);
       let res: Response;
       try {
         res = await f(`${base}/calls`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...plan, dialer: opts.dialer }), signal: AbortSignal.timeout(15_000) });
-      } catch (err) {
-        tools.actions.fail(act.id, String(err));
-        return { status: 'failed', error: `电话服务不可用（${base}）：${(err as Error).message}。请先启动 voice-bot 的 bridge.py。` };
+      } catch {
+        return { status:'failed', outcome:'unknown', traceStatus:'incomplete', error:'没有收到拨号回执。请先核对通话记录，不会再次拨打。' };
       }
       const body = (await res.json().catch(() => ({}))) as any;
       if (res.status === 409) {
@@ -135,7 +134,10 @@ export async function phoneCall(task: Task, cp: PhoneCheckpoint, answers: string
         cp.actionId = undefined;
         return { status: 'waiting_event', checkpoint: cp, wakeAt: new Date(tools.now().getTime() + opts.pollSec * 2000).toISOString(), note: '线路忙，稍后再拨' };
       }
-      if (!res.ok || !body.call_id) {
+      if (res.status>=500 || (res.ok && !body.call_id)) {
+        return { status:'failed', outcome:'unknown', traceStatus:'incomplete', error:'拨号回执不完整。请先核对通话记录，不会再次拨打。' };
+      }
+      if (!res.ok) {
         tools.actions.fail(act.id, `${res.status} ${body.error ?? ''}`);
         return { status: 'failed', error: `电话服务拒绝了请求：${body.error ?? res.status}${body.detail ? `（${body.detail}）` : ''}` };
       }

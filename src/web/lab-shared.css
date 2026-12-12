@@ -1,0 +1,27 @@
+/* The diagnostics pages read the same pa-lab-theme before first paint. */
+@supports(color:light-dark(#fff,#000)){
+  :root{
+    color-scheme:light dark;
+    --bg:light-dark(#f4f6f2,#121513); --panel:light-dark(#fff,#1d221f);
+    --ink:light-dark(#1b241f,#e8ede9); --text:var(--ink);
+    --muted:light-dark(#5f6c64,#a9b7ad); --line:light-dark(#dfe5dc,#39433b);
+    --soft:light-dark(#e4f0e8,#22392c); --accent:light-dark(#236747,#7ad3a4);
+    --warn:light-dark(#85540f,#e3b56b); --warn-soft:light-dark(#f8ebd5,#372c16);
+    --bad:light-dark(#a23a2f,#f1907f); --bad-soft:light-dark(#fdf0ec,#3a211d);
+    --err:var(--bad);--ok:var(--accent);--code:var(--bg);--me:var(--soft);
+  }
+  :root[data-theme=light]{color-scheme:light}
+  :root[data-theme=dark]{color-scheme:dark}
+}
+header a[href="/lab"],.head-actions a[href="/lab"]{display:inline-flex;align-items:center;color:var(--accent);min-height:44px;white-space:nowrap}
+header a[href="/lab"]:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+button,.head-actions a,select,input[type=search],input[type=text]{min-height:44px;min-width:44px}
+button,input,select,textarea{color:inherit}
+.primary,.mode button[aria-pressed=true],.tabs button[aria-pressed=true]{background:#236747;color:#fff}
+.state.rejected,.state.stopped,.state.unknown,.state.stop_pending{background:var(--warn-soft);color:var(--warn)}
+@media(max-width:620px){
+  header{flex-wrap:wrap;gap:6px;padding:8px 16px}
+  header .eyebrow,.head-actions a[href="/computer"]{display:none}
+  .layout .lookup{flex-wrap:wrap}
+  .layout input,.layout textarea{font-size:16px}
+}

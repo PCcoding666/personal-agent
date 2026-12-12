@@ -1,10 +1,12 @@
+import {createPersonal} from './personal.js';
+import {createHome,storage,setBadge,draftAllowed,storeDraft,readDraft} from './home.js';
 import {createConversation} from './conversation.js';
 import {createTaskDetail} from './detail.js';
 import {untouched, matchSessions, groupSessions, greeting} from './sessions.js';
 
 const $ = id => document.getElementById(id);
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const status={routing:'理解指示中',stopping:'正在停止',interrupted:'执行已中断',idle:'空闲',paused:'已暂停',pausing:'正在暂停',running:'正在执行',queued:'等待执行',success:'完成',done:'已完成',failed:'未完成',error:'执行失败',blocked:'规则阻止',waiting_user:'等待你处理',incomplete:'尚未完成',cancelled:'已取消',waiting_event:'等待事件',new:'已收到',delivered:'已派发',replied:'已回复'};
+const status={rejected:'已拒绝',stop_pending:'停止待确认',stopped:'已确认停止',routing:'理解指示中',stopping:'正在停止',interrupted:'执行已中断',idle:'空闲',paused:'已暂停',pausing:'正在暂停',running:'正在执行',queued:'等待执行',success:'完成',done:'已完成',failed:'未完成',error:'执行失败',blocked:'规则阻止',waiting_user:'等待你处理',incomplete:'尚未完成',cancelled:'已取消',waiting_event:'等待事件',new:'已收到',delivered:'已派发',replied:'已回复'};
 const names={device_queue:'等待 Redmi',recovery_skip:'跳过已被后续指示替代的重试',receive:'收到指示',route:'理解与分派',worker:'执行任务',approval_policy:'检查动作权限',approval_wait:'等待审批',answer_wait:'等待你处理',result_send:'回传结果',execute:'本次手机执行',connect:'连接手机',launch_app:'启动应用',get_state:'读取页面',screenshot:'保存页面证据',achat:'模型判断',inference_attempt:'模型请求',backoff:'重试前等待',agent_run:'手机操作过程',tool_policy:'动作检查',click:'点击',type:'输入搜索词',system_button:'返回 / 搜索',swipe:'滑动',complete:'结束本轮读取',evidence:'核实页面信息',restore_keyboard:'恢复输入法',wait:'等待页面加载'};
 Object.assign(names,{
  private_intake:'等待私密填写',private_fill:'填写并核对私密资料',registration_review:'在手机上复核报名',
@@ -17,7 +19,7 @@ Object.assign(names,{
 const why={registration_choice:'等待选择票种',registration_form:'等待处理报名表',mobile_busy:'Redmi 正被其他任务使用',mobile_paused:'手机已暂停，等待继续执行',mobile_user_wait:'前一个手机任务等待人工处理',mobile_queue:'等待前面的手机任务',worker_capacity:'等待执行名额',device_ready:'已轮到本任务',waiting_device:'手机被占用，已重新排队',router_error:'理解与分派调用失败',explicit_approval_required:'需要本次动作的明确同意',ok:'',policy_rejected:'命中操作规则',stale_target:'页面已变化，旧目标被拒绝',search_only:'只允许在搜索框输入',human_verification:'等待手动处理手机上的验证或登录',manual_takeover:'你请求了手动接管',evidence_incomplete:'页面证据不完整',verification_blocked:'页面核实被阻止',provider_rate_limit:'模型限流',provider_connection_error:'模型连接异常',channel_accepted:'接口已接受',user_answered:'已收到你的回复',read_or_configured_auto:'只读动作可执行',failed:'未完成',waiting_user:'等待你处理'};
 Object.assign(why,{private_input:'等待私密填写或在手机上接管',private_fill:'等待手机表单就绪',private_review:'请在手机上核对',manual_profile:'已停止自动填写'});
 Object.assign(status, {channel_accepted:'渠道已接受', pending_delivery:'待回传', delivery_discarded:'已跳过',
-  delivery_unknown:'送达待核实', unfinished:'未记录结束', unknown:'未记录结果', preview_ready:'读取完成',
+  delivery_unknown:'送达待核实', unfinished:'未记录结束', unknown:'结果待核对', preview_ready:'读取完成',
   reported_success:'工具报告成功', reported_failure:'工具报告失败', ticket_taken:'已取号'});
 Object.assign(names,{virtual_display:'准备手机画面',check_lock:'检查设备占用'});
 const TIME_ZONE='Asia/Singapore';
@@ -27,8 +29,9 @@ const duration=ms=>ms<1000?Math.round(ms)+' 毫秒':ms<60000?(ms/1000).toFixed(1
 const drafts=new Map();
 const pendingChats=new Map();
 const sendingSessions=new Map();
-let sessionId=localStorage.getItem('pa-lab-session'), generation=0, snapshot, fresh=false;
+let sessionId,preferred=storage.get('pa-lab-session'), generation=0, snapshot, fresh=false;
 let screenUrl, screenEpoch=0, screenBusy=false, panel='', openedView='chat', sessionsSignature='';
+let viewerIdentity,lastSync,offline=false,initialized=false,connectionEpoch=0,viewerRole,firstLanding=true;
 let polling, again=false, lastConnectionError='';
 let sessionRows=[], query='', menuFor, renaming, creating=false, deleting=false;
 const root=document.documentElement, drawer=$('drawer');
@@ -42,13 +45,22 @@ const taskDetail=createTaskDetail({panel:$('detail-panel'),api,status,names,why,
     const entry=snapshot?.timeline?.find(e=>e.kind==='task'&&e.task.id===id&&(e.followUps?.length||e.instruction));
     return entry&&{followUps:entry.followUps,instruction:entry.instruction,build:()=>conversation.followUpButtons(entry)};
   }});
-const conversation=createConversation({messages:$('messages'),inbox:$('inbox-list'),status,names,why,
+const home=createHome({api,openTask,openSession,showView,showError,stamp,status,esc,isFresh:()=>fresh});
+const personal=createPersonal({api,openSession,showError,onUnread:n=>setBadge('personal',n)});
+const conversation=createConversation({inquiryDock:$('inquiry-dock'),isFresh:()=>fresh,
+  onRecheck:taskId=>act(sessionId,'check-stop',{taskId}),
+  onCancelTask:async taskId=>{
+    const item=snapshot?.inbox.find(t=>t.id===taskId);
+    if(!item?.sessionId||!item.canCancel)throw Error('任务已变化，请刷新后重试。');
+    await api('/api/lab/sessions/'+encodeURIComponent(item.sessionId)+'/cancel','POST',{taskId},30000);
+    await refresh();
+  },messages:$('messages'),inbox:$('inbox-list'),status,names,why,
   onDetails:openDetails,onOpenTask:openTask,onAction:act,onEdit:editInstruction,onError:showError});
 // 「改一下再发」：把原指令放回输入框，不覆盖已经写了一半的内容。
 function editInstruction(text) {
   const input=$('input');
   if(input.value.trim()&&input.value.trim()!==text&&!confirm('输入框里已有内容，替换成原来的指令吗？'))return;
-  input.value=text;
+  conversation.collapseInquiry();input.value=text;
   input.dispatchEvent(new Event('input',{bubbles:true}));
   if(drawer.matches(':modal'))closePanel();
   input.focus();
@@ -56,17 +68,20 @@ function editInstruction(text) {
 }
 
 async function api(path,method='GET',body,timeoutMs=15000) {
+  if(method!=='GET'&&(offline||!navigator.onLine||(!fresh&&path!=='/api/lab/sessions')))
+    throw Object.assign(Error('尚未同步，请连接后再操作。'),{status:409});
   const controller=new AbortController();
   const timer=setTimeout(()=>controller.abort(),timeoutMs);
   try {
     const response=await fetch(path,{method,cache:'no-store',signal:controller.signal,headers:body?{'content-type':'application/json'}:{},body:body?JSON.stringify(body):undefined});
-    if(response.status===401){location.assign('/login');throw Error('请先登录');}
+    if(response.status===401){document.body.replaceChildren();location.assign('/login');throw Object.assign(Error('请先登录'),{status:401});}
     const result=await response.json();
-    if(!response.ok||result.outcome==='error') throw Error(result.error||'请求未成功');
+    if(!response.ok||result.outcome==='error') throw Object.assign(Error(result.error||'请求未成功'),{status:response.status,privateInput:result.privateInput});
     return result;
   } catch(error) {
-    if(error?.name==='AbortError') throw Error('请求超时，请检查本机服务状态');
-    throw error;
+    if(error.status)throw error;
+    disconnected();
+    throw Object.assign(Error(method==='GET'?'连接中断，正在重连…':'暂时无法确认结果，正在同步。请勿重复提交。'),{unknown:true});
   } finally {clearTimeout(timer);}
 }
 const errorTimers={};
@@ -87,15 +102,18 @@ function hideScreen(text) {
   $('phone-empty').textContent=text;$('screen-time').textContent='';
 }
 function showView(view) {
-  openedView=view;closePanel();clearErrors();toggleNav(false);
+  firstLanding=false;openedView=view;closePanel();clearErrors();toggleNav(false);
   $('chat-view').hidden=view!=='chat';$('inbox-view').hidden=view!=='inbox';
-  $('title').hidden=view!=='chat';$('inbox-title').hidden=$('back-chat').hidden=view!=='inbox';
-  $('open-inbox').setAttribute('aria-pressed',String(view==='inbox'));
-  markNewChat();syncInbox();
-  if(view==='inbox') $('inbox-title').focus();
+  $('results-view').hidden=view!=='results';$('settings').hidden=view!=='personal';
+  $('title').hidden=view!=='chat';$('inbox-title').hidden=$('back-chat').hidden=view==='chat';
+  $('inbox-title').textContent={inbox:'今天',results:'结果',personal:'我的'}[view]||'';
+  for(const b of document.querySelectorAll('[data-view]'))b.setAttribute('aria-pressed',String(b.dataset.view===view));
+  markNewChat();syncInbox();home.enter(view);
+  if(view==='personal'&&viewerRole==='admin')void personal.open().catch(showError);
+  if(view!=='chat')$('inbox-title').focus();else fitInput();
 }
 // Wide screens remember whether the sidebar is pinned. Narrow screens use a transient sheet.
-let navPinned=localStorage.getItem('pa-lab-nav')!=='closed', navSheet=false;
+let navPinned=storage.get('pa-lab-nav')!=='closed', navSheet=false;
 const navOpen=()=>narrow.matches?navSheet:navPinned;
 function applyNav() {
   const open=navOpen(),label=open?'收起侧栏':'展开侧栏';
@@ -114,21 +132,22 @@ function applyNav() {
 // Called with false wherever a selection should dismiss the sheet; that leaves a pinned sidebar alone.
 function toggleNav(open) {
   if(narrow.matches) navSheet=open??!navSheet;
-  else if(open===undefined){navPinned=!navPinned;localStorage.setItem('pa-lab-nav',navPinned?'open':'closed');}
+  else if(open===undefined){navPinned=!navPinned;storage.set('pa-lab-nav',navPinned?'open':'closed');}
   applyNav();
 }
 // The header reminder only matters while the list itself is out of sight.
 function syncInbox(count=Number($('inbox-chip-count').textContent)||0) {
-  $('inbox-count').textContent=$('inbox-chip-count').textContent=count;
+  setBadge('inbox',count);$('inbox-chip-count').textContent=count;
   $('open-inbox').dataset.actionable=count>0;$('inbox-chip').hidden=count===0||openedView==='inbox';
 }
 function fitInput() {
   const input=$('input');
+  $('starters').hidden=$('chat-view').dataset.empty!=='true'||!!input.value;
   input.style.height='auto';
   input.style.height=Math.min(input.scrollHeight,Math.round(innerHeight*.4))+'px';
 }
 function setEmpty(empty) {
-  $('chat-view').dataset.empty=String(empty);$('welcome').hidden=$('starters').hidden=!empty;
+  $('chat-view').dataset.empty=String(empty);$('welcome').hidden=!empty;$('starters').hidden=!empty||!!$('input').value;
   if(empty) $('greeting').textContent=greeting(Number(new Intl.DateTimeFormat('en-GB',{timeZone:TIME_ZONE,hour:'2-digit',hour12:false}).format(new Date())));
 }
 function markNewChat() {
@@ -138,11 +157,14 @@ function markNewChat() {
 }
 function setSession(id) {
   if(id===sessionId)return;
-  if(sessionId) drafts.set(sessionId,$('input').value);
+  if(sessionId)rememberDraft();
   generation++;sessionId=id;snapshot=undefined;fresh=false;sessionsSignature='';conversation.clear();
-  $('title').textContent='正在读取对话…';$('input').value=drafts.get(id)||'';fitInput();
+  const saved=readDraft(id);
+  if(!drafts.has(id)&&saved?.clientId&&!pendingChats.has(id))
+    pendingChats.set(id,{text:saved.text.trim(),id:saved.clientId,unknown:true});
+  $('title').textContent='正在读取对话…';$('input').value=drafts.get(id)??saved?.text??'';fitInput();
   const known=sessionRows.find(s=>s.id===id);setEmpty(Boolean(known&&untouched(known)));
-  localStorage.setItem('pa-lab-session',id);closePanel();clearErrors();syncAvailability();
+  storage.set('pa-lab-session',id);closePanel();clearErrors();syncAvailability();
 }
 async function openSession(id) {showView('chat');setSession(id);await refresh();}
 async function openTask(id,task) {
@@ -163,7 +185,7 @@ async function makeSession(resumeRecent=false) {
   if(resumeRecent&&!created.imported) showError(Error('最近没有可以接续的微信对话，已打开一个新对话。'));
 }
 async function newChat(resumeRecent=false) {
-  if(creating) return;
+  if(creating||document.body.classList.contains('readonly'))return;
   creating=true;
   const buttons=['new','quick-new','import'].map($);
   for(const b of buttons) b.disabled=true;
@@ -172,7 +194,8 @@ async function newChat(resumeRecent=false) {
 }
 const sessionCells=s=>{
   const id=esc(s.id),title=esc(s.title);
-  return '<button class="session-open" type="button" data-session="'+id+'" aria-current="'+(s.id===sessionId)+'" title="'+title+' · '+esc(stamp(s.updated_at))+'">'+title+'</button>'
+  const badge=s.badge?'<span class="session-badge">'+esc(s.badge)+'</span>':'';
+  return '<button class="session-open" type="button" data-session="'+id+'" aria-current="'+(s.id===sessionId)+'" title="'+title+' · '+esc(stamp(s.updated_at))+'">'+badge+title+'</button>'
     +'<button class="session-more" type="button" data-more="'+id+'" aria-haspopup="menu" aria-expanded="false" aria-label="更多操作：'+title+'" title="更多操作">'+icon('more')+'</button>';
 };
 const sessionRow=s=>'<div class="session" data-current="'+(s.id===sessionId)+'">'+sessionCells(s)+'</div>';
@@ -241,6 +264,9 @@ function startRename(id) {
 function askDelete(id) {
   const session=sessionRows.find(s=>s.id===id),dialog=$('confirm');
   if(!session) return;
+  if(snapshot?.system.activity.some(t=>t.sessionId===id)){
+    showView('inbox');showError(Error('先在「今天」取消未结束的任务，或等它们结束再删除。'));return;
+  }
   $('confirm-text').textContent='「'+session.title+'」会从工作台移除，任务轨迹仍然保留。';
   dialog.dataset.session=id;dialog.returnValue='';dialog.showModal();
 }
@@ -251,7 +277,7 @@ async function removeSession(id) {
   deleting=true;generation++;
   try {
     await api('/api/lab/sessions/'+encodeURIComponent(id)+'/delete','POST',{});
-    drafts.delete(id);pendingChats.delete(id);sendingSessions.delete(id);
+    drafts.delete(id);storeDraft(id,"");pendingChats.delete(id);sendingSessions.delete(id);
     sessionRows=sessionRows.filter(s=>s.id!==id);sessionsSignature='';
     // Still looking at the conversation that is gone: land on a fresh one. Someone who has
     // already opened another conversation while the request was out stays where they went.
@@ -265,32 +291,71 @@ async function removeSession(id) {
   if(landed) $('input').focus();
 }
 async function load() {
-  let version=generation;
+  let version=generation;const epoch=connectionEpoch;
   try {
-    const {sessions,viewer}=await api('/api/lab/sessions');
-    document.body.classList.toggle('guest',viewer?.role==='guest'); // 访客看不到只给管理员的入口
+    if(!navigator.onLine){disconnected();return;}
+    const {sessions,viewer,updates}=await api('/api/lab/sessions');
+    if(version!==generation||epoch!==connectionEpoch)return;
+    const identity=JSON.stringify([viewer.role,viewer.subject,viewer.perms]);
+    if(viewerIdentity&&identity!==viewerIdentity){
+      document.body.replaceChildren();location.reload();return;
+    }
+    viewerIdentity=identity;
+    document.body.classList.toggle('guest',viewer.role==='guest');
+    viewerRole=viewer.role;offline=false;
+    if(!initialized){
+      initialized=true;home.restore(viewerRole==='admin');
+      $('guest-info').hidden=viewerRole!=='guest';
+      if(viewerRole==='guest')$('guest-info').textContent='访客 · '+viewer.label+'。仅能查看自己的对话和结果。'+(viewer.perms.task?'可在授权范围内发起任务。':'当前仅可查看。');
+      if(viewerRole==='guest'&&!viewer.perms.task){
+        document.body.classList.add('readonly');
+        $('guest-info').textContent+=' 需要新任务请联系邀请人。';
+      }
+      if(preferred&&sessions.some(s=>s.id===preferred))setSession(preferred);
+      version=generation;
+    }
     if(version!==generation) return;
+    if(!sessions.length&&viewerRole==='guest'&&!viewer.perms.task){
+      fresh=true;document.body.inert=false;if(firstLanding)showView('personal');return;
+    }
     if(!sessionId || !sessions.some(s=>s.id===sessionId)) {
       const id=sessions[0]?.id || (await api('/api/lab/sessions','POST',{})).id;
       if(version!==generation)return;
       setSession(id);version=generation;
     }
-    showSessions(sessions);
+
     const data=await api('/api/lab/sessions/'+encodeURIComponent(sessionId)+'?view=workspace');
-    if(version!==generation || data.session.id!==sessionId) return;
-    snapshot=data;fresh=true;
+    if(version!==generation||epoch!==connectionEpoch||data.session.id!==sessionId||!navigator.onLine)return;
+    if(JSON.stringify([data.viewer.role,data.viewer.subject,data.viewer.perms])!==viewerIdentity){
+      document.body.replaceChildren();location.reload();return;
+    }
+    snapshot=data;fresh=true;lastSync=Date.now();document.body.inert=false;
+    $('today-heading').textContent=new Intl.DateTimeFormat('zh-CN',{timeZone:TIME_ZONE,month:'long',day:'numeric',weekday:'long'}).format(new Date());
+    const badges=new Map(updates.items.map(t=>[t.sessionId,'新结果']));
+    for(const t of data.system.activity)if(t.sessionId)badges.set(t.sessionId,status[t.state]||'处理中');
+    for(const t of data.inbox)badges.set(t.sessionId,'待处理');
+    showSessions(sessions.map(s=>({...s,badge:badges.get(s.id)})));
+    $('open-phone').hidden=!data.capabilities.mobile||viewerRole==='guest'&&!viewer.perms.screen;
+    for(const b of document.querySelectorAll('[data-mobile]'))b.hidden=!data.capabilities.mobile||viewerRole==='guest';
+    if(viewerRole==='admin')void personal.refresh().catch(()=>{});
+    if(firstLanding){
+      const busy=data.system.activity.length>0;
+      showView(location.hash==='#today'||busy&&(!preferred||data.system.activity.some(t=>t.sessionId!==sessionId))?'inbox':'chat');
+    }
     if(lastConnectionError) for(const id of ['error','drawer-error']) if($(id).textContent===lastConnectionError) $(id).hidden=true;
     lastConnectionError='';
     $('title').textContent=data.session.title;document.title=data.session.title+' · PA';
     syncInbox(data.inbox.length);
     conversation.render(data);taskDetail.syncActions();setEmpty(data.timeline.length===0);
+    home.render(data,updates);
+    reconcileChat(data);
     if(panel==='phone') renderPhone();
     if(panel==='system') renderSystem();
     if(panel==='detail') void taskDetail.refresh();
   } catch(error) {
     if(version!==generation)return;
-    fresh=false;hideScreen('连接中断，等待恢复');
-    lastConnectionError=error.message;showError(error);
+    disconnected();
+    if(error.status){lastConnectionError=error.message;showError(error);}
   } finally {if(version===generation)syncAvailability();}
 }
 function refresh() {
@@ -299,12 +364,25 @@ function refresh() {
   polling=(async()=>{do {again=false;await load();}while(again);})().finally(()=>{polling=undefined;});
   return polling;
 }
+function disconnected(){
+  connectionEpoch++;fresh=false;offline=true;
+  hideScreen('连接中断，等待恢复');syncAvailability();
+}
 function syncAvailability() {
-  const sending=sendingSessions.has(sessionId);
+  conversation.setFresh(fresh);
+  $('offline').hidden=!offline;
+  if(offline)$('offline').textContent=(lastSync?'上次同步 '+stamp(new Date(lastSync).toISOString())+' · ':'')+'暂时无法确认进度，重连后才能操作。';
+  for(const b of document.querySelectorAll('#settings button,#new,#quick-new,#import,#confirm .danger,#session-menu button')){
+    if(!fresh&&!b.disabled){b.dataset.frozen='';b.disabled=true;}
+    if(fresh&&b.hasAttribute('data-frozen')){b.disabled=false;delete b.dataset.frozen;}
+  }
+  $('personal-view').inert=!fresh;
+  const sending=sendingSessions.has(sessionId)||!!pendingChats.get(sessionId)?.unknown;
   const sendLabel=sending?'正在发送…':fresh?'发送':'等待连接恢复';
-  $('service-status').textContent=fresh?'在线':snapshot?'连接中断 · 上次状态':'连接中';
+  const label=fresh?'在线':offline?'离线':'连接中';
+  if($('service-status').textContent!==label)$('service-status').textContent=label;
   $('service-status').dataset.stale=!fresh;
-  $('send').disabled=!fresh||sending;
+  $('send').disabled=!fresh||sending||snapshot?.viewer?.perms?.task===false;
   $('send').title=sendLabel;$('send').setAttribute('aria-label',sendLabel);
   $('input-hint').textContent=sending?'正在发送…':fresh?'Enter 发送 · Shift + Enter 换行':snapshot?'连接中断，正在重连…':'正在连接服务…';
   $('open-phone').disabled=!fresh;
@@ -348,7 +426,9 @@ function renderPhone(){
     p.manualPaused?devices[p.state]:occupancy[p.occupancy]||devices[p.state]||p.state);
   $('wake').disabled=!fresh;$('refresh-screen').disabled=!fresh||Boolean(p.screenBlocked);
   $('pause').disabled=!fresh||p.manualPaused;
-  $('resume').disabled=!fresh||p.state==='pausing'||(!p.manualPaused&&(p.privateProfile||!snapshot.tasks.some(t=>t.state==='waiting_user'&&['human_verification','manual_takeover'].includes(t.waitReason))));
+  $('resume').disabled=!fresh||p.state==='pausing'||!p.manualPaused;
+  const affected=snapshot.system.activity.filter(t=>t.taskKind==='mobile_task').length;
+  $('pause-scope').textContent='接管会暂停整台手机的自动操作，涉及 '+affected+' 个手机任务。交还设备后，请回到相应任务单独确认验证。';
 }
 async function getScreen(){
   if(panel!=='phone'||!fresh||document.hidden||screenBusy||snapshot?.phone.screenBlocked)return;
@@ -410,6 +490,24 @@ function renderSystem(){
   }
   if(focusedSession)[...target.querySelectorAll('[data-open-session]')].find(b=>b.dataset.openSession===focusedSession && b.dataset.task===focusedTask)?.focus({preventScroll:true});
 }
+function rememberDraft(){
+  if(!sessionId)return;
+  const text=$('input').value;
+  if(draftAllowed(text))drafts.set(sessionId,text);else drafts.delete(sessionId);
+  storeDraft(sessionId,text,pendingChats.get(sessionId));
+}
+function clearDraft(origin,text){
+  if(origin===sessionId&&$('input').value.trim()===text){
+    $('input').value='';fitInput();drafts.delete(origin);storeDraft(origin,'');
+  }else if(drafts.get(origin)?.trim()===text){drafts.delete(origin);storeDraft(origin,'');}
+}
+function reconcileChat(data){
+  const pending=pendingChats.get(sessionId);
+  if(!pending||sendingSessions.has(sessionId))return;
+  if(data.messages.some(m=>m.clientId===pending.id)){
+    clearDraft(sessionId,pending.text);pendingChats.delete(sessionId);clearErrors();
+  }else pending.unknown=false; // Any explicit retry uses the same server-side deduplication key.
+}
 $('compose').onsubmit=async event=>{
   event.preventDefault();
   const origin=sessionId;
@@ -417,27 +515,31 @@ $('compose').onsubmit=async event=>{
   const text=$('input').value.trim();
   if(!text)return;
   const pending=pendingChats.get(origin);
+  if(pending?.unknown)return;
   const id=pending?.text===text?pending.id:crypto.randomUUID();
-  pendingChats.set(origin,{text,id});sendingSessions.set(origin,id);clearErrors();syncAvailability();
+  pendingChats.set(origin,{text,id});rememberDraft();sendingSessions.set(origin,id);clearErrors();syncAvailability();
   try {
     // 服务端收到后立刻返回 202；拿到 202 即清空输入框并释放发送按钮，不卡在后续轮询刷新上。
     await api('/api/lab/sessions/'+encodeURIComponent(origin)+'/chat','POST',{text,clientId:id});
     pendingChats.delete(origin);
-    if(origin===sessionId && $('input').value.trim()===text){$('input').value='';fitInput();drafts.delete(origin);$('messages').scrollTop=$('messages').scrollHeight;}
-    else if(drafts.get(origin)?.trim()===text)drafts.delete(origin);
-    if(origin===sessionId) void refresh();
-  }catch(error){if(origin===sessionId)showError(error);}
+    clearDraft(origin,text);
+    if(origin===sessionId){$('messages').scrollTop=$('messages').scrollHeight;void refresh();}
+  }catch(error){
+    if(error.privateInput){clearDraft(origin,text);pendingChats.delete(origin);}
+    if(error.unknown)pendingChats.set(origin,{id,text,unknown:true});
+    if(origin===sessionId)showError(error);
+  }
   finally{if(sendingSessions.get(origin)===id)sendingSessions.delete(origin);syncAvailability();}
 };
 $('input').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing&&e.keyCode!==229){e.preventDefault();$('compose').requestSubmit();}};
-$('input').addEventListener('input',fitInput);
+$('input').addEventListener('input',()=>{fitInput();rememberDraft();});
 addEventListener('resize',fitInput);
 $('new').onclick=$('quick-new').onclick=()=>void newChat();
-$('import').onclick=()=>void newChat(true);
+$('import').onclick=()=>{if(!fresh||viewerRole!=='admin')return;showView('personal');void personal.importWeixin().catch(showError);};
 $('starters').onclick=e=>{
   const b=e.target.closest('button');
-  if(!b) return;
-  $('input').value=b.textContent;fitInput();$('input').focus();
+  if(!b||$('input').value) return;
+  $('input').value=b.textContent;fitInput();rememberDraft();$('input').focus();
 };
 $('sessions').onclick=e=>{
   const more=e.target.closest('[data-more]'),open=e.target.closest('[data-session]');
@@ -495,7 +597,7 @@ function applyTheme() {
 $('theme').onclick=()=>{
   const order=Object.keys(themes);
   theme=order[(order.indexOf(theme)+1)%order.length];
-  if(theme==='auto') localStorage.removeItem('pa-lab-theme');else localStorage.setItem('pa-lab-theme',theme);
+  if(theme==='auto') storage.set('pa-lab-theme',null);else storage.set('pa-lab-theme',theme);
   applyTheme();
 };
 document.addEventListener('keydown',e=>{
@@ -515,8 +617,9 @@ document.addEventListener('keydown',e=>{
     else if(narrow.matches&&navSheet){toggleNav(false);$('toggle-nav').focus();}
   }
 });
-$('open-inbox').onclick=$('inbox-chip').onclick=()=>{showView('inbox');void refresh();};
-$('back-chat').onclick=()=>{showView('chat');$('input').focus();};
+for(const b of document.querySelectorAll('[data-view]'))b.onclick=()=>{showView(b.dataset.view);void refresh();};
+$('inbox-chip').onclick=()=>{showView('inbox');void refresh();};
+$('back-chat').onclick=()=>{showView('chat');if(!$('inquiry-dock').hidden)$('inquiry-dock').querySelector('textarea,button')?.focus();else $('input').focus();};
 $('open-system').onclick=()=>{if(panel==='system'){closePanel();return;}openPanel('system','系统状态','所有会话');renderSystem();};
 $('system-panel').onclick=e=>{
   const b=e.target.closest('[data-open-session]');
@@ -543,10 +646,13 @@ for(const action of ['pause','resume','wake']) $(action).onclick=async()=>{
 };
 $('refresh-screen').onclick=getScreen;
 document.addEventListener('visibilitychange',()=>{
-  if(document.hidden)hideScreen('等待读取最新画面');
+  if(document.hidden){if(viewerRole==='guest')document.body.inert=true;connectionEpoch++;fresh=false;syncAvailability();hideScreen('等待读取最新画面');}
   else void refresh().then(getScreen);
 });
-applyNav();applyTheme();fitInput();
+addEventListener('offline',disconnected);
+addEventListener('online',()=>void refresh());
+addEventListener('pageshow',e=>{if(e.persisted){disconnected();void refresh();}});
+applyNav();applyTheme();fitInput();syncAvailability();
 $('quick-new').title='新对话（'+keys('O')+'）';
 void refresh();
 setInterval(()=>{if(!document.hidden&&!polling)void refresh();},2000);

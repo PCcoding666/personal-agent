@@ -23,9 +23,13 @@ export function createTaskDetail({panel, api, status, names, why, esc, stamp, du
     const t=data.task;
     const full='/tasks#'+encodeURIComponent(t.requestId || t.id);
     const receipts=data.records.filter(r=>r.name==='message_record' && r.destination!=='internal');
-    const reqBadge = t.requestId ? ' · 请求 <button type="button" class="req-id" data-copy-req="'+esc(t.requestId)+'" title="点击复制请求 ID">'+esc(t.requestId)+'</button>' : '';
-    const parts=['<div class="detail-group">'+heading(t.title)+'<p>'+recordedStatus(current)+'</p><div class="detail-meta">创建于 '
-      +esc(stamp(t.createdAt))+' · 更新于 '+esc(stamp(t.updatedAt))+' · 任务 '+esc(t.id)+reqBadge+'</div><div class="detail-actions" hidden></div></div>'];
+    const reqBadge = t.requestId ? '<div class="detail-meta">请求 <code class="req-value">'+esc(t.requestId)+'</code> '
+      +'<button type="button" class="req-id" data-copy-req="'+esc(t.requestId)+'">复制请求编号</button>'
+      +'<span class="copy-status" role="status"></span></div>' : '';
+    const outcome = ['rejected','stop_pending','stopped','unknown'].includes(current) && t.result
+      ? '<p>'+esc(t.result)+'</p>' : '';
+    const parts=['<div class="detail-group">'+heading(t.title)+'<p>'+recordedStatus(current)+'</p>'+outcome+'<div class="detail-meta">创建于 '
+      +esc(stamp(t.createdAt))+' · 更新于 '+esc(stamp(t.updatedAt))+' · 任务 '+esc(t.id)+'</div>'+reqBadge+'<div class="detail-actions" hidden></div></div>'];
     if(data.trace.length) parts.push(section('control','执行步骤 · '+data.trace.length,'<ol>'+data.trace.map(step).join('')+'</ol>',true));
     for(const run of data.runs) {
       const prefix='/api/tasks/'+encodeURIComponent(t.id)+'/evidence/'+encodeURIComponent(run.id)+'/';
@@ -48,8 +52,8 @@ export function createTaskDetail({panel, api, status, names, why, esc, stamp, du
       const data=await api('/api/tasks/'+encodeURIComponent(id));
       if(request!==sequence || data.task.id!==id) return;
       // A persisted open span does not establish that a worker still holds this task.
-      const current=liveState(id) || (data.task.state==='running'?'interrupted':data.task.state);
-      nextRead=performance.now()+(['done','failed','blocked','incomplete','cancelled'].includes(current)?12000:1500);
+      const current=liveState(id) || (data.task.state==='running'?'interrupted':data.task.displayState || data.task.state);
+      nextRead=performance.now()+(['done','failed','blocked','incomplete','cancelled','stopped','rejected','unknown'].includes(current)?12000:1500);
       const html=content(data,current);
       if(html!==signature) {
         const open=new Map([...panel.querySelectorAll('details')].map(d=>[d.dataset.part,d.open]));
@@ -63,7 +67,8 @@ export function createTaskDetail({panel, api, status, names, why, esc, stamp, du
         }
         const link=href && [...panel.querySelectorAll('a')].find(a=>a.getAttribute('href')===href);
         const group=part && [...panel.querySelectorAll('details')].find(d=>d.dataset.part===part);
-        (link || group?.querySelector('summary'))?.focus({preventScroll:true});
+        const copy=focused?.hasAttribute('data-copy-req') && panel.querySelector('[data-copy-req]');
+        (link || copy || group?.querySelector('summary'))?.focus({preventScroll:true});
         panel.closest('dialog').scrollTop=scroll;
         signature=html;
         actionsSignature='';
@@ -86,14 +91,21 @@ export function createTaskDetail({panel, api, status, names, why, esc, stamp, du
     box.replaceChildren(...buttons);
     box.hidden=!buttons.length;
   }
-  panel.addEventListener('click', e => {
+  panel.addEventListener('click', async e => {
     const copyBtn = e.target.closest('[data-copy-req]');
-    if (!copyBtn) return;
-    const val = copyBtn.dataset.copyReq;
-    if (!val) return;
-    void navigator.clipboard?.writeText(val).catch(() => {});
-    copyBtn.textContent = '已复制';
-    setTimeout(() => { if (copyBtn.isConnected) copyBtn.textContent = val; }, 1200);
+    if (!copyBtn || copyBtn.disabled) return;
+    const live = copyBtn.parentElement.querySelector('.copy-status');
+    copyBtn.disabled = true;
+    live.textContent = '正在复制…';
+    try {
+      await navigator.clipboard.writeText(copyBtn.dataset.copyReq);
+      live.textContent = '已复制';
+    } catch {
+      live.textContent = '无法访问剪贴板，请手动复制上方编号。';
+      if (copyBtn.isConnected) window.getSelection()?.selectAllChildren(copyBtn.parentElement.querySelector('.req-value'));
+    } finally {
+      copyBtn.disabled = false;
+    }
   });
   function close() {sequence++;selected=undefined;signature='';actionsSignature='';inFlight=false;nextRead=0;panel.replaceChildren();}
   function open(id) {

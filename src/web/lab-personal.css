@@ -1,0 +1,30 @@
+#personal-view .mine { display: flex; flex-direction: column; gap: 14px; overflow-wrap: anywhere; }
+.mine :is(p,h3) { margin: 0; }
+.mine :is(input[type=text],select) {
+  background: var(--raise); border: 1px solid var(--line-strong); border-radius: 10px;
+  min-height: 44px; padding: 8px 12px; max-width: 100%; min-width: 0; width: 100%; font-size: 16px;
+}
+.mine button { min-height: 44px; }
+.mine > button { align-self: flex-start; }
+.mine .mine-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; width: 100%; }
+.mine-row select { width: auto; }
+.mine .mine-group {
+  border: 1px solid var(--line); background: var(--raise); padding: 0 18px;
+  border-radius: 16px; min-width: 0;
+}
+.mine-group[open] { padding-bottom: 16px; }
+.mine-group summary { cursor: pointer; padding: 14px 0; font-weight: 600; }
+.mine-group summary::marker { color: var(--muted); }
+.mine .mine-card { border-top: 1px solid var(--line); padding: 14px 0; display: grid; gap: 7px; }
+.mine .mine-card:first-child { border: 0; padding-top: 0; }
+.mine .mine-group > div > div > p:first-child { margin-bottom: 12px; }
+.mine .mine-card:last-child { padding-bottom: 0; }
+.mine .mine-hint { color: var(--muted); font-size: 14px; }
+.mine .mine-editor { width: 100%; display: grid; gap: 10px; }
+.mine .mine-select { display: flex; align-items: flex-start; gap: 10px; cursor: pointer; min-height: 44px; padding: 12px 0; }
+.mine-select input { accent-color: var(--accent-solid); flex: none; width: 18px; height: 18px; }
+.mine .mine-notice { background: var(--accent-wash); color: var(--accent); padding: 12px; border-radius: 10px; }
+.mine-notice:empty { display: none; }
+.mine .mine-warning { background: var(--red-wash); color: var(--red); }
+.mine .mine-new { font-weight: 600; color: var(--accent); }
+.guest #personal-view { display: none; }

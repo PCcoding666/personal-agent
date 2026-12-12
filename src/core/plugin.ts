@@ -80,12 +80,22 @@ export interface RouterContext {
   runners(): string[];
 }
 
+/** A stop acknowledgement belongs to one remote run. Never infer it from human-readable text. */
+export interface StopReceipt {
+  confirmed: boolean;
+  note: string;
+  cliHint?: string;
+  runId?: string;
+}
+
 /** Worker 运行时：执行任务的 Agent。 */
 export interface WorkerRuntime {
   name: string;
   run(task: Task, inbox: InboundEvent[], tools: WorkerTools): Promise<WorkerOutcome>;
   /** 用户取消任务时调用：停掉任务在外部（例如云电脑上）还在跑的部分，返回一句给用户看的说明。 */
-  cancel?(task: Task): Promise<string | undefined>;
+  cancel?(task: Task): Promise<string | StopReceipt | undefined>;
+  /** Read-only. Never issues a second stop or submits another task. */
+  checkStop?(task: Task): Promise<StopReceipt>;
 }
 
 /** 本地 harness 执行器：以非交互方式让某个 harness 在指定目录执行一段任务。 */
@@ -111,7 +121,10 @@ export interface HarnessRunResult {
 /** 控制服务暴露给 Worker 的能力。Worker 不直接持有状态与凭证。 */
 export interface WorkerTools {
   publicLookupTrace?: import('./public-lookup-trace.ts').PublicLookupTrace;
+  recordQueue?(queue: import('../mobile/runtime.ts').QueueSnapshot): void;
   mobilePrivateContext?: import('../mobile/runtime.ts').MobilePrivateContext;
+  /** Persist a step's identity before starting any external work, including the first submission. */
+  checkpointStep?(checkpoint: unknown): boolean;
   mobileSignal?: AbortSignal;
   /** 访客发起的任务：手机上只读，不取号，不操作“手机当前应用”，提示里不出现设备标识。 */
   guestTask?: boolean;

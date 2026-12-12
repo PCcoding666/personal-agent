@@ -1,6 +1,6 @@
 // 跨应用多步 Orchestrator：把手机、云电脑、公开检索、电话、上下文召回组合成「Plan → Execute → Observe → Replan/Fallback」循环。
 import type { InboundEvent, Task, WorkerOutcome } from '../../core/types.ts';
-import type { WorkerTools } from '../../core/plugin.ts';
+import type { StopReceipt, WorkerTools } from '../../core/plugin.ts';
 import { PRIVATE_MOBILE_FILLED, PRIVATE_MOBILE_WAIT, type MobileOptions } from '../../mobile/runtime.ts';
 import { mobileTask } from './mobile.ts';
 import { cancelComputerTask, computerTask, type ComputerWorkerOptions } from './computer.ts';
@@ -71,6 +71,7 @@ export interface OrchestrateCheckpoint {
   humanVerification?: boolean;
   waitReason?: string;
   waitPrompt?: string;
+  waitContext?: unknown;
   previewResult?: unknown;
 }
 
@@ -214,6 +215,7 @@ export async function orchestrateTask(
   const answers = inbox.filter((e) => e.source === 'control').map((e) => e.payload as any).filter((c) => c?.type === 'answer' && c.text).map((c) => String(c.text));
 
   while ((cp.currentIndex ?? 0) < cp.steps.length) {
+    tools.mobileSignal?.throwIfAborted();
     const idx = cp.currentIndex ?? 0;
     const step = cp.steps[idx];
     const title = stepLabel(step, idx);
@@ -229,8 +231,11 @@ export async function orchestrateTask(
       subCp.humanResumeAttempt = (cp as any).humanResumeAttempt;
     }
     cp.activeTool = step.tool;
+    cp.subCheckpoint = subCp;
+    if (tools.checkpointStep?.(cp)===false) return {status:'waiting_device',checkpoint:cp};
     tools.log(`编排执行 ${stepId}（${step.tool}）：${title}`);
     const outcome = await runSingleStep(task, step, subCp, resuming ? answers : [], tools, deps);
+    tools.mobileSignal?.throwIfAborted();
 
     if (outcome.status === 'waiting_user' || outcome.status === 'waiting_event' || outcome.status === 'waiting_device') {
       const sub = (outcome.checkpoint ?? subCp) as Record<string, unknown>;
@@ -238,6 +243,7 @@ export async function orchestrateTask(
       cp.humanVerification = sub.humanVerification === true;
       cp.waitReason = typeof sub.waitReason === 'string' ? sub.waitReason : undefined;
       cp.waitPrompt = typeof sub.waitPrompt === 'string' ? sub.waitPrompt : undefined;
+      cp.waitContext = sub.waitContext;
       cp.previewResult = sub.previewResult;
       return { ...outcome, checkpoint: cp };
     }
@@ -247,6 +253,7 @@ export async function orchestrateTask(
     cp.humanVerification = undefined;
     cp.waitReason = undefined;
     cp.waitPrompt = undefined;
+    cp.waitContext = undefined;
     cp.previewResult = undefined;
 
     if (outcome.status === 'done') {
@@ -255,6 +262,8 @@ export async function orchestrateTask(
       continue;
     }
 
+    // A lost receipt can hide an executed action. Neither fallback nor replanning may repeat it.
+    if (outcome.outcome==='unknown') return outcome;
     // 失败观察：先查静态 fallback → 再查 LLM replan → 再查离线只读自动降级
     const error = outcome.error;
     if (step.fallback && cp.usedFallback !== idx) {
@@ -275,6 +284,7 @@ export async function orchestrateTask(
           remainingSteps: cp.steps.slice(idx + 1),
           runtimeHealth: deps.getRuntimeHealth?.(),
         });
+        tools.mobileSignal?.throwIfAborted();
         cp.replans = (cp.replans ?? 0) + 1;
         if (decision.action === 'fallback' && decision.step && ORCHESTRATE_TOOLS.includes(decision.step.tool)) {
           cp.steps[idx] = { ...decision.step, id: `${stepId}_replan_${cp.replans}` };
@@ -291,6 +301,7 @@ export async function orchestrateTask(
           break;
         }
       } catch {
+        tools.mobileSignal?.throwIfAborted();
         /* 重规划失败则走离线确定性降级 */
       }
     }
@@ -310,6 +321,7 @@ export async function orchestrateTask(
   }
 
   cp.activeTool = undefined;
+  tools.checkpointStep?.(cp);
   const completed = cp.completed ?? [];
   if (!completed.some((c) => c.ok)) {
     const details = completed.map((c) => `- ${c.title}：${c.summary}`).join('\n');
@@ -336,7 +348,7 @@ export async function cancelOrchestrateTask(
   task: Pick<Task, 'id'>,
   cp: OrchestrateCheckpoint | undefined,
   deps: Pick<OrchestrateDeps, 'computer'>,
-): Promise<string | undefined> {
+): Promise<StopReceipt | undefined> {
   if (cp?.activeTool === 'computer_task' && deps.computer) {
     return cancelComputerTask(task, cp.subCheckpoint as any, deps.computer);
   }

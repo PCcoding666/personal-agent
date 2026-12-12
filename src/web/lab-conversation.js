@@ -1,9 +1,9 @@
 // The main chat and the cross-conversation inbox use the same server task identities.
 // Only user-facing, projected fields are read here; controls use the originating session.
 const dateFormat = new Intl.DateTimeFormat('zh-CN', {
-  timeZone: 'Asia/Singapore', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false,
+  month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false,
 });
-const terminal = new Set(['done', 'failed', 'blocked', 'incomplete', 'cancelled']);
+const terminal = new Set(['done', 'failed', 'blocked', 'incomplete', 'cancelled', 'rejected', 'stopped', 'stop_pending', 'interrupted', 'unknown']);
 
 function element(tag, className, text) {
   const node = document.createElement(tag);
@@ -37,17 +37,22 @@ function button(text, activate, className) {
   return b;
 }
 
-function copyChip(id) {
-  const b = element('button', 'req-id', id);
-  b.type = 'button';
-  b.title = '点击复制请求 ID：' + id;
-  b.setAttribute('aria-label', '复制请求 ID ' + id);
-  b.addEventListener('click', () => {
-    void navigator.clipboard?.writeText(id).catch(() => {});
-    b.textContent = '已复制';
-    setTimeout(() => { if (b.isConnected) b.textContent = id; }, 1200);
-  });
-  return b;
+// Only emphasis and inline code. Never parse model output as HTML, links or image URLs.
+function prose(className, text) {
+  const node = element('div', className);
+  const value = String(text ?? '');
+  let start = 0;
+  for (const match of value.matchAll(/\*\*([^*\n]+)\*\*|`([^`\n]+)`/g)) {
+    node.append(value.slice(start, match.index), element(match[1] ? 'strong' : 'code', '', match[1] || match[2]));
+    start = match.index + match[0].length;
+  }
+  node.append(value.slice(start));
+  return node;
+}
+
+function command(control, taskId) {
+  control.dataset.commandTask = taskId;
+  return control;
 }
 
 // Leave matching elements in place (including selection, keyboard focus and open details).
@@ -94,33 +99,12 @@ function nearbyResult(message, writable, send) {
         nearbySelection: {taskId: message.taskId, index: i + 1}, clientId: crypto.randomUUID(),
       }));
       b.setAttribute('aria-label', `查第 ${i + 1} 家 ${candidate.name} 的排队情况`);
-      row.append(b);
+      row.append(command(b, message.taskId));
     }
     list.append(row);
   }
   section.append(heading, list);
   return section;
-}
-
-function answerForm(task, send) {
-  const form = element('form', 'task-answer');
-  const input = element('textarea');
-  input.rows = 2;
-  input.maxLength = 6000;
-  input.required = true;
-  input.placeholder = '回复这个任务…';
-  input.setAttribute('aria-label', `回复任务：${task.title}`);
-  const submit = element('button', 'primary', '提交回复');
-  submit.type = 'submit';
-  form.append(input, submit);
-  form.addEventListener('submit', async e => {
-    e.preventDefault();
-    const text = input.value.trim();
-    if (!text || submit.disabled) return;
-    const sent = await send(submit, 'answer', {taskId: task.id, text, waitToken: task.waitToken});
-    if (sent && input.value.trim() === text) input.value = '';
-  });
-  return form;
 }
 
 function taskNode() {
@@ -147,7 +131,7 @@ export function followUpButtons(entry, send, onEdit) {
     const b = button(option.label, control => send(control, 'followup', {taskId: entry.task.id, path: option.path}),
       option.path === 'retry' ? 'task-retry primary' : 'task-alt');
     if (option.slower) b.title = '比原来的方式慢一些';
-    return b;
+    return command(b, entry.task.id);
   });
   if (entry.instruction) buttons.push(button('改一下再发', () => onEdit(entry.instruction), 'task-edit'));
   return buttons;
@@ -178,167 +162,456 @@ export function formatTaskStepLine(task, {names, why, stateText, prompt}) {
   return progress && progress !== stateText && progress !== prompt ? progress : '';
 }
 
-export function createConversation({messages, inbox, onOpenTask, onDetails, onAction, onEdit, onError, status, names, why}) {
-  let sessionId;
+// Use the server's current wait projection only. An earlier message can still have a
+// preview URL after revocation, a new approval or a private handoff.
+function waitImage(path, alt, approval) {
+  if (!/^\/api\/lab\/evidence\/\d{4}-\d{2}-\d{2}T[\dTZ.-]+-[a-f0-9]{8}\/(?:final|\d{3}-[a-z-]+)\.png$/.test(path)) return null;
+  const link = element('a', approval ? 'wait-thumb approval-preview' : 'wait-thumb');
+  link.href = path;
+  link.target = '_blank';
+  link.rel = 'noopener noreferrer';
+  const image = element('img');
+  image.alt = alt;
+  image.src = path;
+  link.append(image);
+  return link;
+}
+
+function contextChips(task) {
+  const bar = element('div', 'wait-context');
+  const visited = (task.visitedApps || []).filter(a => a !== task.pausedApp);
+  if (task.pausedApp) bar.append(element('span', 'wait-chip wait-chip--app', task.pausedApp));
+  if (task.pausedBarrier) bar.append(element('span', 'wait-chip', task.pausedBarrier));
+  if (visited.length) bar.append(element('span', 'wait-chip', '已查看 ' + visited.join('、')));
+  if (task.remainingApps?.length) bar.append(element('span', 'wait-chip', '待查 ' + task.remainingApps.join('、')));
+  return bar;
+}
+
+const waitKey = task => JSON.stringify([task.id, task.approvalId || task.waitToken]);
+const decisionLabels = {
+  '加入购物车': ['不加了', '只加入购物车，不结算、不提交订单、不付款。'],
+  '停在结算确认页': ['不继续', '只打开结算确认页，不提交订单、不付款。'],
+  '提交免付费预订': ['不预订', '会提交免付费预订。遇到定金或付费立即停止。'],
+};
+
+// An approval is a pair of explicit actions. It has no default, form submit or numeric shortcut.
+function decision(card, task, approval, send, sync, now) {
+  const action = task.actionLabel;
+  const [no, scope] = Object.hasOwn(decisionLabels, action) ? decisionLabels[action] : ['拒绝', approval.summary];
+  const prompt = task.requiresPreview ? task.previewSummary : task.waitPrompt || scope;
+  const expires = Date.parse(approval.expiresAt);
+  const time = timestamp(approval.expiresAt);
+  const captured = timestamp(task.capturedAt);
+  const media = waitImage(task.waitImage, '本次预览，打开大图核对', true);
+  const img = media?.querySelector('img');
+  const status = element('p', 'approval-status');
+  status.setAttribute('role', 'status');
+  if (prompt) card.append(prose('task-result approval-object', prompt));
+  if (scope && scope !== prompt) card.append(prose('approval-scope', scope));
+  if (media) card.append(media);
+  card.append(element('div', 'approval-time', [media && captured && '预览于 ' + captured, time && '有效至 ' + time].filter(Boolean).join(' · ')), status);
+
+  const actions = element('div', 'approval-actions');
+  const decide = (control, approve) => {
+    sync();
+    if (!control.disabled) return send(control, 'approval', {approvalId: approval.id, approve});
+  };
+  const reject = command(button(no, b => decide(b, false), 'approval-reject'), task.id);
+  const approve = command(button(action || '仅同意本次', b => decide(b, true), 'primary approval-approve'), task.id);
+  // A held Enter key from the preceding composer or keyboard navigation must not authorize a write.
+  approve.addEventListener('keydown', e => { if (e.key === 'Enter' || e.repeat) e.preventDefault(); });
+  actions.append(reject, approve);
+  card.append(actions);
+  let imageState = img ? 'loading' : 'missing';
+  if (img) {
+    img.decode().then(() => {
+      imageState = img.naturalWidth > 1 && img.naturalHeight > 1 ? 'ready' : 'missing';
+    }, () => { imageState = 'missing'; }).then(() => {
+      media.hidden = imageState !== 'ready';
+      sync();
+    });
+  }
+
+  card.updateState = (fresh, busy) => {
+    const expired = !time || now() >= expires;
+    const unavailable = task.requiresPreview && (!action || !prompt || imageState !== 'ready');
+    reject.disabled = !fresh || busy || expired;
+    approve.disabled = reject.disabled || unavailable;
+    const notice = expired ? '本次授权已失效，请重新核对。'
+      : !fresh ? '尚未同步，重新连接后再决定。'
+      : busy ? '正在核对提交结果…'
+      : imageState === 'loading' ? '正在读取本次预览…'
+      : unavailable ? '无法核对本次预览，已暂停写入。请重新核对后再决定。'
+      : media && imageState === 'missing' ? '本次画面无法显示。' : '';
+    label(status, notice);
+    status.hidden = !notice;
+  };
+  return expires;
+}
+
+function question(card, task, send, sync) {
+  if (task.waitPrompt) card.append(prose('task-result', task.waitPrompt));
+  const media = waitImage(task.waitImage, '暂停时的手机画面，打开大图核对', false);
+  if (media) card.append(media);
+  const form = element('form', 'task-answer');
+  const options = element('div', 'inquiry-options');
+  const input = element('textarea', 'inquiry-custom-input');
+  input.rows = 2;
+  input.maxLength = 6000;
+  input.placeholder = '回复这项任务…';
+  input.setAttribute('aria-label', '补充给' + task.title);
+  const submit = element('button', 'primary inquiry-submit', '提交回复');
+  submit.type = 'submit';
+  const choices = (task.waitChoices || []).map(text => ({label: text, text}));
+  const manual = ['manual_takeover', 'human_verification'].includes(task.waitReason);
+  const onlyChoices = manual || (task.waitReason === 'registration_choice' && choices.length > 0);
+  if (manual) {
+    submit.textContent = task.waitReason === 'manual_takeover' ? '我已操作完，继续这项任务' : '我已完成验证，继续这项任务';
+  }
+  for (const [index, choice] of choices.entries()) {
+    const row = element('label', 'inquiry-option');
+    const radio = element('input');
+    radio.type = 'radio';
+    radio.name = 'reply';
+    radio.value = choice.text;
+    radio.addEventListener('change', () => { input.value = ''; sync(); });
+    row.append(radio, String(index + 1) + '. ' + choice.label);
+    options.append(row);
+  }
+  const reply = () => manual ? '好了' : options.querySelector(':checked')?.value || input.value.trim();
+  input.addEventListener('input', () => {
+    const selected = options.querySelector(':checked');
+    if (selected) selected.checked = false;
+    sync();
+  });
+  if (choices.length) form.append(options);
+  if (!onlyChoices) form.append(input);
+  form.append(submit);
+  form.addEventListener('keydown', e => {
+    if (e.isComposing || e.keyCode === 229 || e.repeat || e.altKey) return;
+    if (e.target === input) {
+      if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); form.requestSubmit(); }
+    } else if (!e.metaKey && !e.ctrlKey && /^[1-9]$/.test(e.key)) {
+      const option = options.children[Number(e.key) - 1]?.firstElementChild;
+      if (option) { e.preventDefault(); option.focus(); option.click(); }
+    }
+  });
+  form.addEventListener('submit', async e => {
+    e.preventDefault();
+    if (!reply() || submit.disabled) return;
+    const sent = await send(submit, 'answer', {taskId: task.id, waitToken: task.waitToken, text: reply()});
+    if (sent) form.reset();
+    sync();
+  });
+  const note = element('p', 'approval-status');
+  note.setAttribute('role', 'status');
+  card.append(form, note);
+  card.updateState = (fresh, busy) => {
+    submit.disabled = !fresh || busy || !reply();
+    for (const control of form.querySelectorAll('input,textarea')) control.disabled = busy;
+    label(note, !fresh ? '已离线，恢复连接后再提交。' : busy ? '正在提交…' : '');
+    note.hidden = !note.textContent;
+  };
+}
+
+
+export function createConversation({messages, inbox, inquiryDock, onOpenTask, onDetails, onAction, onCancelTask,
+  onRecheck, onEdit, onError, status, names, why, isFresh = () => true}) {
+  let sessionId, viewer, selected, collapsed = false, fresh = false, expiresTimer, offset = 0;
+  let waits = [];
   const busy = new Set();
+  const forms = new Map();
+  const now = () => Date.now() + offset;
+  const writable = () => viewer?.role !== 'guest' || Boolean(viewer.perms?.task);
+  const admin = () => viewer?.role === 'admin';
+  const online = () => fresh && isFresh();
+
+  function sync() {
+    const connected = online();
+    // Include alternate entry points in the detail drawer and today's task list.
+    for (const control of document.querySelectorAll('[data-command-task]')) {
+      control.disabled = !connected || busy.has(control.dataset.commandTask);
+    }
+    const active = inquiryDock?.querySelector('.inquiry-card');
+    if (active) active.updateState(connected, busy.has(active.dataset.taskId));
+  }
 
   function scopedSend(origin) {
     return async (control, action, data) => {
-      if (origin !== sessionId || control.disabled || !control.isConnected) return false;
-      // Reject duplicate clicks on the same operation while its request and first refresh are pending.
-      const key = JSON.stringify([origin, action, data.approvalId || data.taskId || data.nearbySelection]);
-      if (busy.has(key)) return false;
-      busy.add(key);
-      control.disabled = true;
+      const id = control.dataset.commandTask || data.taskId || data.nearbySelection?.taskId;
+      if (!online() || !writable() || origin !== sessionId || control.disabled || !control.isConnected || busy.has(id)) return false;
+      busy.add(id);
+      sync();
       try {
-        await onAction(origin, action, data);
+        if (action === 'inbox-cancel') await onCancelTask(id);
+        else if (action === 'check-stop') await onRecheck(id);
+        else await onAction(origin, action, data);
         return true;
       } catch (err) {
-        if (origin === sessionId) onError(err);
+        if (origin === sessionId) {
+          if (err.privateInput || /私密填写/.test(err.message)) control.form?.reset();
+          if (err instanceof TypeError || /超时/.test(err.message) || err.unknown) {
+            fresh = false;
+            onError(Error('暂时无法确认结果，正在同步。请勿重复提交。'));
+          } else onError(err);
+        }
         return false;
       } finally {
-        busy.delete(key);
-        control.disabled = false;
+        busy.delete(id);
+        sync();
       }
     };
   }
 
   function showMessage(row, message) {
-    updateSlot(row, JSON.stringify(message), () => {
+    const canSelect = writable() && !message.imported;
+    updateSlot(row, JSON.stringify([message, canSelect]), () => {
       row.className = ['msg', message.role === 'user' ? 'user' : '', message.imported ? 'imported' : ''].filter(Boolean).join(' ');
       const caption = [message.role === 'user' ? '你' : 'PA', timestamp(message.at), message.imported && '历史对话'].filter(Boolean).join(' · ');
-      const who = element('div', 'who', caption);
-      if (message.requestId) who.append(' · ', copyChip(message.requestId));
-      const body = message.nearbyCard ? nearbyResult(message, !message.imported, scopedSend(sessionId)) : element('div', 'message-text', message.text);
-      return [who, body];
+      const body = message.nearbyCard ? nearbyResult(message, canSelect, scopedSend(sessionId))
+        : message.role === 'user' ? element('div', 'message-text', message.text) : prose('message-text', message.text);
+      if (message.status==='expired') return [element('div','who',caption),body,
+        element('p','sub','这条指示已过期，未自动重发。请先核对记录，再决定是否重新发送。')];
+      return [element('div', 'who', caption), body];
     });
   }
 
-  function showTask(row, entry, approvals) {
+  function showTask(row, entry, waiting, followUp) {
     const task = entry.task;
     const hasTask = entry.kind === 'task';
-    const local = hasTask && !entry.imported && task.sessionId === sessionId;
-    const nested = entry.messages || [];
-    const rich = nested.findLast(m => m.taskId === task.id && m.nearbyCard);
-    const approval = local && task.state === 'waiting_user' && approvals.find(a => a.id === task.approvalId && a.taskId === task.id);
-    const prompt = task.waitPrompt || (approval && approval.summary);
-    const stateText = task.queuePosition ? `排队第 ${task.queuePosition} 位` : status[task.state] || task.state;
+    const local = hasTask && !entry.imported && task.sessionId === sessionId && writable();
+    const rich = task.state === 'done' && entry.messages?.findLast(m => m.taskId === task.id && m.nearbyCard);
+    const prompt = task.waitPrompt;
+    const stateText = task.queuePosition ? '排队第 ' + task.queuePosition + ' 位' : status[task.state] || task.state;
     const parts = row.parts;
     const send = scopedSend(sessionId);
     row.dataset.taskId = hasTask ? task.id : '';
     row.dataset.state = task.state;
+    if (!waiting) row.removeAttribute('data-inquiry');
     label(parts.title, hasTask ? task.title || '任务' : '处理这条指示');
     label(parts.state, stateText);
-    updateSlot(parts.meta, JSON.stringify([entry.imported, task.startedAt, task.requestId]), () => {
-      const text = [entry.imported ? '历史任务' : 'PA', timestamp(task.startedAt)].filter(Boolean).join(' · ');
-      return task.requestId ? [document.createTextNode(text + ' · '), copyChip(task.requestId)] : [document.createTextNode(text)];
-    });
-    label(parts.progress, formatTaskStepLine(task, {names, why, stateText, prompt}));
+    label(parts.meta, [entry.imported ? '历史任务' : 'PA', timestamp(task.startedAt)].filter(Boolean).join(' · '));
+    label(parts.progress, waiting ? '' : formatTaskStepLine(task, {names, why, stateText, prompt}));
     parts.progress.hidden = !parts.progress.textContent;
 
-    const showRich = rich && task.state === 'done';
-    // A previous acknowledgement can be the latest message when cancellation interrupted the worker.
-    // Only the stored outcome or its structured result is evidence of a terminal answer.
-    const text = terminal.has(task.state) ? task.result : task.state === 'waiting_user' ? prompt : '';
-    const waitMeta = task.state === 'waiting_user'
-      ? [task.pausedApp || '', task.pausedBarrier || '', task.visitedApps || [], task.remainingApps || [], task.waitImage || '']
-      : null;
-    updateSlot(parts.body, JSON.stringify(showRich ? [rich, local] : [text, waitMeta]), () => {
-      if (showRich) return [nearbyResult(rich, local, send)];
+    const pending = task.state === 'waiting_user' && !waiting;
+    const delegated = pending && !admin() && !entry.imported && (task.approvalId || task.waitingFor === 'question');
+    const expired = pending && task.waitingFor?.startsWith('approval:') && !task.approvalId;
+    const text = terminal.has(task.state) ? task.result
+      : expired ? '本次授权已失效，请重新核对。'
+      : delegated ? '这一步需要由管理员处理。'
+      : pending ? prompt : '';
+    updateSlot(parts.body, JSON.stringify([rich, local, text, pending, task.pausedApp, task.pausedBarrier, task.visitedApps, task.remainingApps, followUp]), () => {
       const nodes = [];
-      if (task.state === 'waiting_user' && (task.pausedApp || task.pausedBarrier || task.visitedApps?.length || task.remainingApps?.length)) {
-        const bar = element('div', 'wait-context');
-        if (task.pausedApp) bar.append(element('span', 'wait-chip app', `触发应用：${task.pausedApp}`));
-        if (task.pausedBarrier) bar.append(element('span', 'wait-chip', task.pausedBarrier));
-        const visitedBefore = Array.isArray(task.visitedApps) ? task.visitedApps.filter(a => a && a !== task.pausedApp) : [];
-        if (visitedBefore.length) bar.append(element('span', 'wait-chip', `已查看：${visitedBefore.join('、')}`));
-        if (Array.isArray(task.remainingApps) && task.remainingApps.length) bar.append(element('span', 'wait-chip', `待查：${task.remainingApps.join('、')}`));
-        nodes.push(bar);
-      }
-      if (text) nodes.push(element('p', 'task-result', text));
-      if (task.state === 'waiting_user' && task.waitImage) {
-        const link = element('a', 'wait-thumb');
-        link.href = task.waitImage;
-        link.target = '_blank';
-        link.rel = 'noopener';
-        const img = document.createElement('img');
-        img.loading = 'lazy';
-        img.src = task.waitImage;
-        img.alt = task.pausedApp ? `${task.pausedApp} 暂停时手机画面（点击查看大图）` : '暂停时手机画面（点击查看大图）';
-        link.append(img);
-        nodes.push(link);
-      }
+      if (followUp) nodes.push(element('p', 'task-followup', '已收到补充，是否采纳请核对结果。'));
+      if (pending) nodes.push(contextChips(task));
+      if (rich) nodes.push(nearbyResult(rich, local && !rich.imported, send));
+      else if (text) nodes.push(prose('task-result', text));
       return nodes;
     });
-    const canAnswer = local && entry.canAnswer && task.state === 'waiting_user';
-    updateSlot(parts.input, JSON.stringify([canAnswer && task.waitToken, approval && approval.id]), () => {
-      if (approval) {
-        const decide = (control, approve) => send(control, 'approval', {approvalId: approval.id, approve});
-        return [button('同意这次动作', b => decide(b, true), 'primary'), button('拒绝', b => decide(b, false))];
-      }
-      return canAnswer ? [answerForm(task, send)] : [];
-    });
-    const canCancel = local && !!entry.canCancel;
+    updateSlot(parts.input, JSON.stringify([waiting, task.id]), () => waiting
+      ? [button('处理这项任务', () => openInquiry(task.id), 'task-open-inquiry')] : []);
+    const canCancel = local && entry.canCancel;
+    const canCheck = local && task.state === 'stop_pending' && task.canCheckStop && onRecheck;
     const followUps = local ? entry.followUps || [] : [];
     const instruction = local ? entry.instruction : undefined;
-    updateSlot(parts.actions, JSON.stringify([hasTask && task.id, canCancel, followUps, instruction]), () => {
+    updateSlot(parts.actions, JSON.stringify([hasTask && task.id, canCancel, !!canCheck, followUps, instruction, admin()]), () => {
       if (!hasTask) return [];
-      const actions = [...followUpButtons({task, followUps, instruction}, send, onEdit),
-        button('执行详情', () => onDetails(task.id), 'task-detail')];
-      if (canCancel) actions.push(button('取消任务', b => send(b, 'cancel', {taskId:task.id}), 'task-cancel'));
+      const actions = followUpButtons({task, followUps, instruction}, send, onEdit);
+      if (canCheck) actions.push(command(button('核实停止状态', b => send(b, 'check-stop', {taskId:task.id}), 'task-recheck'), task.id));
+      if (admin()) actions.push(button('执行详情', () => onDetails(task.id), 'task-detail'));
+      if (canCancel) actions.push(command(button('取消任务', b => send(b, 'cancel', {taskId:task.id}), 'task-cancel'), task.id));
       return actions;
     });
   }
 
-  function showInbox(container, items) {
+  function showInbox(items) {
     if (!items.length) {
-      showEmpty(container, 'inbox-empty', '当前没有需要你处理的任务。');
+      showEmpty(inbox, 'inbox-empty', '当前没有需要你处理的任务。');
       return;
     }
-    syncRows(container, items, task => task.id, () => element('article', 'inbox-item'), (row, task) => {
-      const origin = task.sessionId ? '工作台对话' : {weixin:'微信', cli:'命令行', lab:'已移除的对话'}[task.source] || '其他来源';
-      const basePrompt = task.waitPrompt || why[task.waitReason] || '查看任务的待处理事项';
-      const prompt = task.pausedApp ? `[${task.pausedApp}] ${basePrompt}` : basePrompt;
+    const send = scopedSend(sessionId);
+    syncRows(inbox, items, task => task.id, () => element('article', 'inbox-item'), (row, task) => {
+      const origin = task.sessionId ? '对话' : {weixin:'微信', cli:'命令行', lab:'已移除的对话'}[task.source] || '其他来源';
+      const prompt = task.pausedApp || task.actionLabel || why[task.waitReason] || (task.approvalId ? '待你决定' : '待你回复');
       const when = timestamp(task.waitingSince || task.updatedAt);
-      updateSlot(row, JSON.stringify([task.title, task.sessionId, origin, prompt, when]), () => {
-        let destination;
-        if (task.sessionId) destination = button('打开处理', () => onOpenTask(task.sessionId, task.id), 'inbox-go');
-        else {
-          destination = element('a', 'inbox-go', '查看任务轨迹 ↗');
-          destination.href = '/tasks#' + encodeURIComponent(task.id);
-          destination.target = '_blank';
-          destination.rel = 'noopener';
+      const canCancel = onCancelTask && writable() && !task.imported && !!task.sessionId && !!task.canCancel;
+      updateSlot(row, JSON.stringify([task.title, task.sessionId, origin, prompt, when, canCancel, admin()]), () => {
+        const actions = element('div', 'inbox-actions');
+        if (task.sessionId) actions.append(button('打开处理', () => onOpenTask(task.sessionId, task.id), 'inbox-go'));
+        else if (admin()) {
+          const link = element('a', 'inbox-go', '查看记录 ↗');
+          link.href = '/tasks#' + encodeURIComponent(task.id);
+          link.target = '_blank';
+          link.rel = 'noopener';
+          if (task.source === 'weixin') actions.append(element('span', 'sub', '请回微信处理'));
+          actions.append(link);
         }
-        return [element('div', 'sub', [origin, when].filter(Boolean).join(' · ')), element('h3', '', task.title),
-          element('p', 'inbox-prompt', prompt), destination];
+        if (canCancel) actions.append(command(button('取消任务', b => send(b, 'inbox-cancel', {taskId: task.id}), 'task-cancel'), task.id));
+        return [element('div', 'sub', [origin, when, prompt].filter(Boolean).join(' · ')), element('h3', '', task.title), actions];
       });
     });
   }
 
+  function openInquiry(id) {
+    const item = waits.find(w => w.entry.task.id === id);
+    if (!item) return false;
+    selected = item.key;
+    collapsed = false;
+    drawDock();
+    inquiryDock.querySelector('.inquiry-card')?.focus({preventScroll:true});
+    return true;
+  }
+
+  function collapseInquiry() {
+    collapsed = true;
+    drawDock();
+  }
+
+  function drawDock() {
+    if (!inquiryDock) return;
+    clearTimeout(expiresTimer);
+    const at = waits.findIndex(w => w.key === selected);
+    if (at < 0) {
+      updateSlot(inquiryDock, 'empty', () => []);
+      return;
+    }
+    const {entry, approval, key, path} = waits[at];
+    const task = entry.task;
+    const switcher = () => button('', () => {
+      const current = waits.findIndex(w => w.key === selected);
+      openInquiry(waits[(current + 1) % waits.length].entry.task.id);
+    }, 'inquiry-switch');
+    const signature = JSON.stringify([key, task.title, task.waitPrompt, task.waitChoices, task.waitReason, task.pausedApp,
+      task.pausedBarrier, task.visitedApps, task.remainingApps, path, task.actionLabel, task.requiresPreview, task.previewSummary,
+      task.capturedAt, approval?.summary, approval?.expiresAt]);
+    updateSlot(inquiryDock, JSON.stringify([signature, collapsed]), () => {
+      inquiryDock.scrollTop = 0;
+      if (collapsed) {
+        const bar = element('div', 'inquiry-collapsed');
+        bar.append(element('strong', 'inquiry-title', '待处理 · ' + task.title));
+        bar.append(switcher());
+        bar.append(button('展开', () => openInquiry(task.id), 'inquiry-expand'));
+        return [bar];
+      }
+      const card = element('section', 'inquiry-card');
+      card.dataset.taskId = task.id;
+      card.tabIndex = -1;
+      const title = (approval ? '请核对 · ' : '补充给 ') + task.title;
+      card.setAttribute('aria-label', title);
+      const head = element('div', 'inquiry-head');
+      head.append(element('h3', 'inquiry-title', title));
+      head.append(switcher());
+      const fold = () => {
+        collapseInquiry();
+        inquiryDock.querySelector('.inquiry-expand')?.focus();
+      };
+      head.append(button('收起', fold, 'inquiry-skip'));
+      card.append(head, contextChips(task));
+      card.addEventListener('keydown', event => {
+        if (event.key === 'Escape' && !event.isComposing && event.keyCode !== 229) {
+          event.preventDefault();
+          event.stopPropagation();
+          fold();
+        }
+      });
+      const send = scopedSend(sessionId);
+      if (approval) card.expiry = decision(card, {...task, waitImage:path}, approval, send, sync, now);
+      else {
+        // Preserve only the same question's unsent reply, never transfer it to a new wait token.
+        let reply = forms.get(key);
+        if (!reply || reply.signature !== signature) {
+          reply = element('div', 'inquiry-reply');
+          reply.signature = signature;
+          question(reply, {...task, waitImage:path}, send, sync);
+          forms.set(key, reply);
+        }
+        card.append(reply);
+        card.updateState = reply.updateState;
+      }
+      return [card];
+    });
+    const next = inquiryDock.querySelector('.inquiry-switch');
+    next.hidden = waits.length < 2;
+    label(next, '下一项 ' + (at + 1) + '/' + waits.length);
+    const card = inquiryDock.querySelector('.inquiry-card');
+    for (const item of messages.querySelectorAll('.task-open-inquiry')) {
+      const row = item.closest('.task-card');
+      item.hidden = row.dataset.taskId === card?.dataset.taskId;
+      row.toggleAttribute('data-inquiry', item.hidden);
+    }
+    if (card?.expiry > now()) expiresTimer = setTimeout(sync, Math.min(card.expiry - now() + 1, 2147483647));
+    sync();
+  }
+
+  function prepareDock(snapshot) {
+    const canShow = (admin() || viewer?.perms?.screen) && !snapshot.phone?.screenBlocked && !snapshot.phone?.privateProfile;
+    waits = [];
+    if (inquiryDock && writable()) {
+      for (const entry of snapshot.timeline) {
+        const task = entry.task;
+        if (entry.kind !== 'task' || entry.imported || task.sessionId !== sessionId || task.state !== 'waiting_user') continue;
+        if (!admin() && task.taskKind !== 'mobile_task') continue;
+        const approval = snapshot.approvals?.find(a => a.id === task.approvalId && a.taskId === task.id);
+        if (task.approvalId ? !approval || task.canDecide === false : !entry.canAnswer || !task.waitToken) continue;
+        waits.push({entry, approval, key:waitKey(task), path:canShow ? task.waitImage : undefined});
+      }
+    }
+    for (const key of forms.keys()) if (!waits.some(item => item.key === key)) forms.delete(key);
+    if (!waits.some(item => item.key === selected)) {
+      selected = waits[0]?.key;
+      const input = document.activeElement;
+      collapsed = input?.id === 'input' && Boolean(input.value);
+    }
+  }
+
   function clear() {
-    sessionId = undefined;
+    sessionId = selected = viewer = undefined;
+    waits = [];
+    forms.clear();
     messages.replaceChildren();
     inbox.replaceChildren();
+    drawDock();
   }
 
   return {
-    clear,
-    /** 执行详情面板里的同一组按钮，经由当前会话发出。 */
-    followUpButtons(entry) { return followUpButtons(entry, scopedSend(sessionId), onEdit); },
+    clear, collapseInquiry,
+    setFresh(value) { fresh = value; sync(); },
+    followUpButtons(entry) {
+      if (!writable() || entry.imported || entry.task.sessionId !== sessionId) return [];
+      const actions = followUpButtons(entry, scopedSend(sessionId), onEdit);
+      for (const item of actions) if (item.dataset.commandTask) item.disabled = !online() || busy.has(entry.task.id);
+      return actions;
+    },
     render(snapshot) {
       const changed = sessionId !== snapshot.session.id;
       if (changed) clear();
       sessionId = snapshot.session.id;
+      viewer = snapshot.viewer;
+      fresh = isFresh();
+      offset = (Date.parse(snapshot.system?.at) || Date.now()) - Date.now();
       const atBottom = messages.scrollHeight - messages.scrollTop - messages.clientHeight < 100;
       const timeline = snapshot.timeline;
+      prepareDock(snapshot);
+      const pending = new Set(waits.map(w => w.entry.task.id));
+      const handled = new Set();
+      const supplemented = new Set();
+      for (const {message} of timeline) {
+        if (!message?.taskId || message.role !== 'user' || message.imported) continue;
+        if (handled.has(message.taskId)) supplemented.add(message.taskId);
+        handled.add(message.taskId);
+      }
       if (timeline.length) {
         syncRows(messages, timeline, e => e.key, e => e.kind === 'message' ? element('div', 'msg') : taskNode(),
-          (row, entry) => entry.kind === 'message' ? showMessage(row, entry.message) : showTask(row, entry, snapshot.approvals));
+          (row, e) => e.kind === 'message' ? showMessage(row, e.message) : showTask(row, e, pending.has(e.task.id), supplemented.has(e.task.id)));
       } else showEmpty(messages, 'chat-empty', '告诉 PA 你想做什么。');
+      drawDock();
       if (changed || atBottom) messages.scrollTop = messages.scrollHeight;
-      showInbox(inbox, snapshot.inbox);
+      showInbox(snapshot.inbox);
+      sync();
     },
     focusTask(id) {
+      if (openInquiry(id)) return true;
       const row = [...messages.children].find(el => el.dataset.taskId === id);
       if (!row) return false;
       row.scrollIntoView({block:'nearest'});

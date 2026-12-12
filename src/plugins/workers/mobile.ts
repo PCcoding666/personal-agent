@@ -1,4 +1,5 @@
 import { nearbySummary, validNearbyCard, validNearbyQuery } from '../../mobile/nearby.ts';
+import { frameHash, previewTarget, validWritePreview, type Preview } from '../../control/mobile-preview.ts';
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync } from 'node:fs';
 import { basename, join } from 'node:path';
@@ -142,7 +143,7 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
     }
     return { status:'done', summary:action.result ?? '已执行，请查看先前记录' };
   }
-  if (action.state === 'unknown' || action.state === 'failed') return { status: 'waiting_user', reason: 'question', prompt: '上次手机任务结果不明或失败，请先核对手机页面；不会自动重跑。', checkpoint: cp };
+  if (action.state === 'unknown' || action.state === 'failed') return { status:'failed', traceStatus:'incomplete', error:'未能核实上次手机任务的结果。请先核对手机页面，不会自动重跑。' };
   tools.actions.markUnknown(action.id);
   try {
     // Unlock waits only come from the main-screen path; after the person unlocks, stay on it.
@@ -188,6 +189,9 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
       return { status: 'failed', error: summary, traceStatus:result.status==='blocked'?'blocked':result.status==='incomplete'?'incomplete':'error' };
     }
     tools.actions.commit(action.id, summary);
+    if (queueTarget && !takeTicket && !tools.guestTask && result.submitted===false && validQueueSnapshot(result.queue,queueTarget)) {
+      tools.recordQueue?.(result.queue);
+    }
     if (guestTicket) return {status:'done',summary:summary+'\n这是访客发起的任务，只查询等位，没有取号。'};
     if (takeTicket) {
       const q=result.queue!;
@@ -200,7 +204,10 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
       return { status: 'done', summary: summary + '\n这是访客发起的任务，只做只读查询，未执行写入操作。' };
     }
     if (writeAction && !tools.guestTask) {
-      cp.previewResult = buildPreviewSnapshot(result.artifactDir, summary, writeAction, tools.now());
+      const snapshot:Preview = buildPreviewSnapshot(result.artifactDir, summary, writeAction, tools.now());
+      snapshot.frameHash=frameHash(opts,snapshot,cp.traceId);
+      snapshot.targetHash=previewTarget(cp,opts,snapshot);
+      cp.previewResult=snapshot;
       return commitPhase(cp, tools, opts, goal, scenario as MobileRequest['scenario'], genericTarget, bookingTarget, writeAction, privateRun, requestId);
     }
     return { status: 'done', summary };
@@ -222,7 +229,7 @@ async function ticketPhase(cp: any, tools: WorkerTools, opts: MobileOptions, goa
   tools.log(`取号：${describe}`);
   const action = tools.actions.prepare('mobile_queue_ticket', createHash('sha256').update(JSON.stringify(plan)).digest('hex'), plan);
   if (action.state === 'committed') return { status: 'done', summary: action.result ?? '已取号，请查看先前记录' };
-  if (action.state === 'unknown' || action.state === 'failed') return { status: 'waiting_user', reason: 'question', prompt: '上次取号结果不明或失败。请先在美团或短信里核对是否已有排队号；不会自动再取。', checkpoint: cp };
+  if (action.state === 'unknown' || action.state === 'failed') return { status:'failed', outcome:'unknown', traceStatus:'incomplete', error:'请先在美团或短信里核对是否已有排队号，不会自动再取。' };
   tools.actions.markUnknown(action.id);
   try {
     const result = await (opts.run ?? ((r) => runMobile(r, tools.log)))({ ...opts, ...plan, privateContext:tools.mobilePrivateContext, signal:tools.mobileSignal, ...(tools.guestTask?{allowedPackages:tools.guestApps??[]}:{}), traceId: cp.traceId, requestId });
@@ -234,12 +241,13 @@ async function ticketPhase(cp: any, tools: WorkerTools, opts: MobileOptions, goa
     const summary = formatMobileResult(result, false);
     if (result.status === 'ticket_taken') { tools.actions.commit(action.id, summary); return { status: 'done', summary }; }
     // Pressed without a readable number: stays unknown so nothing ever retries it.
-    if (!result.submitted) tools.actions.fail(action.id, summary);
+    if (result.submitted) return {status:'failed', outcome:'unknown', traceStatus:'incomplete', error:summary};
+    tools.actions.fail(action.id, summary);
     return { status: 'failed', error: summary, traceStatus: result.status==='blocked'?'blocked':'incomplete' };
   } catch (e) {
     tools.reportHealth?.('phone', false, (e as Error).message);
     tools.log((e as Error).message);
-    return { status: 'failed', error: ('取号过程出错，结果不明，请查看美团短信或App里的排队记录；不会自动重试或取消。' + (e as Error).message).slice(0,300) };
+    return {status:'failed', outcome:'unknown', traceStatus:'incomplete', error:'取号结果不明，请查看美团短信或 App 里的排队记录。不会自动重试或取消。'};
   }
 }
 
@@ -308,7 +316,10 @@ async function commitPhase(
   privateRun: Pick<MobileRequest, 'privateContext' | 'signal' | 'allowedPackages'>,
   requestId?: string,
 ): Promise<WorkerOutcome> {
-  const preview = cp.previewResult as { summary: string; screenshotFile?: string; runDirName?: string };
+  const preview = cp.previewResult as Preview & {summary:string};
+  if (preview.writeAction!==writeAction || preview.targetHash!==previewTarget(cp,opts,preview)) {
+    return {status:'failed',traceStatus:'blocked',error:'操作目标已变化，旧预览不能用于这次操作。请重新发起并核对。'};
+  }
   const commitPlan = {
     goal,
     device: opts.device,
@@ -319,7 +330,8 @@ async function commitPhase(
     ...(bookingTarget ? { bookingTarget } : {}),
     previewSummary: preview.summary,
   };
-  if (!cp.commitApprovalId || !tools.isApproved(cp.commitApprovalId, commitPlan)) {
+  const approvalPlan={...commitPlan,previewHash:preview.targetHash};
+  if (!cp.commitApprovalId || !tools.isApproved(cp.commitApprovalId, approvalPlan)) {
     const actionLabel = writeActionLabel(writeAction);
     const boundary =
       writeAction === 'add_to_cart'
@@ -327,15 +339,14 @@ async function commitPhase(
         : writeAction === 'checkout_preview'
           ? '允许进入结算确认页，绝不提交订单、不付款'
           : '允许提交免付费预订，遇到定金或付费立即停止';
-    cp.commitApprovalId = tools.requestApproval(`${actionLabel}确认（${boundary}）`, commitPlan);
+    cp.commitApprovalId = tools.requestApproval(`${actionLabel}确认（${boundary}）`, approvalPlan);
     return {
       status: 'waiting_user',
       reason: 'approval',
       approvalId: cp.commitApprovalId,
       prompt:
         `已完成页面核对：\n${preview.summary}\n\n` +
-        `请确认是否执行下一步：**${actionLabel}**（${boundary}；最终付款密码留给你本人亲自完成）。` +
-        `${preview.screenshotFile ? '\n（工作台审批卡已附带本次预览截图）' : ''}`,
+        `请确认是否${actionLabel}。${boundary}。最终付款密码留给你本人输入。`,
       checkpoint: cp,
     };
   }
@@ -343,15 +354,27 @@ async function commitPhase(
     return { status: 'waiting_user', reason: 'question', prompt: cp.waitPrompt ?? '请先在手机上完成验证或登录，完成后回复“好了”。', checkpoint: cp };
   }
   const attempt = cp.humanResumeAttempt ? [commitPlan, cp.humanResumeAttempt] : commitPlan;
+  if (!validWritePreview(cp,opts,cp.traceId)) {
+    return {status:'failed',traceStatus:'blocked',error:'预览已失效，未执行这次操作。请重新核对。'};
+  }
   const action = tools.actions.prepare('mobile_commit_action', createHash('sha256').update(JSON.stringify(attempt)).digest('hex'), commitPlan);
   if (action.state === 'committed') return { status: 'done', summary: action.result ?? '已执行受限写入操作，请查看先前记录' };
   if (action.state === 'unknown' || action.state === 'failed') {
-    return { status: 'waiting_user', reason: 'question', prompt: '上次受限写入操作结果不明或失败，请先在手机 App 里核对当前状态；不会自动重试。', checkpoint: cp };
+    return {status:'failed', outcome:'unknown', traceStatus:'incomplete', error:'上次操作结果不明。请先在手机 App 里核对当前状态，不会自动重试。'};
   }
   tools.actions.markUnknown(action.id);
   try {
     const result = await (opts.run ?? ((r) => runMobile(r, tools.log)))({ ...opts, ...commitPlan, ...privateRun, traceId: cp.traceId, requestId });
     tools.reportHealth?.('phone', true);
+    // A checkout preview can already be on the confirmation screen. Adding or booking
+    // needs an actual write receipt as well as the model's success flag.
+    if (result.status==='action_completed' && (result.writeAction!==writeAction ||
+        (writeAction!=='checkout_preview' && result.submitted!==true))) {
+      return {status:'failed',outcome:'unknown',traceStatus:'incomplete',error:'没有收到与批准操作一致的执行回执，请在手机 App 里核对。不会自动重试。'};
+    }
+    if (result.submitted && result.status!=='action_completed') {
+      return {status:'failed', outcome:'unknown', traceStatus:'incomplete', error:'已点击操作，结果不明。请在手机 App 里核对，不会自动重试。'};
+    }
     if (result.status === 'device_busy') {
       tools.actions.retryUnstarted(action.id);
       return { status: 'waiting_device', checkpoint: cp };
@@ -371,12 +394,12 @@ async function commitPhase(
       tools.actions.commit(action.id, summary);
       return { status: 'done', summary };
     }
-    if (!result.submitted) tools.actions.fail(action.id, summary);
+    tools.actions.fail(action.id, summary);
     return { status: 'failed', error: summary, traceStatus: result.status === 'blocked' ? 'blocked' : 'incomplete' };
   } catch (e) {
     const diagnostic = (e as Error).message;
     tools.reportHealth?.('phone', false, diagnostic);
     tools.log(diagnostic);
-    return { status: 'failed', error: (`受限写入过程出错，结果不明，请在手机 App 核对当前状态。${diagnostic}`).slice(0, 300) };
+    return {status:'failed', outcome:'unknown', traceStatus:'incomplete', error:'操作结果不明，请在手机 App 里核对当前状态。不会自动重试。'};
   }
 }

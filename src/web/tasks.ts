@@ -1,4 +1,4 @@
-import { MESSAGE_DISCARDED } from '../control/store.ts';
+import { MESSAGE_DISCARDED, taskDisplaySql } from '../control/store.ts';
 import { isRequestId } from '../control/trace.ts';
 // Read-only task & request inspection. No ControlService, collector or device calls belong here.
 import {existsSync, readFileSync, readdirSync, realpathSync, lstatSync, statSync} from 'node:fs';
@@ -11,8 +11,12 @@ import {holdPath} from '../private/broker.ts';
 import {PRIVATE_MOBILE_EVIDENCE,PRIVATE_MOBILE_FILLED,PRIVATE_MOBILE_WAIT} from '../mobile/runtime.ts';
 import {parseJsonlRows, safeJsonObject as parsed} from '../mobile/artifacts.ts';
 
-const HTML=readFileSync(new URL('./tasks.html',import.meta.url),'utf8');
-const STATES=['queued','running','waiting_user','waiting_event','done','failed','cancelled'];
+// Inline the two shared static assets at startup to preserve the trace viewer's
+// offline/inline-only content policy without opening any extra source origins.
+const HTML=readFileSync(new URL('./tasks.html',import.meta.url),'utf8')
+  .replace('<script src="/lab/boot.js"></script>',()=>'<script>'+readFileSync(new URL('./lab-boot.js',import.meta.url),'utf8')+'</script>')
+  .replace('<link rel="stylesheet" href="/lab/shared.css">',()=>'<style>'+readFileSync(new URL('./lab-shared.css',import.meta.url),'utf8')+'</style>');
+const STATES=['queued','running','waiting_user','waiting_event','done','failed','cancelled','rejected','stop_pending','stopped','unknown'];
 const TERMINAL=new Set(['done','failed','cancelled']);
 const RUN=/^\d{4}-\d{2}-\d{2}T[\dTZ.-]+-[a-f0-9]{8}$/;
 const FRAME=/^(?:final|\d{3}-[a-z-]+)\.png$/;
@@ -97,19 +101,24 @@ export class TaskTraces {
       ...(replyCount!==undefined?{replyCount}:{}),
     };
   }
+  private displaySql(): string {
+    // This page also reads older, read-only snapshots before the outcome column existed.
+    return this.hasCol('tasks','outcome') && this.has('approvals') && this.has('actions') ? taskDisplaySql
+      : `CASE WHEN state='cancelled' AND kind='computer_task' OR state='done' AND result='已按你的要求取消「'||title||'」。' THEN 'unknown' ELSE state END`;
+  }
   private task(row:Row, evs?:Row[], link?:{traceId?:string;coverage:'recorded'|'missing'|'ambiguous'}):Row {
     const list=evs??this.events(row.id);
     const l=link??this.link(row.id);
     const requestId=isRequestId(row.request_id)?row.request_id:list.map(e=>this.eventRequestId(e)).find(Boolean);
     return {id:row.id,...(requestId?{requestId}:{}),...(l.coverage==='recorded'&&l.traceId?{traceId:l.traceId}:{}),
-      title:this.text(row.title),kind:code(row.kind),state:code(row.state),origin:code(row.origin),
+      title:this.text(row.title),kind:code(row.kind),state:code(row.state),displayState:code(row.display_state ?? row.state),origin:code(row.origin),
       sources:[...new Set(list.map(e=>this.text(e.source)))],createdAt:row.created_at,updatedAt:row.updated_at,
       waitingFor:this.text(row.waiting_for),result:this.text(row.result),wakeAt:row.wake_at,
       elapsedMs:Math.max(0,(TERMINAL.has(row.state)?Date.parse(row.updated_at):Date.now())-Date.parse(row.created_at))};
   }
   private owned(id:string):Row|undefined {
     if(!this.has('tasks'))return undefined;
-    return this.db.prepare('SELECT * FROM tasks WHERE id=? AND owner_id=?').get(id,this.owner) as Row|undefined;
+    return this.db.prepare(`SELECT *, ${this.displaySql()} AS display_state FROM tasks WHERE id=? AND owner_id=?`).get(id,this.owner) as Row|undefined;
   }
   private link(id:string):{traceId?:string;coverage:'recorded'|'missing'|'ambiguous'} {
     if(!this.has('execution_trace_links')||!this.has('execution_trace'))return {coverage:'missing'};
@@ -158,7 +167,7 @@ export class TaskTraces {
     if(!this.has('tasks'))return {tasks:[],total:0,limit,offset};
     const conds=['owner_id=?'];
     const args:any[]=[this.owner];
-    if(state){conds.push('state=?');args.push(state);}
+    if(state){conds.push(`(${this.displaySql()})=?`);args.push(state);}
     if(q){
       const ors=['id=?','title LIKE ? ESCAPE \'\\\''];
       args.push(q,`%${escapeLike(q)}%`);
@@ -169,7 +178,7 @@ export class TaskTraces {
     }
     const where=conds.join(' AND ');
     const total=(this.db.prepare(`SELECT COUNT(*) n FROM tasks WHERE ${where}`).get(...args) as Row).n;
-    const rows=this.db.prepare(`SELECT * FROM tasks WHERE ${where} ORDER BY updated_at DESC,created_at DESC,id DESC LIMIT ? OFFSET ?`).all(...args,limit,offset) as Row[];
+    const rows=this.db.prepare(`SELECT *, ${this.displaySql()} AS display_state FROM tasks WHERE ${where} ORDER BY updated_at DESC,created_at DESC,id DESC LIMIT ? OFFSET ?`).all(...args,limit,offset) as Row[];
     return {tasks:rows.map(r=>{const l=this.link(r.id);return {...this.task(r,undefined,l),traceCoverage:l.coverage};}),total,limit,offset};
   }
   listRequests(opts:{limit?:number;offset?:number;q?:string;all?:boolean}={}):Row {
@@ -381,7 +390,7 @@ export class TaskTraces {
         ...(isRequestId(msg.requestId)?{requestId:msg.requestId}:{}),
         text:this.text(msg.text),failedAttempts:m.attempts});
     }
-    records.push({id:`task-${row.id}`,at:row.updated_at,name:'task_state_record',status:code(row.state),text:this.text(row.result)});
+    records.push({id:`task-${row.id}`,at:row.updated_at,name:'task_state_record',status:code(row.display_state ?? row.state),text:this.text(row.result)});
     records.sort((a,b)=>(a.at??'').localeCompare(b.at??''));
     const runs=this.runs(row.id,link.traceId);
     if(row.kind==='public_lookup'&&!trace.some(s=>s.evidence))notices.push('此任务未保存公开检索的逐步证据。');
@@ -406,7 +415,7 @@ export class TaskTraces {
         targetEvent=this.db.prepare(`SELECT id,source,status,task_id,received_at,body,${reqCol} FROM events WHERE owner_id=? AND request_id=?`).get(this.owner,id) as Row|undefined;
       }
       if(!targetEvent && this.hasCol('tasks','request_id')){
-        targetTask=this.db.prepare('SELECT * FROM tasks WHERE owner_id=? AND request_id=?').get(this.owner,id) as Row|undefined;
+        targetTask=this.db.prepare(`SELECT *, ${this.displaySql()} AS display_state FROM tasks WHERE owner_id=? AND request_id=?`).get(this.owner,id) as Row|undefined;
       }
       if(targetEvent?.task_id && !targetTask)targetTask=this.owned(targetEvent.task_id);
       if(!targetEvent && !targetTask){

@@ -4,6 +4,7 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Personal Agent</title>
+<script src="/lab/boot.js"></script>
 <style>
   :root {
     --bg: #f6f6f4; --panel: #ffffff; --text: #1d1d1b; --muted: #6b6b66; --line: #e4e3df;
@@ -47,10 +48,10 @@
   .sess:hover { color: var(--accent); }
   .hint { color: var(--muted); font-size: 12px; }
   @media (max-width: 860px) { main { grid-template-columns: 1fr; height: auto; } #log { min-height: 60vh; } aside { border-left: 0; border-top: 1px solid var(--line); } }
-</style>
+</style><link rel="stylesheet" href="/lab/shared.css">
 </head>
 <body>
-<header><h1>Personal Agent</h1><a href="/tasks">任务轨迹</a><span class="meta" id="meta">连接中…</span></header>
+<header><h1>管理控制台</h1><a href="/lab">返回工作台</a><a href="/tasks">任务轨迹</a><span class="meta" id="meta">连接中…</span></header>
 <main>
   <div id="chat">
     <div id="log">
@@ -112,8 +113,8 @@ window.showSession = async (h, id) => {
 async function refresh() {
   const s = await (await fetch('/api/state')).json();
   $('meta').textContent = `Router：${s.router} · 可执行：${s.runners.join(', ') || '无（未找到 harness 命令）'}`;
-  $('approvals').innerHTML = s.approvals.length ? s.approvals.map((a) => `<div class="row">${esc(a.summary)}<div class="sub">${esc(a.task_id)} · 有效期至 ${esc(a.expires_at.slice(11, 16))}</div><div class="actions"><button class="primary" onclick="approve('${a.id}', true)">批准</button><button class="danger" onclick="approve('${a.id}', false)">拒绝</button></div></div>`).join('') : '无';
-  $('tasks').innerHTML = s.tasks.length ? s.tasks.map((t) => `<div class="row"><span class="pill ${t.state}">${t.state}</span> ${esc(t.title)}<div class="sub">${esc(t.kind)} · ${esc(t.id)}${t.waiting_for ? ' · 等待 ' + esc(t.waiting_for) : ''}</div>${['queued', 'running', 'waiting_user', 'waiting_event'].includes(t.state) ? `<div class="actions"><button class="danger" onclick="cancelTask('${t.id}')">取消</button></div>` : ''}</div>`).join('') : '无';
+  $('approvals').innerHTML = s.approvals.length ? s.approvals.map((a) => `<div class="row">${esc(a.summary)}<div class="sub">${esc(a.task_id)} · 有效期至 ${esc(a.expires_at.slice(11, 16))}</div>${a.original==='lab'?'<a href="/lab#today">回工作台核对</a>':a.original?'请回原渠道核对本次操作':`<div class="actions"><button class="primary" onclick="approve('${a.id}', true)">批准</button><button class="danger" onclick="approve('${a.id}', false)">拒绝</button></div>`}</div>`).join('') : '无';
+  $('tasks').innerHTML = s.tasks.length ? s.tasks.map((t) => `<div class="row"><span class="pill ${esc(t.displayState||t.state)}">${esc(t.displayState||t.state)}</span> ${esc(t.title)}<div class="sub">${esc(t.kind)} · ${esc(t.id)}${t.waiting_for ? ' · 等待 ' + esc(t.waiting_for) : ''}</div>${['queued', 'running', 'waiting_user', 'waiting_event'].includes(t.state) ? `<div class="actions"><button class="danger" onclick="cancelTask('${t.id}')">取消</button></div>` : ''}</div>`).join('') : '无';
   $('harnesses').innerHTML = s.harnesses.length ? s.harnesses.map((h) => `<div class="row"><b>${esc(h.harness)}</b><div class="sub">${h.sessions} 个会话 · ${h.records} 条记录 · 最后活动 ${esc((h.lastAt ?? '').slice(0, 16).replace('T', ' '))}</div></div>`).join('') : '还没有采集到会话';
   $('sessions').innerHTML = s.sessions.length ? s.sessions.map((x) => `<div class="row sess" onclick="showSession('${esc(x.harness)}', '${esc(x.sessionId)}')"><span class="pill">${esc(x.harness)}</span> ${esc((x.title ?? x.sessionId).slice(0, 60))}<div class="sub">${esc(x.cwd ?? '')} · ${esc((x.lastAt ?? '').slice(0, 16).replace('T', ' '))}</div></div>`).join('') : '无';
 }

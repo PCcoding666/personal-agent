@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   title TEXT NOT NULL,
   kind TEXT NOT NULL,
   state TEXT NOT NULL,
+  outcome TEXT,
   checkpoint TEXT,
   waiting_for TEXT,
   wake_at TEXT,
@@ -115,6 +116,29 @@ function stableStringify(v: unknown): string {
 
 type Row = Record<string, any>;
 
+const uncertainWrite = "state='unknown' AND kind IN ('phone_call','run_harness','mobile_queue_ticket','mobile_commit_action')";
+
+// Keep the scheduling state immutable for readers that know only the original lifecycle.
+// The old worker wrote a fixed cancellation sentence for denials. Only a matching approval
+// record proves a denial; a sentence on its own cannot establish the outcome of an action.
+export const taskDisplaySql = `CASE
+  WHEN tasks.state='failed' AND (tasks.outcome='unknown' OR EXISTS (
+    SELECT 1 FROM actions WHERE task_id=tasks.id AND ${uncertainWrite}
+  )) THEN 'unknown'
+  WHEN tasks.state='done' AND tasks.outcome='rejected' THEN 'rejected'
+  WHEN tasks.state='done' AND tasks.result='已按你的要求取消「'||tasks.title||'」。'
+    THEN CASE WHEN (SELECT state FROM approvals WHERE task_id=tasks.id AND owner_id=tasks.owner_id ORDER BY rowid DESC LIMIT 1)='rejected'
+      THEN 'rejected' ELSE 'unknown' END
+  WHEN tasks.state='cancelled' AND tasks.outcome IN ('stop_pending','stopped') THEN tasks.outcome
+  WHEN tasks.state='cancelled' AND tasks.kind='computer_task' THEN 'unknown'
+  ELSE tasks.state END`;
+
+export function taskDisplayState(db: DatabaseSync, task: Pick<Task,'id'|'ownerId'|'state'>): string {
+  if (!['done','failed','cancelled'].includes(task.state)) return task.state;
+  const row = db.prepare(`SELECT ${taskDisplaySql} AS display_state FROM tasks WHERE id=? AND owner_id=?`).get(task.id, task.ownerId);
+  return String(row?.display_state ?? 'unknown');
+}
+
 export class Store {
   readonly db: DatabaseSync;
   private now: Clock;
@@ -127,11 +151,13 @@ export class Store {
       'ALTER TABLE tasks ADD COLUMN origin TEXT',
       'ALTER TABLE events ADD COLUMN request_id TEXT',
       'ALTER TABLE tasks ADD COLUMN request_id TEXT',
+      'ALTER TABLE tasks ADD COLUMN outcome TEXT',
       // 发件箱：最近一次失败原因，以及退避后的下次重试时间
       'ALTER TABLE messages ADD COLUMN last_error TEXT',
       'ALTER TABLE messages ADD COLUMN next_attempt_at TEXT',
       'CREATE UNIQUE INDEX IF NOT EXISTS events_request_id ON events(request_id) WHERE request_id IS NOT NULL',
       'CREATE INDEX IF NOT EXISTS tasks_request_id ON tasks(request_id) WHERE request_id IS NOT NULL',
+      "CREATE INDEX IF NOT EXISTS tasks_pending_stops ON tasks(owner_id, wake_at) WHERE state='cancelled' AND outcome='stop_pending'",
     ]) {
       try {
         this.db.exec(sql);
@@ -228,9 +254,15 @@ export class Store {
     return rows.map((r) => this.toTask(r));
   }
 
+  /** These tasks must remain visible, but must never re-enter the execution queue. */
+  pendingStops(ownerId: string): Task[] {
+    const rows = this.db.prepare("SELECT * FROM tasks WHERE owner_id=? AND state='cancelled' AND outcome='stop_pending' ORDER BY wake_at").all(ownerId);
+    return rows.map(row => this.toTask(row));
+  }
+
   updateTask(
     id: string,
-    patch: Partial<Pick<Task, 'state' | 'checkpoint' | 'waitingFor' | 'wakeAt' | 'result'>>,
+    patch: Partial<Pick<Task, 'state' | 'outcome' | 'checkpoint' | 'waitingFor' | 'wakeAt' | 'result'>>,
     progress = false,
   ): Task {
     const cur = this.getTask(id);
@@ -239,11 +271,12 @@ export class Store {
     const t = this.ts();
     this.db
       .prepare(
-        `UPDATE tasks SET state = ?, checkpoint = ?, waiting_for = ?, wake_at = ?, result = ?,
+        `UPDATE tasks SET state = ?, outcome = ?, checkpoint = ?, waiting_for = ?, wake_at = ?, result = ?,
          updated_at = ?, last_progress_at = ? WHERE id = ?`,
       )
       .run(
         next.state,
+        next.outcome ?? null,
         next.checkpoint === undefined ? null : JSON.stringify(next.checkpoint),
         next.waitingFor ?? null,
         next.wakeAt ?? null,
@@ -263,6 +296,7 @@ export class Store {
       kind: row.kind,
       origin: (row.origin as string | null) ?? undefined,
       state: row.state as TaskState,
+      outcome: row.outcome ?? undefined,
       checkpoint: row.checkpoint ? JSON.parse(row.checkpoint) : undefined,
       waitingFor: row.waiting_for ?? undefined,
       wakeAt: row.wake_at ?? undefined,
@@ -353,6 +387,10 @@ export class Store {
   }
 
   // ---------- 操作记录（有副作用的动作） ----------
+  hasUncertainWrite(taskId:string):boolean {
+    return !!this.db.prepare(`SELECT 1 FROM actions WHERE task_id=? AND ${uncertainWrite} LIMIT 1`).get(taskId);
+  }
+
   prepareAction(taskId: string, kind: string, key: string, detail?: unknown): { id: string; state: string; result?: string } {
     const existing = this.db
       .prepare('SELECT * FROM actions WHERE task_id = ? AND kind = ? AND idem_key = ?')
