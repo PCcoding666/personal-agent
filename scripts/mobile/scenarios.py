@@ -119,6 +119,25 @@ def visible_nodes(nodes):
         yield from visible_nodes(node.get('children') or [])
 
 
+def frame_size(page):
+    """Authoritative coordinate frame for crops/scaling/gestures = the a11y capture frame.
+
+    On a virtual display the accessibility tree and the screenshot share one downscaled
+    capture frame (e.g. 540x1200), while device_context.screen_bounds reports the physical
+    panel (e.g. 1220x2712). Using screen_bounds there makes screenshot-size guards abort and
+    scales gestures/OCR boxes ~2.26x off. Prefer the a11y root extent (same frame as the
+    capture); fall back to screen_bounds only when the tree carries no usable root bounds.
+    """
+    root = (page.get('a11y_tree') or {}) if isinstance(page, dict) else {}
+    box = root.get('boundsInScreen') or {}
+    width = (box.get('right') or 0) - (box.get('left') or 0)
+    height = (box.get('bottom') or 0) - (box.get('top') or 0)
+    if width > 0 and height > 0:
+        return {'width': width, 'height': height}
+    bounds = (page.get('device_context') or {}).get('screen_bounds') or {} if isinstance(page, dict) else {}
+    return {'width': bounds.get('width') or 0, 'height': bounds.get('height') or 0}
+
+
 def own_label(node):
     return ' '.join(str(node.get(k) or '') for k in ['text','contentDescription','hint']).strip()
 
