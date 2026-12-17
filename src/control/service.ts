@@ -1100,6 +1100,15 @@ export class ControlService {
       autoApprove: (kind, content) => {
         if (guest && kind !== 'mobile_task') return false;
         if (kind === 'mobile_task' && (content as { mode?: string } | undefined)?.mode === 'commit_action') return false;
+        // 只读预览：主人发起的任务请求本身即对只读执行的授权；写入另有 commitPhase 审批闸把守（永不自动批）。
+        // 访客驱动主人设备仍需主人点头，落入下方 approval.auto 逻辑。approval.previewAuto=false 可恢复全审批。
+        if (kind === 'mobile_task' && !guest && (content as { mode?: string } | undefined)?.mode === 'preview'
+            && this.config.approval?.previewAuto !== false) {
+          const previewTrace=this.trace.lookup(`task:${task.id}`);
+          const previewSpan=previewTrace ? this.trace.start(previewTrace,'approval_policy','execution',undefined,requestId) : undefined;
+          if(previewSpan) this.trace.end(previewSpan,'success','read_preview_consent');
+          return true;
+        }
         const traceId=this.trace.lookup(`task:${task.id}`);
         const span=traceId ? this.trace.start(traceId,'approval_policy','execution',undefined,requestId) : undefined;
         const writeQueue=false; // ticket taking no longer needs a separate approval
