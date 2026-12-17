@@ -48,7 +48,8 @@ def publication_receipt(ui):
 
 def publication_claim(summary):
     # A model claim is a reason to stop, not proof of a successful submission.
-    return any(CLAIM.search(part) and not re.search(r'已发布的|已发布[0-9一二两三四五六七八九十]+(?:天|小时|分钟|个月)', part)
+    return any(CLAIM.search(part) and not re.fullmatch(
+                   r'已发布的(?:笔记|视频|文章|帖子)共?\d+[篇条个]|(?:该|此)(?:视频|笔记|文章|帖子)已发布\d+(?:天|小时|分钟|个月)', part.strip())
                and not re.search('未发布|没有发布|并未|并非|无法确认|未能确认|未实际|尚未', part)
                for part in re.split('[，。；\\n]', summary or ''))
 

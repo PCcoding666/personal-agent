@@ -54,6 +54,7 @@ class PreviewTests(unittest.TestCase):
         self.assertIn('只在最终回答中拟稿', goal)
         self.assertTrue(publication_claim('已发布文字笔记，设置为仅自己可见'))
         self.assertTrue(publication_claim('已在微博发布内容'))
+        self.assertTrue(publication_claim('确认已发布的内容'))
         self.assertFalse(publication_claim('已发布的笔记共3篇'))
         self.assertFalse(publication_claim('该视频已发布3天'))
         self.assertTrue(preview_refusal(page(), 'type', node=dict(hint='回复评论'), text='测试'))

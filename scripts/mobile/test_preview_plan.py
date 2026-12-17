@@ -23,7 +23,7 @@ class PreviewPlanTests(unittest.TestCase):
         self.assertFalse(query_stages(self.query, self.apps, self.allowed + ['d.app']))
 
     def test_skip_unclear_and_negative(self):
-        for text in ('比较第一站、第二站', '别去第一站看榜单，再去第二站查询', '在第一站搜价格'):
+        for text in ('别急着去第一站查价格，再去第二站查价格', '比较第一站、第二站', '别去第一站看榜单，再去第二站查询', '在第一站搜价格'):
             self.assertFalse(query_stages(text, self.apps, self.allowed))
 
     def test_reserve_time_for_comparison_and_answer(self):
