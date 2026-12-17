@@ -1100,9 +1100,11 @@ export class ControlService {
       autoApprove: (kind, content) => {
         if (guest && kind !== 'mobile_task') return false;
         if (kind === 'mobile_task' && (content as { mode?: string } | undefined)?.mode === 'commit_action') return false;
-        // 只读预览：主人发起的任务请求本身即对只读执行的授权；写入另有 commitPhase 审批闸把守（永不自动批）。
+        // 只读预览：主人发起的纯只读任务请求本身即对只读执行的授权；写入另有 commitPhase 审批闸把守（永不自动批）。
+        // 取号（takeTicket）会在主人账号留真实排队记录，属写入副作用，保留预览审批卡作为取号授权，不在此放行。
         // 访客驱动主人设备仍需主人点头，落入下方 approval.auto 逻辑。approval.previewAuto=false 可恢复全审批。
         if (kind === 'mobile_task' && !guest && (content as { mode?: string } | undefined)?.mode === 'preview'
+            && (task.checkpoint as { args?: { takeTicket?: boolean } } | undefined)?.args?.takeTicket !== true
             && this.config.approval?.previewAuto !== false) {
           const previewTrace=this.trace.lookup(`task:${task.id}`);
           const previewSpan=previewTrace ? this.trace.start(previewTrace,'approval_policy','execution',undefined,requestId) : undefined;

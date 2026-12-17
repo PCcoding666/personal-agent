@@ -597,3 +597,20 @@ test('访客只读手机预览仍需主人审批：previewAuto 默认 true 也�
   assert.ok(view.approvals.length>0,'访客只读预览仍弹审批卡');
  }finally{await f.close();}
 });
+
+test('主人取号（takeTicket）属写入副作用：previewAuto 默认 true 仍保留预览审批卡',async()=>{
+ const f=await mobileFixture({approval:{auto:false}});try{
+  f.app.ctx.router={decide:async()=>({action:'new_task',kind:'mobile_task',title:'取号',args:{goal:'帮我在陶陶居取个号',scenario:'meituan_queue',takeTicket:true,queueTarget:{restaurant:'陶陶居',partySize:4}}})};
+  const own={session:(await f.call('/api/lab/sessions',{data:{}})).body.id as string};
+  await f.say(own,'帮我在陶陶居取个号','ticket-owner-auto-001');
+  let view=(await f.call(`/api/lab/sessions/${own.session}`)).body;
+  assert.equal(f.calls.length,0,'取号批准前未碰手机');
+  assert.equal(view.tasks[0].state,'waiting_user');
+  assert.ok(view.approvals.length>0,'主人取号保留预览审批卡（写入副作用，不随只读放行）');
+  assert.equal((await f.call(`/api/lab/sessions/${own.session}/approval`,{data:{approvalId:view.approvals[0].id,approve:true}})).status,200);
+  await f.app.control.idle();
+  view=(await f.call(`/api/lab/sessions/${own.session}`)).body;
+  assert.deepEqual(f.calls.map((c:any)=>c.mode),['preview','take_ticket'],'批准后预览+取号执行');
+  assert.equal(view.tasks[0].state,'done');
+ }finally{await f.close();}
+});
