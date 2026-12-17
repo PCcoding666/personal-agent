@@ -88,7 +88,9 @@ export function selectCases(suite: Suite, patterns: string[] = []): BenchCase[] 
 /** The text handed to the assistant: the case's own words plus the run date in the suite's timezone. */
 export function caseGoal(suite: Suite, c: BenchCase, now: Date): string {
   const date = new Intl.DateTimeFormat('zh-CN', { timeZone: suite.timezone, dateStyle: 'full' }).format(now);
-  return suite.goalTemplate.replace('{date}', () => date).replace('{query}', () => c.query);
+  // A legacy benchmark wrapper must not turn a preview into a write request.
+  const template = suite.goalTemplate.replaceAll('请完成用户要求的操作本身，不要只停在预览', '仅做只读预览，涉及发布或发送只在回答中拟稿');
+  return template.replace('{date}', () => date).replace('{query}', () => c.query);
 }
 
 export const crossApp = (c: BenchCase) => c.apps.length > 1;

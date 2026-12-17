@@ -104,7 +104,7 @@ export async function benchCommand(args: string[], config: AppConfig): Promise<v
         cases: list(o['--cases']), repeat: int(o['--repeat'], 1, '--repeat'), maxInfraRetries: int(o['--max-infra-retries'], 2, '--max-infra-retries'),
         device: o['--device'] ?? config.mobile.device, display, coldStart: !on.has('--no-cold-start'), worker: o['--worker'], dryRun: on.has('--dry-run'),
       }, {
-        mobile: { ...config.mobile, maxSteps: int(o['--max-steps'], config.mobile.maxSteps, '--max-steps'), ...(on.has('--vision') ? { vision: true } : {}) }, runMobile: request => runMobile(request, line => console.log(`  ${line}`)), harness: gitHarness, adb: adbExec,
+        mobile: { ...config.mobile, dynamicSteps: o['--max-steps'] === undefined && !o['--worker'] && config.mobile.dynamicSteps !== false, maxSteps: int(o['--max-steps'], config.mobile.maxSteps, '--max-steps'), ...(on.has('--vision') ? { vision: true } : {}) }, runMobile: request => runMobile(request, line => console.log(`  ${line}`)), harness: gitHarness, adb: adbExec,
         log: line => console.log(line), sleep: ms => new Promise(r => setTimeout(r, ms)), now: () => new Date(),
         controlFile: resolve(config.mobile.controlFile ?? join(config.mobile.artifactsDir, '..', 'control.json')), signal: cancel.signal,
       });

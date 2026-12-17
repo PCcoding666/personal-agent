@@ -16,6 +16,9 @@ from contextlib import nullcontext
 from portal_availability import install_guarded_http_reader, read_ui, require_unlocked, screen_lock_state, validate_tree, ScreenUnlockWait
 from mobile_trace import Trajectory, reason_code, PolicyRejection, HumanVerification, ManualTakeover, DeviceConnectionError, DeviceLinkLost, is_connection_error, error_cause_chain
 from private_input import PrivateInput, PrivateHandoff
+from preview_guard import preview_refusal, publication_claim, publication_receipt
+from preview_budget import PreviewBudget
+from preview_plan import PreviewPlan, query_stages
 
 from policy import (APP_PRIVACY_CONSENT_INSTRUCTION, BUTTON_LABEL_MAX, GENERIC_PROTECTED,
                     HARD_PAYMENT_BLOCK, PRICE_OR_COUNT, PROTECTED, PROTECTED_REFUSAL,
@@ -81,6 +84,7 @@ class SafetyLatch:
         self.control_file, self.cancel_file = control_file, cancel_file
         self.private_nonce = None
         self.on_action = None
+        self.budget = None
 
     def ensure(self):
         if isinstance(self.failure, (DeviceConnectionError, ScreenUnlockWait)): raise self.failure
@@ -115,7 +119,13 @@ class SafetyLatch:
         @wraps(fn)
         async def wrapped(*args, **kwargs):
             self.ensure()
-            try: return await fn(*args, **kwargs)
+            if self.budget:
+                self.budget.action = None
+            try:
+                result = await fn(*args, **kwargs)
+                if self.budget:
+                    self.budget.tool(fn.__name__.removeprefix('guarded_'), result)
+                return result
             except RecoverableObservation as exc:
                 self.reobservations+=1
                 if self.reobservations>4 and not self.open_rules: self.fail(exc)
@@ -1104,7 +1114,8 @@ def build_generic_goal(req, *, vision=False, ocr=False, switch_apps=(), commit_m
         if write_action == 'checkout_preview'
         else '【二阶段受限写入已审批】允许提交免付费预订/预约；遇到需要定金、押金或任何付费提示时立即停止并报告。'
         if write_action == 'free_booking'
-        else '不得提交申请或订单、付款、发消息或改变账户设置。'
+        else '不得提交申请或订单、付款、发消息或改变账户设置。只读预览禁止发布、分享、发送、加购、实际导航。'
+             '即便仅自己可见，也不要进入编辑器。需要发帖或发消息时只在最终回答中拟稿，继续完成其他查询，如实说明未执行的操作。'
     )
     convergence_instruction = (
         ''
@@ -1130,7 +1141,7 @@ def build_generic_goal(req, *, vision=False, ocr=False, switch_apps=(), commit_m
         + ('任务涉及多个应用时，用 switch_app 切到另一个应用，不要按 Home 键。' if len(switch_apps) > 1
            else '离开了任务的应用（例如退到空白桌面）时，用 switch_app 回到它，不要按 Home 键。')
         + APP_PRIVACY_CONSENT_INSTRUCTION
-        + req['goal']
+        + (req['goal'] if commit_mode else req['goal'].replace('请完成用户要求的操作本身，不要只停在预览', '仅做只读预览'))
     )
 
 
@@ -1270,6 +1281,19 @@ async def execute(req, trace=None):
                 req['_package'] = package
                 if req.get('appName') and req.get('_appLabel') and req.get('_appLabel') != req.get('appName'):
                     print(f"PA_PROGRESS 「{single_line(req.get('appName'), 30)}」对应手机上的「{single_line(req['_appLabel'], 30)}」", file=sys.stderr, flush=True)
+            switch_apps = await resolve_switch_apps(driver, req, package)
+            plan = None
+            if (generic and req.get('mode') == 'preview' and not (current_app or fill_only or write_action)
+                    and len(switch_apps) > 1):
+                apps = await driver.get_apps(include_system=True)
+                allowed = req.get('allowedPackages')
+                candidates = [p for p in switch_apps if not isinstance(allowed, list) or p in allowed]
+                stages = query_stages(req['goal'], apps, candidates)
+                if stages:
+                    plan = PreviewPlan(stages, req['maxSteps'])
+                    package, req['_appLabel'] = stages[0]
+                    req['_package'] = package
+                    print('PA_PROGRESS 只读查询顺序 ' + ' → '.join(a for _, a in stages), file=sys.stderr, flush=True)
             on_form = current_app
             if fill_only and not current_app:
                 observed = await read_ui(driver, trace)
@@ -1280,7 +1304,6 @@ async def execute(req, trace=None):
                 await driver.start_app(package)
                 await asyncio.sleep(1)
         # A single-app task may still switch back to its own app after leaving it (the hidden display has no launcher).
-        switch_apps = await resolve_switch_apps(driver, req, package)
         fallback_app = single_line(req.get('appName') or req.get('_appLabel') or friendly_app_label({'packageName': package}), 24)
         planned_apps = []
         for raw_app in [fallback_app, *(req.get('switchAppNames') or [])]:
@@ -1363,6 +1386,9 @@ async def execute(req, trace=None):
             nonlocal step
             latch.ensure()
             ui = await ctx.state_provider.get_state()
+            if generic and not commit_mode and publication_receipt(ui):
+                req['_submissionUncertain'] = True
+                latch.fail(PolicyRejection('检测到发布成功提示，已停止预览，请核对应用。'))
             step += 1
             filename = f'{step:03d}-{name}'
             save(root / (filename + '.json'), {'text': ui.formatted_text, 'phone_state': ui.phone_state, 'elements': ui.elements})
@@ -1378,6 +1404,12 @@ async def execute(req, trace=None):
                 # Captchas are handled by the state provider; only paid tickets stop here.
                 if queue_barrier_reason(ui.formatted_text,ui.elements)=='payment_required': reject_policy(trace,'payment_required')
             return ui
+
+        def check_preview(ui, action, **kwargs):
+            if generic and not commit_mode:
+                reason = preview_refusal(ui, action, **kwargs)
+                if reason:
+                    reject_policy(trace, reason)
 
         async def guarded_click(index, *, ctx):
             latch.ensure()
@@ -1395,6 +1427,7 @@ async def execute(req, trace=None):
                     if refound is not None:
                         index = refound['index']
             after = ui.get_element(index)
+            check_preview(ui, 'click', node=after)
             if provider.private_input.protected and not provider.private_input.can_click(after):
                 raise PrivateHandoff('请在手机上核对该控件后继续。')
             print('PA_PROGRESS 尝试点击：' + single_line((after or {}).get('text', ''), 40) + ' ' + single_line((after or {}).get('resourceId', ''), 30), file=sys.stderr, flush=True)
@@ -1442,6 +1475,7 @@ async def execute(req, trace=None):
             if provider.private_input.protected:
                 raise PrivateHandoff('私密页面的文字只通过本机填写窗口输入。')
             if not isinstance(text, str): reject_policy(trace, '输入内容无效')
+            check_preview(ui, 'type', text=text)
             if shopping: traced_policy(trace, check_water_query, text)
             if index is not None:
                 traced_policy(trace, assert_same_target, ctx.ui.get_element(index), ui.get_element(index))
@@ -1449,6 +1483,7 @@ async def execute(req, trace=None):
                 if not editable_node(node):
                     with trace.span('verification','tool_policy') as span: span.finish('blocked','policy_rejected',rule_code='search_only')
                     raise RecoverableObservation('目标不是可编辑输入框；未输入。请先点击输入框或地址搜索栏，等它变成可编辑后再输入。')
+                check_preview(ui, 'click', node=node)
                 if node.get('focused') is not True:
                     ctx.ui = ui
                     await latch.action(lambda: actions.click(index, ctx=ctx))
@@ -1463,6 +1498,7 @@ async def execute(req, trace=None):
             if not editable_node(node):
                 with trace.span('verification','tool_policy') as span: span.finish('blocked','policy_rejected',rule_code='search_only')
                 raise RecoverableObservation('目标不是可编辑输入框；未输入。请先点击输入框或地址搜索栏，等它变成可编辑后再输入。')
+            check_preview(ui, 'type', text=text, node=node)
             ctx.ui = ui
             # Input may now be personal data: log only its length.
             print(f'PA_PROGRESS 输入文字：{len(text)}字', file=sys.stderr, flush=True)
@@ -1470,6 +1506,7 @@ async def execute(req, trace=None):
 
         async def guarded_button(button, *, ctx):
             ui = await snapshot(ctx, 'before-button')
+            check_preview(ui, 'button', button=str(button))
             if provider.allowed is not None and str(button).lower() == 'home':
                 raise RecoverableObservation('这个任务不能回到桌面；未按键。请留在当前应用里完成，或用返回键。')
             if provider.private_input.protected and str(button).lower() not in ('back', 'home'):
@@ -1481,6 +1518,7 @@ async def execute(req, trace=None):
 
         async def guarded_swipe(coordinate, coordinate2, duration=0.5, *, ctx):
             ui = await snapshot(ctx, 'before-swipe')
+            check_preview(ui, 'swipe')
             if provider.private_input.protected:
                 raise PrivateHandoff('请在手机上核对并操作私密页面。')
             ctx.ui = ui
@@ -1524,6 +1562,7 @@ async def execute(req, trace=None):
             boxes = [box for box in map(node_box, flatten(ui.elements)) if box]
             if x < 0 or y < 0 or (boxes and (x > max(b[2] for b in boxes) or y > max(b[3] for b in boxes))):
                 raise RecoverableObservation('坐标要用屏幕像素（与界面元素的 bounds 相同），并且在屏幕之内；未点击。')
+            check_preview(ui, 'point', point=(x, y))
             node_under, label = protected_node_under(ui.elements, x, y)
             if label:
                 check_protected_write_or_reject(node_under, ui, label)
@@ -1536,6 +1575,7 @@ async def execute(req, trace=None):
             return await latch.action(tap, 'tap_point')
 
         async def tap_text(text, after=None, *, ctx):
+            nonlocal write_presses
             latch.ensure()
             ui = await snapshot(ctx, 'before-tap-text', fresh_screenshot=True)
             name = f'{step:03d}-before-tap-text'
@@ -1550,6 +1590,7 @@ async def execute(req, trace=None):
                 except PolicyRejection as exc:
                     span.finish('blocked', 'policy_rejected', rule_code=exc.rule_code)
                     raise
+            check_preview(ui, 'ocr', node=target, point=(cx, cy))
             if commit_mode and is_write_commit_control({'text': target['text']}, write_action):
                 if write_presses >= 3:
                     reject_policy(trace, '本次受限写入操作已达上限，已停止以免重复提交。')
@@ -1665,16 +1706,47 @@ async def execute(req, trace=None):
                                           'description': 'Read text drawn on the current screen (on-device OCR), e.g. calendar prices, when the UI tree has no labels.'}
         for spec in custom.values(): spec['function'] = latch.wrap(spec['function'])
         vision = generic and req.get('vision') is True
+        budget = None
+        if (generic and req.get('dynamicSteps') is True and req['maxSteps'] == 35
+                and req.get('mode') == 'preview' and not write_action and len(set(switch_apps)) > 1):
+            budget = latch.budget = PreviewBudget(switch_apps)
         config = MobileConfig(
             # mobile.vision: the model gets the screenshot with every step (private pages are blanked before capture).
-            agent=AgentConfig(max_steps=req['maxSteps'], streaming=False, reasoning=False, fast_agent=FastAgentConfig(vision=vision, parallel_tools=False), app_cards=AppCardConfig(enabled=False)),
+            agent=AgentConfig(max_steps=70 if budget else req['maxSteps'], streaming=False, reasoning=False, fast_agent=FastAgentConfig(vision=vision, parallel_tools=False), app_cards=AppCardConfig(enabled=False)),
             device=DeviceConfig(serial=device, auto_setup=False, portal_mode='required'),
             tools=ToolsConfig(disabled_tools=['click_at','click_area','long_press','long_press_at','type_text','type_secret'] + (['open_app'] if generic or isinstance(req.get('allowedPackages'), list) else [])),
             logging=LoggingConfig(save_trajectory='none'), telemetry=TelemetryConfig(enabled=False),
         )
         from mobilerun.agent.fast_agent import fast_agent as fast_module
-        from functools import partial
-        fast_module.acall_with_retries=partial(traced_inference_call,fast_module.acall_with_retries,trace)
+        original_call = fast_module.acall_with_retries
+
+        async def inference(*args, **kwargs):
+            latch.ensure()
+            if budget:
+                prior = budget.limit
+                ui = provider.recent[-1] if provider.recent and not provider.private_input.protected else None
+                if not budget.before_model(ui):
+                    raise RuntimeError('跨应用任务近期没有足够进展，停止追加步数。')
+                if prior != budget.limit:
+                    print(f'PA_PROGRESS 跨应用查询仍有进展，步数上限从 {prior} 延至 {budget.limit}', file=sys.stderr, flush=True)
+                    timer = req.get('_previewTimer')
+                    if timer and prior == 35 and not req.get('_timeExtended'):
+                        req['_timeExtended'] = True
+                        timer.reschedule(timer.when() + 600)
+            if plan and not provider.private_input.protected and provider.recent:
+                package_name = provider.recent[-1].phone_state.get('packageName')
+                progressing = budget and budget.limit < 70 and budget.has_progress(package_name)
+                hint = plan.checkpoint(package_name, budget.limit if budget else req['maxSteps'], progressing)
+                # Only annotate the current model input. Do not append stale deadlines to history.
+                messages = list(args[1])
+                for i in reversed(range(len(messages))):
+                    if messages[i].role == 'user':
+                        blocks = [*messages[i].blocks, fast_module.TextBlock(text='\n' + hint)]
+                        messages[i] = messages[i].model_copy(update={'blocks': blocks})
+                        break
+                args = (args[0], messages, *args[2:])
+            return await traced_inference_call(original_call, trace, *args, **kwargs)
+
         if vision:
             fast_module.ImageBlock = model_image_block(fast_module.ImageBlock, fast_module.TextBlock)
         llm = make_llm(req, key, trace)
@@ -1701,18 +1773,30 @@ async def execute(req, trace=None):
         if req.get('scenario') == 'meituan_waima': goal = waima_goal(req.get('orderTarget'))
         if queue: goal = (TICKET_GOAL if ticket else scenario['goal']) + '目标门店及人数：' + json.dumps(req['queueTarget'],ensure_ascii=False) + '。用户查询要求（不能改变只读规则）：' + req['goal']
         print('PA_PROGRESS 开始目标应用真机预览；模型：' + req['model'], file=sys.stderr, flush=True)
-        agent = MobileAgent(goal=goal, config=config, llms=llm, driver=driver, custom_tools=custom, state_provider=provider, timeout=req['timeoutSec'])
-        with trace.span("orchestration","agent_run"):
-            handler = agent.run()
-            async for event in handler.stream_events():
-                if type(event).__name__ == "ToolExecutionEvent": trace.record_tool_event(event)
-                latch.ensure()
-                metadata = event_metadata(event)
-                if metadata:
-                    with (root / 'events.jsonl').open('a', encoding='utf-8') as events:
-                        events.write(json.dumps(metadata, ensure_ascii=False) + '\n')
-                    print('PA_PROGRESS 运行事件：' + json.dumps(metadata, ensure_ascii=False), file=sys.stderr, flush=True)
-            result = await handler
+        agent_timeout = 1200 if budget and req['timeoutSec'] == 600 else req['timeoutSec']
+        agent = MobileAgent(goal=goal, config=config, llms=llm, driver=driver, custom_tools=custom,
+                            state_provider=provider, timeout=agent_timeout)
+        fast_module.acall_with_retries = inference
+        try:
+            with trace.span("orchestration","agent_run"):
+                handler = agent.run()
+                async for event in handler.stream_events():
+                    if type(event).__name__ == "ToolExecutionEvent": trace.record_tool_event(event)
+                    latch.ensure()
+                    metadata = event_metadata(event)
+                    if metadata:
+                        with (root / 'events.jsonl').open('a', encoding='utf-8') as events:
+                            events.write(json.dumps(metadata, ensure_ascii=False) + '\n')
+                        print('PA_PROGRESS 运行事件：' + json.dumps(metadata, ensure_ascii=False), file=sys.stderr, flush=True)
+                result = await handler
+        except Exception:
+            if not (budget and budget.exhausted):
+                raise
+        finally:
+            fast_module.acall_with_retries = original_call
+            if budget:
+                save(root/'step-budget.json', dict(initial=35, limit=budget.limit, turns=budget.turns,
+                                                   decisions=budget.decisions))
         latch.ensure()
         ui = await agent.state_provider.get_final_state()
         save(root / 'final-ui.json', {'text': ui.formatted_text, 'phone_state':ui.phone_state, 'elements':ui.elements})
@@ -1725,6 +1809,11 @@ async def execute(req, trace=None):
                         summary=str(result.reason or '已完成受限写入操作，最终确认与付款由你本人操作')[:GENERIC_ANSWER_MAX],
                         steps=result.steps)
         if generic:
+            if publication_receipt(ui) or (not (budget and budget.exhausted) and publication_claim(str(result.reason or ''))):
+                return dict(status='blocked', submissionUncertain=True, steps=budget.turns if budget else result.steps,
+                            summary='预览出现发布或发送成功信号，实际结果待核对，请勿重试。')
+            if budget and budget.exhausted:
+                return dict(status='incomplete', steps=budget.turns, summary=f'已执行 {budget.turns} 步，近期进展不足，未再追加步数。')
             return dict(status='preview_ready' if result.success else 'incomplete',
                         summary=str(result.reason or '已结束本次手机任务')[:GENERIC_ANSWER_MAX], steps=result.steps)
         if ticket:
@@ -1867,6 +1956,13 @@ async def run_with_fallback(req, trace):
         req.update({k: v for k, v in fallback.items() if k.startswith('_')})
 
 
+async def run_timed(req, trace):
+    async with asyncio.timeout(req['timeoutSec']) as timer:
+        if req.get('dynamicSteps') and req['timeoutSec'] == 600:
+            req['_previewTimer'] = timer
+        return await run_with_fallback(req, trace)
+
+
 def main():
     os.umask(0o077)
     from portal_connection import bypass_proxy_for_loopback
@@ -1880,7 +1976,7 @@ def main():
     trace=Trajectory(root,req.get('runId'))
     try:
         with trace.span('run','execute') as run_span:
-            result = asyncio.run(asyncio.wait_for(run_with_fallback(req,trace), timeout=req['timeoutSec']))
+            result = asyncio.run(run_timed(req, trace))
             if result['status'] == 'waiting_user':
                 run_span.finish('waiting_user', 'user_input_required')
             elif result['status'] not in {'ready','preview_ready','ticket_taken'}:
@@ -1928,6 +2024,8 @@ def main():
             result['visitedApps'] = [single_line(a, 40) for a in pctx['visitedApps'][:8] if single_line(a, 40)]
         if isinstance(pctx.get('remainingApps'), list) and pctx['remainingApps']:
             result['remainingApps'] = [single_line(a, 40) for a in pctx['remainingApps'][:8] if single_line(a, 40)]
+    if req.get('_submissionUncertain'):
+        result.update(status='blocked', submissionUncertain=True, summary='预览中检测到发布成功提示，请核对应用，禁止自动重试。')
     pressed=bool(req.get('_ticketPressed') or req.get('_writePressed'))
     if req.get('_ticketPressed') and result['status'] not in {'ticket_taken','incomplete'}:
         result['summary']='已点击取号，之后出错，取号结果不明。请查看美团短信或App里的排队记录，不会自动重试或取消。原因：'+result['summary'][:300]

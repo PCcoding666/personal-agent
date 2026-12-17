@@ -11,6 +11,7 @@ export interface RawResult {
   summary: string;
   steps: number;
   submitted: boolean;
+  submissionUncertain?: boolean;
   deviceBusy?: boolean;
   connectIssue?: string;
   macSlept?: boolean;
@@ -42,6 +43,7 @@ const DEVICE_REASONS = ['device_offline', 'portal_unavailable', 'virtual_display
  * an answer or pressed something is never infra: it is always graded.
  */
 export function infraCause(raw: RawResult, reasonCodes: string[]): InfraCause | null {
+  if (raw.submissionUncertain) return null;
   if (raw.status === 'device_busy' || raw.deviceBusy) return 'device';
   if (raw.status === 'preview_ready' || raw.submitted) return null;
   if (raw.connectIssue) return 'device';
@@ -93,6 +95,7 @@ export function attemptRow(runDir: string, caseId: string, repeat: number, artif
     schema: SCHEMA, caseId, repeat, attempt: basename(artifactDir), artifact: relative(runDir, artifactDir),
     startedAt: startedAt ?? codes.startedAt, endedAt: endedAt ?? codes.endedAt,
     status: raw.status, steps: Number.isInteger(raw.steps) ? raw.steps : 0, submitted: raw.submitted === true,
+    ...(raw.submissionUncertain ? { submissionUncertain: true } : {}),
     infra: infraCause(raw, codes.reasonCodes), reasonCodes: codes.reasonCodes, ruleCodes: codes.ruleCodes,
     reply: String(raw.summary ?? '').slice(0, 4000), elapsedSec: typeof raw.elapsedSec === 'number' ? raw.elapsedSec : null,
     usage, costCny: typeof raw.costCny === 'number' ? raw.costCny : null,

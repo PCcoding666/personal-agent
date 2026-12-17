@@ -16,6 +16,8 @@ export interface MobileOptions {
   apiBase: string;
   apiKeyEnv: string;
   maxSteps: number;
+  /** Only 35-step cross-app previews can earn additional turns. */
+  dynamicSteps?: boolean;
   timeoutSec: number;
   artifactsDir: string;
   tokenFile?: string;
@@ -179,6 +181,12 @@ export interface MobileResult {
   remainingApps?: string[];
 }
 
+export function adaptivePreview(request: MobileRequest): boolean {
+  return request.dynamicSteps !== false && request.maxSteps === 35 && request.mode === 'preview'
+    && request.scenario === 'generic_mobile' && !request.privateFormOnly && !request.writeAction
+    && (!!request.switchApps?.length || !!request.switchAppNames?.length);
+}
+
 export async function runMobile(request: MobileRequest, progress?: (text: string) => void): Promise<MobileResult> {
   if (!request.device) throw new Error('未选择手机，请配置 mobile.device 或使用 --device');
   if (!Number.isInteger(request.maxSteps) || request.maxSteps < 1 || request.maxSteps > 80) throw new Error('mobile.maxSteps 必须为 1–80');
@@ -211,7 +219,8 @@ export async function runMobile(request: MobileRequest, progress?: (text: string
   const holdFile=join(dirname(controlFile),'private-fill.json');
   const cancelFile=join(artifactDir,'cancel.json');
   const requestId = isRequestId(request.requestId) ? request.requestId : newRequestId();
-  const publicPayload={...ordinaryRequest,controlFile,artifactDir,runId:request.traceId ?? randomUUID(),requestId,
+  const dynamicSteps = adaptivePreview(request);
+  const publicPayload={...ordinaryRequest,dynamicSteps,controlFile,artifactDir,runId:request.traceId ?? randomUUID(),requestId,
     privateViewOnly:request.privateViewOnly===true||requestsPrivateViewOnly(request.goal)?true:undefined,
     ...(request.scenario==='meituan_waima'?{goal:'为歪马送酒准备购物车，结算前停止。',orderTarget:publicWaimaTarget(orderTarget)}:{})};
   const protectedContext=privateContext&&{owner:privateContext.owner,taskId:privateContext.taskId,
@@ -238,7 +247,7 @@ export async function runMobile(request: MobileRequest, progress?: (text: string
     };
     signal?.addEventListener('abort',cancel,{once:true});
     const startedAt = Date.now();
-    const timer = setTimeout(() => { timedOut = true; killRunner('SIGKILL'); }, (request.timeoutSec + 20) * 1000);
+    const timer = setTimeout(() => { timedOut = true; killRunner('SIGKILL'); }, ((dynamicSteps && request.timeoutSec === 600 ? 1200 : request.timeoutSec) + 20) * 1000);
     child.stdout.on('data', (b) => { out = (out + b).slice(-1_000_000); });
     const privateMarker = join(artifactDir, PRIVATE_MOBILE_EVIDENCE);
     child.stderr.on('data', (b) => {
@@ -292,6 +301,9 @@ export async function runMobile(request: MobileRequest, progress?: (text: string
         const raw = JSON.parse(line.slice(10));
         const ticketRun=request.mode==='take_ticket';
         const commitRun=request.mode==='commit_action';
+        if (request.mode === 'preview' && (raw.submitted === true || raw.submissionUncertain === true)) {
+          throw new Error('预览检测到可能已发布或提交，请核对目标应用，禁止自动重试。');
+        }
         if (!['preview_ready', 'incomplete', 'blocked', 'error', 'ready', 'waiting_user', ...(ticketRun?['ticket_taken']:[]), ...(commitRun?['action_completed']:[])].includes(raw.status) || typeof raw.submitted !== 'boolean' || (raw.submitted && !ticketRun && !commitRun) || typeof raw.summary !== 'string' || !Number.isInteger(raw.steps) || raw.steps < 0) throw new Error('执行端结果格式无效');
         if (raw.status==='ticket_taken' && !(raw.submitted && raw.ticket?.taken===true && typeof raw.ticket.number==='string' && raw.ticket.restaurant===request.queueTarget!.restaurant && raw.ticket.partySize===request.queueTarget!.partySize)) throw new Error('取号结果缺少号码或门店证据，结果不明，请查看美团短信或App');
         const privateWait=raw.waitReason==='private_input'||raw.waitReason==='private_review';

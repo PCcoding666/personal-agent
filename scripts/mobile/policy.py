@@ -1,6 +1,7 @@
 """Conservative policy for booking previews; completion requires visible controls."""
 import re
 import unicodedata
+from preview_guard import publication, node_action
 
 PROTECTED = re.compile(r'买单|买券|抢购|结算|支付|付款|下单|购买|立即抢')
 
@@ -315,6 +316,8 @@ PROTECTED_REFUSAL = '付款、下单、提交、发送一类的按钮不点。�
 
 def protected_text(text):
     """The label when `text` reads as a payment, order, submit or send button's own short label, else ''."""
+    if publication(text):
+        return '发布或分享'
     text = SALES_COUNT.sub('', unicodedata.normalize('NFKC', str(text or '')))
     short = re.sub(r'\s+', '', PRICE_OR_COUNT.sub('', text))
     if not short or len(short) > (20 if short.isascii() else BUTTON_LABEL_MAX) or re.search(r'搜索|search', short, re.I):
@@ -333,6 +336,8 @@ def protected_control(node):
     """The label of a payment, order, submit or send button, or '' (input boxes and search bars never count)."""
     if not node or node.get('editable') is True or node.get('isEditable') is True or 'EditText' in str(node.get('className', '')):
         return ''
+    if node_action(node):
+        return '发布或分享'
     if re.search(r'search', str(node.get('resourceId') or ''), re.I):
         return ''
     found = [protected_text(node.get(k)) for k in ('text', 'contentDescription')]

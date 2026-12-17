@@ -44,7 +44,7 @@ export interface Manifest {
   suite: { id: string; path: string; casesSha256: string; suiteSha256: string };
   model: string;
   variant: string;
-  options: { cases: string[]; repeat: number; maxInfraRetries: number; maxSteps: number | null; timeoutSec: number | null; vision?: boolean };
+  options: { cases: string[]; repeat: number; maxInfraRetries: number; maxSteps: number | null; timeoutSec: number | null; vision?: boolean; dynamicSteps?: boolean };
   /** One entry each time `pa bench run` starts or resumes this run. */
   sessions: Session[];
   legacy?: { source: string; note: string };
@@ -66,6 +66,7 @@ export interface Attempt {
   status: string;
   steps: number;
   submitted: boolean;
+  submissionUncertain?: boolean;
   infra: InfraCause | null;
   /** Non-ok trajectory reason and rule codes, for slicing failures without reading logs. */
   reasonCodes: string[];
