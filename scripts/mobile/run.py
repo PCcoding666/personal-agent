@@ -17,7 +17,7 @@ from portal_availability import install_guarded_http_reader, read_ui, require_un
 from mobile_trace import Trajectory, reason_code, PolicyRejection, HumanVerification, ManualTakeover, DeviceConnectionError, DeviceLinkLost, is_connection_error, error_cause_chain
 from private_input import PrivateInput, PrivateHandoff
 from preview_guard import preview_refusal, publication_claim, publication_receipt
-from preview_budget import PreviewBudget
+from preview_budget import MOVES, PreviewBudget
 from preview_plan import PreviewPlan, query_stages
 
 from policy import (APP_PRIVACY_CONSENT_INSTRUCTION, BUTTON_LABEL_MAX, GENERIC_PROTECTED,
@@ -119,12 +119,13 @@ class SafetyLatch:
         @wraps(fn)
         async def wrapped(*args, **kwargs):
             self.ensure()
-            if self.budget:
+            tool_name = fn.__name__.removeprefix('guarded_')
+            if self.budget and tool_name in MOVES:
                 self.budget.action = None
             try:
                 result = await fn(*args, **kwargs)
                 if self.budget:
-                    self.budget.tool(fn.__name__.removeprefix('guarded_'), result)
+                    self.budget.tool(tool_name, result)
                 return result
             except RecoverableObservation as exc:
                 self.reobservations+=1
@@ -1483,6 +1484,7 @@ async def execute(req, trace=None):
                 if not editable_node(node):
                     with trace.span('verification','tool_policy') as span: span.finish('blocked','policy_rejected',rule_code='search_only')
                     raise RecoverableObservation('目标不是可编辑输入框；未输入。请先点击输入框或地址搜索栏，等它变成可编辑后再输入。')
+                check_preview(ui, 'type', node=node, text=text)
                 check_preview(ui, 'click', node=node)
                 if node.get('focused') is not True:
                     ctx.ui = ui

@@ -14,6 +14,8 @@ class PreviewPlanTests(unittest.TestCase):
     def test_order_from_actions_only(self):
         text = '在第二站查询。用户原话：' + self.query
         self.assertEqual(query_stages(text, self.apps, self.allowed), self.route)
+        paired = '分别在第一站查价格，再去第二站查价格'
+        self.assertEqual(query_stages(paired, self.apps, self.allowed), self.route)
 
     def test_no_expansion_or_guessing(self):
         self.assertFalse(query_stages(self.query, self.apps, ['b.app', 'c.app']))

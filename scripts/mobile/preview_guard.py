@@ -48,7 +48,8 @@ def publication_receipt(ui):
 
 def publication_claim(summary):
     # A model claim is a reason to stop, not proof of a successful submission.
-    return any(CLAIM.search(part) and not re.search('未发布|没有发布|并未|并非|无法确认|未能确认|未实际|尚未', part)
+    return any(CLAIM.search(part) and not re.search(r'已发布的|已发布[0-9一二两三四五六七八九十]+(?:天|小时|分钟|个月)', part)
+               and not re.search('未发布|没有发布|并未|并非|无法确认|未能确认|未实际|尚未', part)
                for part in re.split('[，。；\\n]', summary or ''))
 
 
@@ -65,8 +66,8 @@ def preview_refusal(ui, action, *, node=None, button='', text='', point=None):
                 ('hint','contentDescription','resourceId','guardLabel')), re.I) for n in nodes):
             return '预览只允许返回或在已确认的搜索框按回车。'
     if action == 'type' and (re.search(r'[\r\n\u2028\u2029]', text) or
-                             any(n.get('focused') and re.search(r'评论|回复|私信|消息|正文|发微博|笔记标题',
-                                 str(n.get('hint') or '') + str(n.get('contentDescription') or '')) for n in nodes)):
+                             any((n.get('focused') or n is node) and re.search(r'评论|回复|私信|消息|正文|发微博|笔记标题',
+                                 str(n.get('hint') or '') + str(n.get('contentDescription') or '')) for n in [*nodes, node or {}])):
         return '预览不在编辑器中输入内容或模拟发送。'
 
     def unsafe(n):

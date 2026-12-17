@@ -181,6 +181,19 @@ export interface MobileResult {
   remainingApps?: string[];
 }
 
+// A preview write signal must survive missing or redacted result files.
+export class PreviewSubmissionError extends Error {
+  readonly artifactDir: string;
+  readonly submitted: boolean;
+  readonly steps: number;
+  constructor(dir: string, submitted: boolean, steps: number) {
+    super('预览检测到可能已发布或提交，请核对目标应用，禁止自动重试。');
+    this.artifactDir = dir;
+    this.submitted = submitted;
+    this.steps = Number.isSafeInteger(steps) && steps >= 0 ? steps : 0;
+  }
+}
+
 export function adaptivePreview(request: MobileRequest): boolean {
   return request.dynamicSteps !== false && request.maxSteps === 35 && request.mode === 'preview'
     && request.scenario === 'generic_mobile' && !request.privateFormOnly && !request.writeAction
@@ -302,7 +315,7 @@ export async function runMobile(request: MobileRequest, progress?: (text: string
         const ticketRun=request.mode==='take_ticket';
         const commitRun=request.mode==='commit_action';
         if (request.mode === 'preview' && (raw.submitted === true || raw.submissionUncertain === true)) {
-          throw new Error('预览检测到可能已发布或提交，请核对目标应用，禁止自动重试。');
+          return reject(new PreviewSubmissionError(artifactDir, raw.submitted === true, raw.steps));
         }
         if (!['preview_ready', 'incomplete', 'blocked', 'error', 'ready', 'waiting_user', ...(ticketRun?['ticket_taken']:[]), ...(commitRun?['action_completed']:[])].includes(raw.status) || typeof raw.submitted !== 'boolean' || (raw.submitted && !ticketRun && !commitRun) || typeof raw.summary !== 'string' || !Number.isInteger(raw.steps) || raw.steps < 0) throw new Error('执行端结果格式无效');
         if (raw.status==='ticket_taken' && !(raw.submitted && raw.ticket?.taken===true && typeof raw.ticket.number==='string' && raw.ticket.restaurant===request.queueTarget!.restaurant && raw.ticket.partySize===request.queueTarget!.partySize)) throw new Error('取号结果缺少号码或门店证据，结果不明，请查看美团短信或App');

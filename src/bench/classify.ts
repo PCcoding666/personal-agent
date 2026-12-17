@@ -2,7 +2,7 @@
 import { basename, join, relative } from 'node:path';
 import { parseJsonlRows, readArtifactJson, readArtifactText } from '../mobile/artifacts.ts';
 import { MAC_SLEPT } from '../mobile/mac-power.ts';
-import type { MobileResult } from '../mobile/runtime.ts';
+import { PreviewSubmissionError, type MobileResult } from '../mobile/runtime.ts';
 import { SCHEMA, type Attempt, type InfraCause, type Usage } from './store.ts';
 
 /** The runner's own result.json, written whether the run succeeded or threw. */
@@ -69,6 +69,10 @@ export function rawFromRun(outcome: { result?: MobileResult; error?: Error }): {
     const r = outcome.result;
     const file = readArtifactJson(join(r.artifactDir, 'result.json')) ?? {};
     return { artifactDir: r.artifactDir, raw: { ...file, status: r.status, summary: r.summary, steps: r.steps, submitted: r.submitted } };
+  }
+  if (outcome.error instanceof PreviewSubmissionError) {
+    const { artifactDir, message, submitted, steps } = outcome.error;
+    return { artifactDir, raw: { status: 'blocked', summary: message, submitted, steps, submissionUncertain: true } };
   }
   const message = outcome.error?.message ?? '';
   const artifactDir = message.match(/证据[：:]\s*(\/[^\n]+)/u)?.[1]?.trim() ?? null;

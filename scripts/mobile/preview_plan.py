@@ -3,7 +3,7 @@ import re
 
 
 def query_stages(goal, apps, allowed):
-    text = goal.partition('用户原话：')[-1]
+    text = goal.split('用户原话：', 1)[-1]
     names = {}
     for app in apps:
         label = app.get('label') or ''
@@ -15,7 +15,7 @@ def query_stages(goal, apps, allowed):
     stages = []
     for match in re.finditer(r'(?:打开|进入|切到|切换到|去|到|在)\s*(' + pattern + ')', text):
         label = match[1]
-        if len(names[label]) != 1 or re.search(r'不|禁止|无需|别|勿|避免', re.split(r'[，。；,]', text[:match.start()])[-1]):
+        if len(names[label]) != 1 or re.search(r'不要|不用|不能|不可|不准|禁止|无需|(?<!分)(?<!识)(?<!级)别\s*$|勿|避免|不\s*$', re.split(r'[，。；,]', text[:match.start()])[-1]):
             return []
         clause = re.split(r'[，。；,]', text[match.end():])[0]
         if re.search(r'发布|发帖|发一个|发一篇|发送|分享|转发|下单|付款', clause):

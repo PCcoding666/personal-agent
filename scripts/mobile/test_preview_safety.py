@@ -54,6 +54,9 @@ class PreviewTests(unittest.TestCase):
         self.assertIn('只在最终回答中拟稿', goal)
         self.assertTrue(publication_claim('已发布文字笔记，设置为仅自己可见'))
         self.assertTrue(publication_claim('已在微博发布内容'))
+        self.assertFalse(publication_claim('已发布的笔记共3篇'))
+        self.assertFalse(publication_claim('该视频已发布3天'))
+        self.assertTrue(preview_refusal(page(), 'type', node=dict(hint='回复评论'), text='测试'))
         self.assertFalse(publication_claim('已生成草稿，没有发布'))
         self.assertTrue(publication_receipt(page(dict(contentDescription='笔记发布成功！'))))
         self.assertFalse(publication_receipt(page(dict(text='如何确认笔记发布成功？'))))
@@ -74,6 +77,10 @@ class DynamicStepsTests(unittest.IsolatedAsyncioTestCase):
         async def guarded_type():
             raise PolicyRejection('blocked')
         await latch.wrap(guarded_click)()
+        self.assertEqual(latch.budget.action, 'click')
+        async def read_screen_text():
+            return Obj(success=True)
+        await latch.wrap(read_screen_text)()
         self.assertEqual(latch.budget.action, 'click')
         await latch.wrap(switch_app)()
         self.assertEqual(latch.budget.action, 'switch_app')

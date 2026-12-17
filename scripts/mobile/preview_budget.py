@@ -4,6 +4,9 @@ import hashlib
 import re
 
 
+MOVES = {'click', 'tap_point', 'tap_text', 'switch_app', 'swipe', 'type'}
+
+
 class PreviewBudget:
     def __init__(self, packages):
         self.packages = set(packages)
@@ -17,6 +20,8 @@ class PreviewBudget:
         self.exhausted = False
 
     def tool(self, name, result):
+        if name not in MOVES:
+            return
         ok = result[0] if isinstance(result, tuple) and result else getattr(result, 'success', False)
         self.action = name if ok is True else None
 
@@ -31,7 +36,7 @@ class PreviewBudget:
             key = (app, ui.phone_state.get('activityName'), hashlib.sha256(text.encode()).digest())
             fresh = bool(text) and key not in self.pages
             self.pages.add(key)
-        moved = fresh and self.action in {'click','tap_point','tap_text','switch_app','swipe','type'}
+        moved = fresh and self.action in MOVES
         self.recent.append(self.action if moved else None)
         self.action = None
         if self.turns >= self.limit:

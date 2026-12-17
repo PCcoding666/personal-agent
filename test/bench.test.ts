@@ -337,3 +337,21 @@ test('explicit limits and write tasks do not use adaptive preview', async () => 
     assert.equal(adaptivePreview({...req,...change}), false);
   }
 });
+
+test('preview submission warning survives worker stdout without a result file', async () => {
+  const { runMobile, PreviewSubmissionError } = await import('../src/mobile/runtime.ts');
+  const root = tmp(), exe = join(root, 'worker');
+  writeFileSync(exe, `#!${process.execPath}
+for await (const _ of process.stdin) {}
+console.log('PA_RESULT {"submitted":false,"steps":7,"submissionUncertain":true}');
+`, {mode:0o700});
+  await assert.rejects(runMobile({...mobile, python:exe, artifactsDir:root, goal:'只读查询', mode:'preview'}), error => {
+    assert.ok(error instanceof PreviewSubmissionError);
+    const { raw, artifactDir } = rawFromRun({error});
+    assert.ok(artifactDir && !existsSync(join(artifactDir, 'result.json')));
+    assert.equal(raw.submissionUncertain, true);
+    assert.equal(raw.status, 'blocked');
+    assert.equal(raw.steps, 7);
+    return true;
+  });
+});
