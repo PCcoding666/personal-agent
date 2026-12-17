@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 
 from nearby_restaurants import bounds, recognize
-from scenarios import visible_nodes
+from scenarios import visible_nodes, frame_size
 
 
 QQ = 'com.tencent.mobileqq'
@@ -51,7 +51,7 @@ def public_titles(data, goal):
     queries = [q for q in queries if q and q.casefold() in goal.casefold()]
     if len(queries) != 1:
         return None
-    size = (data.get('device_context') or {}).get('screen_bounds', {})
+    size = frame_size(data)
     width, height = size.get('width', 0), size.get('height', 0)
     titles = []
     for path, node in walk_paths(root):
@@ -76,15 +76,20 @@ def public_titles(data, goal):
 
 
 def title_image(pic, size, titles):
-    """Make a contact sheet containing only the title rectangles, with OCR row mapping."""
+    """Make a contact sheet containing only the title rectangles, with OCR row mapping.
+
+    `size` is kept for call-site compatibility but unused: the sheet is built in the screenshot's
+    own frame (source.size), which on a virtual display differs from screen_bounds.
+    """
     from PIL import Image
     with Image.open(BytesIO(pic)) as source:
-        if source.size != size:
-            return None
+        # The screenshot is the authoritative capture frame; on a virtual display it differs
+        # from screen_bounds, so a size-equality guard would wrongly drop the OCR sheet. The
+        # title boxes share the screenshot frame, so build the sheet in source.size.
         boxes = [box for _, box in titles]
         pad = max(12, max(b - t for l, t, r, b in boxes) * 2 // 5)
         height = sum(b - t + 2 * pad for l, t, r, b in boxes)
-        width = max(size[0] // 2, max(r - l for l, t, r, b in boxes) + 2 * pad)
+        width = max(source.size[0] // 2, max(r - l for l, t, r, b in boxes) + 2 * pad)
         sheet = Image.new('RGB', (width, height), 'white')
         bands = []
         top = 0
