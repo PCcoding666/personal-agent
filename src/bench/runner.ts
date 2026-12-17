@@ -127,11 +127,18 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
   const dir = runPath(opts.benchRoot, runId);
   const existing = existsSync(join(dir, 'manifest.json')) ? readManifest(dir) : undefined;
   if (existing) compatible(existing, suite, opts);
+  // A pre-budget run keeps its fixed limit when resumed.
+  const dynamicSteps = deps.mobile.dynamicSteps !== false && deps.mobile.maxSteps === 35
+    && !opts.worker && (!existing || existing.options.dynamicSteps === true);
+  if (existing?.options.dynamicSteps && !dynamicSteps) throw Error('续跑时动态步数策略不同，请使用新的运行名。');
   const caseIds = [...new Set([...(existing?.options.cases ?? []), ...selected.map(c => c.id)])];
   const cases = suite.cases.filter(c => caseIds.includes(c.id));
   const repeat = Math.max(existing?.options.repeat ?? 1, opts.repeat);
   const slots = planSlots(cases, repeat);
   let attempts = existing ? readAttempts(dir) : [];
+  if (attempts.some(a => a.submissionUncertain || a.submitted)) {
+    throw Error('本轮曾出现提交或疑似发布，请先核对应用；不能自动续跑。');
+  }
   const todo = slots.filter(s => !slotState(attempts, s.c.id, s.repeat).done);
 
   deps.log(`${existing ? '续跑' : '新建'} ${runId}：${cases.length} 题 × ${repeat} 次，待跑 ${todo.length} 个，模型 ${opts.model}，${opts.display === 'virtual' ? '后台虚拟屏' : '主屏'}`);
@@ -149,7 +156,7 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
     schema: SCHEMA, runId, createdAt: session.startedAt,
     suite: { id: suite.id, path: suite.path, casesSha256: suite.casesSha256, suiteSha256: suite.suiteSha256 },
     model: opts.model, variant: opts.variant,
-    options: { cases: caseIds, repeat, maxInfraRetries: opts.maxInfraRetries, maxSteps: deps.mobile.maxSteps ?? null, timeoutSec: deps.mobile.timeoutSec ?? null, vision: deps.mobile.vision === true },
+    options: { cases: caseIds, repeat, maxInfraRetries: opts.maxInfraRetries, maxSteps: deps.mobile.maxSteps ?? null, timeoutSec: deps.mobile.timeoutSec ?? null, vision: deps.mobile.vision === true, dynamicSteps },
     sessions: [],
   };
   manifest.options = { ...manifest.options, cases: caseIds, repeat };
@@ -202,7 +209,7 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
         ...base, device: opts.device, model: opts.model, mode: 'preview', scenario: 'generic_mobile', expectedPackage: packages[0],
         // Without switchApps the worker gives the model no way to open the case's second app (the hidden display has no launcher).
         ...(packages.length > 1 ? { switchApps: packages } : {}),
-        goal, privateViewOnly: true, virtualDisplay: opts.display === 'virtual', signal: deps.signal, controlFile: deps.controlFile,
+        goal, dynamicSteps: dynamicSteps && packages.length > 1, privateViewOnly: true, virtualDisplay: opts.display === 'virtual', signal: deps.signal, controlFile: deps.controlFile,
         python: opts.worker ? resolve(opts.worker) : deps.mobile.python, artifactsDir: join(dir, 'attempts', c.id),
       };
       const run = () => deps.runMobile(request).then(result => ({ result }), (error: Error) => ({ error }));
@@ -217,7 +224,7 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
       appendAttempt(dir, row);
       attempts.push(row);
       deps.log(`结束 ${c.id}#${r + 1}：${row.status}，${row.steps} 步${row.infra ? `，基础设施故障（${row.infra}），将重试` : ''}`);
-      if (row.submitted) return finish('unexpected_submission');
+      if (row.submitted || row.submissionUncertain) return finish('unexpected_submission');
       if (!row.infra) { consecutiveInfra = 0; busyWaits = 0; break; }
       if (row.status === 'device_busy') {
         if (++busyWaits > MAX_BUSY_WAITS) return finish('device_busy');

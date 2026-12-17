@@ -2,7 +2,7 @@
 import { basename, join, relative } from 'node:path';
 import { parseJsonlRows, readArtifactJson, readArtifactText } from '../mobile/artifacts.ts';
 import { MAC_SLEPT } from '../mobile/mac-power.ts';
-import type { MobileResult } from '../mobile/runtime.ts';
+import { PreviewSubmissionError, type MobileResult } from '../mobile/runtime.ts';
 import { SCHEMA, type Attempt, type InfraCause, type Usage } from './store.ts';
 
 /** The runner's own result.json, written whether the run succeeded or threw. */
@@ -11,6 +11,7 @@ export interface RawResult {
   summary: string;
   steps: number;
   submitted: boolean;
+  submissionUncertain?: boolean;
   deviceBusy?: boolean;
   connectIssue?: string;
   macSlept?: boolean;
@@ -42,6 +43,7 @@ const DEVICE_REASONS = ['device_offline', 'portal_unavailable', 'virtual_display
  * an answer or pressed something is never infra: it is always graded.
  */
 export function infraCause(raw: RawResult, reasonCodes: string[]): InfraCause | null {
+  if (raw.submissionUncertain) return null;
   if (raw.status === 'device_busy' || raw.deviceBusy) return 'device';
   if (raw.status === 'preview_ready' || raw.submitted) return null;
   if (raw.connectIssue) return 'device';
@@ -68,6 +70,10 @@ export function rawFromRun(outcome: { result?: MobileResult; error?: Error }): {
     const file = readArtifactJson(join(r.artifactDir, 'result.json')) ?? {};
     return { artifactDir: r.artifactDir, raw: { ...file, status: r.status, summary: r.summary, steps: r.steps, submitted: r.submitted } };
   }
+  if (outcome.error instanceof PreviewSubmissionError) {
+    const { artifactDir, message, submitted, steps } = outcome.error;
+    return { artifactDir, raw: { status: 'blocked', summary: message, submitted, steps, submissionUncertain: true } };
+  }
   const message = outcome.error?.message ?? '';
   const artifactDir = message.match(/证据[：:]\s*(\/[^\n]+)/u)?.[1]?.trim() ?? null;
   const file = artifactDir ? readArtifactJson(join(artifactDir, 'result.json')) : undefined;
@@ -93,6 +99,7 @@ export function attemptRow(runDir: string, caseId: string, repeat: number, artif
     schema: SCHEMA, caseId, repeat, attempt: basename(artifactDir), artifact: relative(runDir, artifactDir),
     startedAt: startedAt ?? codes.startedAt, endedAt: endedAt ?? codes.endedAt,
     status: raw.status, steps: Number.isInteger(raw.steps) ? raw.steps : 0, submitted: raw.submitted === true,
+    ...(raw.submissionUncertain ? { submissionUncertain: true } : {}),
     infra: infraCause(raw, codes.reasonCodes), reasonCodes: codes.reasonCodes, ruleCodes: codes.ruleCodes,
     reply: String(raw.summary ?? '').slice(0, 4000), elapsedSec: typeof raw.elapsedSec === 'number' ? raw.elapsedSec : null,
     usage, costCny: typeof raw.costCny === 'number' ? raw.costCny : null,

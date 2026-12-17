@@ -297,3 +297,61 @@ test('legacy import keeps the reviewed attempt, marks replayed ones as infra, an
   assert.match(report, /\| RM-01 \| QQ \| — \|/);
   assert.throws(() => importLegacy(src, 'benchmarks/mobile/redmi-40', join(root, 'bench')), /已存在/);
 });
+
+test('preview benchmark strips the legacy execution command and budgets only multi-app cases', async () => {
+  const root = tmp();
+  const o = opts(root, { cases: ['A-01', 'A-02'] });
+  const suite = loadSuite(o.suiteDir);
+  const goal = caseGoal({ ...suite, goalTemplate: '请完成用户要求的操作本身，不要只停在预览。用户原话：{query}' }, suite.cases[0], new Date());
+  assert.doesNotMatch(goal, /不要只停在预览/);
+  assert.match(goal, /只读预览/);
+  const phone = fakePhone({'A-01': [{status:'preview_ready'}], 'A-02': [{status:'preview_ready'}]});
+  await runBench(o, deps(root, phone).d);
+  assert.deepEqual(phone.calls.filter(c => c.mode === 'preview').map(c => c.dynamicSteps), [false, true]);
+  assert.equal(readManifest(join(root, 'bench', 'r1')).options.dynamicSteps, true);
+  const fixed = tmp();
+  const control = fakePhone({'A-02': [{status:'preview_ready'}]});
+  await runBench(opts(fixed, {cases:['A-02']}), deps(fixed, control, {mobile:{...mobile, dynamicSteps:false}}).d);
+  assert.equal(control.calls.find(c => c.mode === 'preview')?.dynamicSteps, false);
+});
+
+test('a suspected preview submission stops the batch without asserting a confirmed write or retrying', async () => {
+  const root = tmp();
+  const phone = fakePhone({'A-01': [{status:'blocked', extra:{submissionUncertain:true, macSlept:true}}]});
+  const o = opts(root);
+  assert.equal((await runBench(o, deps(root,phone).d)).stop, 'unexpected_submission');
+  const [attempt] = readAttempts(join(root, 'bench', 'r1'));
+  assert.equal(attempt.infra, null);
+  assert.equal(attempt.submitted, false);
+  assert.equal(attempt.submissionUncertain, true);
+  await assert.rejects(runBench(o, deps(root,phone).d), /疑似发布/);
+  assert.equal(phone.calls.filter(c => c.mode === 'preview').length, 1);
+});
+
+test('explicit limits and write tasks do not use adaptive preview', async () => {
+  const { adaptivePreview } = await import('../src/mobile/runtime.ts');
+  const req: MobileRequest = { ...mobile, scenario: 'generic_mobile', mode: 'preview', goal: '比较两个应用', expectedPackage: 'local.app', switchAppNames: ['另一应用'] };
+  assert.equal(adaptivePreview(req), true);
+  for (const change of [{dynamicSteps:false}, {maxSteps:70}, {maxSteps:10}, {switchAppNames:undefined},
+    {privateFormOnly:true as const}, {mode:'commit_action' as const}, {scenario:'meituan_queue' as const}]) {
+    assert.equal(adaptivePreview({...req,...change}), false);
+  }
+});
+
+test('preview submission warning survives worker stdout without a result file', async () => {
+  const { runMobile, PreviewSubmissionError } = await import('../src/mobile/runtime.ts');
+  const root = tmp(), exe = join(root, 'worker');
+  writeFileSync(exe, `#!${process.execPath}
+for await (const _ of process.stdin) {}
+console.log('PA_RESULT {"submitted":false,"steps":7,"submissionUncertain":true}');
+`, {mode:0o700});
+  await assert.rejects(runMobile({...mobile, python:exe, artifactsDir:root, goal:'只读查询', mode:'preview'}), error => {
+    assert.ok(error instanceof PreviewSubmissionError);
+    const { raw, artifactDir } = rawFromRun({error});
+    assert.ok(artifactDir && !existsSync(join(artifactDir, 'result.json')));
+    assert.equal(raw.submissionUncertain, true);
+    assert.equal(raw.status, 'blocked');
+    assert.equal(raw.steps, 7);
+    return true;
+  });
+});
