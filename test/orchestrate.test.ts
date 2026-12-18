@@ -35,7 +35,7 @@ test('Orchestrate 多步串联：云电脑检索 → 手机加购预览，含上
   mkdirSync(artifactDir);
   writeFileSync(join(artifactDir,'final.png'),Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=','base64'));
   const app = await setup(
-    { approval: { auto: true }, computer: { enabled: true, name: '云电脑' } as any, mobile:{device:'fixture',artifactsDir} as any },
+    { approval: { auto: true, writeAuto: false }, computer: { enabled: true, name: '云电脑' } as any, mobile:{device:'fixture',artifactsDir} as any }, // 关闭写入免审批，验证二阶段审批恢复机制
     [
       builtinWorkerPlugin({
         defaultCwd: '/tmp',

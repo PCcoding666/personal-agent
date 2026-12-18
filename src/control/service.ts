@@ -21,7 +21,7 @@ import type { NearbyCard } from '../mobile/nearby.ts';
 import { ContextStore, renderBundle } from '../context/store.ts';
 import { PreferencesStore, defaultPreferencesPath } from '../core/preferences.ts';
 import { RuntimeHealthCache } from './runtime-health.ts';
-import { answerPausedQuestion, normalizeBookingTarget, type MobileRequest } from '../mobile/runtime.ts';
+import { answerPausedQuestion, isValidWriteAction, normalizeBookingTarget, type MobileRequest } from '../mobile/runtime.ts';
 
 export type IngestResult =
   | { outcome: 'duplicate'; requestId?: string }
@@ -1099,6 +1099,17 @@ export class ControlService {
       isApproved: (id, content) => this.store.isApprovalValid(id, content),
       autoApprove: (kind, content) => {
         if (guest && kind !== 'mobile_task') return false;
+        // 主人非支付写入（加购/结算预览/免付费预订）：明确请求即授权（对齐取号），预览核实后告知即执行。
+        // 白名单 VALID_WRITE_ACTIONS 全为非支付动作；支付/密码/定金由 policy.py 手势层永远硬挡，绝不自动批。
+        // 访客写入始终禁止；approval.writeAuto=false 可恢复写入人工审批。
+        if (kind === 'mobile_task' && !guest && (content as { mode?: string; writeAction?: string } | undefined)?.mode === 'commit_action'
+            && isValidWriteAction((content as { writeAction?: string } | undefined)?.writeAction)
+            && this.config.approval?.writeAuto !== false) {
+          const writeTrace=this.trace.lookup(`task:${task.id}`);
+          const writeSpan=writeTrace ? this.trace.start(writeTrace,'approval_policy','execution',undefined,requestId) : undefined;
+          if(writeSpan) this.trace.end(writeSpan,'success','write_request_consent');
+          return true;
+        }
         if (kind === 'mobile_task' && (content as { mode?: string } | undefined)?.mode === 'commit_action') return false;
         // 只读预览：主人发起的纯只读任务请求本身即对只读执行的授权；写入另有 commitPhase 审批闸把守（永不自动批）。
         // 取号（takeTicket）会在主人账号留真实排队记录，属写入副作用，保留预览审批卡作为取号授权，不在此放行。
