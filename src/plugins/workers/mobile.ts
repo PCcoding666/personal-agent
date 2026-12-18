@@ -303,7 +303,7 @@ function buildPreviewSnapshot(artifactDir: string, summary: string, writeAction:
   };
 }
 
-/** 统一两阶段受限写入协议（第二阶段）：在预览截图确认后，始终要求本人审批，再执行加购 / 结算确认预览 / 免付费预订。 */
+/** 统一两阶段受限写入协议（第二阶段）：预览截图核实后，主人非支付写入请求即授权、告知即执行；访客或 writeAuto=false 仍须本人审批。支付/密码永远由脚本层硬挡、留本人操作。 */
 async function commitPhase(
   cp: any,
   tools: WorkerTools,
@@ -331,14 +331,16 @@ async function commitPhase(
     previewSummary: preview.summary,
   };
   const approvalPlan={...commitPlan,previewHash:preview.targetHash};
-  if (!cp.commitApprovalId || !tools.isApproved(cp.commitApprovalId, approvalPlan)) {
-    const actionLabel = writeActionLabel(writeAction);
-    const boundary =
-      writeAction === 'add_to_cart'
-        ? '仅允许加入购物车，不结算、不提交订单、不付款'
-        : writeAction === 'checkout_preview'
-          ? '允许进入结算确认页，绝不提交订单、不付款'
-          : '允许提交免付费预订，遇到定金或付费立即停止';
+  const actionLabel = writeActionLabel(writeAction);
+  const boundary =
+    writeAction === 'add_to_cart'
+      ? '仅允许加入购物车，不结算、不提交订单、不付款'
+      : writeAction === 'checkout_preview'
+        ? '允许进入结算确认页，绝不提交订单、不付款'
+        : '允许提交免付费预订，遇到定金或付费立即停止';
+  // 主人非支付写入：明确请求即授权（对齐取号），预览核实后告知即执行；支付/密码仍由脚本层硬挡，访客或 writeAuto=false 仍人工审批。
+  const auto = tools.autoApprove('mobile_task', commitPlan);
+  if (!auto && (!cp.commitApprovalId || !tools.isApproved(cp.commitApprovalId, approvalPlan))) {
     cp.commitApprovalId = tools.requestApproval(`${actionLabel}确认（${boundary}）`, approvalPlan);
     return {
       status: 'waiting_user',
@@ -361,6 +363,11 @@ async function commitPhase(
   if (action.state === 'committed') return { status: 'done', summary: action.result ?? '已执行受限写入操作，请查看先前记录' };
   if (action.state === 'unknown' || action.state === 'failed') {
     return {status:'failed', outcome:'unknown', traceStatus:'incomplete', error:'上次操作结果不明。请先在手机 App 里核对当前状态，不会自动重试。'};
+  }
+  // 主人非支付写入 auto-consent：预览复查通过、越过人工验证与幂等早退、确将执行时才告知（避免失效/验证场景先说“直接执行”再撤回）。
+  if (auto && !cp.commitApprovalId) {
+    cp.commitApprovalId = `auto_${createHash('sha1').update(JSON.stringify(approvalPlan)).digest('hex').slice(0, 12)}`;
+    await tools.notify(`已核对预览，直接执行「${actionLabel}」：${boundary}。${preview.screenshotFile ? '工作台已附本次预览截图。' : ''}最终付款密码仍留给你本人。`);
   }
   tools.actions.markUnknown(action.id);
   try {
