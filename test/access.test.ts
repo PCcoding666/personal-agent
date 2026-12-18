@@ -245,9 +245,10 @@ test('访客的手机任务不带 owner 的私人档案；别人的任务在访�
 
 // ---- 独立验证查出的问题（PR #26）的回归 ----
 
-async function mobileFixture(config:Record<string,unknown>={approval:{auto:true}}) {
+async function mobileFixture(config:Record<string,unknown>={approval:{auto:true}}, runOverride?:(r:any)=>Promise<any>) {
  const calls:any[]=[];
  const run=async(r:any)=>{calls.push(r);
+  if(runOverride)return runOverride(r);
   if(r.mode==='take_ticket')return {status:'ticket_taken',summary:'美团已取号',artifactDir:'/fixture',steps:1,device:'fixture',model:'fixture',submitted:true};
   return {status:'preview_ready',summary:'已查询等位',artifactDir:'/fixture',steps:1,device:'fixture',model:'fixture',submitted:false,
    queue:{ready:true,status:'available',submitted:false,restaurant:'陶陶居',partySize:4,tableType:'中桌',peopleRange:[3,4],ahead:3,eta:null}};};
@@ -557,5 +558,59 @@ test('空对话的复用、改名和删除都只在本人名下',async()=>{
   assert.equal((await f.call(`/api/lab/sessions/${sa.id}/delete`,{cookie:a.cookie,data:{}})).status,200);
   assert.deepEqual((await f.call('/api/lab/sessions',{cookie:a.cookie})).body.sessions,[]);
   assert.equal((await f.call('/api/lab/sessions',{remote:false})).body.sessions.length,2);
+ }finally{await f.close();}
+});
+
+// Issue #90：只读手机预览审批收窄——主人只读自动放行，写入/访客保留审批。
+test('主人只读手机预览默认免审批：approval.auto=false 也直接执行不弹审批卡',async()=>{
+ const f=await mobileFixture({approval:{auto:false}},async()=>({status:'preview_ready',summary:'已核实门店',artifactDir:'/fixture',steps:1,device:'fixture',model:'fixture',submitted:false,candidates:[{name:'广府小馆',distance:'99m',price:'¥68',rating:'4.8'}]}));try{
+  f.app.ctx.router={decide:async()=>({action:'new_task',kind:'mobile_task',title:'查粤菜',args:{goal:'查附近的正在营业的粤菜',scenario:'nearby_restaurants',nearbyQuery:'正在营业的粤菜'}})};
+  const own={session:(await f.call('/api/lab/sessions',{data:{}})).body.id as string};
+  await f.say(own,'查附近的正在营业的粤菜','preview-owner-001');
+  const view=(await f.call(`/api/lab/sessions/${own.session}`)).body;
+  assert.deepEqual(f.calls.map((c:any)=>c.mode),['preview'],'只读预览直接执行');
+  assert.equal(view.tasks[0].state,'done');
+  assert.equal(view.approvals.length,0,'主人只读预览不弹审批卡');
+ }finally{await f.close();}
+});
+
+test('approval.previewAuto=false 恢复主人只读预览审批',async()=>{
+ const f=await mobileFixture({approval:{auto:false,previewAuto:false}});try{
+  f.app.ctx.router={decide:async()=>({action:'new_task',kind:'mobile_task',title:'查粤菜',args:{goal:'查附近的粤菜',scenario:'nearby_restaurants',nearbyQuery:'粤菜'}})};
+  const own={session:(await f.call('/api/lab/sessions',{data:{}})).body.id as string};
+  await f.say(own,'查附近的粤菜','preview-off-001');
+  const view=(await f.call(`/api/lab/sessions/${own.session}`)).body;
+  assert.equal(f.calls.length,0,'未碰手机');
+  assert.equal(view.tasks[0].state,'waiting_user');
+  assert.ok(view.approvals.length>0,'previewAuto=false 弹审批卡');
+ }finally{await f.close();}
+});
+
+test('访客只读手机预览仍需主人审批：previewAuto 默认 true 也不放行访客',async()=>{
+ const f=await mobileFixture({approval:{auto:false}});try{
+  f.app.ctx.router={decide:async()=>({action:'new_task',kind:'mobile_task',title:'查等位',args:{goal:'查陶陶居等位',scenario:'meituan_queue',takeTicket:true,queueTarget:{restaurant:'陶陶居',partySize:4}}})};
+  const g=await f.guest('甲');
+  await f.say(g,'查陶陶居等位','preview-guest-001');
+  const view=(await f.call(`/api/lab/sessions/${g.session}`,{cookie:g.cookie})).body;
+  assert.equal(f.calls.length,0,'访客未碰手机');
+  assert.equal(view.tasks[0].state,'waiting_user');
+  assert.ok(view.approvals.length>0,'访客只读预览仍弹审批卡');
+ }finally{await f.close();}
+});
+
+test('主人取号（takeTicket）属写入副作用：previewAuto 默认 true 仍保留预览审批卡',async()=>{
+ const f=await mobileFixture({approval:{auto:false}});try{
+  f.app.ctx.router={decide:async()=>({action:'new_task',kind:'mobile_task',title:'取号',args:{goal:'帮我在陶陶居取个号',scenario:'meituan_queue',takeTicket:true,queueTarget:{restaurant:'陶陶居',partySize:4}}})};
+  const own={session:(await f.call('/api/lab/sessions',{data:{}})).body.id as string};
+  await f.say(own,'帮我在陶陶居取个号','ticket-owner-auto-001');
+  let view=(await f.call(`/api/lab/sessions/${own.session}`)).body;
+  assert.equal(f.calls.length,0,'取号批准前未碰手机');
+  assert.equal(view.tasks[0].state,'waiting_user');
+  assert.ok(view.approvals.length>0,'主人取号保留预览审批卡（写入副作用，不随只读放行）');
+  assert.equal((await f.call(`/api/lab/sessions/${own.session}/approval`,{data:{approvalId:view.approvals[0].id,approve:true}})).status,200);
+  await f.app.control.idle();
+  view=(await f.call(`/api/lab/sessions/${own.session}`)).body;
+  assert.deepEqual(f.calls.map((c:any)=>c.mode),['preview','take_ticket'],'批准后预览+取号执行');
+  assert.equal(view.tasks[0].state,'done');
  }finally{await f.close();}
 });

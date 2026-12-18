@@ -8,3 +8,5 @@ npm run verify    # 运行类型检查、架构/安全/契约护栏、冒烟计�
 ```
 
 配置契约见 `src/core/config.ts` 与 `config/config.example.json`；特性与入口映射见 `docs/feature-map.json`。
+
+审批策略：`approval.auto=false`（默认）下，主人发起的**纯只读**手机预览默认免审批（`approval.previewAuto=true`，请求即授权）；写入（加购/结算预览/免付费预订）仍经两阶段审批闸，取号（`takeTicket`，会在账号留排队记录）与访客任务保留审批卡。设 `approval.previewAuto=false` 可恢复主人只读预览的人工审批。

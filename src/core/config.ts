@@ -50,7 +50,7 @@ export interface AppConfig {
   computer: ComputerOptions; // 云电脑：云端 Linux 桌面，经 SSH 隧道访问（部署脚本 deploy/computer/deploy.sh）
   approvalTtlMinutes: number;
   /** 测试阶段：auto=true 时任务不再发审批卡直接执行（真拨电话除外，仍要审批） */
-  approval: { auto: boolean };
+  approval: { auto: boolean; previewAuto?: boolean };
   watchdog: { intervalSec: number; stallMinutes: number; remindMinutes: number };
   runners: Record<string, RunnerConfig | false>; // 覆盖或新增 harness 执行器；false 表示禁用
   defaultCwd: string; // 未指定目录时 harness 在这里执行
@@ -101,7 +101,8 @@ export const DEFAULT_CONFIG: AppConfig = {
   mobile: { enabled: false, device: '', python: 'data/mobile/venv/bin/python', model: '', apiBase: 'https://dashscope.aliyuncs.com/compatible-mode/v1', apiKeyEnv: 'DASHSCOPE_API_KEY', vision: true, maxSteps: 35, timeoutSec: 600, artifactsDir: 'data/mobile/runs' },
   computer: structuredClone(DEFAULT_COMPUTER_OPTIONS),
   approvalTtlMinutes: 30,
-  approval: { auto: false },
+  // previewAuto=true：主人只读手机预览默认免审批（请求即授权）；写入/访客仍审批。设 false 恢复全审批。
+  approval: { auto: false, previewAuto: true },
   watchdog: { intervalSec: 60, stallMinutes: 30, remindMinutes: 120 },
   runners: {},
   defaultCwd: existsSync(join(HOME, 'MyProject')) ? join(HOME, 'MyProject') : process.cwd(),

@@ -504,6 +504,7 @@ const STATE_LABELS: Record<string, string> = {
   approved: '已批准',
   explicit_approval_required: '需要明确批准',
   read_or_configured_auto: '按现有配置放行',
+  read_preview_consent: '只读预览·请求即授权',
 };
 const STAGE_BADGE: Record<VisualStage, [string, string]> = {
   process: ['过程截图', 'stage-process'],
