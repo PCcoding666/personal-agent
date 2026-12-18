@@ -24,22 +24,32 @@ export interface LaunchedChrome {
   close(): Promise<void>;
 }
 
-export function launchChrome(opts: { headless?: boolean; binary?: string; userDataDir?: string; args?: string[] } = {}): Promise<LaunchedChrome> {
-  const binary = opts.binary ?? findChrome();
-  if (!binary) return Promise.reject(new Error('没有找到 Chrome，可用环境变量 PA_CHROME 指定路径'));
-  const ownDir = opts.userDataDir ? undefined : mkdtempSync(join(tmpdir(), 'pa-chrome-'));
-  const child = spawn(binary, [
+export function buildChromeArgs(opts: { headless?: boolean; userDataDir: string; args?: string[] }): string[] {
+  return [
     '--remote-debugging-port=0',
-    `--user-data-dir=${opts.userDataDir ?? ownDir}`,
+    `--user-data-dir=${opts.userDataDir}`,
     '--no-first-run', '--no-default-browser-check', '--disable-background-networking', '--disable-sync', '--disable-extensions',
+    // 隔离 HOME 或无头测试时不读写系统钥匙串，避免 macOS 弹出 Keychain Not Found（-25307）。
+    '--use-mock-keychain', '--password-store=basic',
     '--window-size=1280,800',
     ...(opts.headless === false ? [] : ['--headless=new', '--disable-gpu']),
     // CI 容器里以 root 运行时 Chrome 的沙箱起不来。
     ...(process.env.CI || process.getuid?.() === 0 ? ['--no-sandbox'] : []),
     ...(opts.args ?? []),
     'about:blank',
-    // 独立进程组：关闭时连同渲染、下载等辅助进程一起结束。
-  ], { stdio: ['ignore', 'ignore', 'pipe'], detached: true });
+  ];
+}
+
+export function launchChrome(opts: { headless?: boolean; binary?: string; userDataDir?: string; args?: string[] } = {}): Promise<LaunchedChrome> {
+  const binary = opts.binary ?? findChrome();
+  if (!binary) return Promise.reject(new Error('没有找到 Chrome，可用环境变量 PA_CHROME 指定路径'));
+  const ownDir = opts.userDataDir ? undefined : mkdtempSync(join(tmpdir(), 'pa-chrome-'));
+  // 独立进程组：关闭时连同渲染、下载等辅助进程一起结束。
+  const child = spawn(binary, buildChromeArgs({
+    headless: opts.headless,
+    userDataDir: (opts.userDataDir ?? ownDir)!,
+    args: opts.args,
+  }), { stdio: ['ignore', 'ignore', 'pipe'], detached: true });
   const signalGroup = (signal: NodeJS.Signals) => {
     try {
       if (child.pid) process.kill(-child.pid, signal);

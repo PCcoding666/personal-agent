@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { BrowserActionError, CdpBrowser } from '../src/computer/browser.ts';
-import { findChrome, launchChrome, type LaunchedChrome } from '../src/computer/chrome.ts';
+import { buildChromeArgs, findChrome, launchChrome, type LaunchedChrome } from '../src/computer/chrome.ts';
 import { runAgent } from '../src/computer/agent.ts';
 import { Control } from '../src/computer/control.ts';
 import { ScriptedModel } from '../src/computer/model.ts';
@@ -301,4 +301,27 @@ test('真实浏览器：Agent 循环在真实页面上按编号完成搜索任�
   assert.equal(r.steps, 5);
   assert.equal((await browser.snapshot()).title, '文档');
   assert.ok(shots >= 5);
+});
+
+test('Chrome 启动参数默认启用 mock keychain，避免隔离 HOME 时触发 macOS 钥匙串弹窗', () => {
+  const args = buildChromeArgs({ userDataDir: '/tmp/pa-chrome-test' });
+  assert.ok(args.includes('--use-mock-keychain'));
+  assert.ok(args.includes('--password-store=basic'));
+});
+
+test('真实浏览器：临时空 HOME 下启动 Chrome 仍可正常建立调试端口', { skip }, async () => {
+  const fakeHome = mkdtempSync(join(tmpdir(), 'pa-empty-home-'));
+  const prevHome = process.env.HOME;
+  let isolated: LaunchedChrome | undefined;
+  try {
+    process.env.HOME = fakeHome;
+    isolated = await launchChrome();
+    const res = await fetch(`${isolated.debugUrl}/json/version`);
+    assert.equal(res.status, 200);
+  } finally {
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    await isolated?.close();
+    rmSync(fakeHome, { recursive: true, force: true, maxRetries: 3 });
+  }
 });
