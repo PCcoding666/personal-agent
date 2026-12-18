@@ -355,3 +355,61 @@ console.log('PA_RESULT {"submitted":false,"steps":7,"submissionUncertain":true}'
     return true;
   });
 });
+
+test('eval-open: --open-writes passes evalOpenWrites and lets the case submit', async () => {
+  const root = tmp();
+  const phone = fakePhone({ 'A-01': [{ status: 'preview_ready', submitted: true, summary: '已收藏' }] });
+  const summary = await runBench(opts(root, { openWrites: true, cases: ['A-01'] }), deps(root, phone).d);
+  assert.equal(summary.stop, 'done');
+  const req = phone.calls.find(c => c.mode === 'preview');
+  assert.equal(req?.evalOpenWrites, true);
+  assert.equal(req?.privateViewOnly, undefined);
+  assert.equal(readManifest(join(root, 'bench', 'r1')).options.openWrites, true);
+});
+
+test('eval-open: default preview still stops on submission and keeps privateViewOnly', async () => {
+  const root = tmp();
+  const phone = fakePhone({ 'A-01': [{ status: 'preview_ready', submitted: true }] });
+  const summary = await runBench(opts(root, { cases: ['A-01'] }), deps(root, phone).d);
+  assert.equal(summary.stop, 'unexpected_submission');
+  const req = phone.calls.find(c => c.mode === 'preview');
+  assert.equal(req?.privateViewOnly, true);
+  assert.equal(req?.evalOpenWrites, undefined);
+});
+
+test('eval-open: submissionUncertain still stops even with open-writes', async () => {
+  const root = tmp();
+  const phone = fakePhone({ 'A-01': [{ status: 'blocked', extra: { submissionUncertain: true } }] });
+  const summary = await runBench(opts(root, { openWrites: true, cases: ['A-01'] }), deps(root, phone).d);
+  assert.equal(summary.stop, 'unexpected_submission');
+});
+
+test('eval-open: resume rejects a different write mode', async () => {
+  const root = tmp();
+  const phone = fakePhone({ 'A-01': [{ status: 'preview_ready', submitted: false }] });
+  await runBench(opts(root, { openWrites: true, cases: ['A-01'] }), deps(root, phone).d);
+  const phone2 = fakePhone({ 'A-01': [{ status: 'preview_ready', submitted: false }] });
+  await assert.rejects(runBench(opts(root, { cases: ['A-01'] }), deps(root, phone2).d), /写入放行模式不同/);
+});
+
+test('eval-open: dynamicSteps preserved alongside open-writes', async () => {
+  const root = tmp();
+  const phone = fakePhone({ 'A-02': [{ status: 'preview_ready', submitted: false }] });
+  await runBench(opts(root, { openWrites: true, cases: ['A-02'] }), deps(root, phone).d);
+  const req = phone.calls.find(c => c.mode === 'preview');
+  assert.equal(req?.dynamicSteps, true);
+  assert.equal(req?.evalOpenWrites, true);
+});
+
+test('eval-open: caseGoal keeps the write goal only when open-writes is set', () => {
+  const root = tmp();
+  const dir = makeSuite(root);
+  const suite = loadSuite(dir);
+  const c = suite.cases[0];
+  const now = new Date('2026-11-26T02:00:00Z');
+  const writeSuite = { ...suite, goalTemplate: '请完成用户要求的操作本身，不要只停在预览。{query}' };
+  assert.match(caseGoal(writeSuite, c, now, true), /请完成用户要求的操作本身，不要只停在预览/);
+  assert.doesNotMatch(caseGoal(writeSuite, c, now, true), /仅做只读预览/);
+  assert.match(caseGoal(writeSuite, c, now, false), /仅做只读预览/);
+  assert.doesNotMatch(caseGoal(writeSuite, c, now, false), /请完成用户要求的操作本身/);
+});

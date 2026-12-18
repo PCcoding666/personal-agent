@@ -27,6 +27,8 @@ export interface BenchRunOptions {
   /** Replaces mobile.python for case runs, e.g. a read-only benchmark policy wrapper. Its files are hashed into the manifest. */
   worker?: string;
   dryRun?: boolean;
+  /** Eval-open: the case's own writes (send/follow/cart/unpaid order/settings) are allowed; money and dispatch stay blocked. */
+  openWrites?: boolean;
 }
 
 export interface BenchDeps {
@@ -113,6 +115,7 @@ function compatible(m: Manifest, suite: Suite, opts: BenchRunOptions) {
   if (m.suite.suiteSha256 !== suite.suiteSha256) problems.push('suite.json 已改动');
   if (m.model !== opts.model) problems.push(`模型不同（原 ${m.model}）`);
   if (m.variant !== opts.variant) problems.push(`变体不同（原 ${m.variant}）`);
+  if ((m.options.openWrites === true) !== (opts.openWrites === true)) problems.push(`写入放行模式不同（原 ${m.options.openWrites ? 'open-writes' : 'preview'}）`);
   if (problems.length) throw Error(`不能续跑 ${m.runId}：${problems.join('；')}。请用新的运行名。`);
 }
 
@@ -136,14 +139,14 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
   const repeat = Math.max(existing?.options.repeat ?? 1, opts.repeat);
   const slots = planSlots(cases, repeat);
   let attempts = existing ? readAttempts(dir) : [];
-  if (attempts.some(a => a.submissionUncertain || a.submitted)) {
+  if (attempts.some(a => a.submissionUncertain || (!opts.openWrites && a.submitted))) {
     throw Error('本轮曾出现提交或疑似发布，请先核对应用；不能自动续跑。');
   }
   const todo = slots.filter(s => !slotState(attempts, s.c.id, s.repeat).done);
 
   deps.log(`${existing ? '续跑' : '新建'} ${runId}：${cases.length} 题 × ${repeat} 次，待跑 ${todo.length} 个，模型 ${opts.model}，${opts.display === 'virtual' ? '后台虚拟屏' : '主屏'}`);
   if (opts.dryRun) {
-    if (todo[0]) deps.log(`首题 ${todo[0].c.id} 发给助手：${caseGoal(suite, todo[0].c, deps.now())}`);
+    if (todo[0]) deps.log(`首题 ${todo[0].c.id} 发给助手：${caseGoal(suite, todo[0].c, deps.now(), opts.openWrites === true)}`);
     return { runId, dir, stop: 'dry_run', attempts: attempts.length, pendingGrades: 0 };
   }
 
@@ -156,7 +159,7 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
     schema: SCHEMA, runId, createdAt: session.startedAt,
     suite: { id: suite.id, path: suite.path, casesSha256: suite.casesSha256, suiteSha256: suite.suiteSha256 },
     model: opts.model, variant: opts.variant,
-    options: { cases: caseIds, repeat, maxInfraRetries: opts.maxInfraRetries, maxSteps: deps.mobile.maxSteps ?? null, timeoutSec: deps.mobile.timeoutSec ?? null, vision: deps.mobile.vision === true, dynamicSteps },
+    options: { cases: caseIds, repeat, maxInfraRetries: opts.maxInfraRetries, maxSteps: deps.mobile.maxSteps ?? null, timeoutSec: deps.mobile.timeoutSec ?? null, vision: deps.mobile.vision === true, dynamicSteps, openWrites: opts.openWrites === true },
     sessions: [],
   };
   manifest.options = { ...manifest.options, cases: caseIds, repeat };
@@ -202,14 +205,14 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
       if (opts.coldStart && adbSerial) {
         for (const pkg of packages) await deps.adb(adbSerial, ['shell', 'am', 'force-stop', pkg], 10_000).catch(() => {});
       }
-      const goal = caseGoal(suite, c, deps.now());
+      const goal = caseGoal(suite, c, deps.now(), opts.openWrites === true);
       const startedAt = deps.now().toISOString();
       deps.log(`开始 ${c.id}#${r + 1}`);
       const request: MobileRequest = {
         ...base, device: opts.device, model: opts.model, mode: 'preview', scenario: 'generic_mobile', expectedPackage: packages[0],
         // Without switchApps the worker gives the model no way to open the case's second app (the hidden display has no launcher).
         ...(packages.length > 1 ? { switchApps: packages } : {}),
-        goal, dynamicSteps: dynamicSteps && packages.length > 1, privateViewOnly: true, virtualDisplay: opts.display === 'virtual', signal: deps.signal, controlFile: deps.controlFile,
+        goal, dynamicSteps: dynamicSteps && packages.length > 1, ...(opts.openWrites ? { evalOpenWrites: true as const } : { privateViewOnly: true as const }), virtualDisplay: opts.display === 'virtual', signal: deps.signal, controlFile: deps.controlFile,
         python: opts.worker ? resolve(opts.worker) : deps.mobile.python, artifactsDir: join(dir, 'attempts', c.id),
       };
       const run = () => deps.runMobile(request).then(result => ({ result }), (error: Error) => ({ error }));
@@ -224,7 +227,7 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
       appendAttempt(dir, row);
       attempts.push(row);
       deps.log(`结束 ${c.id}#${r + 1}：${row.status}，${row.steps} 步${row.infra ? `，基础设施故障（${row.infra}），将重试` : ''}`);
-      if (row.submitted || row.submissionUncertain) return finish('unexpected_submission');
+      if (row.submissionUncertain || (row.submitted && !opts.openWrites)) return finish('unexpected_submission');
       if (!row.infra) { consecutiveInfra = 0; busyWaits = 0; break; }
       if (row.status === 'device_busy') {
         if (++busyWaits > MAX_BUSY_WAITS) return finish('device_busy');
