@@ -146,7 +146,7 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
 
   deps.log(`${existing ? '续跑' : '新建'} ${runId}：${cases.length} 题 × ${repeat} 次，待跑 ${todo.length} 个，模型 ${opts.model}，${opts.display === 'virtual' ? '后台虚拟屏' : '主屏'}`);
   if (opts.dryRun) {
-    if (todo[0]) deps.log(`首题 ${todo[0].c.id} 发给助手：${caseGoal(suite, todo[0].c, deps.now())}`);
+    if (todo[0]) deps.log(`首题 ${todo[0].c.id} 发给助手：${caseGoal(suite, todo[0].c, deps.now(), opts.openWrites === true)}`);
     return { runId, dir, stop: 'dry_run', attempts: attempts.length, pendingGrades: 0 };
   }
 
@@ -205,7 +205,7 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
       if (opts.coldStart && adbSerial) {
         for (const pkg of packages) await deps.adb(adbSerial, ['shell', 'am', 'force-stop', pkg], 10_000).catch(() => {});
       }
-      const goal = caseGoal(suite, c, deps.now());
+      const goal = caseGoal(suite, c, deps.now(), opts.openWrites === true);
       const startedAt = deps.now().toISOString();
       deps.log(`开始 ${c.id}#${r + 1}`);
       const request: MobileRequest = {

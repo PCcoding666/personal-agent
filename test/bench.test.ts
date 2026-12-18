@@ -400,3 +400,16 @@ test('eval-open: dynamicSteps preserved alongside open-writes', async () => {
   assert.equal(req?.dynamicSteps, true);
   assert.equal(req?.evalOpenWrites, true);
 });
+
+test('eval-open: caseGoal keeps the write goal only when open-writes is set', () => {
+  const root = tmp();
+  const dir = makeSuite(root);
+  const suite = loadSuite(dir);
+  const c = suite.cases[0];
+  const now = new Date('2026-11-26T02:00:00Z');
+  const writeSuite = { ...suite, goalTemplate: '请完成用户要求的操作本身，不要只停在预览。{query}' };
+  assert.match(caseGoal(writeSuite, c, now, true), /请完成用户要求的操作本身，不要只停在预览/);
+  assert.doesNotMatch(caseGoal(writeSuite, c, now, true), /仅做只读预览/);
+  assert.match(caseGoal(writeSuite, c, now, false), /仅做只读预览/);
+  assert.doesNotMatch(caseGoal(writeSuite, c, now, false), /请完成用户要求的操作本身/);
+});
