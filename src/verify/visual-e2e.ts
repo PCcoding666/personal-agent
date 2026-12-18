@@ -312,7 +312,8 @@ export async function captureWorkbenchScenario(
     const modern = await browser.eval<boolean>('!!document.getElementById("inquiry-dock")');
     // 自适应：基线（origin/main）预览核实后停在写入审批卡；PR（writeAuto 默认 true）主人非支付写入免审批告知即执行。
     await browser.waitFor(() => {
-      const approval = modern
+      const isModern = !!document.getElementById('inquiry-dock');
+      const approval = isModern
         ? Boolean(document.querySelector('.approval-approve:enabled'))
         : document.body.innerText.includes('同意这次动作');
       return approval || document.body.innerText.includes('已完成「加入购物车」');

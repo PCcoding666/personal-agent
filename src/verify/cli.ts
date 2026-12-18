@@ -95,7 +95,7 @@ export async function verifyCommand(args: string[], config: AppConfig, root = pr
             id: 'workbench-two-phase',
             code: 'V-WB',
             title: '工作台两阶段审批与任务轨迹回归',
-            subtitle: '在 Chrome 中发起任务、验证过程审批卡、打开执行详情、同意写入并在 /tasks 核对步骤轨迹。',
+            subtitle: '在 Chrome 中发起任务、验证过程（基线停审批卡 / PR 免审批告知即执行）、打开执行详情、完成写入并在 /tasks 核对步骤轨迹。',
             beforePoints: beforeCap ? ['基线分支实测捕获，见左侧真实截图'] : ['未传入 --before 工作树，展示当前分支单端回归'],
             afterPoints: afterCap.assertions.map(a => `${a.name}: ${a.passed ? '通过' : '失败'}`),
             beforeShots: beforeCap?.shots ?? [],
