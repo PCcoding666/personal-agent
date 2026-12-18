@@ -352,10 +352,6 @@ async function commitPhase(
       checkpoint: cp,
     };
   }
-  if (auto && !cp.commitApprovalId) {
-    cp.commitApprovalId = `auto_${createHash('sha1').update(JSON.stringify(approvalPlan)).digest('hex').slice(0, 12)}`;
-    await tools.notify(`已核对预览，直接执行「${actionLabel}」：${boundary}。${preview.screenshotFile ? '工作台已附本次预览截图。' : ''}最终付款密码仍留给你本人。`);
-  }
   if (cp.humanVerification) {
     return { status: 'waiting_user', reason: 'question', prompt: cp.waitPrompt ?? '请先在手机上完成验证或登录，完成后回复“好了”。', checkpoint: cp };
   }
@@ -367,6 +363,11 @@ async function commitPhase(
   if (action.state === 'committed') return { status: 'done', summary: action.result ?? '已执行受限写入操作，请查看先前记录' };
   if (action.state === 'unknown' || action.state === 'failed') {
     return {status:'failed', outcome:'unknown', traceStatus:'incomplete', error:'上次操作结果不明。请先在手机 App 里核对当前状态，不会自动重试。'};
+  }
+  // 主人非支付写入 auto-consent：预览复查通过、越过人工验证与幂等早退、确将执行时才告知（避免失效/验证场景先说“直接执行”再撤回）。
+  if (auto && !cp.commitApprovalId) {
+    cp.commitApprovalId = `auto_${createHash('sha1').update(JSON.stringify(approvalPlan)).digest('hex').slice(0, 12)}`;
+    await tools.notify(`已核对预览，直接执行「${actionLabel}」：${boundary}。${preview.screenshotFile ? '工作台已附本次预览截图。' : ''}最终付款密码仍留给你本人。`);
   }
   tools.actions.markUnknown(action.id);
   try {
