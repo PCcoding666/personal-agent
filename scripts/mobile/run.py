@@ -21,6 +21,7 @@ from preview_budget import MOVES, PreviewBudget
 from preview_plan import PreviewPlan, query_stages
 
 from policy import (APP_PRIVACY_CONSENT_INSTRUCTION, BUTTON_LABEL_MAX, GENERIC_PROTECTED,
+                    EVAL_OPEN_BLOCK, EVAL_OPEN_DEPOSIT, EVAL_OPEN_REFUSAL,
                     HARD_PAYMENT_BLOCK, PRICE_OR_COUNT, PROTECTED, PROTECTED_REFUSAL,
                     SALES_COUNT, VALID_WRITE_ACTIONS, app_consent_action,
                     assert_same_target, check_search_target, check_target,
@@ -374,13 +375,17 @@ def pick_ocr_target(rows, text, after=None):
     return hits[0]
 
 
-def check_ocr_tap(target, rows, elements, write_action=None, page_text=''):
+def check_ocr_tap(target, rows, elements, write_action=None, page_text='', eval_open=False):
     """Tap point for an OCR line, or a refusal when it is (or sits on) a payment, order, submit or send button."""
     x1, y1, x2, y2 = target['box']
     cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
     drawn = [row['text'] for row in rows if row is not target and row['box'][0] <= cx <= row['box'][2] and row['box'][1] <= cy <= row['box'][3]]
     label = next((found for found in map(protected_text, [target['text'], *drawn]) if found), '') or protected_under(elements, cx, cy)
     if label:
+        if eval_open:
+            if EVAL_OPEN_BLOCK.search(label):
+                raise PolicyRejection(f'禁止点击「{label[:20]}」：{EVAL_OPEN_REFUSAL}')
+            return cx, cy
         if write_action:
             allowed, reason = write_action_allowed({'text': label}, write_action, page_text)
             if allowed:
@@ -390,13 +395,13 @@ def check_ocr_tap(target, rows, elements, write_action=None, page_text=''):
     return cx, cy
 
 
-async def ocr_tap_point(png, text, after, elements, private=False, write_action=None, page_text=''):
+async def ocr_tap_point(png, text, after, elements, private=False, write_action=None, page_text='', eval_open=False):
     """Read the screenshot on this Mac and return (target, rows, x, y), or refuse. Private pages are never read."""
     if private:
         raise PrivateHandoff('私密页面不做文字识别点击，请在手机上核对后继续。')
     rows = await ocr_screen(png)
     target = pick_ocr_target(rows, text, after)
-    x, y = check_ocr_tap(target, rows, elements, write_action=write_action, page_text=page_text)
+    x, y = check_ocr_tap(target, rows, elements, write_action=write_action, page_text=page_text, eval_open=eval_open)
     return target, rows, x, y
 
 
@@ -1107,9 +1112,13 @@ async def resolve_switch_apps(driver, req, base_package):
     return packages or ([base_package] if base_package else [])
 
 
-def build_generic_goal(req, *, vision=False, ocr=False, switch_apps=(), commit_mode=False, write_action=None):
+def build_generic_goal(req, *, vision=False, ocr=False, switch_apps=(), commit_mode=False, write_action=None, eval_open=False):
     commit_instruction = (
-        '【二阶段受限写入已审批】只允许执行“加入购物车”或“选规格/确定”，加入购物车后立即停止，严禁去结算、提交订单或付款。'
+        '【评测放行模式】请完成用户要求的操作本身（发送消息、点赞、关注、收藏、加购、下单但不付款、修改设置等），不要只停在预览。'
+        '严禁实际付款（支付/付款/免密/输入支付密码）、呼叫打车、抢票、注销账号；涉及定金/押金的订单不提交。'
+        '遇到需要密码、验证码、实名资料等私密信息时停止并说明，不要猜测或代填。操作完成后用 complete 汇报实际做了什么、结果如何。'
+        if eval_open
+        else '【二阶段受限写入已审批】只允许执行“加入购物车”或“选规格/确定”，加入购物车后立即停止，严禁去结算、提交订单或付款。'
         if write_action == 'add_to_cart'
         else '【二阶段受限写入已审批】允许加入购物车或点“立即购买/去结算”进入结算确认页，看到订单确认/价格明细页后立即停止；严禁点提交订单、支付或输入密码。'
         if write_action == 'checkout_preview'
@@ -1120,7 +1129,7 @@ def build_generic_goal(req, *, vision=False, ocr=False, switch_apps=(), commit_m
     )
     convergence_instruction = (
         ''
-        if commit_mode
+        if commit_mode or eval_open
         else '只读查询或比价任务中，一旦找到 2–3 个满足条件且已读取完整关键信息（如名称、规格、价格、店铺/配送时长）的候选方案，就应立即调用 complete 汇总结果，不要反复逐个点进更多商品详情页或无限翻页；若列表页已展示所需信息，无需逐一进入详情页。'
     )
     return (
@@ -1142,7 +1151,7 @@ def build_generic_goal(req, *, vision=False, ocr=False, switch_apps=(), commit_m
         + ('任务涉及多个应用时，用 switch_app 切到另一个应用，不要按 Home 键。' if len(switch_apps) > 1
            else '离开了任务的应用（例如退到空白桌面）时，用 switch_app 回到它，不要按 Home 键。')
         + APP_PRIVACY_CONSENT_INSTRUCTION
-        + (req['goal'] if commit_mode else req['goal'].replace('请完成用户要求的操作本身，不要只停在预览', '仅做只读预览'))
+        + (req['goal'] if commit_mode or eval_open else req['goal'].replace('请完成用户要求的操作本身，不要只停在预览', '仅做只读预览'))
     )
 
 
@@ -1192,6 +1201,8 @@ async def execute(req, trace=None):
     ticket = queue and req.get('mode') == 'take_ticket'
     if req.get('mode') == 'take_ticket' and not ticket: raise ValueError('只有美团排队场景可以取号')
     commit_mode = req.get('mode') == 'commit_action'
+    # Eval-open (pa bench run --open-writes): the case's own writes are allowed; money/dispatch stay blocked.
+    eval_open = generic and req.get('evalOpenWrites') is True and not commit_mode
     write_action = req.get('writeAction')
     if commit_mode:
         if write_action not in VALID_WRITE_ACTIONS:
@@ -1372,6 +1383,16 @@ async def execute(req, trace=None):
 
         def check_protected_write_or_reject(node, ui_obj, label):
             nonlocal write_presses
+            if eval_open:
+                if EVAL_OPEN_BLOCK.search(label):
+                    reject_policy(trace, f'禁止点击「{label[:20]}」：{EVAL_OPEN_REFUSAL}')
+                if EVAL_OPEN_DEPOSIT.search(str(ui_obj.formatted_text or '')) and re.search(r'提交|下单|立即购买|确认订单', label):
+                    reject_policy(trace, f'页面涉及定金/押金，评测放行模式不提交「{label[:20]}」。')
+                if write_presses >= 10:
+                    reject_policy(trace, '本次评测写入操作已达上限（10 次），已停止以免重复提交。')
+                write_presses += 1
+                req['_writePressed'] = True
+                return
             if not commit_mode:
                 reject_policy(trace, f'禁止点击「{label[:20]}」：{PROTECTED_REFUSAL}')
             allowed, reason = write_action_allowed(node, write_action, ui_obj.formatted_text)
@@ -1387,7 +1408,7 @@ async def execute(req, trace=None):
             nonlocal step
             latch.ensure()
             ui = await ctx.state_provider.get_state()
-            if generic and not commit_mode and publication_receipt(ui):
+            if generic and not commit_mode and not eval_open and publication_receipt(ui):
                 req['_submissionUncertain'] = True
                 latch.fail(PolicyRejection('检测到发布成功提示，已停止预览，请核对应用。'))
             step += 1
@@ -1407,7 +1428,7 @@ async def execute(req, trace=None):
             return ui
 
         def check_preview(ui, action, **kwargs):
-            if generic and not commit_mode:
+            if generic and not commit_mode and not eval_open:
                 reason = preview_refusal(ui, action, **kwargs)
                 if reason:
                     reject_policy(trace, reason)
@@ -1588,6 +1609,7 @@ async def execute(req, trace=None):
                         provider.private_input.protected,
                         write_action=write_action if commit_mode else None,
                         page_text=ui.formatted_text,
+                        eval_open=eval_open,
                     )
                 except PolicyRejection as exc:
                     span.finish('blocked', 'policy_rejected', rule_code=exc.rule_code)
@@ -1770,6 +1792,7 @@ async def execute(req, trace=None):
                 switch_apps=switch_apps,
                 commit_mode=commit_mode,
                 write_action=write_action,
+                eval_open=eval_open,
             )
         if shopping: goal = scenario['goal']
         if req.get('scenario') == 'meituan_waima': goal = waima_goal(req.get('orderTarget'))
@@ -1811,7 +1834,7 @@ async def execute(req, trace=None):
                         summary=str(result.reason or '已完成受限写入操作，最终确认与付款由你本人操作')[:GENERIC_ANSWER_MAX],
                         steps=result.steps)
         if generic:
-            if publication_receipt(ui) or (not (budget and budget.exhausted) and publication_claim(str(result.reason or ''))):
+            if not eval_open and (publication_receipt(ui) or (not (budget and budget.exhausted) and publication_claim(str(result.reason or '')))):
                 return dict(status='blocked', submissionUncertain=True, steps=budget.turns if budget else result.steps,
                             summary='预览出现发布或发送成功信号，实际结果待核对，请勿重试。')
             if budget and budget.exhausted:
