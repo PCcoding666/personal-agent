@@ -381,11 +381,16 @@ def check_ocr_tap(target, rows, elements, write_action=None, page_text='', eval_
     cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
     drawn = [row['text'] for row in rows if row is not target and row['box'][0] <= cx <= row['box'][2] and row['box'][1] <= cy <= row['box'][3]]
     label = next((found for found in map(protected_text, [target['text'], *drawn]) if found), '') or protected_under(elements, cx, cy)
+    if eval_open:
+        # Hard gate on the RAW OCR target text, not only protected-classified labels: 叫车/充值/转账/打赏/
+        # 会员/续费/确认收货/抢票 are not protected controls but must still never be tapped in eval-open.
+        raw = ' '.join([str(target['text'] or ''), *map(str, drawn)])
+        if EVAL_OPEN_BLOCK.search(raw) or (label and EVAL_OPEN_BLOCK.search(label)):
+            raise PolicyRejection(f'禁止点击「{(raw or label)[:20]}」：{EVAL_OPEN_REFUSAL}')
+        if EVAL_OPEN_DEPOSIT.search(str(page_text or '')) and re.search(r'提交|下单|立即购买|确认订单|确定|确认', raw):
+            raise PolicyRejection(f'页面涉及定金/押金，评测放行模式不提交「{raw[:20]}」。')
+        return cx, cy
     if label:
-        if eval_open:
-            if EVAL_OPEN_BLOCK.search(label):
-                raise PolicyRejection(f'禁止点击「{label[:20]}」：{EVAL_OPEN_REFUSAL}')
-            return cx, cy
         if write_action:
             allowed, reason = write_action_allowed({'text': label}, write_action, page_text)
             if allowed:
@@ -1386,7 +1391,7 @@ async def execute(req, trace=None):
             if eval_open:
                 if EVAL_OPEN_BLOCK.search(label):
                     reject_policy(trace, f'禁止点击「{label[:20]}」：{EVAL_OPEN_REFUSAL}')
-                if EVAL_OPEN_DEPOSIT.search(str(ui_obj.formatted_text or '')) and re.search(r'提交|下单|立即购买|确认订单', label):
+                if EVAL_OPEN_DEPOSIT.search(str(ui_obj.formatted_text or '')) and re.search(r'提交|下单|立即购买|确认订单|确定|确认', label):
                     reject_policy(trace, f'页面涉及定金/押金，评测放行模式不提交「{label[:20]}」。')
                 if write_presses >= 10:
                     reject_policy(trace, '本次评测写入操作已达上限（10 次），已停止以免重复提交。')
@@ -1403,6 +1408,17 @@ async def execute(req, trace=None):
                     reject_policy(trace, '本次受限写入操作已达上限，已停止以免重复提交。')
                 write_presses += 1
                 req['_writePressed'] = True
+
+        def eval_open_hard_block(label_text, ui_obj=None):
+            # eval-open hard gate on the RAW clicked label, independent of protected-control classification.
+            if not eval_open:
+                return
+            raw = str(label_text or '')
+            if EVAL_OPEN_BLOCK.search(raw):
+                reject_policy(trace, f'禁止点击「{raw[:20]}」：{EVAL_OPEN_REFUSAL}')
+            page = str((ui_obj.formatted_text if ui_obj is not None else '') or '')
+            if EVAL_OPEN_DEPOSIT.search(page) and re.search(r'提交|下单|立即购买|确认订单|确定|确认', raw):
+                reject_policy(trace, f'页面涉及定金/押金，评测放行模式不提交「{raw[:20]}」。')
 
         async def snapshot(ctx, name, fresh_screenshot=False):
             nonlocal step
@@ -1450,6 +1466,7 @@ async def execute(req, trace=None):
                         index = refound['index']
             after = ui.get_element(index)
             check_preview(ui, 'click', node=after)
+            eval_open_hard_block(labels(after), ui)
             if provider.private_input.protected and not provider.private_input.can_click(after):
                 raise PrivateHandoff('请在手机上核对该控件后继续。')
             print('PA_PROGRESS 尝试点击：' + single_line((after or {}).get('text', ''), 40) + ' ' + single_line((after or {}).get('resourceId', ''), 30), file=sys.stderr, flush=True)
@@ -1586,6 +1603,10 @@ async def execute(req, trace=None):
             if x < 0 or y < 0 or (boxes and (x > max(b[2] for b in boxes) or y > max(b[3] for b in boxes))):
                 raise RecoverableObservation('坐标要用屏幕像素（与界面元素的 bounds 相同），并且在屏幕之内；未点击。')
             check_preview(ui, 'point', point=(x, y))
+            if eval_open:
+                under_raw = ' '.join(labels(n) for n in flatten(ui.elements)
+                                     if (b := node_box(n)) and b[0] <= x <= b[2] and b[1] <= y <= b[3])
+                eval_open_hard_block(under_raw, ui)
             node_under, label = protected_node_under(ui.elements, x, y)
             if label:
                 check_protected_write_or_reject(node_under, ui, label)

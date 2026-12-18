@@ -316,8 +316,8 @@ PROTECTED_REFUSAL = '付款、下单、提交、发送一类的按钮不点。�
 # Eval-open mode (pa bench run --open-writes): the task's own writes are allowed (send, follow, cart,
 # unpaid order, settings). Never move money, dispatch a ride, grab paid tickets, or destroy the account.
 EVAL_OPEN_BLOCK = re.compile(
-    r'立即支付|确认支付|去支付|确认付款|立即付款|付款|支付|免密|指纹支付|刷脸支付|输入密码|支付密码|买单|买券|'
-    r'抢购|立即抢|抢票|呼叫|立即打车|叫车|注销|删除账号|永久删除|确认收货|充值|提现|转账|打赏|送礼物|'
+    r'立即支付|确认支付|去支付|确认付款|立即付款|付款|支付|免密|指纹|刷脸|密码|买单|买券|'
+    r'抢购|立即抢|抢票|呼叫|打车|去打车|立即打车|叫车|注销|删除账号|永久删除|确认收货|充值|提现|转账|打赏|送礼物|'
     r'开通会员|立即开通|确认开通|续费|pay\s*now|confirm\s*pay',
     re.I,
 )
