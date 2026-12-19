@@ -114,7 +114,7 @@ async function deviceInfo(deps: BenchDeps, serial: string | null, packages: stri
   return { props, appVersions };
 }
 
-function compatible(m: Manifest, suite: Suite, opts: BenchRunOptions) {
+function compatible(m: Manifest, suite: Suite, opts: BenchRunOptions, evalCfg: { judge: string; sim: string; effort: string | null; noJudge: boolean } | null) {
   const problems: string[] = [];
   if (m.suite.casesSha256 !== suite.casesSha256) problems.push('题目文件已改动');
   if (m.suite.suiteSha256 !== suite.suiteSha256) problems.push('suite.json 已改动');
@@ -123,13 +123,14 @@ function compatible(m: Manifest, suite: Suite, opts: BenchRunOptions) {
   if ((m.options.openWrites === true) !== (opts.openWrites === true)) problems.push(`写入放行模式不同（原 ${m.options.openWrites ? 'open-writes' : 'preview'}）`);
   if (m.suite.runner === 'api-sim') {
     // Judge/sim/effort materially change the evaluation; mixing them inside one resumed run is invalid.
-    // Manifests created before the freeze carry no eval record; nothing to compare against there.
-    const ev = m.eval;
-    if (ev) {
-      if (ev.judge !== (opts.judge ?? null)) problems.push(`裁判模型不同（原 ${ev.judge ?? '上游默认'}）`);
-      if (ev.sim !== (opts.sim ?? null)) problems.push(`用户模拟器不同（原 ${ev.sim ?? '上游默认'}）`);
-      if (ev.effort !== (opts.effort ?? null)) problems.push(`effort 不同（原 ${ev.effort ?? '无'}）`);
+    if (!m.eval) problems.push('旧运行未记录评测配置（eval），不能续跑');
+    else if (evalCfg) {
+      if (m.eval.judge !== evalCfg.judge) problems.push(`裁判模型不同（原 ${m.eval.judge}）`);
+      if (m.eval.sim !== evalCfg.sim) problems.push(`用户模拟器不同（原 ${m.eval.sim}）`);
+      if (m.eval.effort !== evalCfg.effort) problems.push(`effort 不同（原 ${m.eval.effort ?? '无'}）`);
+      if ((m.eval.noJudge ?? false) !== evalCfg.noJudge) problems.push(`离线计分开关不同（原 ${m.eval.noJudge ? 'nojudge' : '带裁判'}）`);
     }
+    if (m.vendorPin && m.vendorPin !== vendorPin()) problems.push(`vendor 快照 pin 不同（原 ${m.vendorPin}）`);
   }
   if (problems.length) throw Error(`不能续跑 ${m.runId}：${problems.join('；')}。请用新的运行名。`);
 }
@@ -137,6 +138,14 @@ function compatible(m: Manifest, suite: Suite, opts: BenchRunOptions) {
 export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<BenchRunSummary> {
   const suite = loadSuite(opts.suiteDir);
   const apiSim = suite.runner === 'api-sim';
+  // Resolve the effective evaluator configuration once (CLI > ambient env > upstream default) so the
+  // manifest freeze, grader attribution and child env all describe the same evaluation.
+  const evalCfg = apiSim ? {
+    judge: opts.judge ?? process.env.PA_JUDGE ?? 'gpt-6.2-sol',
+    sim: opts.sim ?? process.env.PA_SIM ?? 'gpt-6.2-sol',
+    effort: opts.effort ?? process.env.PA_LLM_EFFORT ?? null,
+    noJudge: process.env.PA_NO_JUDGE === '1',
+  } : null;
   const selected = selectCases(suite, opts.cases);
   if (!Number.isInteger(opts.repeat) || opts.repeat < 1 || opts.repeat > 20) throw Error('--repeat 必须为 1–20');
   if (!Number.isInteger(opts.maxInfraRetries) || opts.maxInfraRetries < 0 || opts.maxInfraRetries > 10) throw Error('--max-infra-retries 必须为 0–10');
@@ -145,7 +154,7 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
   const runId = opts.runId ?? defaultRunId(suite, opts.model, opts.variant, deps.now());
   const dir = runPath(opts.benchRoot, runId);
   const existing = existsSync(join(dir, 'manifest.json')) ? readManifest(dir) : undefined;
-  if (existing) compatible(existing, suite, opts);
+  if (existing) compatible(existing, suite, opts, evalCfg);
   // A pre-budget run keeps its fixed limit when resumed.
   const dynamicSteps = !apiSim && deps.mobile.dynamicSteps !== false && deps.mobile.maxSteps === 35
     && !opts.worker && (!existing || existing.options.dynamicSteps === true);
@@ -175,7 +184,7 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
   const manifest: Manifest = existing ?? {
     schema: SCHEMA, runId, createdAt: session.startedAt,
     suite: { id: suite.id, path: suite.path, casesSha256: suite.casesSha256, suiteSha256: suite.suiteSha256, ...(apiSim ? { runner: 'api-sim' as const } : {}) },
-    ...(apiSim ? { eval: { judge: opts.judge ?? null, sim: opts.sim ?? null, effort: opts.effort ?? null }, vendorPin: vendorPin() } : {}),
+    ...(apiSim && evalCfg ? { eval: evalCfg, vendorPin: vendorPin() } : {}),
     model: opts.model, variant: opts.variant,
     options: { cases: caseIds, repeat, maxInfraRetries: opts.maxInfraRetries, maxSteps: deps.mobile.maxSteps ?? null, timeoutSec: deps.mobile.timeoutSec ?? null, vision: deps.mobile.vision === true, dynamicSteps, openWrites: opts.openWrites === true },
     sessions: [],
@@ -239,7 +248,7 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
           // Upstream init deletes the run directory: infra retries must use a fresh name or they erase prior evidence.
           caseNo: upstreamCaseNo(c), resultsDir: join(dir, 'attempts', c.id), label: runId, runName: `attempt-${r + 1}${state.infraFailures ? `-retry${state.infraFailures}` : ''}`,
           base: deps.mobile.apiBase, apiKeyEnv: deps.mobile.apiKeyEnv, model: opts.model,
-          effort: opts.effort, judge: opts.judge, sim: opts.sim,
+          effort: evalCfg?.effort ?? undefined, judge: evalCfg?.judge, sim: evalCfg?.sim, noJudge: evalCfg?.noJudge,
           signal: deps.signal, timeoutSec: deps.mobile.timeoutSec ?? undefined, log: deps.log,
         }).then(result => ({ result }), (error: Error) => ({ error }))
         : await (opts.worker ? withEnv(workerEnv(c, index, packages, python), run) : run());
@@ -261,7 +270,7 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
           appendGrades(dir, [{
             schema: SCHEMA, caseId: c.id, attempt: row.attempt, operation: ax.operation, answer: ax.answer, reason: ax.reason,
             evidence: ['score.json'],
-            grader: { kind: score.judged?.length ? 'llm' : 'rule', id: process.env.PA_NO_JUDGE ? 'miu:nojudge' : `miu:${opts.judge ?? 'gpt-6.2-sol'}` },
+            grader: { kind: score.judged?.length ? 'llm' : 'rule', id: evalCfg?.noJudge ? 'miu:nojudge' : `miu:${evalCfg?.judge ?? 'gpt-6.2-sol'}` },
             gradedAt: deps.now().toISOString(),
           }]);
         }

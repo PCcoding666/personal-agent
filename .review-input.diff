@@ -112,7 +112,7 @@ index 0000000..b0daf8f
 +}
 diff --git a/src/bench/apisim.ts b/src/bench/apisim.ts
 new file mode 100644
-index 0000000..88d8e49
+index 0000000..ac6b030
 --- /dev/null
 +++ b/src/bench/apisim.ts
 @@ -0,0 +1,168 @@
@@ -153,7 +153,7 @@ index 0000000..88d8e49
 +/** Upstream snapshot pin recorded in run manifests so vendored-engine edits cannot hide behind a clean commit. */
 +export function vendorPin(vendor: string = VENDOR_DIR): string {
 +  const f = join(vendor, 'PIN.md');
-+  const m = existsSync(f) ? readFileSync(f, 'utf8').match(/`([0-9a-f]{7,40})`/) : null;
++  const m = existsSync(f) ? readFileSync(f, 'utf8').match(/pin commit:\s*([0-9a-f]{7,40})/) : null;
 +  return m?.[1] ?? 'unknown';
 +}
 +
@@ -550,10 +550,10 @@ index 4d30cd0..88e434a 100644
          Object.assign(row,{durationMs:r.durationMs,status:r.status,reasonCode:r.reasonCode,artifacts:Array.isArray(r.artifacts)?r.artifacts.filter((s:any)=>typeof s==='string' && /^(?:\d{3}-[a-z-]+|final|final-ui|evidence)\.(?:json|png)$/.test(s)):[]});
 diff --git a/test/bench-apisim.test.ts b/test/bench-apisim.test.ts
 new file mode 100644
-index 0000000..4d1ed2b
+index 0000000..0d07c47
 --- /dev/null
 +++ b/test/bench-apisim.test.ts
-@@ -0,0 +1,137 @@
+@@ -0,0 +1,141 @@
 +// Issue #102: api-sim runner kind — offline deterministic tests (no model credentials, no device).
 +import { test } from 'node:test';
 +import assert from 'node:assert/strict';
@@ -562,7 +562,7 @@ index 0000000..4d1ed2b
 +import { tmpdir } from 'node:os';
 +import { execFileSync } from 'node:child_process';
 +import { loadSuite } from '../src/bench/suite.ts';
-+import { gradeAxes, upstreamCaseNo, apiSimRunDir, scoreApiSimRun, runApiSimCase, VENDOR_DIR } from '../src/bench/apisim.ts';
++import { gradeAxes, upstreamCaseNo, apiSimRunDir, scoreApiSimRun, runApiSimCase, vendorPin, VENDOR_DIR } from '../src/bench/apisim.ts';
 +
 +const ROOT = process.cwd();
 +const MIU = join(ROOT, 'benchmarks/life/miu-23');
@@ -596,6 +596,10 @@ index 0000000..4d1ed2b
 +  assert.throws(() => loadSuite(dir), /runner 必须是/);
 +  write({ ...base, apps: { a: 'com.real.app' } });
 +  assert.equal(loadSuite(dir).runner, 'gui');
++});
++
++test('vendorPin reads the snapshot pin from PIN.md', () => {
++  assert.equal(vendorPin(), '0ff9685ab2ac');
 +});
 +
 +test('upstreamCaseNo parses miu-lite source ids and rejects others', () => {

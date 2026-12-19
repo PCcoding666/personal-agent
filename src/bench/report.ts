@@ -122,7 +122,9 @@ function paired(base: RunView, other: RunView, suite: Suite, pick: (s: CaseScore
 export function buildReport(views: RunView[], suite: Suite = loadSuite(views[0].manifest.suite.path)): string {
   if (!views.length) throw Error('至少需要一个运行');
   for (const v of views) if (v.manifest.suite.id !== suite.id) throw Error(`${v.manifest.runId} 属于题集 ${v.manifest.suite.id}，不能和 ${suite.id} 放在一起比较`);
-  const labels = views.map(v => v.label + (v.manifest.variant !== 'default' && v.manifest.variant !== 'legacy' ? ` · ${v.manifest.variant}` : ''));
+  // Evaluator models change comparability: name them in every api-sim column header.
+  const labels = views.map(v => v.label + (v.manifest.variant !== 'default' && v.manifest.variant !== 'legacy' ? ` · ${v.manifest.variant}` : '')
+    + (v.manifest.eval ? ` · judge=${v.manifest.eval.judge} sim=${v.manifest.eval.sim}${v.manifest.eval.noJudge ? ' · nojudge' : ''}` : ''));
   const dup = labels.map((l, i) => labels.indexOf(l) !== i || labels.lastIndexOf(l) !== i);
   const names = labels.map((l, i) => dup[i] ? `${l}（${views[i].manifest.runId}）` : l);
   const head = (first: string[]) => [`| ${[...first, ...names].join(' | ')} |`, `|${[...first, ...names].map((_, i) => i < first.length ? '---' : '---:').join('|')}|`];

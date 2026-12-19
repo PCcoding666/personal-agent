@@ -25,6 +25,8 @@ export interface ApiSimCaseRun {
   effort?: string;
   judge?: string;
   sim?: string;
+  /** Offline programmatic-only scoring (PA_NO_JUDGE); explicit so ambient env cannot leak into a run. */
+  noJudge?: boolean;
   signal?: AbortSignal;
   timeoutSec?: number;
   /** Backoff base for scoring retries (tests use a small value). */
@@ -52,15 +54,20 @@ export function apiSimRunDir(o: ApiSimCaseRun): string {
 function childEnv(o: ApiSimCaseRun): NodeJS.ProcessEnv {
   const key = process.env[o.apiKeyEnv];
   if (!key) throw Error(`没有加载模型凭据 ${o.apiKeyEnv}`);
-  return {
+  // Evaluator configuration is always explicit: ambient PA_JUDGE/PA_SIM/PA_NO_JUDGE must not leak
+  // into a run, or the manifest freeze and grader attribution would describe a different evaluation.
+  const env: NodeJS.ProcessEnv = {
     ...process.env,
     PA_RESULTS: o.resultsDir,
     PA_LLM_BASE_URL: o.base,
     PA_LLM_API_KEY: key,
-    ...(o.effort ? { PA_LLM_EFFORT: o.effort } : {}),
-    ...(o.judge ? { PA_JUDGE: o.judge, PA_CONFIRM_JUDGE: o.judge } : {}),
-    ...(o.sim ? { PA_SIM: o.sim } : {}),
+    PA_JUDGE: o.judge ?? 'gpt-6.2-sol',
+    PA_CONFIRM_JUDGE: o.judge ?? 'gpt-6.2-sol',
+    PA_SIM: o.sim ?? 'gpt-6.2-sol',
   };
+  if (o.effort) env.PA_LLM_EFFORT = o.effort; else delete env.PA_LLM_EFFORT;
+  if (o.noJudge) env.PA_NO_JUDGE = '1'; else delete env.PA_NO_JUDGE;
+  return env;
 }
 
 function spawnNode(script: string, args: string[], env: NodeJS.ProcessEnv, o: ApiSimCaseRun): Promise<number> {
@@ -75,6 +82,7 @@ function spawnNode(script: string, args: string[], env: NodeJS.ProcessEnv, o: Ap
     const timer = o.timeoutSec ? setTimeout(() => killGroup('SIGKILL'), o.timeoutSec * 1000) : null;
     const onAbort = () => killGroup('SIGTERM');
     o.signal?.addEventListener('abort', onAbort, { once: true });
+    if (o.signal?.aborted) killGroup('SIGTERM');
     child.on('error', reject);
     child.on('close', code => {
       if (timer) clearTimeout(timer);
@@ -125,10 +133,16 @@ export async function runApiSimCase(o: ApiSimCaseRun): Promise<MobileResult> {
   // api-run swallows per-case model errors and still exits 0; an untouched world must be an infra
   // failure (retryable), never a scored "assistant failed" attempt.
   if (!meta.tool_calls && !records.some(r => r.who === '助理')) return fail('被测模型未产生任何助理记录（模型/接口故障）');
+  // api-run writes transcript.json only after the loop ends normally; open=true without it means the
+  // model/provider died mid-case (infra). open=true WITH a transcript is a genuine assistant failure.
+  if (meta.open && !existsSync(join(runDir, 'transcript.json'))) return fail('被测模型中途故障（接口/模型错误，未完成对话）');
+  if (o.signal?.aborted) return fail('已取消');
   let score = await scoreApiSimRun(o, runDir);
   for (let i = 1; !score && i <= 3; i++) {
     // Judge/sim channel can fail transiently (rate limits); backoff retries keep the attempt gradable.
+    if (o.signal?.aborted) return fail('已取消');
     await new Promise(r => setTimeout(r, (o.retryDelayMs ?? 3000) * i));
+    if (o.signal?.aborted) return fail('已取消');
     score = await scoreApiSimRun(o, runDir);
   }
   // Exhausted scoring is infrastructure, not a gradable outcome: keeps the slot retryable on resume.

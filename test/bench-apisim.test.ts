@@ -77,9 +77,8 @@ test('cli init -> adapter score pipeline works offline with PA_NO_JUDGE=1', asyn
   assert.ok(existsSync(join(dir, 'meta.json')));
   // Regression: scoreApiSimRun must pass a run name relative to resultsDir (upstream cli joins PA_RESULTS).
   process.env.MIU_TEST_KEY = 'dummy';
-  process.env.PA_NO_JUDGE = '1';
   try {
-    const score = await scoreApiSimRun(o, dir);
+    const score = await scoreApiSimRun({ ...o, noJudge: true }, dir);
     assert.ok(score, 'score.json written via adapter with absolute runDir input');
     assert.equal(score!.pass, false);
     assert.ok(score!.total < 100);
@@ -129,6 +128,46 @@ test('runApiSimCase treats exhausted scoring as infra error, not incomplete', as
     assert.equal(r.status, 'error');
     assert.match(r.summary, /评分重试耗尽/);
   } finally { delete process.env.MIU_TEST_KEY; }
+});
+
+// Regression (review round 2 finding 2): ambient evaluator env must not leak into child runs.
+test('child env evaluator config is explicit, never inherited from ambient env', async () => {
+  const vendor = mkdtempSync(join(tmpdir(), 'miu-fakevendor3-'));
+  mkdirSync(join(vendor, 'core'), { recursive: true });
+  writeFileSync(join(vendor, 'core', 'api-run.ts'), `
+    import { mkdirSync, writeFileSync } from 'node:fs'; import { join } from 'node:path';
+    const run = process.argv[process.argv.indexOf('--run') + 1];
+    const d = join(process.env.PA_RESULTS, 'lite', 't', '6', run);
+    mkdirSync(d, { recursive: true });
+    writeFileSync(join(d, 'meta.json'), JSON.stringify({ records: [{ who: '助理', text: 'a' }], tool_calls: 1, open: false,
+      judgeSeen: process.env.PA_JUDGE, simSeen: process.env.PA_SIM, noJudgeSeen: process.env.PA_NO_JUDGE ?? null, effortSeen: process.env.PA_LLM_EFFORT ?? null }));
+    writeFileSync(join(d, 'transcript.json'), '[]');
+  `);
+  writeFileSync(join(vendor, 'core', 'cli.ts'), `
+    import { writeFileSync } from 'node:fs'; import { join } from 'node:path';
+    const d = join(process.env.PA_RESULTS, process.argv[3]);
+    writeFileSync(join(d, 'score.json'), JSON.stringify({ total: 100, pass: true, parts: [], items: [] }));
+  `);
+  const results = mkdtempSync(join(tmpdir(), 'miu-ambient-'));
+  const ambient = { PA_JUDGE: process.env.PA_JUDGE, PA_SIM: process.env.PA_SIM, PA_NO_JUDGE: process.env.PA_NO_JUDGE, PA_LLM_EFFORT: process.env.PA_LLM_EFFORT, MIU_TEST_KEY: process.env.MIU_TEST_KEY };
+  process.env.MIU_TEST_KEY = 'dummy';
+  process.env.PA_JUDGE = 'ambient-judge'; process.env.PA_SIM = 'ambient-sim'; process.env.PA_NO_JUDGE = '1'; process.env.PA_LLM_EFFORT = 'high';
+  try {
+    const base = { vendorDir: vendor, caseNo: 6, resultsDir: results, label: 't', runName: 'r1', base: 'http://localhost:1', apiKeyEnv: 'MIU_TEST_KEY', model: 'test' };
+    await runApiSimCase({ ...base, judge: 'explicit-judge', sim: 'explicit-sim', noJudge: false });
+    const m1 = JSON.parse(readFileSync(join(apiSimRunDir(base), 'meta.json'), 'utf8'));
+    assert.equal(m1.judgeSeen, 'explicit-judge');
+    assert.equal(m1.simSeen, 'explicit-sim');
+    assert.equal(m1.noJudgeSeen, null);
+    assert.equal(m1.effortSeen, null);
+    await runApiSimCase(base);
+    const m2 = JSON.parse(readFileSync(join(apiSimRunDir(base), 'meta.json'), 'utf8'));
+    assert.equal(m2.judgeSeen, 'gpt-6.2-sol');
+    assert.equal(m2.simSeen, 'gpt-6.2-sol');
+    assert.equal(m2.noJudgeSeen, null);
+  } finally {
+    for (const [k, v] of Object.entries(ambient)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+  }
 });
 
 test('runApiSimCase without credentials records an infra error with evidence instead of crashing', async () => {
