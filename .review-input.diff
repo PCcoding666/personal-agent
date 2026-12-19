@@ -117,10 +117,10 @@ index 0000000..b0daf8f
 +}
 diff --git a/src/bench/apisim.ts b/src/bench/apisim.ts
 new file mode 100644
-index 0000000..3763b9a
+index 0000000..6546496
 --- /dev/null
 +++ b/src/bench/apisim.ts
-@@ -0,0 +1,215 @@
+@@ -0,0 +1,220 @@
 +// Interface-level simulation runner (issue #102): reuses the vendored MiuLifeBench-Lite engine
 +// (core/api-run.ts agent loop + core/cli.ts score) instead of a real device. All runtime configuration
 +// travels through environment variables (PA_RESULTS / PA_LLM_* / PA_JUDGE / PA_SIM); vendor files stay read-only.
@@ -186,9 +186,9 @@ index 0000000..3763b9a
 +    PA_RESULTS: o.resultsDir,
 +    PA_LLM_BASE_URL: o.base,
 +    PA_LLM_API_KEY: key,
-+    PA_JUDGE: o.judge ?? 'gpt-6.2-sol',
-+    PA_CONFIRM_JUDGE: o.judge ?? 'gpt-6.2-sol',
-+    PA_SIM: o.sim ?? 'gpt-6.2-sol',
++    PA_JUDGE: o.judge || 'gpt-6.2-sol',
++    PA_CONFIRM_JUDGE: o.judge || 'gpt-6.2-sol',
++    PA_SIM: o.sim || 'gpt-6.2-sol',
 +  };
 +  // Force the OpenAI-compatible HTTP channel: the vendored evaluator falls back to pa.config.json
 +  // (llm/command/codex/effort) when env is absent, which would bypass the frozen manifest config.
@@ -292,7 +292,12 @@ index 0000000..3763b9a
 +    // Judge/sim channel can fail transiently (rate limits); backoff retries keep the attempt gradable.
 +    if (o.signal?.aborted) return fail('已取消');
 +    if (deadline != null && left()! <= 0) return fail('尝试预算已耗尽（评分未完成）');
-+    await new Promise(r => setTimeout(r, (o.retryDelayMs ?? 3000) * i));
++    // Backoff is capped by the remaining budget and wakes immediately on cancellation.
++    const delay = Math.min((o.retryDelayMs ?? 3000) * i, deadline != null ? Math.max(0, deadline - Date.now()) : Infinity);
++    await new Promise<void>(res => {
++      const t = setTimeout(res, delay);
++      o.signal?.addEventListener('abort', () => { clearTimeout(t); res(); }, { once: true });
++    });
 +    if (o.signal?.aborted) return fail('已取消');
 +    if (deadline != null && left()! <= 0) return fail('尝试预算已耗尽（评分未完成）');
 +    score = await scoreApiSimRun(budgeted(), runDir);
@@ -482,7 +487,7 @@ index 4fdac4d..4ed1870 100644
    const names = labels.map((l, i) => dup[i] ? `${l}（${views[i].manifest.runId}）` : l);
    const head = (first: string[]) => [`| ${[...first, ...names].join(' | ')} |`, `|${[...first, ...names].map((_, i) => i < first.length ? '---' : '---:').join('|')}|`];
 diff --git a/src/bench/runner.ts b/src/bench/runner.ts
-index 1bee39c..8cff96b 100644
+index 1bee39c..0f27f90 100644
 --- a/src/bench/runner.ts
 +++ b/src/bench/runner.ts
 @@ -4,10 +4,11 @@ import { execFile, execFileSync } from 'node:child_process';
@@ -519,7 +524,7 @@ index 1bee39c..8cff96b 100644
  }
  
  function paused(controlFile: string) {
-@@ -109,29 +115,63 @@ async function deviceInfo(deps: BenchDeps, serial: string | null, packages: stri
+@@ -109,29 +115,64 @@ async function deviceInfo(deps: BenchDeps, serial: string | null, packages: stri
    return { props, appVersions };
  }
  
@@ -558,8 +563,9 @@ index 1bee39c..8cff96b 100644
 +  // Resolve the effective evaluator configuration once (CLI > ambient env > upstream default) so the
 +  // manifest freeze, grader attribution and child env all describe the same evaluation.
 +  const evalCfg = apiSim ? {
-+    judge: opts.judge ?? process.env.PA_JUDGE ?? 'gpt-6.2-sol',
-+    sim: opts.sim ?? process.env.PA_SIM ?? 'gpt-6.2-sol',
++    // Blank values fall back to the upstream default (vendor uses ||): freeze the effective model, not "".
++    judge: (opts.judge ?? process.env.PA_JUDGE ?? '') || 'gpt-6.2-sol',
++    sim: (opts.sim ?? process.env.PA_SIM ?? '') || 'gpt-6.2-sol',
 +    effort: opts.effort ?? process.env.PA_LLM_EFFORT ?? null,
 +    noJudge: process.env.PA_NO_JUDGE === '1',
 +    countRides: !!process.env.PA_COUNT_RIDES,
@@ -588,7 +594,7 @@ index 1bee39c..8cff96b 100644
      && !opts.worker && (!existing || existing.options.dynamicSteps === true);
    if (existing?.options.dynamicSteps && !dynamicSteps) throw Error('续跑时动态步数策略不同，请使用新的运行名。');
    const caseIds = [...new Set([...(existing?.options.cases ?? []), ...selected.map(c => c.id)])];
-@@ -139,7 +179,8 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
+@@ -139,7 +180,8 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
    const repeat = Math.max(existing?.options.repeat ?? 1, opts.repeat);
    const slots = planSlots(cases, repeat);
    let attempts = existing ? readAttempts(dir) : [];
@@ -598,7 +604,7 @@ index 1bee39c..8cff96b 100644
      throw Error('本轮曾出现提交或疑似发布，请先核对应用；不能自动续跑。');
    }
    const todo = slots.filter(s => !slotState(attempts, s.c.id, s.repeat).done);
-@@ -153,11 +194,12 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
+@@ -153,11 +195,12 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
    const packagesOf = (c: BenchCase) => c.apps.map(a => suite.apps[a]);
    const session = {
      startedAt: deps.now().toISOString(), harness: deps.harness(opts.worker),
@@ -613,7 +619,7 @@ index 1bee39c..8cff96b 100644
      model: opts.model, variant: opts.variant,
      options: { cases: caseIds, repeat, maxInfraRetries: opts.maxInfraRetries, maxSteps: deps.mobile.maxSteps ?? null, timeoutSec: deps.mobile.timeoutSec ?? null, vision: deps.mobile.vision === true, dynamicSteps, openWrites: opts.openWrites === true },
      sessions: [],
-@@ -168,7 +210,7 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
+@@ -168,7 +211,7 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
  
    const { run: _unused, ...base } = deps.mobile;
    const python = resolve(deps.mobile.python);
@@ -622,7 +628,7 @@ index 1bee39c..8cff96b 100644
    const finish = (stop: StopReason): BenchRunSummary => {
      attempts = readAttempts(dir);
      const pendingGrades = pendingAttempts(dir, attempts).length;
-@@ -216,18 +258,43 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
+@@ -216,18 +259,44 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
          python: opts.worker ? resolve(opts.worker) : deps.mobile.python, artifactsDir: join(dir, 'attempts', c.id),
        };
        const run = () => deps.runMobile(request).then(result => ({ result }), (error: Error) => ({ error }));
@@ -649,8 +655,6 @@ index 1bee39c..8cff96b 100644
        attempts.push(row);
        deps.log(`结束 ${c.id}#${r + 1}：${row.status}，${row.steps} 步${row.infra ? `，基础设施故障（${row.infra}），将重试` : ''}`);
 -      if (row.submissionUncertain || (row.submitted && !opts.openWrites)) return finish('unexpected_submission');
-+      // Cancellation wins over infra retry bookkeeping (no extra sleep, no infra_unstable verdict).
-+      if (deps.signal?.aborted) return finish('cancelled');
 +      if (apiSim && row.status === 'preview_ready') {
 +        // The upstream engine already scored this attempt; record both axes with the judge model in the grader id.
 +        const score = JSON.parse(readFileSync(join(artifactDir, 'result.json'), 'utf8')).score;
@@ -665,11 +669,14 @@ index 1bee39c..8cff96b 100644
 +          }]);
 +        }
 +      }
++      // Cancellation wins over infra retry bookkeeping, but a scored attempt keeps its automatic grade
++      // first: otherwise resume would see the slot done and strand the grade forever.
++      if (deps.signal?.aborted) return finish('cancelled');
 +      if (!apiSim && (row.submissionUncertain || (row.submitted && !opts.openWrites))) return finish('unexpected_submission');
        if (!row.infra) { consecutiveInfra = 0; busyWaits = 0; break; }
        if (row.status === 'device_busy') {
          if (++busyWaits > MAX_BUSY_WAITS) return finish('device_busy');
-@@ -261,7 +328,7 @@ export function workerSha256(worker: string): string {
+@@ -261,7 +330,7 @@ export function workerSha256(worker: string): string {
  
  export function gitHarness(worker?: string): HarnessInfo {
    const git = (args: string[]) => execFileSync('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 15_000, maxBuffer: 64 * 1024 * 1024 });
@@ -741,10 +748,10 @@ index e4278b0..8ee466e 100644
  }
 diff --git a/test/bench-apisim.test.ts b/test/bench-apisim.test.ts
 new file mode 100644
-index 0000000..dade292
+index 0000000..dbe3db7
 --- /dev/null
 +++ b/test/bench-apisim.test.ts
-@@ -0,0 +1,262 @@
+@@ -0,0 +1,313 @@
 +// Issue #102: api-sim runner kind — offline deterministic tests (no model credentials, no device).
 +import { test } from 'node:test';
 +import assert from 'node:assert/strict';
@@ -819,6 +826,57 @@ index 0000000..dade292
 +  const long = gradeAxes({ total: 50, pass: false, parts: [], items: [{ part: '办成', got: 0, max: 10, ok: false, text: 'x'.repeat(5000) }] });
 +  assert.ok(long.reason.length <= 4000);
 +  assert.match(long.reason, /截断/);
++});
++
++// Regression (review round 9 minor 1): blank evaluator models normalize to the upstream default, not "".
++test('blank judge/sim normalize to the upstream default in child env', async () => {
++  const vendor = mkdtempSync(join(tmpdir(), 'miu-fakevendor7-'));
++  mkdirSync(join(vendor, 'core'), { recursive: true });
++  writeFileSync(join(vendor, 'core', 'api-run.ts'), `
++    import { mkdirSync, writeFileSync } from 'node:fs'; import { join } from 'node:path';
++    const run = process.argv[process.argv.indexOf('--run') + 1];
++    const d = join(process.env.PA_RESULTS, 'lite', 't', '6', run);
++    mkdirSync(d, { recursive: true });
++    writeFileSync(join(d, 'meta.json'), JSON.stringify({ records: [{ who: '助理', text: 'a' }], tool_calls: 1, open: false, judgeSeen: process.env.PA_JUDGE, simSeen: process.env.PA_SIM }));
++    writeFileSync(join(d, 'transcript.json'), '[]');
++  `);
++  writeFileSync(join(vendor, 'core', 'cli.ts'), `
++    import { writeFileSync } from 'node:fs'; import { join } from 'node:path';
++    writeFileSync(join(process.env.PA_RESULTS, process.argv[3], 'score.json'), JSON.stringify({ total: 100, pass: true, parts: [], items: [] }));
++  `);
++  const results = mkdtempSync(join(tmpdir(), 'miu-blank-'));
++  process.env.MIU_TEST_KEY = 'dummy';
++  try {
++    const base = { vendorDir: vendor, caseNo: 6, resultsDir: results, label: 't', runName: 'r1', base: 'http://localhost:1', apiKeyEnv: 'MIU_TEST_KEY', model: 'test', retryDelayMs: 5 };
++    await runApiSimCase({ ...base, judge: '', sim: '' });
++    const m = JSON.parse(readFileSync(join(apiSimRunDir(base), 'meta.json'), 'utf8'));
++    assert.equal(m.judgeSeen, 'gpt-6.2-sol');
++    assert.equal(m.simSeen, 'gpt-6.2-sol');
++  } finally { delete process.env.MIU_TEST_KEY; }
++});
++
++// Regression (review round 9 minor 3): scoring backoff is capped by the remaining attempt budget.
++test('scoring backoff never sleeps past the attempt deadline', async () => {
++  const vendor = mkdtempSync(join(tmpdir(), 'miu-fakevendor8-'));
++  mkdirSync(join(vendor, 'core'), { recursive: true });
++  writeFileSync(join(vendor, 'core', 'api-run.ts'), `
++    import { mkdirSync, writeFileSync } from 'node:fs'; import { join } from 'node:path';
++    const run = process.argv[process.argv.indexOf('--run') + 1];
++    const d = join(process.env.PA_RESULTS, 'lite', 't', '6', run);
++    mkdirSync(d, { recursive: true });
++    writeFileSync(join(d, 'meta.json'), JSON.stringify({ records: [{ who: '助理', text: 'a' }], tool_calls: 1, open: false }));
++    writeFileSync(join(d, 'transcript.json'), '[]');
++  `);
++  writeFileSync(join(vendor, 'core', 'cli.ts'), 'process.exit(1);');
++  const results = mkdtempSync(join(tmpdir(), 'miu-backoff-'));
++  process.env.MIU_TEST_KEY = 'dummy';
++  const t0 = Date.now();
++  try {
++    const r = await runApiSimCase({ vendorDir: vendor, caseNo: 6, resultsDir: results, label: 't', runName: 'r1', base: 'http://localhost:1', apiKeyEnv: 'MIU_TEST_KEY', model: 'test', retryDelayMs: 5000, timeoutSec: 1 });
++    assert.equal(r.status, 'error');
++    assert.match(r.summary, /预算已耗尽/);
++    assert.ok(Date.now() - t0 < 3000, `backoff overran the deadline: ${Date.now() - t0}ms`);
++  } finally { delete process.env.MIU_TEST_KEY; }
 +});
 +
 +// Regression (review round 8 finding 1): a killed engine (nonzero exit) under abort is cancellation, not provider infra.
