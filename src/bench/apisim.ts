@@ -63,9 +63,9 @@ function childEnv(o: ApiSimCaseRun): NodeJS.ProcessEnv {
     PA_RESULTS: o.resultsDir,
     PA_LLM_BASE_URL: o.base,
     PA_LLM_API_KEY: key,
-    PA_JUDGE: o.judge ?? 'gpt-6.2-sol',
-    PA_CONFIRM_JUDGE: o.judge ?? 'gpt-6.2-sol',
-    PA_SIM: o.sim ?? 'gpt-6.2-sol',
+    PA_JUDGE: o.judge || 'gpt-6.2-sol',
+    PA_CONFIRM_JUDGE: o.judge || 'gpt-6.2-sol',
+    PA_SIM: o.sim || 'gpt-6.2-sol',
   };
   // Force the OpenAI-compatible HTTP channel: the vendored evaluator falls back to pa.config.json
   // (llm/command/codex/effort) when env is absent, which would bypass the frozen manifest config.
@@ -169,7 +169,12 @@ export async function runApiSimCase(o: ApiSimCaseRun): Promise<MobileResult> {
     // Judge/sim channel can fail transiently (rate limits); backoff retries keep the attempt gradable.
     if (o.signal?.aborted) return fail('已取消');
     if (deadline != null && left()! <= 0) return fail('尝试预算已耗尽（评分未完成）');
-    await new Promise(r => setTimeout(r, (o.retryDelayMs ?? 3000) * i));
+    // Backoff is capped by the remaining budget and wakes immediately on cancellation.
+    const delay = Math.min((o.retryDelayMs ?? 3000) * i, deadline != null ? Math.max(0, deadline - Date.now()) : Infinity);
+    await new Promise<void>(res => {
+      const t = setTimeout(res, delay);
+      o.signal?.addEventListener('abort', () => { clearTimeout(t); res(); }, { once: true });
+    });
     if (o.signal?.aborted) return fail('已取消');
     if (deadline != null && left()! <= 0) return fail('尝试预算已耗尽（评分未完成）');
     score = await scoreApiSimRun(budgeted(), runDir);

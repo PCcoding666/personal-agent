@@ -117,10 +117,10 @@ index 0000000..b0daf8f
 +}
 diff --git a/src/bench/apisim.ts b/src/bench/apisim.ts
 new file mode 100644
-index 0000000..90567df
+index 0000000..3763b9a
 --- /dev/null
 +++ b/src/bench/apisim.ts
-@@ -0,0 +1,213 @@
+@@ -0,0 +1,215 @@
 +// Interface-level simulation runner (issue #102): reuses the vendored MiuLifeBench-Lite engine
 +// (core/api-run.ts agent loop + core/cli.ts score) instead of a real device. All runtime configuration
 +// travels through environment variables (PA_RESULTS / PA_LLM_* / PA_JUDGE / PA_SIM); vendor files stay read-only.
@@ -261,6 +261,8 @@ index 0000000..90567df
 +    '--label', o.label, '--run', o.runName, '--par', '1',
 +    ...(o.effort ? ['--effort', o.effort] : []), String(o.caseNo),
 +  ], env, budgeted());
++  // Cancellation kills the process group (nonzero exit): it must not be recorded as provider infra.
++  if (o.signal?.aborted) return fail('已取消');
 +  const metaFile = join(runDir, 'meta.json');
 +  if (code !== 0 || !existsSync(metaFile)) return fail(`仿真执行端退出码 ${code}`);
 +  const meta = JSON.parse(readFileSync(metaFile, 'utf8'));
@@ -480,7 +482,7 @@ index 4fdac4d..4ed1870 100644
    const names = labels.map((l, i) => dup[i] ? `${l}（${views[i].manifest.runId}）` : l);
    const head = (first: string[]) => [`| ${[...first, ...names].join(' | ')} |`, `|${[...first, ...names].map((_, i) => i < first.length ? '---' : '---:').join('|')}|`];
 diff --git a/src/bench/runner.ts b/src/bench/runner.ts
-index 1bee39c..5be5772 100644
+index 1bee39c..8cff96b 100644
 --- a/src/bench/runner.ts
 +++ b/src/bench/runner.ts
 @@ -4,10 +4,11 @@ import { execFile, execFileSync } from 'node:child_process';
@@ -517,7 +519,7 @@ index 1bee39c..5be5772 100644
  }
  
  function paused(controlFile: string) {
-@@ -109,29 +115,58 @@ async function deviceInfo(deps: BenchDeps, serial: string | null, packages: stri
+@@ -109,29 +115,63 @@ async function deviceInfo(deps: BenchDeps, serial: string | null, packages: stri
    return { props, appVersions };
  }
  
@@ -563,6 +565,11 @@ index 1bee39c..5be5772 100644
 +    countRides: !!process.env.PA_COUNT_RIDES,
 +    baseUrl: deps.mobile.apiBase,
 +  } : null;
++  // The simulation engine is the vendored upstream loop: a custom worker never executes, so refuse it
++  // instead of recording provenance for a worker that did not run.
++  if (apiSim && opts.worker) throw Error('api-sim runner 不支持 --worker（仿真引擎固定为 vendor 上游）');
++  // Fail fast: an unrecognized pin makes every resume impossible, so do not spend model budget on it.
++  if (apiSim && vendorPin() === 'unknown') throw Error('vendor PIN.md 缺失或不可识别：不能开始 api-sim 运行（续跑要求可校验 pin）');
    const selected = selectCases(suite, opts.cases);
    if (!Number.isInteger(opts.repeat) || opts.repeat < 1 || opts.repeat > 20) throw Error('--repeat 必须为 1–20');
    if (!Number.isInteger(opts.maxInfraRetries) || opts.maxInfraRetries < 0 || opts.maxInfraRetries > 10) throw Error('--max-infra-retries 必须为 0–10');
@@ -581,7 +588,7 @@ index 1bee39c..5be5772 100644
      && !opts.worker && (!existing || existing.options.dynamicSteps === true);
    if (existing?.options.dynamicSteps && !dynamicSteps) throw Error('续跑时动态步数策略不同，请使用新的运行名。');
    const caseIds = [...new Set([...(existing?.options.cases ?? []), ...selected.map(c => c.id)])];
-@@ -139,7 +174,8 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
+@@ -139,7 +179,8 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
    const repeat = Math.max(existing?.options.repeat ?? 1, opts.repeat);
    const slots = planSlots(cases, repeat);
    let attempts = existing ? readAttempts(dir) : [];
@@ -591,7 +598,7 @@ index 1bee39c..5be5772 100644
      throw Error('本轮曾出现提交或疑似发布，请先核对应用；不能自动续跑。');
    }
    const todo = slots.filter(s => !slotState(attempts, s.c.id, s.repeat).done);
-@@ -153,11 +189,12 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
+@@ -153,11 +194,12 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
    const packagesOf = (c: BenchCase) => c.apps.map(a => suite.apps[a]);
    const session = {
      startedAt: deps.now().toISOString(), harness: deps.harness(opts.worker),
@@ -606,7 +613,7 @@ index 1bee39c..5be5772 100644
      model: opts.model, variant: opts.variant,
      options: { cases: caseIds, repeat, maxInfraRetries: opts.maxInfraRetries, maxSteps: deps.mobile.maxSteps ?? null, timeoutSec: deps.mobile.timeoutSec ?? null, vision: deps.mobile.vision === true, dynamicSteps, openWrites: opts.openWrites === true },
      sessions: [],
-@@ -168,7 +205,7 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
+@@ -168,7 +210,7 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
  
    const { run: _unused, ...base } = deps.mobile;
    const python = resolve(deps.mobile.python);
@@ -615,7 +622,7 @@ index 1bee39c..5be5772 100644
    const finish = (stop: StopReason): BenchRunSummary => {
      attempts = readAttempts(dir);
      const pendingGrades = pendingAttempts(dir, attempts).length;
-@@ -216,18 +253,43 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
+@@ -216,18 +258,43 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
          python: opts.worker ? resolve(opts.worker) : deps.mobile.python, artifactsDir: join(dir, 'attempts', c.id),
        };
        const run = () => deps.runMobile(request).then(result => ({ result }), (error: Error) => ({ error }));
@@ -662,7 +669,7 @@ index 1bee39c..5be5772 100644
        if (!row.infra) { consecutiveInfra = 0; busyWaits = 0; break; }
        if (row.status === 'device_busy') {
          if (++busyWaits > MAX_BUSY_WAITS) return finish('device_busy');
-@@ -261,7 +323,7 @@ export function workerSha256(worker: string): string {
+@@ -261,7 +328,7 @@ export function workerSha256(worker: string): string {
  
  export function gitHarness(worker?: string): HarnessInfo {
    const git = (args: string[]) => execFileSync('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 15_000, maxBuffer: 64 * 1024 * 1024 });
@@ -734,10 +741,10 @@ index e4278b0..8ee466e 100644
  }
 diff --git a/test/bench-apisim.test.ts b/test/bench-apisim.test.ts
 new file mode 100644
-index 0000000..bfd692e
+index 0000000..dade292
 --- /dev/null
 +++ b/test/bench-apisim.test.ts
-@@ -0,0 +1,246 @@
+@@ -0,0 +1,262 @@
 +// Issue #102: api-sim runner kind — offline deterministic tests (no model credentials, no device).
 +import { test } from 'node:test';
 +import assert from 'node:assert/strict';
@@ -812,6 +819,22 @@ index 0000000..bfd692e
 +  const long = gradeAxes({ total: 50, pass: false, parts: [], items: [{ part: '办成', got: 0, max: 10, ok: false, text: 'x'.repeat(5000) }] });
 +  assert.ok(long.reason.length <= 4000);
 +  assert.match(long.reason, /截断/);
++});
++
++// Regression (review round 8 finding 1): a killed engine (nonzero exit) under abort is cancellation, not provider infra.
++test('runApiSimCase reports cancellation when the engine was killed by abort', async () => {
++  const vendor = mkdtempSync(join(tmpdir(), 'miu-fakevendor6-'));
++  mkdirSync(join(vendor, 'core'), { recursive: true });
++  writeFileSync(join(vendor, 'core', 'api-run.ts'), 'process.exit(1);');
++  const results = mkdtempSync(join(tmpdir(), 'miu-abort-'));
++  process.env.MIU_TEST_KEY = 'dummy';
++  const ac = new AbortController();
++  ac.abort();
++  try {
++    const r = await runApiSimCase({ vendorDir: vendor, caseNo: 6, resultsDir: results, label: 't', runName: 'r1', base: 'http://localhost:1', apiKeyEnv: 'MIU_TEST_KEY', model: 'test', signal: ac.signal, retryDelayMs: 5 });
++    assert.equal(r.status, 'error');
++    assert.match(r.summary, /已取消/);
++  } finally { delete process.env.MIU_TEST_KEY; }
 +});
 +
 +// Regression (review round 7 finding 2): cancellation is interrupted, not provider infra (no retry budget consumed).

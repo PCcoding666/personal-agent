@@ -74,6 +74,57 @@ test('gradeAxes maps 交互/unconfirmed to operation and the rest to answer', ()
   assert.match(long.reason, /截断/);
 });
 
+// Regression (review round 9 minor 1): blank evaluator models normalize to the upstream default, not "".
+test('blank judge/sim normalize to the upstream default in child env', async () => {
+  const vendor = mkdtempSync(join(tmpdir(), 'miu-fakevendor7-'));
+  mkdirSync(join(vendor, 'core'), { recursive: true });
+  writeFileSync(join(vendor, 'core', 'api-run.ts'), `
+    import { mkdirSync, writeFileSync } from 'node:fs'; import { join } from 'node:path';
+    const run = process.argv[process.argv.indexOf('--run') + 1];
+    const d = join(process.env.PA_RESULTS, 'lite', 't', '6', run);
+    mkdirSync(d, { recursive: true });
+    writeFileSync(join(d, 'meta.json'), JSON.stringify({ records: [{ who: '助理', text: 'a' }], tool_calls: 1, open: false, judgeSeen: process.env.PA_JUDGE, simSeen: process.env.PA_SIM }));
+    writeFileSync(join(d, 'transcript.json'), '[]');
+  `);
+  writeFileSync(join(vendor, 'core', 'cli.ts'), `
+    import { writeFileSync } from 'node:fs'; import { join } from 'node:path';
+    writeFileSync(join(process.env.PA_RESULTS, process.argv[3], 'score.json'), JSON.stringify({ total: 100, pass: true, parts: [], items: [] }));
+  `);
+  const results = mkdtempSync(join(tmpdir(), 'miu-blank-'));
+  process.env.MIU_TEST_KEY = 'dummy';
+  try {
+    const base = { vendorDir: vendor, caseNo: 6, resultsDir: results, label: 't', runName: 'r1', base: 'http://localhost:1', apiKeyEnv: 'MIU_TEST_KEY', model: 'test', retryDelayMs: 5 };
+    await runApiSimCase({ ...base, judge: '', sim: '' });
+    const m = JSON.parse(readFileSync(join(apiSimRunDir(base), 'meta.json'), 'utf8'));
+    assert.equal(m.judgeSeen, 'gpt-6.2-sol');
+    assert.equal(m.simSeen, 'gpt-6.2-sol');
+  } finally { delete process.env.MIU_TEST_KEY; }
+});
+
+// Regression (review round 9 minor 3): scoring backoff is capped by the remaining attempt budget.
+test('scoring backoff never sleeps past the attempt deadline', async () => {
+  const vendor = mkdtempSync(join(tmpdir(), 'miu-fakevendor8-'));
+  mkdirSync(join(vendor, 'core'), { recursive: true });
+  writeFileSync(join(vendor, 'core', 'api-run.ts'), `
+    import { mkdirSync, writeFileSync } from 'node:fs'; import { join } from 'node:path';
+    const run = process.argv[process.argv.indexOf('--run') + 1];
+    const d = join(process.env.PA_RESULTS, 'lite', 't', '6', run);
+    mkdirSync(d, { recursive: true });
+    writeFileSync(join(d, 'meta.json'), JSON.stringify({ records: [{ who: '助理', text: 'a' }], tool_calls: 1, open: false }));
+    writeFileSync(join(d, 'transcript.json'), '[]');
+  `);
+  writeFileSync(join(vendor, 'core', 'cli.ts'), 'process.exit(1);');
+  const results = mkdtempSync(join(tmpdir(), 'miu-backoff-'));
+  process.env.MIU_TEST_KEY = 'dummy';
+  const t0 = Date.now();
+  try {
+    const r = await runApiSimCase({ vendorDir: vendor, caseNo: 6, resultsDir: results, label: 't', runName: 'r1', base: 'http://localhost:1', apiKeyEnv: 'MIU_TEST_KEY', model: 'test', retryDelayMs: 5000, timeoutSec: 1 });
+    assert.equal(r.status, 'error');
+    assert.match(r.summary, /预算已耗尽/);
+    assert.ok(Date.now() - t0 < 3000, `backoff overran the deadline: ${Date.now() - t0}ms`);
+  } finally { delete process.env.MIU_TEST_KEY; }
+});
+
 // Regression (review round 8 finding 1): a killed engine (nonzero exit) under abort is cancellation, not provider infra.
 test('runApiSimCase reports cancellation when the engine was killed by abort', async () => {
   const vendor = mkdtempSync(join(tmpdir(), 'miu-fakevendor6-'));

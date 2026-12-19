@@ -149,8 +149,9 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
   // Resolve the effective evaluator configuration once (CLI > ambient env > upstream default) so the
   // manifest freeze, grader attribution and child env all describe the same evaluation.
   const evalCfg = apiSim ? {
-    judge: opts.judge ?? process.env.PA_JUDGE ?? 'gpt-6.2-sol',
-    sim: opts.sim ?? process.env.PA_SIM ?? 'gpt-6.2-sol',
+    // Blank values fall back to the upstream default (vendor uses ||): freeze the effective model, not "".
+    judge: (opts.judge ?? process.env.PA_JUDGE ?? '') || 'gpt-6.2-sol',
+    sim: (opts.sim ?? process.env.PA_SIM ?? '') || 'gpt-6.2-sol',
     effort: opts.effort ?? process.env.PA_LLM_EFFORT ?? null,
     noJudge: process.env.PA_NO_JUDGE === '1',
     countRides: !!process.env.PA_COUNT_RIDES,
@@ -278,8 +279,6 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
       appendAttempt(dir, row);
       attempts.push(row);
       deps.log(`结束 ${c.id}#${r + 1}：${row.status}，${row.steps} 步${row.infra ? `，基础设施故障（${row.infra}），将重试` : ''}`);
-      // Cancellation wins over infra retry bookkeeping (no extra sleep, no infra_unstable verdict).
-      if (deps.signal?.aborted) return finish('cancelled');
       if (apiSim && row.status === 'preview_ready') {
         // The upstream engine already scored this attempt; record both axes with the judge model in the grader id.
         const score = JSON.parse(readFileSync(join(artifactDir, 'result.json'), 'utf8')).score;
@@ -294,6 +293,9 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
           }]);
         }
       }
+      // Cancellation wins over infra retry bookkeeping, but a scored attempt keeps its automatic grade
+      // first: otherwise resume would see the slot done and strand the grade forever.
+      if (deps.signal?.aborted) return finish('cancelled');
       if (!apiSim && (row.submissionUncertain || (row.submitted && !opts.openWrites))) return finish('unexpected_submission');
       if (!row.infra) { consecutiveInfra = 0; busyWaits = 0; break; }
       if (row.status === 'device_busy') {
