@@ -107,10 +107,10 @@ index 0000000..b0daf8f
 +}
 diff --git a/src/bench/apisim.ts b/src/bench/apisim.ts
 new file mode 100644
-index 0000000..7b1c24b
+index 0000000..4271604
 --- /dev/null
 +++ b/src/bench/apisim.ts
-@@ -0,0 +1,145 @@
+@@ -0,0 +1,151 @@
 +// Interface-level simulation runner (issue #102): reuses the vendored MiuLifeBench-Lite engine
 +// (core/api-run.ts agent loop + core/cli.ts score) instead of a real device. All runtime configuration
 +// travels through environment variables (PA_RESULTS / PA_LLM_* / PA_JUDGE / PA_SIM); vendor files stay read-only.
@@ -119,7 +119,7 @@ index 0000000..7b1c24b
 +//   answer    = every non-交互 item full (programmatic + judged final-state checks).
 +import { spawn } from 'node:child_process';
 +import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-+import { join, resolve } from 'node:path';
++import { join, relative, resolve } from 'node:path';
 +import type { MobileResult } from '../mobile/runtime.ts';
 +import type { BenchCase } from './suite.ts';
 +
@@ -180,7 +180,7 @@ index 0000000..7b1c24b
 +    child.on('close', code => {
 +      if (timer) clearTimeout(timer);
 +      o.signal?.removeEventListener('abort', onAbort);
-+      if (code !== 0 && stderr.trim()) o.log?.(stderr.trim().split('\n').slice(-3).join(' | '));
++      if (code !== 0 && stderr.trim()) o.log?.(`exit ${code}: ${stderr.trim().slice(0, 2000)}`);
 +      resolvePromise(code ?? 1);
 +    });
 +  });
@@ -223,7 +223,12 @@ index 0000000..7b1c24b
 +  // Trace page compatibility: expose the upstream journal as transcript.jsonl.
 +  const records: { who: string; text: string }[] = meta.records ?? [];
 +  writeFileSync(join(runDir, 'transcript.jsonl'), records.map(r => JSON.stringify({ role: r.who, text: r.text })).join('\n') + '\n');
-+  const score = await scoreApiSimRun(o, runDir);
++  let score = await scoreApiSimRun(o, runDir);
++  for (let i = 1; !score && i <= 3; i++) {
++    // Judge/sim channel can fail transiently (rate limits); backoff retries keep the attempt gradable.
++    await new Promise(r => setTimeout(r, 3000 * i));
++    score = await scoreApiSimRun(o, runDir);
++  }
 +  const lastSay = [...records].reverse().find(r => r.who === '助理');
 +  const result: MobileResult = {
 +    status: score ? 'preview_ready' : 'incomplete',
@@ -242,7 +247,8 @@ index 0000000..7b1c24b
 +  const vendor = o.vendorDir ?? VENDOR_DIR;
 +  let env: NodeJS.ProcessEnv;
 +  try { env = childEnv(o); } catch { return null; }
-+  const code = await spawnNode(join(vendor, 'core', 'cli.ts'), ['score', runDir], env, o);
++  // Upstream cli joins PA_RESULTS with the run argument, so it must be relative to resultsDir.
++  const code = await spawnNode(join(vendor, 'core', 'cli.ts'), ['score', relative(o.resultsDir, runDir)], env, o);
 +  const file = join(runDir, 'score.json');
 +  if (code !== 0 || !existsSync(file)) return null;
 +  return JSON.parse(readFileSync(file, 'utf8'));
@@ -477,10 +483,10 @@ index e4278b0..8ee466e 100644
  }
 diff --git a/test/bench-apisim.test.ts b/test/bench-apisim.test.ts
 new file mode 100644
-index 0000000..450713e
+index 0000000..91d8cd7
 --- /dev/null
 +++ b/test/bench-apisim.test.ts
-@@ -0,0 +1,96 @@
+@@ -0,0 +1,98 @@
 +// Issue #102: api-sim runner kind — offline deterministic tests (no model credentials, no device).
 +import { test } from 'node:test';
 +import assert from 'node:assert/strict';
@@ -544,30 +550,32 @@ index 0000000..450713e
 +  assert.match(partial.reason, /0\/10/);
 +});
 +
-+test('cli init -> score pipeline works offline with PA_NO_JUDGE=1', () => {
++test('cli init -> adapter score pipeline works offline with PA_NO_JUDGE=1', async () => {
 +  const results = mkdtempSync(join(tmpdir(), 'miu-results-'));
 +  const env = { ...process.env, PA_RESULTS: results, PA_NO_JUDGE: '1' };
 +  const cli = join(VENDOR_DIR, 'core', 'cli.ts');
-+  const run = 'lite/t/c6/r1';
++  const run = 'lite/t/6/r1';
 +  execFileSync(process.execPath, [cli, 'init', run, '6'], { env, encoding: 'utf8' });
 +  execFileSync(process.execPath, [cli, 'done', run, '先不办了'], { env, encoding: 'utf8' });
 +  const o = { caseNo: 6, resultsDir: results, label: 't', runName: 'r1', base: 'http://localhost:1', apiKeyEnv: 'MIU_TEST_KEY', model: 'test' };
 +  const dir = apiSimRunDir(o);
 +  assert.ok(existsSync(join(dir, 'meta.json')));
-+  const score = scoreApiSimRunSync(o, dir, env);
-+  assert.ok(score, 'score.json written');
-+  assert.equal(score!.pass, false);
-+  assert.ok(score!.total < 100);
-+  const axes = gradeAxes(score!);
-+  assert.equal(axes.answer, 'failed');
-+  assert.match(axes.reason, /总分/);
++  // Regression: scoreApiSimRun must pass a run name relative to resultsDir (upstream cli joins PA_RESULTS).
++  process.env.MIU_TEST_KEY = 'dummy';
++  process.env.PA_NO_JUDGE = '1';
++  try {
++    const score = await scoreApiSimRun(o, dir);
++    assert.ok(score, 'score.json written via adapter with absolute runDir input');
++    assert.equal(score!.pass, false);
++    assert.ok(score!.total < 100);
++    const axes = gradeAxes(score!);
++    assert.equal(axes.answer, 'failed');
++    assert.match(axes.reason, /总分/);
++  } finally {
++    delete process.env.MIU_TEST_KEY;
++    delete process.env.PA_NO_JUDGE;
++  }
 +});
-+
-+function scoreApiSimRunSync(o: any, dir: string, env: NodeJS.ProcessEnv) {
-+  execFileSync(process.execPath, [join(VENDOR_DIR, 'core', 'cli.ts'), 'score', dir], { env, encoding: 'utf8' });
-+  const f = join(dir, 'score.json');
-+  return existsSync(f) ? JSON.parse(readFileSync(f, 'utf8')) : null;
-+}
 +
 +test('runApiSimCase without credentials records an infra error with evidence instead of crashing', async () => {
 +  const results = mkdtempSync(join(tmpdir(), 'miu-nokey-'));

@@ -2,7 +2,7 @@
 // A run is resumable: rerunning the same command skips (case, repeat) slots that already have a gradable attempt.
 import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
-import { dirname, join, relative, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import type { MobileOptions, MobileRequest, MobileResult } from '../mobile/runtime.ts';
 import { gradeAxes, runApiSimCase, upstreamCaseNo } from './apisim.ts';
 import { attemptRow, rawFromRun } from './classify.ts';
@@ -248,7 +248,7 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
           const ax = gradeAxes(score);
           appendGrades(dir, [{
             schema: SCHEMA, caseId: c.id, attempt: row.attempt, operation: ax.operation, answer: ax.answer, reason: ax.reason,
-            evidence: [relative(dir, join(artifactDir, 'score.json'))],
+            evidence: ['score.json'],
             grader: { kind: score.judged?.length ? 'llm' : 'rule', id: `miu:${opts.judge ?? 'nojudge'}` },
             gradedAt: deps.now().toISOString(),
           }]);
