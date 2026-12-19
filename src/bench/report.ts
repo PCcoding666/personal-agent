@@ -58,7 +58,8 @@ function groups(suite: Suite): [string, BenchCase[]][] {
 function groupCell(view: RunView, cases: BenchCase[]) {
   const scores = cases.map(c => caseScore(view, c.id)).filter(s => s.included);
   if (!scores.length) return '—';
-  const graded = scores.filter(s => s.graded);
+  // Cases whose grades are all unassessed (offline) contribute no measured share, not a zero.
+  const graded = scores.filter(s => s.graded && s.grades.some(g => g.operation !== 'unassessed'));
   const op = graded.reduce((n, s) => n + s.operation, 0), full = graded.reduce((n, s) => n + s.full, 0);
   const notes = [];
   // Planned cases that only had infrastructure failures (or none yet) were not run, so they must not read as failures.
@@ -120,6 +121,8 @@ function paired(base: RunView, other: RunView, suite: Suite, pick: (s: CaseScore
   for (const c of suite.cases) {
     const a = caseScore(base, c.id), b = caseScore(other, c.id);
     if (!a.graded || !b.graded) continue;
+    // Offline-only (unassessed) cases carry no measured operation result: never pair them as wins/losses.
+    if (!a.grades.some(g => g.operation !== 'unassessed') || !b.grades.some(g => g.operation !== 'unassessed')) continue;
     const d = pick(b) - pick(a);
     if (d > 1e-9) wins++; else if (d < -1e-9) losses++; else ties++;
   }

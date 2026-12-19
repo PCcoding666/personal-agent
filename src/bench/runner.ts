@@ -250,8 +250,9 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
       const run = () => deps.runMobile(request).then(result => ({ result }), (error: Error) => ({ error }));
       const outcome = apiSim
         ? await runApiSimCase({
-          // Upstream init deletes the run directory: infra retries must use a fresh name or they erase prior evidence.
-          caseNo: upstreamCaseNo(c), resultsDir: join(dir, 'attempts', c.id), label: runId, runName: `attempt-${r + 1}${state.infraFailures ? `-retry${state.infraFailures}` : ''}`,
+          // Upstream init deletes the run directory: every execution (retry or crash-resume) needs a fresh
+          // name, or unindexed evidence from a crashed process would be erased. Time suffix is cross-process unique.
+          caseNo: upstreamCaseNo(c), resultsDir: join(dir, 'attempts', c.id), label: runId, runName: `attempt-${r + 1}-${Date.parse(startedAt).toString(36)}`,
           base: deps.mobile.apiBase, apiKeyEnv: deps.mobile.apiKeyEnv, model: opts.model,
           effort: evalCfg?.effort ?? undefined, judge: evalCfg?.judge, sim: evalCfg?.sim, noJudge: evalCfg?.noJudge, countRides: evalCfg?.countRides,
           signal: deps.signal, timeoutSec: deps.mobile.timeoutSec ?? undefined, log: deps.log,

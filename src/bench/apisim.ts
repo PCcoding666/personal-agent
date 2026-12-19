@@ -125,11 +125,16 @@ export async function runApiSimCase(o: ApiSimCaseRun): Promise<MobileResult> {
   };
   let env: NodeJS.ProcessEnv;
   try { env = childEnv(o); } catch (e) { return fail((e as Error).message); }
+  // One absolute deadline bounds the whole attempt (engine + every scoring retry), not each subprocess.
+  const deadline = o.timeoutSec ? Date.now() + o.timeoutSec * 1000 : null;
+  const left = (): number | undefined => deadline == null ? undefined : Math.max(0, deadline - Date.now()) / 1000;
+  const budgeted = (): ApiSimCaseRun => ({ ...o, timeoutSec: left() });
+  if (deadline != null && left()! <= 0) return fail('尝试预算已耗尽');
   const code = await spawnNode(engine, [
     '--base', o.base, '--key-env', o.apiKeyEnv, '--model', o.model,
     '--label', o.label, '--run', o.runName, '--par', '1',
     ...(o.effort ? ['--effort', o.effort] : []), String(o.caseNo),
-  ], env, o);
+  ], env, budgeted());
   const metaFile = join(runDir, 'meta.json');
   if (code !== 0 || !existsSync(metaFile)) return fail(`仿真执行端退出码 ${code}`);
   const meta = JSON.parse(readFileSync(metaFile, 'utf8'));
@@ -153,13 +158,14 @@ export async function runApiSimCase(o: ApiSimCaseRun): Promise<MobileResult> {
     })();
   if (simOutage) return fail('用户模拟器故障（say 无法扮演用户）');
   if (o.signal?.aborted) return fail('已取消');
-  let score = await scoreApiSimRun(o, runDir);
+  let score = await scoreApiSimRun(budgeted(), runDir);
   for (let i = 1; !score && i <= 3; i++) {
     // Judge/sim channel can fail transiently (rate limits); backoff retries keep the attempt gradable.
     if (o.signal?.aborted) return fail('已取消');
+    if (deadline != null && left()! <= 0) return fail('尝试预算已耗尽（评分未完成）');
     await new Promise(r => setTimeout(r, (o.retryDelayMs ?? 3000) * i));
     if (o.signal?.aborted) return fail('已取消');
-    score = await scoreApiSimRun(o, runDir);
+    score = await scoreApiSimRun(budgeted(), runDir);
   }
   // Exhausted scoring is infrastructure, not a gradable outcome: keeps the slot retryable on resume.
   if (!score) return fail('评分重试耗尽（裁判/接口故障）');

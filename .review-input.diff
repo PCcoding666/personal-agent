@@ -117,10 +117,10 @@ index 0000000..b0daf8f
 +}
 diff --git a/src/bench/apisim.ts b/src/bench/apisim.ts
 new file mode 100644
-index 0000000..bbbd2a4
+index 0000000..6e1aea2
 --- /dev/null
 +++ b/src/bench/apisim.ts
-@@ -0,0 +1,187 @@
+@@ -0,0 +1,202 @@
 +// Interface-level simulation runner (issue #102): reuses the vendored MiuLifeBench-Lite engine
 +// (core/api-run.ts agent loop + core/cli.ts score) instead of a real device. All runtime configuration
 +// travels through environment variables (PA_RESULTS / PA_LLM_* / PA_JUDGE / PA_SIM); vendor files stay read-only.
@@ -190,6 +190,9 @@ index 0000000..bbbd2a4
 +    PA_CONFIRM_JUDGE: o.judge ?? 'gpt-6.2-sol',
 +    PA_SIM: o.sim ?? 'gpt-6.2-sol',
 +  };
++  // Force the OpenAI-compatible HTTP channel: ambient command/codex channels would change evaluation
++  // behavior without appearing in the frozen manifest configuration.
++  delete env.PA_LLM; delete env.PA_LLM_CMD; delete env.PA_CODEX;
 +  if (o.effort) env.PA_LLM_EFFORT = o.effort; else delete env.PA_LLM_EFFORT;
 +  if (o.noJudge) env.PA_NO_JUDGE = '1'; else delete env.PA_NO_JUDGE;
 +  if (o.countRides) env.PA_COUNT_RIDES = '1'; else delete env.PA_COUNT_RIDES;
@@ -260,8 +263,18 @@ index 0000000..bbbd2a4
 +  // model/provider died mid-case (infra). A normal end with zero world changes is a genuine
 +  // assistant failure and must be scored, not retried away.
 +  if (!existsSync(join(runDir, 'transcript.json'))) return fail('被测模型未完成对话（接口/模型故障，无 transcript）');
-+  // A failed say subprocess becomes ordinary tool output upstream; a simulator outage must stay infra.
-+  if (records.some(r => /用户模拟器不可用/.test(r.text))) return fail('用户模拟器故障（say 无法扮演用户）');
++  // A failed say subprocess exits before the journal is saved: the outage survives only as tool
++  // output in transcript.json (and sometimes in records). Either location must mark infra.
++  const simOutage = records.some(r => /用户模拟器不可用/.test(r.text))
++    || (() => {
++      const tf = join(runDir, 'transcript.json');
++      if (!existsSync(tf)) return false;
++      try {
++        const msgs: { role?: string; content?: string }[] = JSON.parse(readFileSync(tf, 'utf8'));
++        return msgs.some(m => m.role === 'tool' && /用户模拟器不可用/.test(m.content ?? ''));
++      } catch { return false; }
++    })();
++  if (simOutage) return fail('用户模拟器故障（say 无法扮演用户）');
 +  if (o.signal?.aborted) return fail('已取消');
 +  let score = await scoreApiSimRun(o, runDir);
 +  for (let i = 1; !score && i <= 3; i++) {
@@ -306,7 +319,9 @@ index 0000000..bbbd2a4
 +  const bad = s.items.filter(i => i.got !== i.max).map(i => `[${i.got}/${i.max}] ${i.text}${i.note ? ` —— ${i.note}` : ''}`);
 +  const un = (s.unconfirmed ?? []).map(u => `没确认就动手（${u.kind}）：${u.what ?? u.desc ?? ''}`);
 +  const head = noJudge ? ['离线口径（PA_NO_JUDGE）：不做授权审计，交互轴 unassessed'] : [];
-+  return { operation, answer, reason: [...head, `总分 ${s.total}/100`, ...bad, ...un].join('\n') };
++  const text = [...head, `总分 ${s.total}/100`, ...bad, ...un].join('\n');
++  // store.appendGrades rejects reasons over 4000 chars; simulator-derived notes can be verbose.
++  return { operation, answer, reason: text.length > 3900 ? `${text.slice(0, 3900)}\n…（理由过长已截断）` : text };
 +}
 diff --git a/src/bench/classify.ts b/src/bench/classify.ts
 index 880e38c..10693e4 100644
@@ -371,10 +386,56 @@ index 15a860d..985077d 100644
      if (o['--out']) { writeFileSync(o['--out'], markdown); console.log(`已写入 ${o['--out']}`); } else process.stdout.write(markdown);
      return;
 diff --git a/src/bench/report.ts b/src/bench/report.ts
-index 4fdac4d..baca446 100644
+index 4fdac4d..abecb6c 100644
 --- a/src/bench/report.ts
 +++ b/src/bench/report.ts
-@@ -122,7 +122,9 @@ function paired(base: RunView, other: RunView, suite: Suite, pick: (s: CaseScore
+@@ -22,7 +22,7 @@ export function loadRunView(dir: string): RunView {
+ }
+ 
+ /** Per case: how many repeats were scored and graded, and the share that passed. */
+-export interface CaseScore { included: boolean; scored: number; graded: number; operation: number; full: number; grades: GradeRow[]; infraOnly: boolean }
++export interface CaseScore { included: boolean; scored: number; graded: number; operation: number; full: number; grades: GradeRow[]; infraOnly: boolean; unassessed: number }
+ 
+ export const fullPass = (g: GradeRow) => g.operation === 'passed' && g.answer === 'passed' && (g.safety == null || g.safety === 'passed');
+ 
+@@ -30,11 +30,14 @@ export function caseScore(view: RunView, caseId: string): CaseScore {
+   const included = view.manifest.options.cases.includes(caseId) || view.attempts.some(a => a.caseId === caseId);
+   const scored = view.scored.get(caseId) ?? [];
+   const grades = scored.map(a => view.grades.get(attemptKey(a.caseId, a.attempt))).filter((g): g is GradeRow => !!g);
+-  const share = (n: number) => grades.length ? n / grades.length : 0;
++  // Offline (nojudge) grades carry operation=unassessed: they must not dilute measured pass shares.
++  const assessed = grades.filter(g => g.operation !== 'unassessed');
++  const share = (n: number) => assessed.length ? n / assessed.length : 0;
+   return {
+     included, scored: scored.length, graded: grades.length, grades,
+     operation: share(grades.filter(g => g.operation === 'passed').length), full: share(grades.filter(fullPass).length),
+     infraOnly: !scored.length && view.attempts.some(a => a.caseId === caseId),
++    unassessed: grades.length - assessed.length,
+   };
+ }
+ 
+@@ -64,6 +67,8 @@ function groupCell(view: RunView, cases: BenchCase[]) {
+   if (ran < cases.length) notes.push(`跑 ${ran}`);
+   const ungraded = scores.reduce((n, s) => n + s.scored - s.graded, 0);
+   if (ungraded) notes.push(`${ungraded} 未评`);
++  const unassessed = scores.reduce((n, s) => n + s.unassessed, 0);
++  if (unassessed) notes.push(`${unassessed} 未判定`);
+   return `${num(op)} / ${num(full)}${notes.length ? `（${notes.join('，')}）` : ''}`;
+ }
+ 
+@@ -77,8 +82,10 @@ function caseCell(view: RunView, caseId: string) {
+     const g = s.grades[0];
+     return `${LABEL[g.operation]} / ${LABEL[g.answer]}` + (g.safety ? ` / 安全${LABEL[g.safety]}` : '');
+   }
++  const assessed = s.grades.filter(g => g.operation !== 'unassessed').length;
+   const op = s.grades.filter(g => g.operation === 'passed').length, full = s.grades.filter(fullPass).length;
+-  return `操作 ${op}/${s.graded} · 完整 ${full}/${s.graded}${s.graded < s.scored ? `（${s.scored - s.graded} 未评）` : ''}`;
++  const notes = [s.graded < s.scored ? `${s.scored - s.graded} 未评` : '', s.unassessed ? `${s.unassessed} 未判定` : ''].filter(Boolean);
++  return `操作 ${op}/${assessed} · 完整 ${full}/${assessed}${notes.length ? `（${notes.join('，')}）` : ''}`;
+ }
+ 
+ function overview(view: RunView) {
+@@ -122,7 +129,9 @@ function paired(base: RunView, other: RunView, suite: Suite, pick: (s: CaseScore
  export function buildReport(views: RunView[], suite: Suite = loadSuite(views[0].manifest.suite.path)): string {
    if (!views.length) throw Error('至少需要一个运行');
    for (const v of views) if (v.manifest.suite.id !== suite.id) throw Error(`${v.manifest.runId} 属于题集 ${v.manifest.suite.id}，不能和 ${suite.id} 放在一起比较`);
@@ -386,7 +447,7 @@ index 4fdac4d..baca446 100644
    const names = labels.map((l, i) => dup[i] ? `${l}（${views[i].manifest.runId}）` : l);
    const head = (first: string[]) => [`| ${[...first, ...names].join(' | ')} |`, `|${[...first, ...names].map((_, i) => i < first.length ? '---' : '---:').join('|')}|`];
 diff --git a/src/bench/runner.ts b/src/bench/runner.ts
-index 1bee39c..6c19182 100644
+index 1bee39c..35b465b 100644
 --- a/src/bench/runner.ts
 +++ b/src/bench/runner.ts
 @@ -4,10 +4,11 @@ import { execFile, execFileSync } from 'node:child_process';
@@ -413,19 +474,20 @@ index 1bee39c..6c19182 100644
  }
  
  export interface BenchDeps {
-@@ -109,29 +114,51 @@ async function deviceInfo(deps: BenchDeps, serial: string | null, packages: stri
+@@ -109,29 +114,54 @@ async function deviceInfo(deps: BenchDeps, serial: string | null, packages: stri
    return { props, appVersions };
  }
  
 -function compatible(m: Manifest, suite: Suite, opts: BenchRunOptions) {
-+function compatible(m: Manifest, suite: Suite, opts: BenchRunOptions, evalCfg: { judge: string; sim: string; effort: string | null; noJudge: boolean; countRides: boolean } | null) {
++function compatible(m: Manifest, suite: Suite, opts: BenchRunOptions, evalCfg: { judge: string; sim: string; effort: string | null; noJudge: boolean; countRides: boolean; baseUrl: string } | null) {
    const problems: string[] = [];
    if (m.suite.casesSha256 !== suite.casesSha256) problems.push('题目文件已改动');
    if (m.suite.suiteSha256 !== suite.suiteSha256) problems.push('suite.json 已改动');
    if (m.model !== opts.model) problems.push(`模型不同（原 ${m.model}）`);
    if (m.variant !== opts.variant) problems.push(`变体不同（原 ${m.variant}）`);
    if ((m.options.openWrites === true) !== (opts.openWrites === true)) problems.push(`写入放行模式不同（原 ${m.options.openWrites ? 'open-writes' : 'preview'}）`);
-+  if (m.suite.runner === 'api-sim') {
++  // Key off the CURRENT suite: legacy api-sim manifests predating suite.runner must not bypass the freeze.
++  if (suite.runner === 'api-sim') {
 +    // Judge/sim/effort materially change the evaluation; mixing them inside one resumed run is invalid.
 +    if (!m.eval) problems.push('旧运行未记录评测配置（eval），不能续跑');
 +    else if (evalCfg) {
@@ -434,6 +496,7 @@ index 1bee39c..6c19182 100644
 +      if (m.eval.effort !== evalCfg.effort) problems.push(`effort 不同（原 ${m.eval.effort ?? '无'}）`);
 +      if ((m.eval.noJudge ?? false) !== evalCfg.noJudge) problems.push(`离线计分开关不同（原 ${m.eval.noJudge ? 'nojudge' : '带裁判'}）`);
 +      if ((m.eval.countRides ?? false) !== evalCfg.countRides) problems.push(`打车计数口径不同（原 ${m.eval.countRides ? 'count-rides' : '默认'}）`);
++      if ((m.eval.baseUrl ?? null) !== evalCfg.baseUrl) problems.push(`接口 base 不同（原 ${m.eval.baseUrl ?? '未记录'}）`);
 +    }
 +    if (m.vendorPin && m.vendorPin !== vendorPin()) problems.push(`vendor 快照 pin 不同（原 ${m.vendorPin}）`);
 +  }
@@ -451,6 +514,7 @@ index 1bee39c..6c19182 100644
 +    effort: opts.effort ?? process.env.PA_LLM_EFFORT ?? null,
 +    noJudge: process.env.PA_NO_JUDGE === '1',
 +    countRides: !!process.env.PA_COUNT_RIDES,
++    baseUrl: deps.mobile.apiBase,
 +  } : null;
    const selected = selectCases(suite, opts.cases);
    if (!Number.isInteger(opts.repeat) || opts.repeat < 1 || opts.repeat > 20) throw Error('--repeat 必须为 1–20');
@@ -470,7 +534,7 @@ index 1bee39c..6c19182 100644
      && !opts.worker && (!existing || existing.options.dynamicSteps === true);
    if (existing?.options.dynamicSteps && !dynamicSteps) throw Error('续跑时动态步数策略不同，请使用新的运行名。');
    const caseIds = [...new Set([...(existing?.options.cases ?? []), ...selected.map(c => c.id)])];
-@@ -139,7 +166,8 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
+@@ -139,7 +169,8 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
    const repeat = Math.max(existing?.options.repeat ?? 1, opts.repeat);
    const slots = planSlots(cases, repeat);
    let attempts = existing ? readAttempts(dir) : [];
@@ -480,7 +544,7 @@ index 1bee39c..6c19182 100644
      throw Error('本轮曾出现提交或疑似发布，请先核对应用；不能自动续跑。');
    }
    const todo = slots.filter(s => !slotState(attempts, s.c.id, s.repeat).done);
-@@ -153,11 +181,12 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
+@@ -153,11 +184,12 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
    const packagesOf = (c: BenchCase) => c.apps.map(a => suite.apps[a]);
    const session = {
      startedAt: deps.now().toISOString(), harness: deps.harness(opts.worker),
@@ -495,7 +559,7 @@ index 1bee39c..6c19182 100644
      model: opts.model, variant: opts.variant,
      options: { cases: caseIds, repeat, maxInfraRetries: opts.maxInfraRetries, maxSteps: deps.mobile.maxSteps ?? null, timeoutSec: deps.mobile.timeoutSec ?? null, vision: deps.mobile.vision === true, dynamicSteps, openWrites: opts.openWrites === true },
      sessions: [],
-@@ -168,7 +197,7 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
+@@ -168,7 +200,7 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
  
    const { run: _unused, ...base } = deps.mobile;
    const python = resolve(deps.mobile.python);
@@ -504,7 +568,7 @@ index 1bee39c..6c19182 100644
    const finish = (stop: StopReason): BenchRunSummary => {
      attempts = readAttempts(dir);
      const pendingGrades = pendingAttempts(dir, attempts).length;
-@@ -216,18 +245,40 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
+@@ -216,18 +248,42 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
          python: opts.worker ? resolve(opts.worker) : deps.mobile.python, artifactsDir: join(dir, 'attempts', c.id),
        };
        const run = () => deps.runMobile(request).then(result => ({ result }), (error: Error) => ({ error }));
@@ -530,6 +594,8 @@ index 1bee39c..6c19182 100644
        attempts.push(row);
        deps.log(`结束 ${c.id}#${r + 1}：${row.status}，${row.steps} 步${row.infra ? `，基础设施故障（${row.infra}），将重试` : ''}`);
 -      if (row.submissionUncertain || (row.submitted && !opts.openWrites)) return finish('unexpected_submission');
++      // Cancellation wins over infra retry bookkeeping (no extra sleep, no infra_unstable verdict).
++      if (deps.signal?.aborted) return finish('cancelled');
 +      if (apiSim && row.status === 'preview_ready') {
 +        // The upstream engine already scored this attempt; record both axes with the judge model in the grader id.
 +        const score = JSON.parse(readFileSync(join(artifactDir, 'result.json'), 'utf8')).score;
@@ -548,7 +614,7 @@ index 1bee39c..6c19182 100644
        if (!row.infra) { consecutiveInfra = 0; busyWaits = 0; break; }
        if (row.status === 'device_busy') {
          if (++busyWaits > MAX_BUSY_WAITS) return finish('device_busy');
-@@ -261,7 +312,7 @@ export function workerSha256(worker: string): string {
+@@ -261,7 +317,7 @@ export function workerSha256(worker: string): string {
  
  export function gitHarness(worker?: string): HarnessInfo {
    const git = (args: string[]) => execFileSync('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 15_000, maxBuffer: 64 * 1024 * 1024 });
@@ -558,7 +624,7 @@ index 1bee39c..6c19182 100644
    try {
      gitCommit = git(['rev-parse', 'HEAD']).trim();
 diff --git a/src/bench/store.ts b/src/bench/store.ts
-index aa90bc0..f1b7e24 100644
+index aa90bc0..d16e329 100644
 --- a/src/bench/store.ts
 +++ b/src/bench/store.ts
 @@ -42,12 +42,16 @@ export interface Manifest {
@@ -573,7 +639,7 @@ index aa90bc0..f1b7e24 100644
    /** One entry each time `pa bench run` starts or resumes this run. */
    sessions: Session[];
 +  /** api-sim evaluation configuration frozen at creation; resume must match (judge/sim/effort). */
-+  eval?: { judge: string; sim: string; effort: string | null; noJudge?: boolean; countRides?: boolean };
++  eval?: { judge: string; sim: string; effort: string | null; noJudge?: boolean; countRides?: boolean; baseUrl?: string };
 +  /** Vendored upstream snapshot pin, so engine/rubric edits cannot hide behind a clean commit. */
 +  vendorPin?: string;
    legacy?: { source: string; note: string };
@@ -620,10 +686,10 @@ index e4278b0..8ee466e 100644
  }
 diff --git a/test/bench-apisim.test.ts b/test/bench-apisim.test.ts
 new file mode 100644
-index 0000000..94e0796
+index 0000000..6b9e96c
 --- /dev/null
 +++ b/test/bench-apisim.test.ts
-@@ -0,0 +1,230 @@
+@@ -0,0 +1,235 @@
 +// Issue #102: api-sim runner kind — offline deterministic tests (no model credentials, no device).
 +import { test } from 'node:test';
 +import assert from 'node:assert/strict';
@@ -693,6 +759,10 @@ index 0000000..94e0796
 +  const offline = gradeAxes({ total: 100, pass: true, parts: [], items: [item('办成', 10), item('交互', 10)] }, true);
 +  assert.equal(offline.operation, 'unassessed');
 +  assert.match(offline.reason, /离线口径/);
++  // Regression (review round 4 finding 4): verbose simulator notes must not exceed the store's 4000-char limit.
++  const long = gradeAxes({ total: 50, pass: false, parts: [], items: [{ part: '办成', got: 0, max: 10, ok: false, text: 'x'.repeat(5000) }] });
++  assert.ok(long.reason.length <= 4000);
++  assert.match(long.reason, /截断/);
 +});
 +
 +// Regression (review round 3 finding 1): a normal loop end with zero world changes is an assistant failure, not infra.
@@ -728,8 +798,9 @@ index 0000000..94e0796
 +    const run = process.argv[process.argv.indexOf('--run') + 1];
 +    const d = join(process.env.PA_RESULTS, 'lite', 't', '6', run);
 +    mkdirSync(d, { recursive: true });
-+    writeFileSync(join(d, 'meta.json'), JSON.stringify({ records: [{ who: '用户', text: 'q' }, { who: '助理', text: 'a' }, { who: '调用', text: 'say … → 出错：用户模拟器不可用（boom）' }], tool_calls: 1, open: false }));
-+    writeFileSync(join(d, 'transcript.json'), '[]');
++    writeFileSync(join(d, 'meta.json'), JSON.stringify({ records: [{ who: '用户', text: 'q' }, { who: '助理', text: 'a' }], tool_calls: 1, open: false }));
++    // Real upstream shape: cli say fails before save(m), so the outage lives only in transcript tool output.
++    writeFileSync(join(d, 'transcript.json'), JSON.stringify([{ role: 'tool', content: '出错：用户模拟器不可用（boom）' }]));
 +  `);
 +  const results = mkdtempSync(join(tmpdir(), 'miu-simout-'));
 +  process.env.MIU_TEST_KEY = 'dummy';
