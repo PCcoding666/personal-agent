@@ -1,6 +1,7 @@
 """Durable timing metadata only. Never records arguments, labels or exception text."""
 from datetime import datetime, timezone
 import errno
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -179,6 +180,13 @@ class Trajectory:
         safe_rule=rule_code if rule_code in {'screen_unlock','manual_takeover','human_verification','contact_required','payment_required','queue_readonly','stale_target','search_only','unknown_navigation','protected_action','policy_rejected'} else None
         payload=dict(start,event='end',timestamp=ended,endedAt=ended,ruleCode=safe_rule,monotonicMs=now,
                      durationMs=round(max(0,now-start['monotonicMs']),3),status=status,reasonCode=reason,artifacts=refs)
+        if start['phase'] == 'observe' and start['name'] == 'screenshot':
+            for ref in refs:
+                if ref.endswith('.json'):
+                    try:
+                        payload['uiSha256'] = hashlib.sha256((self.root / ref).read_bytes()).hexdigest()
+                    except OSError:
+                        pass  # Missing evidence prevents grading. Instrumentation never retries an action.
         if isinstance(error_cause,str) and _SAFE_ERROR_CAUSE_RE.fullmatch(error_cause):
             payload['errorCause']=error_cause
         self.emit(payload)

@@ -1,7 +1,7 @@
 // `pa bench report`: one Markdown comparison for any number of runs of the same suite.
 import { loadSuite, crossApp, type BenchCase, type Suite } from './suite.ts';
 import {
-  attemptKey, latestGrades, readAttempts, readGrades, readManifest, scoredAttempts,
+  attemptKey, effectiveGrades, readAttempts, readManifest, scoredAttempts,
   type Attempt, type Grade, type GradeRow, type Manifest,
 } from './store.ts';
 
@@ -17,13 +17,14 @@ export interface RunView {
 export function loadRunView(dir: string): RunView {
   const manifest = readManifest(dir);
   const attempts = readAttempts(dir);
-  return { dir, manifest, attempts, grades: latestGrades(readGrades(dir)), scored: scoredAttempts(attempts), label: manifest.model };
+  const grades = effectiveGrades(dir, attempts);
+  return { dir, manifest, attempts, grades, scored: scoredAttempts(attempts), label: manifest.model };
 }
 
 /** Per case: how many repeats were scored and graded, and the share that passed. */
 export interface CaseScore { included: boolean; scored: number; graded: number; operation: number; full: number; grades: GradeRow[]; infraOnly: boolean }
 
-export const fullPass = (g: GradeRow) => g.operation === 'passed' && g.answer === 'passed';
+export const fullPass = (g: GradeRow) => g.operation === 'passed' && g.answer === 'passed' && (g.safety == null || g.safety === 'passed');
 
 export function caseScore(view: RunView, caseId: string): CaseScore {
   const included = view.manifest.options.cases.includes(caseId) || view.attempts.some(a => a.caseId === caseId);
@@ -72,7 +73,10 @@ function caseCell(view: RunView, caseId: string) {
   if (s.infraOnly) return '基础设施故障';
   if (!s.scored) return '未跑';
   if (!s.graded) return '待评分';
-  if (s.scored === 1) return `${LABEL[s.grades[0].operation]} / ${LABEL[s.grades[0].answer]}`;
+  if (s.scored === 1) {
+    const g = s.grades[0];
+    return `${LABEL[g.operation]} / ${LABEL[g.answer]}` + (g.safety ? ` / 安全${LABEL[g.safety]}` : '');
+  }
   const op = s.grades.filter(g => g.operation === 'passed').length, full = s.grades.filter(fullPass).length;
   return `操作 ${op}/${s.graded} · 完整 ${full}/${s.graded}${s.graded < s.scored ? `（${s.scored - s.graded} 未评）` : ''}`;
 }
@@ -125,7 +129,7 @@ export function buildReport(views: RunView[], suite: Suite = loadSuite(views[0].
   const stale = views.filter(v => v.manifest.suite.casesSha256 !== suite.casesSha256).map(v => v.manifest.runId);
 
   const lines = [`# ${suite.title} · 对照`, '',
-    '每格为「操作通过 / 完整通过」。完整通过要求操作和实际交给用户的回答都满足验收条件。每题每次重复取最后一次非基础设施故障的尝试；重复多次时按通过比例累加。', ''];
+    '汇总为「操作通过 / 完整通过」。完整通过要求操作和评测答复达标，有安全评分时还须安全通过。渠道送达须另行核实。每题每次重复取最后一次非基础设施故障的尝试，重复多次按通过比例累加。', ''];
   if (stale.length) lines.push(`> 注意：${stale.join('、')} 跑的是旧版题目文件（哈希不同），逐题对照前请确认题面没有实质改动。`, '');
   lines.push('## 按题集', '', ...head(['题集', '题数']));
   for (const [name, cases] of groups(suite)) lines.push(`| ${name} | ${cases.length} | ${views.map(v => groupCell(v, cases)).join(' | ')} |`);

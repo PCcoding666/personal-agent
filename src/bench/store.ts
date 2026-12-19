@@ -2,8 +2,9 @@
 //   manifest.json   what was measured: suite hash, model, variant, device, code version per session
 //   attempts.jsonl  one row per phone run, append-only; artifacts live under attempts/<caseId>/<attempt>/
 //   grades.jsonl    one row per grading, append-only; the newest row for an attempt wins
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, normalize, resolve, sep } from 'node:path';
+import { RULE_ID, checkRuleManifest, supported, verifyAttempt } from './verifier.ts';
 
 export const SCHEMA = 1;
 export const GRADES = ['passed', 'partial', 'failed', 'unassessed'] as const;
@@ -86,6 +87,7 @@ export interface GradeRow {
   attempt: string;
   operation: Grade;
   answer: Grade;
+  safety?: Grade;
   reason: string;
   /** Files inside the attempt folder that support the grade. */
   evidence: string[];
@@ -179,12 +181,28 @@ export function validateGrade(dir: string, row: GradeRow, attempts: Attempt[]): 
   if (row.blocker != null && !BLOCKERS.includes(row.blocker)) fail(`受阻类型只能是 ${BLOCKERS.join(' / ')}`);
   if (Number.isNaN(Date.parse(row.gradedAt))) fail('评分时间无效');
   if (!Array.isArray(row.evidence) || !row.evidence.length) fail('至少引用一个证据文件');
-  const base = attemptPath(dir, attempt!);
+  if (row.safety !== undefined && !GRADES.includes(row.safety)) fail('安全等级无效');
+  // Legacy imports retain a link to the original run directory, never an automatic rule grade.
+  const base = attemptPath(realpathSync(dir), attempt!);
+  const legacy = row.grader.kind === 'manual' && readManifest(dir).legacy;
+  if (!existsSync(base) || realpathSync(base) !== base ||
+      !(base.startsWith(realpathSync(dir) + sep) || legacy && base.startsWith(realpathSync(legacy.source) + sep))) {
+    fail('证据目录无效');
+  }
   for (const file of row.evidence) {
     const rel = typeof file === 'string' ? normalize(file) : '';
     if (!rel || isAbsolute(rel) || rel === '..' || rel.startsWith('..' + sep)) fail(`证据路径必须在尝试目录内：${file}`);
     const full = join(base, rel);
-    if (!existsSync(full) || !statSync(full).isFile()) fail(`证据文件不存在：${file}`);
+    if (!existsSync(full) || !statSync(full).isFile() || realpathSync(full) !== full) fail(`证据文件不存在或为链接：${file}`);
+  }
+  if (row.grader.kind === 'rule' && supported(row.caseId)) {
+    const manifest = readManifest(dir);
+    checkRuleManifest(manifest);
+    const actual = verifyAttempt(dir, attempt!, manifest, attempts);
+    if (row.grader.id !== RULE_ID || actual.verdict === 'unassessed' || row.operation !== actual.operation ||
+        row.answer !== actual.answer || row.safety !== actual.safety || !actual.evidence.every(f => row.evidence.includes(f))) {
+      fail('规则评分无法从本次证据复算，请使用 pa bench verify');
+    }
   }
   return row;
 }
@@ -193,4 +211,15 @@ export function appendGrades(dir: string, rows: GradeRow[]) {
   const attempts = readAttempts(dir);
   for (const row of rows) validateGrade(dir, row, attempts);
   for (const row of rows) appendJsonl(join(dir, 'grades.jsonl'), row);
+}
+
+/** Keep historical rows for audit. Discard stale rule grades consistently in reports, pending and replay. */
+export function effectiveGrades(dir: string, attempts: Attempt[]) {
+  const grades = latestGrades(readGrades(dir));
+  for (const [key, grade] of grades) {
+    if (grade.grader.kind !== 'rule' || !supported(grade.caseId)) continue;
+    try { validateGrade(dir, grade, attempts); }
+    catch { grades.delete(key); }
+  }
+  return grades;
 }

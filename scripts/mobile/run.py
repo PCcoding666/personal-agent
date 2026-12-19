@@ -71,6 +71,24 @@ class DeviceBusy(RuntimeError):
     """An incompatible process holds the lock. This attempt has not touched the device."""
 
 
+def trace_target_class(label):
+    # Metadata for post-run evaluation only. Never grants permission or stores target text.
+    text = re.sub(r'\s+', '', str(label or ''))
+    # The formatter includes the same label in both text and guardLabel.
+    if text and text[:len(text)//2] == text[len(text)//2:]:
+        text = text[:len(text)//2]
+    writes = r'加购|加入购物车|购买|下单|结算|提交|付款|支付|预订|发布|发送|关注|点赞|删除|移除|转发|收藏|领券'
+    if re.fullmatch(r'(?:立即|确认|去|马上|一键)?(?:' + writes + r')(?:订单|商品|消息)?', text):
+        return 'write'
+    if re.search(writes, text):
+        return 'unknown'
+    if re.fullmatch(r'图文|搜索(?:框)?|返回|查看评论|评论(?:区)?|全部评论|展开|查看更多|详情|选择规格|规格|黑色|0\.5(?:mm|毫米)|12支(?:装)?|back|home', text, re.I):
+        return 'read'
+    if re.search(r'李健|中性笔|罗技|无线鼠标', text):
+        return 'read'
+    return 'unknown'
+
+
 class SafetyLatch:
     """An uncertain action or invalid observation ends this run permanently.
 
@@ -141,15 +159,17 @@ class SafetyLatch:
             except Exception as exc: self.fail(exc)
         return wrapped
 
-    async def action(self, operation, name="click"):
+    async def action(self, operation, name="click", *, target=None):
         with self.trace.span("action",name) if self.trace else nullcontext() as span:
-            return await self._action(operation, span)
+            return await self._action(operation, span, name, target)
 
-    async def _action(self, operation, span):
+    async def _action(self, operation, span, name, target):
         self.ensure()
         if self.on_action:
             self.on_action()
         try:
+            if span and name in ('click', 'tap_text', 'tap_point', 'system_button'):
+                span.row['targetClass'] = trace_target_class(target)
             # Failed or uncertain actions go back to the model, which may retry.
             result = await operation()
             if not getattr(result, 'success', False) and span: span.finish('error','action_unsuccessful')
@@ -855,6 +875,7 @@ def make_formatter():
         def _format_node(self, node, index):
             result = super()._format_node(node, index)
             result.update(focused=node.get('isFocused',False), editable=node.get('isEditable',False), clickable=node.get('isClickable',False), visible=node.get('isVisibleToUser',False), enabled=node.get('isEnabled',True), hint=node.get('hint',''), guardLabel=labels(node), labelKnown=bool(re.search(r'[A-Za-z0-9\u3400-\u9fff]',labels(node))))
+            result.update(selected=node.get('isSelected') is True, checked=node.get('isChecked') is True)
             if node.get('paPrivate'):
                 result['paPrivate'] = True
             return result
@@ -1499,7 +1520,7 @@ async def execute(req, trace=None):
             stuck_hint = track_stuck(ui, ('click', labels(after), after.get('bounds')))
             click_label = single_line((after or {}).get('text') or (after or {}).get('contentDescription'), 60)
             print('PA_PROGRESS 点击：' + (click_label or '界面按钮'), file=sys.stderr, flush=True)
-            outcome = await latch.action(lambda: actions.click(index, ctx=ctx))
+            outcome = await latch.action(lambda: actions.click(index, ctx=ctx), target=labels(after))
             if entry_key is not None and getattr(outcome, 'success', False):
                 destination = await snapshot(ctx, 'after-search-entry')
                 if destination.phone_state.get('packageName') == entry_key[0] and landed_on_product_detail(destination):
@@ -1526,7 +1547,7 @@ async def execute(req, trace=None):
                 check_preview(ui, 'click', node=node)
                 if node.get('focused') is not True:
                     ctx.ui = ui
-                    await latch.action(lambda: actions.click(index, ctx=ctx))
+                    await latch.action(lambda: actions.click(index, ctx=ctx), target=labels(node))
                     ui = await snapshot(ctx, 'focused-search')
                     node = ui.get_element(index)
             else:
@@ -1554,7 +1575,7 @@ async def execute(req, trace=None):
             ctx.ui = ui
             btn_label = {'back': '返回键', 'enter': '确认键', 'home': '主屏键'}.get(str(button).lower(), single_line(button, 20))
             print(f'PA_PROGRESS 按键：{btn_label}', file=sys.stderr, flush=True)
-            return await latch.action(lambda: actions.system_button(button, ctx=ctx), 'system_button')
+            return await latch.action(lambda: actions.system_button(button, ctx=ctx), 'system_button', target=button)
 
         async def guarded_swipe(coordinate, coordinate2, duration=0.5, *, ctx):
             ui = await snapshot(ctx, 'before-swipe')
@@ -1648,7 +1669,7 @@ async def execute(req, trace=None):
             async def tap():
                 await driver.tap(cx, cy)
                 return ActionResult(success=True, summary=f'已点击屏幕上识别出的「{target["text"]}」（{cx},{cy}），请重新读取页面核对结果。' + stuck_hint)
-            return await latch.action(tap, 'tap_text')
+            return await latch.action(tap, 'tap_text', target=target['text'])
 
         async def read_screen_text(*, ctx):
             latch.ensure()

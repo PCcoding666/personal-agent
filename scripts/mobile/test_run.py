@@ -67,6 +67,11 @@ class RuntimeSafetyTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(node['clickable'])
         self.assertEqual(node['hint'],'搜索餐厅')
         self.assertIn('提交',node['guardLabel'])
+        tab = make()._format_node({'text': '图文', 'className': 'TextView',
+                                  'isSelected': True, 'isChecked': True, 'isVisibleToUser': True}, 1)
+        self.assertTrue(tab['selected'] and tab['checked'])
+        self.assertEqual(run.trace_target_class(run.labels(tab)), 'read')
+        self.assertEqual(run.trace_target_class(run.labels(node)), 'unknown')
 
     async def test_policy_exception_prevents_followup_tools(self):
         guard=run.SafetyLatch()
