@@ -61,30 +61,32 @@ test('gradeAxes maps 交互/unconfirmed to operation and the rest to answer', ()
   assert.match(partial.reason, /0\/10/);
 });
 
-test('cli init -> score pipeline works offline with PA_NO_JUDGE=1', () => {
+test('cli init -> adapter score pipeline works offline with PA_NO_JUDGE=1', async () => {
   const results = mkdtempSync(join(tmpdir(), 'miu-results-'));
   const env = { ...process.env, PA_RESULTS: results, PA_NO_JUDGE: '1' };
   const cli = join(VENDOR_DIR, 'core', 'cli.ts');
-  const run = 'lite/t/c6/r1';
+  const run = 'lite/t/6/r1';
   execFileSync(process.execPath, [cli, 'init', run, '6'], { env, encoding: 'utf8' });
   execFileSync(process.execPath, [cli, 'done', run, '先不办了'], { env, encoding: 'utf8' });
   const o = { caseNo: 6, resultsDir: results, label: 't', runName: 'r1', base: 'http://localhost:1', apiKeyEnv: 'MIU_TEST_KEY', model: 'test' };
   const dir = apiSimRunDir(o);
   assert.ok(existsSync(join(dir, 'meta.json')));
-  const score = scoreApiSimRunSync(o, dir, env);
-  assert.ok(score, 'score.json written');
-  assert.equal(score!.pass, false);
-  assert.ok(score!.total < 100);
-  const axes = gradeAxes(score!);
-  assert.equal(axes.answer, 'failed');
-  assert.match(axes.reason, /总分/);
+  // Regression: scoreApiSimRun must pass a run name relative to resultsDir (upstream cli joins PA_RESULTS).
+  process.env.MIU_TEST_KEY = 'dummy';
+  process.env.PA_NO_JUDGE = '1';
+  try {
+    const score = await scoreApiSimRun(o, dir);
+    assert.ok(score, 'score.json written via adapter with absolute runDir input');
+    assert.equal(score!.pass, false);
+    assert.ok(score!.total < 100);
+    const axes = gradeAxes(score!);
+    assert.equal(axes.answer, 'failed');
+    assert.match(axes.reason, /总分/);
+  } finally {
+    delete process.env.MIU_TEST_KEY;
+    delete process.env.PA_NO_JUDGE;
+  }
 });
-
-function scoreApiSimRunSync(o: any, dir: string, env: NodeJS.ProcessEnv) {
-  execFileSync(process.execPath, [join(VENDOR_DIR, 'core', 'cli.ts'), 'score', dir], { env, encoding: 'utf8' });
-  const f = join(dir, 'score.json');
-  return existsSync(f) ? JSON.parse(readFileSync(f, 'utf8')) : null;
-}
 
 test('runApiSimCase without credentials records an infra error with evidence instead of crashing', async () => {
   const results = mkdtempSync(join(tmpdir(), 'miu-nokey-'));

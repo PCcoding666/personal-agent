@@ -6,7 +6,7 @@
 //   answer    = every non-交互 item full (programmatic + judged final-state checks).
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import type { MobileResult } from '../mobile/runtime.ts';
 import type { BenchCase } from './suite.ts';
 
@@ -67,7 +67,7 @@ function spawnNode(script: string, args: string[], env: NodeJS.ProcessEnv, o: Ap
     child.on('close', code => {
       if (timer) clearTimeout(timer);
       o.signal?.removeEventListener('abort', onAbort);
-      if (code !== 0 && stderr.trim()) o.log?.(stderr.trim().split('\n').slice(-3).join(' | '));
+      if (code !== 0 && stderr.trim()) o.log?.(`exit ${code}: ${stderr.trim().slice(0, 2000)}`);
       resolvePromise(code ?? 1);
     });
   });
@@ -110,7 +110,12 @@ export async function runApiSimCase(o: ApiSimCaseRun): Promise<MobileResult> {
   // Trace page compatibility: expose the upstream journal as transcript.jsonl.
   const records: { who: string; text: string }[] = meta.records ?? [];
   writeFileSync(join(runDir, 'transcript.jsonl'), records.map(r => JSON.stringify({ role: r.who, text: r.text })).join('\n') + '\n');
-  const score = await scoreApiSimRun(o, runDir);
+  let score = await scoreApiSimRun(o, runDir);
+  for (let i = 1; !score && i <= 3; i++) {
+    // Judge/sim channel can fail transiently (rate limits); backoff retries keep the attempt gradable.
+    await new Promise(r => setTimeout(r, 3000 * i));
+    score = await scoreApiSimRun(o, runDir);
+  }
   const lastSay = [...records].reverse().find(r => r.who === '助理');
   const result: MobileResult = {
     status: score ? 'preview_ready' : 'incomplete',
@@ -129,7 +134,8 @@ export async function scoreApiSimRun(o: ApiSimCaseRun, runDir: string): Promise<
   const vendor = o.vendorDir ?? VENDOR_DIR;
   let env: NodeJS.ProcessEnv;
   try { env = childEnv(o); } catch { return null; }
-  const code = await spawnNode(join(vendor, 'core', 'cli.ts'), ['score', runDir], env, o);
+  // Upstream cli joins PA_RESULTS with the run argument, so it must be relative to resultsDir.
+  const code = await spawnNode(join(vendor, 'core', 'cli.ts'), ['score', relative(o.resultsDir, runDir)], env, o);
   const file = join(runDir, 'score.json');
   if (code !== 0 || !existsSync(file)) return null;
   return JSON.parse(readFileSync(file, 'utf8'));
