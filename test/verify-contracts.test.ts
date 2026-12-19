@@ -1,0 +1,247 @@
+import { execFileSync, spawnSync } from 'node:child_process';
+import { test, type TestContext } from 'node:test';
+import assert from 'node:assert/strict';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { inspectSmokePlan, runSmoke } from '../src/verify/smoke.ts';
+import { checkPrReportGate } from '../src/verify/guards.ts';
+import { DEFAULT_CONFIG } from '../src/core/config.ts';
+import { renderRegressionHtml, verifyHtmlFile, type VisualReportPayload, type VisualStage } from '../src/verify/visual-e2e.ts';
+import { findChrome } from '../src/computer/chrome.ts';
+
+const project = process.cwd()
+function temp(t: TestContext) {
+  const dir = mkdtempSync(join(tmpdir(), 'pa-contract-'))
+  t.after(() => rmSync(dir, {recursive: true, force: true}))
+  return dir
+}
+
+// 将子进程的唯一入口换成参数记录器。真实 runSmoke 仍须完成计划、配置检查、spawn 和退出码处理。
+async function smoke(t: TestContext, {dryRun=false, exit=0, reuse=false, configPath=""}={}) {
+  const root = temp(t)
+  const rel = 'benchmarks/mobile/redmi-40'
+  mkdirSync(join(root, 'src'))
+  mkdirSync(join(root, rel), {recursive:true})
+  for (const f of ['cases.jsonl', 'suite.json']) cpSync(join(project, rel, f),join(root, rel, f))
+  writeFileSync(join(root, 'src/main.ts'), [
+    "import {writeFileSync} from 'node:fs'",
+    "writeFileSync('argv.json',JSON.stringify(process.argv.slice(2)))",
+    "process.exitCode = " + exit,
+  ].join('\n'))
+  const key = 'PA_CONTRACT_TEST_DUMMY_' + process.pid
+  process.env[key] = 'unused'
+  t.after(() => {delete process.env[key]})
+  const config = {...DEFAULT_CONFIG, mobile: {...DEFAULT_CONFIG.mobile,enabled:true, device:'offline-recorder', apiKeyEnv:key}}
+  if (reuse) mkdirSync(join(root, 'data/bench/offline'), {recursive:true})
+  const result = await runSmoke(root, config, {dryRun, name:'offline', model:'offline-model', configPath})
+  const file = join(root,'argv.json')
+  return {result, argv: existsSync(file) ? JSON.parse(readFileSync(file,'utf8')) : null}
+}
+test('smoke · dry-run 不启动子进程',async t => {
+  const {result,argv} = await smoke(t,{dryRun:true})
+  assert.equal(result.ok,true)
+  assert.equal(argv,null)
+})
+test('smoke · 实际子进程必须收到 bench run 和所选参数',async t => {
+  const {argv} = await smoke(t)
+  assert.deepEqual(argv,['bench','run','--cases','OL-01,RM-02,AD-08,MF-08','--name','offline','--model','offline-model'])
+})
+test('smoke · 空跑返回 0 仍必须失败',async t => {
+  const {result}=await smoke(t)
+  assert.equal(result.ok,false)
+})
+test('smoke · 子进程失败不能报成功',async t => {
+  const {result} = await smoke(t,{exit:7})
+  assert.equal(result.ok,false)
+  assert.equal(result.exitCode,7)
+})
+
+// 使用现有报告生成器作为写入方。仅验证结构，1x1 PNG 不代表产品实测截图。
+const pixel = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+const reportPath = 'docs/pr-reports/pr-123-test.html'
+const date = '2026-12-18T00:00:00.000Z'
+const shots = (phase:'before'|'after') => ['process','result','trace'].map(stage => ({
+  id:phase+'-'+stage,scenario:'test',phase,stage:stage as VisualStage,title:stage,caption:'synthetic',
+  url:'http://127.0.0.1:1234/tasks',capturedAt:date,dataUri:pixel
+}))
+function report(t: TestContext, adjust: (p:VisualReportPayload)=>void = () => {}) {
+  const dir = temp(t)
+  const file = join(dir, reportPath)
+  mkdirSync(dirname(file),{recursive:true})
+  const data:VisualReportPayload = {
+    title:'离线测试',subtitle:'合成数据',generatedAt:date,boundaryNotes:['仅验证结构'],
+    beforeCommit:'1234567',afterCommit:'89abcde',
+    assertions:[{id:'a1',name:'结束状态',passed:true}],
+    scenarios:[{id:'test',code:'T',title:'离线测试',subtitle:'合成数据',
+      beforePoints:[],afterPoints:[],beforeShots:shots('before'),afterShots:shots('after')}],
+  }
+  adjust(data)
+  renderRegressionHtml(data,file)
+  return {dir,file}
+}
+function gate(dir:string) {
+  return checkPrReportGate(dir, {changedFiles:['src/main.ts',reportPath]})
+}
+test('pr-gate · 完整的双侧结构应通过', t => {
+  const r = gate(report(t).dir)
+  assert.equal(r.ok,true,r.details.join(' '))
+})
+test('pr-gate · 代码变更完全没有报告时应拒绝', t => {
+  assert.equal(checkPrReportGate(temp(t),{changedFiles:['src/main.ts']}).ok,false)
+})
+const payloadTag = /(<script[^>]*id=["']payload["'][^>]*>)([\s\S]*?)(<\/script>)/i
+const changes: [string, null | ((p:any)=>void)][] = [
+  ['有图片但缺少 #payload', null],
+  ['缺少 assertions', p => {delete p.assertions}],
+  ['assertions 是对象', p => {p.assertions={}}],
+  ['assertions 为空数组', p => {p.assertions=[]}],
+  ['重复断言', p => {p.assertions.push(p.assertions[0])}],
+  ['错配场景', p => {p.scenarios[0].beforeShots[0].scenario='wrong'}],
+  ['PNG 正文损坏', p => {p.scenarios[0].beforeShots[0].dataUri=pixel.replace('42mNk','42mNq')}],
+  ['缺帧头的 JPEG', p => {p.scenarios[0].afterShots[1].dataUri='data:image/jpeg;base64,'+
+    Buffer.from('ffd8ffda'+'00'.repeat(40)+'ffd9','hex').toString('base64')}],
+  ['破损图片', p => {p.scenarios[0].beforeShots[0].dataUri='data:image/png;base64,AAA='}],
+  ['存在显式失败', p => {p.assertions[0].passed=false}],
+]
+for (const [name, change] of changes) {
+  test('pr-gate · 应拒绝' + name, t => {
+    const {dir,file}=report(t)
+    const source=readFileSync(file,'utf8')
+    assert.match(source,payloadTag)
+    const edited=source.replace(payloadTag,(_,before,body,after)=>{
+      if(!change) return '<img src="'+pixel+'">'
+      const p=JSON.parse(body)
+      change(p)
+      return before+JSON.stringify(p)+after
+    })
+    assert.notEqual(edited,source)
+    writeFileSync(file,edited)
+    const r=gate(dir)
+    assert.equal(r.ok,false,'错误放行 · '+name)
+  })
+}
+test('pr-gate · 前后对比必须包含 before 侧证据', t => {
+  const {dir}=report(t,p=>{p.scenarios[0].beforeShots=[]})
+  assert.equal(gate(dir).ok,false)
+})
+test('pr-gate · 工作台场景缺少 after 轨迹图应拒绝', t => {
+  const {dir}=report(t,p=>{p.scenarios[0].afterShots=p.scenarios[0].afterShots.filter(s=>s.stage!=='trace')})
+  assert.equal(gate(dir).ok,false)
+})
+if (findChrome()) {
+  test('html-check · 完整合成页可打开并查看图片', async t => {
+    const {file}=report(t)
+    const r=await verifyHtmlFile(file)
+    assert.equal(r.ok,true,JSON.stringify(r))
+    assert.equal(r.totalImgs,6)
+    assert.equal(r.assertionsTotal,1)
+  })
+  test('html-check · 仅有场景容器、无图无断言的页面应拒绝', async t => {
+    const file=join(temp(t),'empty.html')
+    writeFileSync(file,'<!doctype html><meta charset="utf-8"><section class="scenario"></section>')
+    const r=await verifyHtmlFile(file)
+    assert.equal(r.ok,false,JSON.stringify({ok:r.ok,images:r.totalImgs,assertions:r.assertionsTotal}))
+  })
+}
+
+test('smoke · 已有的同名运行在启动前拒绝', async t => {
+  const { result, argv } = await smoke(t, { reuse: true })
+  assert.equal(result.ok, false)
+  assert.equal(argv, null)
+})
+test('smoke · 显式配置随实际命令传递', async t => {
+  const { argv } = await smoke(t, { configPath: 'test-config.json' })
+  assert.deepEqual(argv.slice(-2), ['--config', 'test-config.json'])
+})
+test('CLI · 未知命令不能启动服务，缺失的筛选参数不能变成全量运行', () => {
+  for (const args of [['run'], ['verify','smoke','--dry-run','--cases'], ['verify','smoke','--dryrun']]) {
+    const r = spawnSync(process.execPath, ['--no-warnings', 'src/main.ts', ...args], { encoding: 'utf8', timeout: 8000 })
+    assert.equal(r.status, args.length === 1 ? 2 : 1, r.stderr)
+    assert.match(r.stderr, /未知命令|无效/)
+  }
+})
+
+test('pr-gate · 合并基线约束必测断言，拒绝旧快照与删断言', t => {
+  const {dir, file} = report(t)
+  const git = (...args: string[]) => execFileSync('git',args,{cwd:dir,encoding:'utf8'}).trim()
+  git('init','-q')
+  git('config','user.name','fixture')
+  git('config','user.email','test@example.invalid')
+  git('config','commit.gpgsign','false')
+  const policy = join(dir,'docs/verification-contracts.json')
+  const contract = [{paths:['src/main.ts'],scenario:'test',assertions:['a1']}]
+  writeFileSync(policy, JSON.stringify(contract))
+  git('add','docs/verification-contracts.json')
+  git('commit','-qm','base')
+  const baseRef = git('rev-parse','HEAD')
+  mkdirSync(join(dir,'src'))
+  writeFileSync(join(dir,'src/main.ts'),'// tested')
+  git('add','src')
+  git('commit','-qm','candidate')
+  const after = git('rev-parse','HEAD')
+  const source = readFileSync(file,'utf8').replaceAll('1234567',baseRef).replaceAll('89abcde',after)
+  writeFileSync(file,source)
+  git('add','docs')
+  git('commit','-qm','report')
+  const check = () => checkPrReportGate(dir,{baseRef})
+  assert.equal(check().ok,true,check().details.join(' '))
+  writeFileSync(join(dir,'src/main.ts'),'// changed later')
+  git('commit','-qam','stale')
+  assert.match(check().details.join(' '),/代码已有变更/)
+  writeFileSync(policy, JSON.stringify([{...contract[0], assertions:['a2']}]))
+  git('commit','-qam','weaken policy')
+  writeFileSync(file,source.replaceAll(after,git('rev-parse','HEAD')).replace('"id":"a1"', '"id":"a2"'))
+  git('commit','-qam','adjust assertions')
+  assert.match(check().details.join(' '),/缺少规定断言 a1/)
+  writeFileSync(file,source)
+  assert.equal(check().ok,false,'未提交的本地报告不能覆盖提交中的失败')
+})
+test('pr-gate · 仅有 JSON 或注释中的载荷不能作为页面', t => {
+  const {dir,file}=report(t)
+  const tag=readFileSync(file,'utf8').match(payloadTag)![0]
+  for(const content of [tag, '<!--'+tag+'-->']) {
+    writeFileSync(file,content)
+    assert.equal(gate(dir).ok,false)
+  }
+})
+test('pr-gate · 归档不能把渲染代码改成不可执行的数据块', t => {
+  const {dir,file}=report(t);
+  const source=readFileSync(file,'utf8');
+  writeFileSync(file,source.replace('<script>', '<script type="application/json">'));
+  assert.equal(gate(dir).ok,false);
+});
+test('smoke · 明确传空题单不能展开为全部题目', () => {
+  const plan = inspectSmokePlan(project, DEFAULT_CONFIG, { dryRun:true, cases:[] });
+  assert.equal(plan.ok, false);
+  assert.equal(plan.cases.length, 0);
+});
+
+test('smoke · 真实 CLI 和 runMobile 跑同一题，子进程均成功时仍应区分正确与错误报价', t => {
+  const root = temp(t);
+  for (const path of ['src', 'package.json', 'benchmarks/mobile/redmi-40']) {
+    cpSync(join(project, path), join(root, path), { recursive: true });
+  }
+  const executable = join(root, 'offline.cjs');
+  cpSync(join(project, 'test/fixtures/smoke-device.cjs'), executable);
+  chmodSync(executable, 0o700);
+  writeFileSync(join(root, 'offline.json'), JSON.stringify({
+    envFiles: [], channel: 'console', weixin: { enabled: false },
+    mobile: { enabled: true, device: 'http://127.0.0.1:1', model: 'offline', apiKeyEnv: 'OFFLINE_KEY', python: executable },
+  }));
+  for (const [name, quote, ok] of [['correct', '12.90元', true], ['wrong', '12.91元', false]] as const) {
+    const child = spawnSync(process.execPath, ['--no-warnings', 'src/main.ts', 'verify', 'smoke', '--json',
+      '--config', 'offline.json', '--cases', 'MF-08', '--name', name], {
+      cwd: root, encoding: 'utf8', timeout: 15_000,
+      env: { HOME: root, PATH: dirname(process.execPath) + ':/usr/bin:/bin', OFFLINE_KEY: 'unused', OFFLINE_QUOTE: quote },
+    });
+    assert.equal(child.status, ok ? 0 : 1, child.stderr);
+    const data = JSON.parse(child.stdout);
+    assert.equal(data.exitCode, 0, child.stderr);
+    assert.equal(data.ok, ok);
+    assert.equal(data.verification.executed, true);
+    assert.equal(data.verification.attempts, 1);
+    assert.equal(data.verification.results[0].verdict, ok ? 'passed' : 'failed');
+    assert.equal(data.verification.delivery, 'unassessed');
+  }
+});

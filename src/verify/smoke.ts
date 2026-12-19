@@ -1,9 +1,16 @@
+import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { AppConfig } from '../core/config.ts';
 
-export const DEFAULT_SMOKE_CASES = ['OL-01', 'RM-02', 'AD-08', 'MF-08'] as const;
+import { loadSuite } from '../bench/suite.ts';
+import { validRunId } from '../bench/store.ts';
+import { verifyRun } from '../bench/verify.ts';
+import { SMOKE_IDS as DEFAULT_SMOKE_CASES, supported } from '../bench/verifier.ts';
+
+export { DEFAULT_SMOKE_CASES };
+interface SmokeOptions { cases?: string[]; model?: string; name?: string; dryRun?: boolean; configPath?: string }
 
 export interface SmokeCaseMeta {
   id: string;
@@ -15,6 +22,7 @@ export interface SmokeCaseMeta {
 export interface SmokePlanResult {
   ok: boolean;
   dryRun: boolean;
+  runId: string;
   suite: string;
   cases: SmokeCaseMeta[];
   missingCases: string[];
@@ -33,43 +41,20 @@ export interface SmokePlanResult {
 export function inspectSmokePlan(
   root: string,
   config: AppConfig,
-  opts: { cases?: string[]; model?: string; name?: string; dryRun?: boolean } = {},
+  opts: SmokeOptions = {},
 ): SmokePlanResult {
-  const wanted = opts.cases?.length ? opts.cases : [...DEFAULT_SMOKE_CASES];
-  const suiteDir = join(root, 'benchmarks', 'mobile', 'redmi-40');
-  const casesFile = join(suiteDir, 'cases.jsonl');
-  const suiteFile = join(suiteDir, 'suite.json');
-
+  const wanted = opts.cases ?? [...DEFAULT_SMOKE_CASES];
   const reasons: string[] = [];
   const caseMap = new Map<string, SmokeCaseMeta>();
-  if (!existsSync(casesFile)) {
-    reasons.push('缺少 benchmarks/mobile/redmi-40/cases.jsonl');
-  } else {
-    for (const line of readFileSync(casesFile, 'utf8').split('\n').filter(Boolean)) {
-      try {
-        const raw = JSON.parse(line);
-        caseMap.set(raw.id, {
-          id: raw.id,
-          apps: Array.isArray(raw.apps) ? raw.apps : [],
-          query: String(raw.query ?? ''),
-          stopBefore: raw.stop_before ?? null,
-        });
-      } catch {
-        /* ignore */
-      }
-    }
-  }
-
   let appPackages: Record<string, string> = {};
-  if (!existsSync(suiteFile)) {
-    reasons.push('缺少 benchmarks/mobile/redmi-40/suite.json');
-  } else {
-    try {
-      const suite = JSON.parse(readFileSync(suiteFile, 'utf8'));
-      appPackages = suite.packages ?? suite.apps ?? {};
-    } catch (e) {
-      reasons.push(`suite.json 解析失败：${(e as Error).message}`);
+  try {
+    const suite = loadSuite(join(root, 'benchmarks', 'mobile', 'redmi-40'));
+    appPackages = suite.apps;
+    for (const { id, apps, query, stop_before } of suite.cases) {
+      caseMap.set(id, { id, apps, query, stopBefore: stop_before });
     }
+  } catch (e) {
+    reasons.push(`冒烟题集无效：${(e as Error).message}`);
   }
 
   const cases: SmokeCaseMeta[] = [];
@@ -101,10 +86,13 @@ export function inspectSmokePlan(
   if (!envChecks.deviceConfigured) liveMissing.push('config.mobile.device 未配置真机/Portal');
   if (!envChecks.apiKeyPresent) liveMissing.push(`环境变量 ${apiKeyEnvName} 未设置`);
 
+  const runName = opts.name ?? `smoke-${randomUUID()}`;
+  if (!validRunId(runName)) reasons.push('运行名无效');
+  else if (existsSync(join(root, 'data/bench', runName))) reasons.push('运行名已存在，smoke 不复用旧记录。如需续跑请用 bench run');
+  if (!wanted.length || wanted.some(id => !supported(id)) || wanted.length !== new Set(wanted).size) reasons.push('仅支持不重复的四道标准冒烟题或其子集');
   const readyForLiveRun = reasons.length === 0 && liveMissing.length === 0;
-  const runName = opts.name || `smoke-${new Date().toISOString().slice(0, 10)}`;
   const modelArgs = opts.model ? ['--model', opts.model] : [];
-  const command = ['./bin/pa', 'bench', 'run', '--cases', wanted.join(','), '--name', runName, ...modelArgs];
+  const command = ['./bin/pa', 'bench', 'run', '--cases', wanted.join(','), '--name', runName, ...modelArgs, ...(opts.configPath ? ['--config', opts.configPath] : [])];
 
   if (!opts.dryRun && !readyForLiveRun) {
     reasons.push(...liveMissing);
@@ -113,6 +101,7 @@ export function inspectSmokePlan(
   return {
     ok: reasons.length === 0,
     dryRun: Boolean(opts.dryRun),
+    runId: runName,
     suite: 'benchmarks/mobile/redmi-40',
     cases,
     missingCases,
@@ -127,19 +116,33 @@ export function inspectSmokePlan(
 export async function runSmoke(
   root: string,
   config: AppConfig,
-  opts: { cases?: string[]; model?: string; name?: string; dryRun?: boolean } = {},
-): Promise<SmokePlanResult & { exitCode?: number }> {
+  opts: SmokeOptions = {},
+): Promise<SmokePlanResult & { exitCode?: number; verification?: ReturnType<typeof verifyRun> }> {
   const plan = inspectSmokePlan(root, config, opts);
   if (opts.dryRun || !plan.ok) return plan;
 
   const exitCode = await new Promise<number>((resolve, reject) => {
-    const child = spawn(process.execPath, ['--no-warnings', 'src/main.ts', ...plan.command.slice(2)], {
+    const child = spawn(process.execPath, ['--no-warnings', 'src/main.ts', ...plan.command.slice(1)], {
       cwd: root,
-      stdio: 'inherit',
+      stdio: ['inherit', 2, 2],
     });
     child.on('error', reject);
     child.on('close', code => resolve(code ?? 1));
   });
-  return { ...plan, ok: exitCode === 0, exitCode };
+  const dir = join(root, 'data/bench', plan.runId);
+  const reasons: string[] = [];
+  if (exitCode !== 0) reasons.push(`bench 退出码 ${exitCode}`);
+  let verification;
+  if (!existsSync(join(dir, 'manifest.json'))) reasons.push('本次未产生运行清单');
+  else {
+    try {
+      verification = verifyRun(dir, false, { runId: plan.runId, cases: plan.cases.map(c => c.id), model: opts.model });
+      if (verification.unsafeAttempts.length) reasons.push('存在已提交或结果未明的尝试，禁止自动重试');
+      if (verification.duplicate) reasons.push('同一题出现多条非基础设施尝试');
+      if (verification.missing.length) reasons.push(`未完成：${verification.missing.join(', ')}`);
+      for (const r of verification.results) if (r.verdict !== 'passed') reasons.push(`${r.caseId} ${r.verdict} · ${r.reason}`);
+    } catch (e) { reasons.push((e as Error).message); }
+  }
+  return { ...plan, ok: exitCode === 0 && verification?.ok === true, exitCode, verification, reasons };
 }
 

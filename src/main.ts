@@ -71,11 +71,12 @@ else if (sub === 'bench') {
 }
 else if (sub === 'trace') await traceCommand(rest);
 else if (sub === 'verify') {
-  try { await verifyCommand(rest, config, ROOT); }
+  try { await verifyCommand(rest, config, ROOT, configPath); }
   catch (e) { console.error((e as Error).message); process.exitCode ||= 1; }
 }
 else if (sub === 'help' || sub === '-h' || sub === '--help') console.log(HELP_CLI());
-else await serve();
+else if (!sub || sub === 'serve') await serve();
+else { console.error('未知命令，请运行 pa help'); process.exitCode = 2; }
 
 // ---------------------------------------------------------------------------
 

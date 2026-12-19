@@ -7,7 +7,7 @@ import type { MobileOptions, MobileRequest, MobileResult } from '../mobile/runti
 import { attemptRow, rawFromRun } from './classify.ts';
 import { caseGoal, loadSuite, selectCases, sha256, type BenchCase, type Suite } from './suite.ts';
 import {
-  SCHEMA, appendAttempt, attemptKey, latestGrades, readAttempts, readGrades, readManifest, runPath, scoredAttempts, writeManifest,
+  SCHEMA, appendAttempt, attemptKey, effectiveGrades, readAttempts, readManifest, runPath, scoredAttempts, writeManifest,
   type Attempt, type DeviceInfo, type HarnessInfo, type Manifest,
 } from './store.ts';
 
@@ -245,7 +245,7 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
 
 /** Scored attempts (the newest non-infra one per case and repeat) that have no grade yet. */
 export function pendingAttempts(dir: string, attempts = readAttempts(dir)): Attempt[] {
-  const graded = latestGrades(readGrades(dir));
+  const graded = effectiveGrades(dir, attempts);
   return [...scoredAttempts(attempts).values()].flat().filter(a => !graded.has(attemptKey(a.caseId, a.attempt)));
 }
 

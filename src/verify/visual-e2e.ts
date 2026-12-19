@@ -1,3 +1,4 @@
+import { inspectReport } from './report-contract.ts';
 import { execFileSync, execSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -208,6 +209,9 @@ export async function captureWorkbenchScenario(
 
   const commit = execSync('git rev-parse --short HEAD', { cwd: root, encoding: 'utf8' }).trim();
   const calls: any[] = [];
+  // Keep the fake device in flight until the browser has captured the actual intermediate state.
+  let releaseCommit!: () => void;
+  const capturePending = new Promise<void>(resolve => { releaseCommit = resolve; });
 
   const cfg = {
     ...structuredClone(DEFAULT_CONFIG),
@@ -234,6 +238,7 @@ export async function captureWorkbenchScenario(
         run: async (req: any) => {
           calls.push(req);
           if (req.mode === 'commit_action') {
+            await capturePending;
             return {
               status: 'action_completed',
               writeAction: req.writeAction,
@@ -310,17 +315,19 @@ export async function captureWorkbenchScenario(
     );
     await browser.sendLabPrompt('在小象超市帮我把 5 条一次性内裤加入购物车');
     const modern = await browser.eval<boolean>('!!document.getElementById("inquiry-dock")');
-    // 自适应：基线（origin/main）预览核实后停在写入审批卡；PR（writeAuto 默认 true）主人非支付写入免审批告知即执行。
-    await browser.waitFor(() => {
-      const isModern = !!document.getElementById('inquiry-dock');
-      const approval = isModern
-        ? Boolean(document.querySelector('.approval-approve:enabled'))
-        : document.body.innerText.includes('同意这次动作');
-      return approval || document.body.innerText.includes('已完成「加入购物车」');
-    }, 20_000, 'approval card or auto-pass completion');
-    const approvalShown = await browser.eval<boolean>(modern
+    // /lab shows running state, while the auto-consent notice may only appear in task events.
+    const approvalSelector = modern
       ? '!!document.querySelector(".approval-approve:enabled")'
-      : 'document.body.innerText.includes("同意这次动作")');
+      : 'document.body.innerText.includes("同意这次动作")';
+    let approvalShown = false;
+    const deadline = Date.now() + 20_000;
+    while (!(approvalShown = await browser.eval<boolean>(approvalSelector)) && !calls.some(c => c.mode === 'commit_action')) {
+      if (Date.now() > deadline) throw new Error('等待审批卡或进入写入阶段超时');
+      await SLEEP(120);
+    }
+    if (!approvalShown) await browser.waitFor(() =>
+      Boolean(document.querySelector('button.task-detail')) && document.body.innerText.includes('正在执行'),
+    10_000, 'in-flight task card');
     if (approvalShown && modern) {
       const allowed = await browser.eval<boolean>(`document.querySelector('.approval-approve').dispatchEvent(
         new KeyboardEvent('keydown', {key:'Enter', bubbles:true, cancelable:true}))`);
@@ -334,8 +341,8 @@ export async function captureWorkbenchScenario(
         scenarioId,
         phase,
         'process',
-        approvalShown ? '过程图 · 两阶段强制审批卡（基线）' : '过程图 · 主人非支付写入免审批告知即执行',
-        approvalShown ? '基线：预览核实后停在写入审批卡，须本人同意才执行' : 'writeAuto 默认 true：预览核实后告知即执行，不弹审批卡',
+        approvalShown ? '过程图 · 两阶段写入审批卡' : '过程图 · 主人非支付写入免审批告知即执行',
+        approvalShown ? '预览核实后停在写入审批卡，须本人同意才执行' : 'writeAuto 默认 true：预览核实后告知即执行，不弹审批卡',
       ),
     );
 
@@ -360,6 +367,7 @@ export async function captureWorkbenchScenario(
 
     await browser.eval(`document.getElementById('close-drawer')?.click()`);
     await SLEEP(200);
+    releaseCommit();
     if (approvalShown) {
       await browser.eval(`(() => {
         const btn = document.querySelector('.approval-approve:enabled')
@@ -417,6 +425,7 @@ export async function captureWorkbenchScenario(
       pageExceptions: [...browser.pageExceptions],
     };
   } finally {
+    releaseCommit();
     await browser.close();
     web.close();
     await app.close();
@@ -438,8 +447,14 @@ export interface HtmlCheckResult {
 }
 
 /** 用真实无头 Chrome 打开归档 HTML 做自检：零破图、零控制台报错、灯箱可开、内嵌 assertions 全通过。 */
-export async function verifyHtmlFile(htmlPath: string): Promise<HtmlCheckResult> {
+export async function verifyHtmlFile(htmlPath: string, single = false): Promise<HtmlCheckResult> {
   const abs = resolve(htmlPath);
+  const expected = inspectReport(readFileSync(abs, 'utf8'), single);
+  if (expected.errors.length) return {
+    ok: false, htmlPath: abs, totalImgs: expected.images.length, brokenImgs: [],
+    scenarios: expected.scenarios.size, lightboxOpen: false, assertionsTotal: expected.ids.size,
+    assertionsFailed: expected.errors, consoleErrors: [], exceptions: [],
+  };
   const tmpDir = mkdtempSync(join(tmpdir(), 'pa-html-chk-'));
   const browser = new VisualBrowser(tmpDir);
   await browser.start();
@@ -457,7 +472,7 @@ export async function verifyHtmlFile(htmlPath: string): Promise<HtmlCheckResult>
       const payloadEl = document.getElementById('payload');
       let assertions = [];
       try { assertions = JSON.parse(payloadEl?.textContent || '{}').assertions || []; } catch {}
-      return { totalImgs: imgs.length, broken, scenarios, assertions };
+      return { totalImgs: imgs.length, images: imgs.map(i => i.getAttribute('src')), broken, scenarios, assertions };
     })()`);
 
     const lbCheck = await browser.eval<any>(`(() => {
@@ -472,7 +487,10 @@ export async function verifyHtmlFile(htmlPath: string): Promise<HtmlCheckResult>
 
     const ok =
       imgCheck.broken.length === 0 &&
-      (imgCheck.totalImgs === 0 || Boolean(lbCheck.open)) &&
+      imgCheck.scenarios === expected.scenarios.size &&
+      JSON.stringify(imgCheck.images.sort()) === JSON.stringify(expected.images.sort()) &&
+      Boolean(lbCheck.open) &&
+      JSON.stringify(assertions.map((a: any) => a?.id)) === JSON.stringify([...expected.ids]) &&
       failedAssertions.length === 0 &&
       browser.consoleErrors.length === 0 &&
       browser.pageExceptions.length === 0;
