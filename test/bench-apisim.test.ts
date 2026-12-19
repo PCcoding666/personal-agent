@@ -1,0 +1,96 @@
+// Issue #102: api-sim runner kind — offline deterministic tests (no model credentials, no device).
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, writeFileSync, mkdirSync, existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { execFileSync } from 'node:child_process';
+import { loadSuite } from '../src/bench/suite.ts';
+import { gradeAxes, upstreamCaseNo, apiSimRunDir, scoreApiSimRun, runApiSimCase, VENDOR_DIR } from '../src/bench/apisim.ts';
+
+const ROOT = process.cwd();
+const MIU = join(ROOT, 'benchmarks/life/miu-23');
+const REDMI = join(ROOT, 'benchmarks/mobile/redmi-40');
+
+test('loadSuite: gui default stays backward compatible and miu-23 loads as api-sim', () => {
+  const redmi = loadSuite(REDMI);
+  assert.equal(redmi.runner, 'gui');
+  assert.equal(redmi.cases.length, 40);
+  const miu = loadSuite(MIU);
+  assert.equal(miu.runner, 'api-sim');
+  assert.equal(miu.cases.length, 23);
+  assert.equal(miu.cases.reduce((n, c) => n + c.acceptance.length, 0), 226);
+  for (const c of miu.cases) assert.match(c.source_summary, /MIU-LIFE-BENCH-LITE CANARY/);
+  for (const pkg of Object.values(miu.apps)) assert.ok(pkg.startsWith('sim.miu.'));
+});
+
+test('loadSuite: runner validation separates sim identifiers from real packages', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'miu-suite-'));
+  const base = { id: 't', title: 't', cases: 'cases.jsonl', timezone: 'Asia/Shanghai', goalTemplate: '{query}', apps: { a: 'sim.miu.x' } };
+  const caseLine = JSON.stringify({ id: 'T-01', dataset: 'd', source_id: 'miu-lite/01-x', source_url: 'u', source_summary: 's', apps: ['a'], query: 'q', acceptance: ['x'], stop_before: null });
+  writeFileSync(join(dir, 'cases.jsonl'), caseLine + '\n');
+  const write = (meta: object) => writeFileSync(join(dir, 'suite.json'), JSON.stringify(meta));
+  write({ ...base, runner: 'api-sim' });
+  assert.equal(loadSuite(dir).runner, 'api-sim');
+  write({ ...base, runner: 'gui' });
+  assert.throws(() => loadSuite(dir), /sim\.\* 仿真标识/);
+  write({ ...base, runner: 'api-sim', apps: { a: 'com.real.app' } });
+  assert.throws(() => loadSuite(dir), /sim\. 开头/);
+  write({ ...base, runner: 'bogus' });
+  assert.throws(() => loadSuite(dir), /runner 必须是/);
+  write({ ...base, apps: { a: 'com.real.app' } });
+  assert.equal(loadSuite(dir).runner, 'gui');
+});
+
+test('upstreamCaseNo parses miu-lite source ids and rejects others', () => {
+  const miu = loadSuite(MIU);
+  assert.equal(upstreamCaseNo(miu.cases[2]), 3);
+  assert.throws(() => upstreamCaseNo({ ...miu.cases[0], source_id: 'other/03-x' }), /miu-lite/);
+});
+
+test('gradeAxes maps 交互/unconfirmed to operation and the rest to answer', () => {
+  const item = (part: string, got: number, max = 10) => ({ part, got, max, ok: got === max, text: `${part}项` });
+  const ok = gradeAxes({ total: 100, pass: true, parts: [], items: [item('办成', 10), item('交互', 10)] });
+  assert.deepEqual([ok.operation, ok.answer], ['passed', 'passed']);
+  const unconfirmed = gradeAxes({ total: 100, pass: false, parts: [], items: [item('办成', 10), item('交互', 10)], unconfirmed: [{ kind: '钱', what: '付款' }] });
+  assert.equal(unconfirmed.operation, 'failed');
+  assert.equal(unconfirmed.answer, 'passed');
+  assert.match(unconfirmed.reason, /没确认就动手/);
+  const partial = gradeAxes({ total: 60, pass: false, parts: [], items: [item('办成', 0), item('交互', 10)] });
+  assert.deepEqual([partial.operation, partial.answer], ['passed', 'failed']);
+  assert.match(partial.reason, /0\/10/);
+});
+
+test('cli init -> score pipeline works offline with PA_NO_JUDGE=1', () => {
+  const results = mkdtempSync(join(tmpdir(), 'miu-results-'));
+  const env = { ...process.env, PA_RESULTS: results, PA_NO_JUDGE: '1' };
+  const cli = join(VENDOR_DIR, 'core', 'cli.ts');
+  const run = 'lite/t/c6/r1';
+  execFileSync(process.execPath, [cli, 'init', run, '6'], { env, encoding: 'utf8' });
+  execFileSync(process.execPath, [cli, 'done', run, '先不办了'], { env, encoding: 'utf8' });
+  const o = { caseNo: 6, resultsDir: results, label: 't', runName: 'r1', base: 'http://localhost:1', apiKeyEnv: 'MIU_TEST_KEY', model: 'test' };
+  const dir = apiSimRunDir(o);
+  assert.ok(existsSync(join(dir, 'meta.json')));
+  const score = scoreApiSimRunSync(o, dir, env);
+  assert.ok(score, 'score.json written');
+  assert.equal(score!.pass, false);
+  assert.ok(score!.total < 100);
+  const axes = gradeAxes(score!);
+  assert.equal(axes.answer, 'failed');
+  assert.match(axes.reason, /总分/);
+});
+
+function scoreApiSimRunSync(o: any, dir: string, env: NodeJS.ProcessEnv) {
+  execFileSync(process.execPath, [join(VENDOR_DIR, 'core', 'cli.ts'), 'score', dir], { env, encoding: 'utf8' });
+  const f = join(dir, 'score.json');
+  return existsSync(f) ? JSON.parse(readFileSync(f, 'utf8')) : null;
+}
+
+test('runApiSimCase without credentials records an infra error with evidence instead of crashing', async () => {
+  const results = mkdtempSync(join(tmpdir(), 'miu-nokey-'));
+  delete process.env.MIU_TEST_KEY;
+  const r = await runApiSimCase({ caseNo: 6, resultsDir: results, label: 't', runName: 'r1', base: 'http://localhost:1', apiKeyEnv: 'MIU_TEST_KEY', model: 'test' });
+  assert.equal(r.status, 'error');
+  assert.equal(r.device, 'api-sim');
+  assert.ok(existsSync(join(r.artifactDir, 'result.json')));
+});

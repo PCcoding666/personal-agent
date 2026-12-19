@@ -42,7 +42,7 @@ export interface Manifest {
   schema: typeof SCHEMA;
   runId: string;
   createdAt: string;
-  suite: { id: string; path: string; casesSha256: string; suiteSha256: string };
+  suite: { id: string; path: string; casesSha256: string; suiteSha256: string; runner?: 'gui' | 'api-sim' };
   model: string;
   variant: string;
   options: { cases: string[]; repeat: number; maxInfraRetries: number; maxSteps: number | null; timeoutSec: number | null; vision?: boolean; dynamicSteps?: boolean; openWrites?: boolean };

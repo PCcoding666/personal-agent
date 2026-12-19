@@ -19,6 +19,8 @@ export interface BenchCase {
 export interface Suite {
   id: string;
   title: string;
+  /** gui = real-device mobile worker (default); api-sim = interface-level simulated world (vendor/miu-life-bench-lite), no device. */
+  runner: 'gui' | 'api-sim';
   /** Repo-relative when inside the project, so manifests stay portable. */
   path: string;
   timezone: string;
@@ -43,8 +45,15 @@ export function loadSuite(dir: string): Suite {
   }
   if (!meta.goalTemplate.includes('{query}')) throw Error('suite.json 的 goalTemplate 必须包含 {query}');
   try { new Intl.DateTimeFormat('zh-CN', { timeZone: meta.timezone }); } catch { throw Error(`suite.json 的时区无效：${meta.timezone}`); }
+  const runner = meta.runner ?? 'gui';
+  if (runner !== 'gui' && runner !== 'api-sim') throw Error('suite.json 的 runner 必须是 gui 或 api-sim');
   const apps: Record<string, string> = meta.apps ?? {};
-  for (const [label, pkg] of Object.entries(apps)) if (!validAndroidPackage(pkg)) throw Error(`应用「${label}」的包名无效`);
+  for (const [label, pkg] of Object.entries(apps)) {
+    if (!validAndroidPackage(pkg)) throw Error(`应用「${label}」的包名无效`);
+    // api-sim suites name simulated modules with a sim.* identifier; gui suites must not use it (no real package).
+    if (runner === 'api-sim' && !pkg.startsWith('sim.')) throw Error(`api-sim suite 的应用「${label}」标识必须以 sim. 开头`);
+    if (runner === 'gui' && pkg.startsWith('sim.')) throw Error(`gui suite 的应用「${label}」不能用 sim.* 仿真标识`);
+  }
   const casesText = readFileSync(join(root, meta.cases), 'utf8');
   const cases: BenchCase[] = [];
   const seen = new Set<string>();
@@ -67,7 +76,7 @@ export function loadSuite(dir: string): Suite {
   if (!cases.length) throw Error(`${meta.cases} 没有题目`);
   const rel = relative(process.cwd(), root);
   return {
-    id: meta.id, title: meta.title, path: rel && !rel.startsWith('..') ? rel : root, timezone: meta.timezone,
+    id: meta.id, title: meta.title, runner, path: rel && !rel.startsWith('..') ? rel : root, timezone: meta.timezone,
     goalTemplate: meta.goalTemplate, apps, cases, casesSha256: sha256(casesText), suiteSha256: sha256(suiteText),
   };
 }

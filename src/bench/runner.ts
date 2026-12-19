@@ -2,12 +2,13 @@
 // A run is resumable: rerunning the same command skips (case, repeat) slots that already have a gradable attempt.
 import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import type { MobileOptions, MobileRequest, MobileResult } from '../mobile/runtime.ts';
+import { gradeAxes, runApiSimCase, upstreamCaseNo } from './apisim.ts';
 import { attemptRow, rawFromRun } from './classify.ts';
 import { caseGoal, loadSuite, selectCases, sha256, type BenchCase, type Suite } from './suite.ts';
 import {
-  SCHEMA, appendAttempt, attemptKey, effectiveGrades, readAttempts, readManifest, runPath, scoredAttempts, writeManifest,
+  SCHEMA, appendAttempt, appendGrades, attemptKey, effectiveGrades, readAttempts, readManifest, runPath, scoredAttempts, writeManifest,
   type Attempt, type DeviceInfo, type HarnessInfo, type Manifest,
 } from './store.ts';
 
@@ -29,6 +30,10 @@ export interface BenchRunOptions {
   dryRun?: boolean;
   /** Eval-open: the case's own writes (send/follow/cart/unpaid order/settings) are allowed; money and dispatch stay blocked. */
   openWrites?: boolean;
+  /** api-sim only: judge / user-sim model overrides. Upstream defaults to gpt-6.2-sol; changing breaks comparability with published tables. */
+  judge?: string;
+  sim?: string;
+  effort?: string;
 }
 
 export interface BenchDeps {
@@ -121,17 +126,18 @@ function compatible(m: Manifest, suite: Suite, opts: BenchRunOptions) {
 
 export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<BenchRunSummary> {
   const suite = loadSuite(opts.suiteDir);
+  const apiSim = suite.runner === 'api-sim';
   const selected = selectCases(suite, opts.cases);
   if (!Number.isInteger(opts.repeat) || opts.repeat < 1 || opts.repeat > 20) throw Error('--repeat 必须为 1–20');
   if (!Number.isInteger(opts.maxInfraRetries) || opts.maxInfraRetries < 0 || opts.maxInfraRetries > 10) throw Error('--max-infra-retries 必须为 0–10');
-  const adbSerial = opts.device.startsWith('http') ? deps.mobile.adbSerial ?? null : opts.device;
-  if (opts.display === 'virtual' && !adbSerial) throw Error('后台虚拟屏需要 adb：请配置 mobile.adbSerial，或用 --display main');
+  const adbSerial = apiSim ? null : opts.device.startsWith('http') ? deps.mobile.adbSerial ?? null : opts.device;
+  if (!apiSim && opts.display === 'virtual' && !adbSerial) throw Error('后台虚拟屏需要 adb：请配置 mobile.adbSerial，或用 --display main');
   const runId = opts.runId ?? defaultRunId(suite, opts.model, opts.variant, deps.now());
   const dir = runPath(opts.benchRoot, runId);
   const existing = existsSync(join(dir, 'manifest.json')) ? readManifest(dir) : undefined;
   if (existing) compatible(existing, suite, opts);
   // A pre-budget run keeps its fixed limit when resumed.
-  const dynamicSteps = deps.mobile.dynamicSteps !== false && deps.mobile.maxSteps === 35
+  const dynamicSteps = !apiSim && deps.mobile.dynamicSteps !== false && deps.mobile.maxSteps === 35
     && !opts.worker && (!existing || existing.options.dynamicSteps === true);
   if (existing?.options.dynamicSteps && !dynamicSteps) throw Error('续跑时动态步数策略不同，请使用新的运行名。');
   const caseIds = [...new Set([...(existing?.options.cases ?? []), ...selected.map(c => c.id)])];
@@ -139,7 +145,8 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
   const repeat = Math.max(existing?.options.repeat ?? 1, opts.repeat);
   const slots = planSlots(cases, repeat);
   let attempts = existing ? readAttempts(dir) : [];
-  if (attempts.some(a => a.submissionUncertain || (!opts.openWrites && a.submitted))) {
+  // In api-sim worlds "submitted" means an unconfirmed simulated action (a grading signal), not a real side effect.
+  if (!apiSim && attempts.some(a => a.submissionUncertain || (!opts.openWrites && a.submitted))) {
     throw Error('本轮曾出现提交或疑似发布，请先核对应用；不能自动续跑。');
   }
   const todo = slots.filter(s => !slotState(attempts, s.c.id, s.repeat).done);
@@ -153,11 +160,11 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
   const packagesOf = (c: BenchCase) => c.apps.map(a => suite.apps[a]);
   const session = {
     startedAt: deps.now().toISOString(), harness: deps.harness(opts.worker),
-    device: { address: opts.device, display: opts.display, ...await deviceInfo(deps, adbSerial, [...new Set(cases.flatMap(packagesOf))]) },
+    device: { address: apiSim ? 'api-sim' : opts.device, display: opts.display, ...(apiSim ? { props: {}, appVersions: {} } : await deviceInfo(deps, adbSerial, [...new Set(cases.flatMap(packagesOf))])) },
   };
   const manifest: Manifest = existing ?? {
     schema: SCHEMA, runId, createdAt: session.startedAt,
-    suite: { id: suite.id, path: suite.path, casesSha256: suite.casesSha256, suiteSha256: suite.suiteSha256 },
+    suite: { id: suite.id, path: suite.path, casesSha256: suite.casesSha256, suiteSha256: suite.suiteSha256, ...(apiSim ? { runner: 'api-sim' as const } : {}) },
     model: opts.model, variant: opts.variant,
     options: { cases: caseIds, repeat, maxInfraRetries: opts.maxInfraRetries, maxSteps: deps.mobile.maxSteps ?? null, timeoutSec: deps.mobile.timeoutSec ?? null, vision: deps.mobile.vision === true, dynamicSteps, openWrites: opts.openWrites === true },
     sessions: [],
@@ -168,7 +175,7 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
 
   const { run: _unused, ...base } = deps.mobile;
   const python = resolve(deps.mobile.python);
-  let verified = false, consecutiveInfra = 0, busyWaits = 0;
+  let verified = apiSim, consecutiveInfra = 0, busyWaits = 0;
   const finish = (stop: StopReason): BenchRunSummary => {
     attempts = readAttempts(dir);
     const pendingGrades = pendingAttempts(dir, attempts).length;
@@ -216,18 +223,38 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
         python: opts.worker ? resolve(opts.worker) : deps.mobile.python, artifactsDir: join(dir, 'attempts', c.id),
       };
       const run = () => deps.runMobile(request).then(result => ({ result }), (error: Error) => ({ error }));
-      const outcome = await (opts.worker ? withEnv(workerEnv(c, index, packages, python), run) : run());
+      const outcome = apiSim
+        ? await runApiSimCase({
+          caseNo: upstreamCaseNo(c), resultsDir: join(dir, 'attempts', c.id), label: runId, runName: `attempt-${r + 1}`,
+          base: deps.mobile.apiBase, apiKeyEnv: deps.mobile.apiKeyEnv, model: opts.model,
+          effort: opts.effort, judge: opts.judge, sim: opts.sim,
+          signal: deps.signal, timeoutSec: deps.mobile.timeoutSec ?? undefined, log: deps.log,
+        }).then(result => ({ result }), (error: Error) => ({ error }))
+        : await (opts.worker ? withEnv(workerEnv(c, index, packages, python), run) : run());
       const { raw, artifactDir } = rawFromRun(outcome);
       if (!artifactDir || !existsSync(artifactDir)) {
         // Cancelled before the runner wrote anything, or the runner could not start: nothing to grade.
         if (deps.signal?.aborted) return finish('cancelled');
-        throw 'error' in outcome ? outcome.error : Error('手机执行端没有返回证据目录');
+        throw 'error' in outcome ? outcome.error : Error(apiSim ? '仿真执行端没有返回证据目录' : '手机执行端没有返回证据目录');
       }
       const row = attemptRow(dir, c.id, r, artifactDir, raw, startedAt, deps.now().toISOString());
       appendAttempt(dir, row);
       attempts.push(row);
       deps.log(`结束 ${c.id}#${r + 1}：${row.status}，${row.steps} 步${row.infra ? `，基础设施故障（${row.infra}），将重试` : ''}`);
-      if (row.submissionUncertain || (row.submitted && !opts.openWrites)) return finish('unexpected_submission');
+      if (apiSim && row.status === 'preview_ready') {
+        // The upstream engine already scored this attempt; record both axes with the judge model in the grader id.
+        const score = JSON.parse(readFileSync(join(artifactDir, 'result.json'), 'utf8')).score;
+        if (score) {
+          const ax = gradeAxes(score);
+          appendGrades(dir, [{
+            schema: SCHEMA, caseId: c.id, attempt: row.attempt, operation: ax.operation, answer: ax.answer, reason: ax.reason,
+            evidence: [relative(dir, join(artifactDir, 'score.json'))],
+            grader: { kind: score.judged?.length ? 'llm' : 'rule', id: `miu:${opts.judge ?? 'nojudge'}` },
+            gradedAt: deps.now().toISOString(),
+          }]);
+        }
+      }
+      if (!apiSim && (row.submissionUncertain || (row.submitted && !opts.openWrites))) return finish('unexpected_submission');
       if (!row.infra) { consecutiveInfra = 0; busyWaits = 0; break; }
       if (row.status === 'device_busy') {
         if (++busyWaits > MAX_BUSY_WAITS) return finish('device_busy');
