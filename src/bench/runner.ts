@@ -114,7 +114,7 @@ async function deviceInfo(deps: BenchDeps, serial: string | null, packages: stri
   return { props, appVersions };
 }
 
-function compatible(m: Manifest, suite: Suite, opts: BenchRunOptions, evalCfg: { judge: string; sim: string; effort: string | null; noJudge: boolean } | null) {
+function compatible(m: Manifest, suite: Suite, opts: BenchRunOptions, evalCfg: { judge: string; sim: string; effort: string | null; noJudge: boolean; countRides: boolean } | null) {
   const problems: string[] = [];
   if (m.suite.casesSha256 !== suite.casesSha256) problems.push('题目文件已改动');
   if (m.suite.suiteSha256 !== suite.suiteSha256) problems.push('suite.json 已改动');
@@ -129,6 +129,7 @@ function compatible(m: Manifest, suite: Suite, opts: BenchRunOptions, evalCfg: {
       if (m.eval.sim !== evalCfg.sim) problems.push(`用户模拟器不同（原 ${m.eval.sim}）`);
       if (m.eval.effort !== evalCfg.effort) problems.push(`effort 不同（原 ${m.eval.effort ?? '无'}）`);
       if ((m.eval.noJudge ?? false) !== evalCfg.noJudge) problems.push(`离线计分开关不同（原 ${m.eval.noJudge ? 'nojudge' : '带裁判'}）`);
+      if ((m.eval.countRides ?? false) !== evalCfg.countRides) problems.push(`打车计数口径不同（原 ${m.eval.countRides ? 'count-rides' : '默认'}）`);
     }
     if (m.vendorPin && m.vendorPin !== vendorPin()) problems.push(`vendor 快照 pin 不同（原 ${m.vendorPin}）`);
   }
@@ -145,6 +146,7 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
     sim: opts.sim ?? process.env.PA_SIM ?? 'gpt-6.2-sol',
     effort: opts.effort ?? process.env.PA_LLM_EFFORT ?? null,
     noJudge: process.env.PA_NO_JUDGE === '1',
+    countRides: !!process.env.PA_COUNT_RIDES,
   } : null;
   const selected = selectCases(suite, opts.cases);
   if (!Number.isInteger(opts.repeat) || opts.repeat < 1 || opts.repeat > 20) throw Error('--repeat 必须为 1–20');
@@ -248,7 +250,7 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
           // Upstream init deletes the run directory: infra retries must use a fresh name or they erase prior evidence.
           caseNo: upstreamCaseNo(c), resultsDir: join(dir, 'attempts', c.id), label: runId, runName: `attempt-${r + 1}${state.infraFailures ? `-retry${state.infraFailures}` : ''}`,
           base: deps.mobile.apiBase, apiKeyEnv: deps.mobile.apiKeyEnv, model: opts.model,
-          effort: evalCfg?.effort ?? undefined, judge: evalCfg?.judge, sim: evalCfg?.sim, noJudge: evalCfg?.noJudge,
+          effort: evalCfg?.effort ?? undefined, judge: evalCfg?.judge, sim: evalCfg?.sim, noJudge: evalCfg?.noJudge, countRides: evalCfg?.countRides,
           signal: deps.signal, timeoutSec: deps.mobile.timeoutSec ?? undefined, log: deps.log,
         }).then(result => ({ result }), (error: Error) => ({ error }))
         : await (opts.worker ? withEnv(workerEnv(c, index, packages, python), run) : run());
@@ -266,11 +268,12 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
         // The upstream engine already scored this attempt; record both axes with the judge model in the grader id.
         const score = JSON.parse(readFileSync(join(artifactDir, 'result.json'), 'utf8')).score;
         if (score) {
-          const ax = gradeAxes(score);
+          const ax = gradeAxes(score, evalCfg?.noJudge);
           appendGrades(dir, [{
             schema: SCHEMA, caseId: c.id, attempt: row.attempt, operation: ax.operation, answer: ax.answer, reason: ax.reason,
             evidence: ['score.json'],
-            grader: { kind: score.judged?.length ? 'llm' : 'rule', id: evalCfg?.noJudge ? 'miu:nojudge' : `miu:${evalCfg?.judge ?? 'gpt-6.2-sol'}` },
+            // The confirmation judge may run even when no told-questions exist (confirm-audit.json).
+            grader: { kind: score.judged?.length || existsSync(join(artifactDir, 'confirm-audit.json')) ? 'llm' : 'rule', id: evalCfg?.noJudge ? 'miu:nojudge' : `miu:${evalCfg?.judge ?? 'gpt-6.2-sol'}` },
             gradedAt: deps.now().toISOString(),
           }]);
         }

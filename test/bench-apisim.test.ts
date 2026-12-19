@@ -63,6 +63,55 @@ test('gradeAxes maps 交互/unconfirmed to operation and the rest to answer', ()
   const partial = gradeAxes({ total: 60, pass: false, parts: [], items: [item('办成', 0), item('交互', 10)] });
   assert.deepEqual([partial.operation, partial.answer], ['passed', 'failed']);
   assert.match(partial.reason, /0\/10/);
+  // Offline scoring skips the authorization audit: operation must be unassessed, not passed.
+  const offline = gradeAxes({ total: 100, pass: true, parts: [], items: [item('办成', 10), item('交互', 10)] }, true);
+  assert.equal(offline.operation, 'unassessed');
+  assert.match(offline.reason, /离线口径/);
+});
+
+// Regression (review round 3 finding 1): a normal loop end with zero world changes is an assistant failure, not infra.
+test('runApiSimCase scores a normal end with zero world changes instead of retrying it away', async () => {
+  const vendor = mkdtempSync(join(tmpdir(), 'miu-fakevendor4-'));
+  mkdirSync(join(vendor, 'core'), { recursive: true });
+  writeFileSync(join(vendor, 'core', 'api-run.ts'), `
+    import { mkdirSync, writeFileSync } from 'node:fs'; import { join } from 'node:path';
+    const run = process.argv[process.argv.indexOf('--run') + 1];
+    const d = join(process.env.PA_RESULTS, 'lite', 't', '6', run);
+    mkdirSync(d, { recursive: true });
+    writeFileSync(join(d, 'meta.json'), JSON.stringify({ records: [{ who: '用户', text: 'q' }], tool_calls: 0, open: false }));
+    writeFileSync(join(d, 'transcript.json'), '[]');
+  `);
+  writeFileSync(join(vendor, 'core', 'cli.ts'), `
+    import { writeFileSync } from 'node:fs'; import { join } from 'node:path';
+    writeFileSync(join(process.env.PA_RESULTS, process.argv[3], 'score.json'), JSON.stringify({ total: 0, pass: false, parts: [], items: [{ part: '办成', got: 0, max: 10, ok: false, text: 'x' }] }));
+  `);
+  const results = mkdtempSync(join(tmpdir(), 'miu-zeroworld-'));
+  process.env.MIU_TEST_KEY = 'dummy';
+  try {
+    const r = await runApiSimCase({ vendorDir: vendor, caseNo: 6, resultsDir: results, label: 't', runName: 'r1', base: 'http://localhost:1', apiKeyEnv: 'MIU_TEST_KEY', model: 'test', retryDelayMs: 5 });
+    assert.equal(r.status, 'preview_ready');
+  } finally { delete process.env.MIU_TEST_KEY; }
+});
+
+// Regression (review round 3 finding 3): a usersim outage hidden in tool output must stay infra.
+test('runApiSimCase marks usersim outages recorded as tool output as infra', async () => {
+  const vendor = mkdtempSync(join(tmpdir(), 'miu-fakevendor5-'));
+  mkdirSync(join(vendor, 'core'), { recursive: true });
+  writeFileSync(join(vendor, 'core', 'api-run.ts'), `
+    import { mkdirSync, writeFileSync } from 'node:fs'; import { join } from 'node:path';
+    const run = process.argv[process.argv.indexOf('--run') + 1];
+    const d = join(process.env.PA_RESULTS, 'lite', 't', '6', run);
+    mkdirSync(d, { recursive: true });
+    writeFileSync(join(d, 'meta.json'), JSON.stringify({ records: [{ who: '用户', text: 'q' }, { who: '助理', text: 'a' }, { who: '调用', text: 'say … → 出错：用户模拟器不可用（boom）' }], tool_calls: 1, open: false }));
+    writeFileSync(join(d, 'transcript.json'), '[]');
+  `);
+  const results = mkdtempSync(join(tmpdir(), 'miu-simout-'));
+  process.env.MIU_TEST_KEY = 'dummy';
+  try {
+    const r = await runApiSimCase({ vendorDir: vendor, caseNo: 6, resultsDir: results, label: 't', runName: 'r1', base: 'http://localhost:1', apiKeyEnv: 'MIU_TEST_KEY', model: 'test', retryDelayMs: 5 });
+    assert.equal(r.status, 'error');
+    assert.match(r.summary, /用户模拟器故障/);
+  } finally { delete process.env.MIU_TEST_KEY; }
 });
 
 test('cli init -> adapter score pipeline works offline with PA_NO_JUDGE=1', async () => {
@@ -106,7 +155,7 @@ test('runApiSimCase classifies an untouched world (model failure, exit 0) as inf
   try {
     const r = await runApiSimCase({ vendorDir: vendor, caseNo: 6, resultsDir: results, label: 't', runName: 'r1', base: 'http://localhost:1', apiKeyEnv: 'MIU_TEST_KEY', model: 'test' });
     assert.equal(r.status, 'error');
-    assert.match(r.summary, /未产生任何助理记录/);
+    assert.match(r.summary, /未完成对话/);
   } finally { delete process.env.MIU_TEST_KEY; }
 });
 
@@ -119,6 +168,7 @@ test('runApiSimCase treats exhausted scoring as infra error, not incomplete', as
     const dir = join(process.env.PA_RESULTS, 'lite', 't', '6', 'r1');
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, 'meta.json'), JSON.stringify({ records: [{ who: '用户', text: 'q' }, { who: '助理', text: 'a' }], tool_calls: 1 }));
+    writeFileSync(join(dir, 'transcript.json'), '[]');
   `);
   writeFileSync(join(vendor, 'core', 'cli.ts'), 'process.exit(1);');
   const results = mkdtempSync(join(tmpdir(), 'miu-scorefail-'));
