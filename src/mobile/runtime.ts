@@ -479,7 +479,7 @@ export function summarizeMobileTrace(artifactDir: string, processOutcome: 'compl
       row.trace_id=r.runId;
       if(typeof r.startedAt==='string' && /^\d{4}-\d{2}-\d{2}T[\d:.+Z-]+$/.test(r.startedAt)) row.startedAt=r.startedAt;
       if(typeof r.endedAt==='string' && /^\d{4}-\d{2}-\d{2}T[\d:.+Z-]+$/.test(r.endedAt)) row.endedAt=r.endedAt;
-      if(['screen_unlock','manual_takeover','human_verification','contact_required','payment_required','queue_readonly','stale_target','search_only','unknown_navigation','protected_action','policy_rejected'].includes(r.ruleCode)) row.ruleCode=r.ruleCode;
+      if(['screen_unlock','manual_takeover','human_verification','private_input','contact_required','payment_required','queue_readonly','stale_target','search_only','unknown_navigation','protected_action','policy_rejected'].includes(r.ruleCode)) row.ruleCode=r.ruleCode;
       if(r.event==='end') {
         if(!Number.isFinite(r.durationMs) || r.durationMs<0 || !['success','blocked','error','incomplete','waiting_user','cancelled'].includes(r.status) || !reasons.has(r.reasonCode)) {invalidRows++; continue;}
         Object.assign(row,{durationMs:r.durationMs,status:r.status,reasonCode:r.reasonCode,artifacts:Array.isArray(r.artifacts)?r.artifacts.filter((s:any)=>typeof s==='string' && /^(?:\d{3}-[a-z-]+|final|final-ui|evidence)\.(?:json|png)$/.test(s)):[]});
