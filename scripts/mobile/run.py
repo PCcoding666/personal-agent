@@ -646,7 +646,8 @@ class ScreenshotCache:
             if self.private_input.protected:
                 self.invalidate()
                 return False
-            if self.private_input.fields(data):
+            fields = self.private_input.fields(data)
+            if fields and not self.private_input.allow_screenshot(fields):
                 self.invalidate()
                 return False
         return True
@@ -1025,6 +1026,7 @@ class RestrictedProvider:
             on_hidden_display = getattr(self.driver, 'display_id', None) is not None
             if not on_hidden_display and not getattr(self.driver, 'url', None) and data['phone_state']['packageName'] not in self.expected and await screen_lock_state(self.driver) in ('locked','screen_off'):
                 self.latch.fail('运行中手机熄屏或锁屏，已停止操作。请点亮并解锁手机后重新发起任务。')
+            raw_data = data
             if self.private_input:
                 data = await self.private_input.observe(data)
                 if data is None:
@@ -1085,7 +1087,11 @@ class RestrictedProvider:
                     raise HumanVerification('human_verification: ' + pause_ctx['summary'])
             else:
                 self._login_wall_streak = 0
-            self.last_raw_tree = None if (self.private_input and self.private_input.protected) else data
+            self.last_raw_tree = (
+                None
+                if (self.private_input and (self.private_input.protected or not self.private_input.last_frame_clean))
+                else raw_data
+            )
             print('PA_PROGRESS 目标应用界面读取完成', file=sys.stderr, flush=True)
             self.recent = (self.recent + [ui])[-3:]
             return ui
@@ -1561,6 +1567,9 @@ async def execute(req, trace=None):
                 raise RecoverableObservation('目标不是可编辑输入框；未输入。请先点击输入框或地址搜索栏，等它变成可编辑后再输入。')
             check_preview(ui, 'type', text=text, node=node)
             ctx.ui = ui
+            # Text the agent typed came from the task, not from the phone: it never makes a page private.
+            if provider.private_input is not None and text.strip():
+                provider.private_input.typed.add(text.strip())
             # Input may now be personal data: log only its length.
             print(f'PA_PROGRESS 输入文字：{len(text)}字', file=sys.stderr, flush=True)
             return await latch.action(lambda: actions.type_text(text, index=None, clear=clear, ctx=ctx), 'type')
