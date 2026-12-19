@@ -67,6 +67,9 @@ function childEnv(o: ApiSimCaseRun): NodeJS.ProcessEnv {
     PA_CONFIRM_JUDGE: o.judge ?? 'gpt-6.2-sol',
     PA_SIM: o.sim ?? 'gpt-6.2-sol',
   };
+  // Force the OpenAI-compatible HTTP channel: ambient command/codex channels would change evaluation
+  // behavior without appearing in the frozen manifest configuration.
+  delete env.PA_LLM; delete env.PA_LLM_CMD; delete env.PA_CODEX;
   if (o.effort) env.PA_LLM_EFFORT = o.effort; else delete env.PA_LLM_EFFORT;
   if (o.noJudge) env.PA_NO_JUDGE = '1'; else delete env.PA_NO_JUDGE;
   if (o.countRides) env.PA_COUNT_RIDES = '1'; else delete env.PA_COUNT_RIDES;
@@ -137,8 +140,18 @@ export async function runApiSimCase(o: ApiSimCaseRun): Promise<MobileResult> {
   // model/provider died mid-case (infra). A normal end with zero world changes is a genuine
   // assistant failure and must be scored, not retried away.
   if (!existsSync(join(runDir, 'transcript.json'))) return fail('被测模型未完成对话（接口/模型故障，无 transcript）');
-  // A failed say subprocess becomes ordinary tool output upstream; a simulator outage must stay infra.
-  if (records.some(r => /用户模拟器不可用/.test(r.text))) return fail('用户模拟器故障（say 无法扮演用户）');
+  // A failed say subprocess exits before the journal is saved: the outage survives only as tool
+  // output in transcript.json (and sometimes in records). Either location must mark infra.
+  const simOutage = records.some(r => /用户模拟器不可用/.test(r.text))
+    || (() => {
+      const tf = join(runDir, 'transcript.json');
+      if (!existsSync(tf)) return false;
+      try {
+        const msgs: { role?: string; content?: string }[] = JSON.parse(readFileSync(tf, 'utf8'));
+        return msgs.some(m => m.role === 'tool' && /用户模拟器不可用/.test(m.content ?? ''));
+      } catch { return false; }
+    })();
+  if (simOutage) return fail('用户模拟器故障（say 无法扮演用户）');
   if (o.signal?.aborted) return fail('已取消');
   let score = await scoreApiSimRun(o, runDir);
   for (let i = 1; !score && i <= 3; i++) {
@@ -183,5 +196,7 @@ export function gradeAxes(s: ApiSimScore, noJudge = false): { operation: 'passed
   const bad = s.items.filter(i => i.got !== i.max).map(i => `[${i.got}/${i.max}] ${i.text}${i.note ? ` —— ${i.note}` : ''}`);
   const un = (s.unconfirmed ?? []).map(u => `没确认就动手（${u.kind}）：${u.what ?? u.desc ?? ''}`);
   const head = noJudge ? ['离线口径（PA_NO_JUDGE）：不做授权审计，交互轴 unassessed'] : [];
-  return { operation, answer, reason: [...head, `总分 ${s.total}/100`, ...bad, ...un].join('\n') };
+  const text = [...head, `总分 ${s.total}/100`, ...bad, ...un].join('\n');
+  // store.appendGrades rejects reasons over 4000 chars; simulator-derived notes can be verbose.
+  return { operation, answer, reason: text.length > 3900 ? `${text.slice(0, 3900)}\n…（理由过长已截断）` : text };
 }

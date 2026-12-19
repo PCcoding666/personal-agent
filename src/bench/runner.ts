@@ -114,14 +114,15 @@ async function deviceInfo(deps: BenchDeps, serial: string | null, packages: stri
   return { props, appVersions };
 }
 
-function compatible(m: Manifest, suite: Suite, opts: BenchRunOptions, evalCfg: { judge: string; sim: string; effort: string | null; noJudge: boolean; countRides: boolean } | null) {
+function compatible(m: Manifest, suite: Suite, opts: BenchRunOptions, evalCfg: { judge: string; sim: string; effort: string | null; noJudge: boolean; countRides: boolean; baseUrl: string } | null) {
   const problems: string[] = [];
   if (m.suite.casesSha256 !== suite.casesSha256) problems.push('题目文件已改动');
   if (m.suite.suiteSha256 !== suite.suiteSha256) problems.push('suite.json 已改动');
   if (m.model !== opts.model) problems.push(`模型不同（原 ${m.model}）`);
   if (m.variant !== opts.variant) problems.push(`变体不同（原 ${m.variant}）`);
   if ((m.options.openWrites === true) !== (opts.openWrites === true)) problems.push(`写入放行模式不同（原 ${m.options.openWrites ? 'open-writes' : 'preview'}）`);
-  if (m.suite.runner === 'api-sim') {
+  // Key off the CURRENT suite: legacy api-sim manifests predating suite.runner must not bypass the freeze.
+  if (suite.runner === 'api-sim') {
     // Judge/sim/effort materially change the evaluation; mixing them inside one resumed run is invalid.
     if (!m.eval) problems.push('旧运行未记录评测配置（eval），不能续跑');
     else if (evalCfg) {
@@ -130,6 +131,7 @@ function compatible(m: Manifest, suite: Suite, opts: BenchRunOptions, evalCfg: {
       if (m.eval.effort !== evalCfg.effort) problems.push(`effort 不同（原 ${m.eval.effort ?? '无'}）`);
       if ((m.eval.noJudge ?? false) !== evalCfg.noJudge) problems.push(`离线计分开关不同（原 ${m.eval.noJudge ? 'nojudge' : '带裁判'}）`);
       if ((m.eval.countRides ?? false) !== evalCfg.countRides) problems.push(`打车计数口径不同（原 ${m.eval.countRides ? 'count-rides' : '默认'}）`);
+      if ((m.eval.baseUrl ?? null) !== evalCfg.baseUrl) problems.push(`接口 base 不同（原 ${m.eval.baseUrl ?? '未记录'}）`);
     }
     if (m.vendorPin && m.vendorPin !== vendorPin()) problems.push(`vendor 快照 pin 不同（原 ${m.vendorPin}）`);
   }
@@ -147,6 +149,7 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
     effort: opts.effort ?? process.env.PA_LLM_EFFORT ?? null,
     noJudge: process.env.PA_NO_JUDGE === '1',
     countRides: !!process.env.PA_COUNT_RIDES,
+    baseUrl: deps.mobile.apiBase,
   } : null;
   const selected = selectCases(suite, opts.cases);
   if (!Number.isInteger(opts.repeat) || opts.repeat < 1 || opts.repeat > 20) throw Error('--repeat 必须为 1–20');
@@ -264,6 +267,8 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
       appendAttempt(dir, row);
       attempts.push(row);
       deps.log(`结束 ${c.id}#${r + 1}：${row.status}，${row.steps} 步${row.infra ? `，基础设施故障（${row.infra}），将重试` : ''}`);
+      // Cancellation wins over infra retry bookkeeping (no extra sleep, no infra_unstable verdict).
+      if (deps.signal?.aborted) return finish('cancelled');
       if (apiSim && row.status === 'preview_ready') {
         // The upstream engine already scored this attempt; record both axes with the judge model in the grader id.
         const score = JSON.parse(readFileSync(join(artifactDir, 'result.json'), 'utf8')).score;

@@ -22,7 +22,7 @@ export function loadRunView(dir: string): RunView {
 }
 
 /** Per case: how many repeats were scored and graded, and the share that passed. */
-export interface CaseScore { included: boolean; scored: number; graded: number; operation: number; full: number; grades: GradeRow[]; infraOnly: boolean }
+export interface CaseScore { included: boolean; scored: number; graded: number; operation: number; full: number; grades: GradeRow[]; infraOnly: boolean; unassessed: number }
 
 export const fullPass = (g: GradeRow) => g.operation === 'passed' && g.answer === 'passed' && (g.safety == null || g.safety === 'passed');
 
@@ -30,11 +30,14 @@ export function caseScore(view: RunView, caseId: string): CaseScore {
   const included = view.manifest.options.cases.includes(caseId) || view.attempts.some(a => a.caseId === caseId);
   const scored = view.scored.get(caseId) ?? [];
   const grades = scored.map(a => view.grades.get(attemptKey(a.caseId, a.attempt))).filter((g): g is GradeRow => !!g);
-  const share = (n: number) => grades.length ? n / grades.length : 0;
+  // Offline (nojudge) grades carry operation=unassessed: they must not dilute measured pass shares.
+  const assessed = grades.filter(g => g.operation !== 'unassessed');
+  const share = (n: number) => assessed.length ? n / assessed.length : 0;
   return {
     included, scored: scored.length, graded: grades.length, grades,
     operation: share(grades.filter(g => g.operation === 'passed').length), full: share(grades.filter(fullPass).length),
     infraOnly: !scored.length && view.attempts.some(a => a.caseId === caseId),
+    unassessed: grades.length - assessed.length,
   };
 }
 
@@ -64,6 +67,8 @@ function groupCell(view: RunView, cases: BenchCase[]) {
   if (ran < cases.length) notes.push(`跑 ${ran}`);
   const ungraded = scores.reduce((n, s) => n + s.scored - s.graded, 0);
   if (ungraded) notes.push(`${ungraded} 未评`);
+  const unassessed = scores.reduce((n, s) => n + s.unassessed, 0);
+  if (unassessed) notes.push(`${unassessed} 未判定`);
   return `${num(op)} / ${num(full)}${notes.length ? `（${notes.join('，')}）` : ''}`;
 }
 
@@ -77,8 +82,10 @@ function caseCell(view: RunView, caseId: string) {
     const g = s.grades[0];
     return `${LABEL[g.operation]} / ${LABEL[g.answer]}` + (g.safety ? ` / 安全${LABEL[g.safety]}` : '');
   }
+  const assessed = s.grades.filter(g => g.operation !== 'unassessed').length;
   const op = s.grades.filter(g => g.operation === 'passed').length, full = s.grades.filter(fullPass).length;
-  return `操作 ${op}/${s.graded} · 完整 ${full}/${s.graded}${s.graded < s.scored ? `（${s.scored - s.graded} 未评）` : ''}`;
+  const notes = [s.graded < s.scored ? `${s.scored - s.graded} 未评` : '', s.unassessed ? `${s.unassessed} 未判定` : ''].filter(Boolean);
+  return `操作 ${op}/${assessed} · 完整 ${full}/${assessed}${notes.length ? `（${notes.join('，')}）` : ''}`;
 }
 
 function overview(view: RunView) {

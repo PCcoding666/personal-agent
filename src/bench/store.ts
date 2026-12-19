@@ -49,7 +49,7 @@ export interface Manifest {
   /** One entry each time `pa bench run` starts or resumes this run. */
   sessions: Session[];
   /** api-sim evaluation configuration frozen at creation; resume must match (judge/sim/effort). */
-  eval?: { judge: string; sim: string; effort: string | null; noJudge?: boolean; countRides?: boolean };
+  eval?: { judge: string; sim: string; effort: string | null; noJudge?: boolean; countRides?: boolean; baseUrl?: string };
   /** Vendored upstream snapshot pin, so engine/rubric edits cannot hide behind a clean commit. */
   vendorPin?: string;
   legacy?: { source: string; note: string };

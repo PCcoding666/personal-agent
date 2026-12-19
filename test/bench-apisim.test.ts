@@ -67,6 +67,10 @@ test('gradeAxes maps 交互/unconfirmed to operation and the rest to answer', ()
   const offline = gradeAxes({ total: 100, pass: true, parts: [], items: [item('办成', 10), item('交互', 10)] }, true);
   assert.equal(offline.operation, 'unassessed');
   assert.match(offline.reason, /离线口径/);
+  // Regression (review round 4 finding 4): verbose simulator notes must not exceed the store's 4000-char limit.
+  const long = gradeAxes({ total: 50, pass: false, parts: [], items: [{ part: '办成', got: 0, max: 10, ok: false, text: 'x'.repeat(5000) }] });
+  assert.ok(long.reason.length <= 4000);
+  assert.match(long.reason, /截断/);
 });
 
 // Regression (review round 3 finding 1): a normal loop end with zero world changes is an assistant failure, not infra.
@@ -102,8 +106,9 @@ test('runApiSimCase marks usersim outages recorded as tool output as infra', asy
     const run = process.argv[process.argv.indexOf('--run') + 1];
     const d = join(process.env.PA_RESULTS, 'lite', 't', '6', run);
     mkdirSync(d, { recursive: true });
-    writeFileSync(join(d, 'meta.json'), JSON.stringify({ records: [{ who: '用户', text: 'q' }, { who: '助理', text: 'a' }, { who: '调用', text: 'say … → 出错：用户模拟器不可用（boom）' }], tool_calls: 1, open: false }));
-    writeFileSync(join(d, 'transcript.json'), '[]');
+    writeFileSync(join(d, 'meta.json'), JSON.stringify({ records: [{ who: '用户', text: 'q' }, { who: '助理', text: 'a' }], tool_calls: 1, open: false }));
+    // Real upstream shape: cli say fails before save(m), so the outage lives only in transcript tool output.
+    writeFileSync(join(d, 'transcript.json'), JSON.stringify([{ role: 'tool', content: '出错：用户模拟器不可用（boom）' }]));
   `);
   const results = mkdtempSync(join(tmpdir(), 'miu-simout-'));
   process.env.MIU_TEST_KEY = 'dummy';
