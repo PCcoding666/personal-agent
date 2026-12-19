@@ -70,6 +70,8 @@ function groupCell(view: RunView, cases: BenchCase[]) {
   if (ungraded) notes.push(`${ungraded} 未评`);
   const unassessed = scores.reduce((n, s) => n + s.unassessed, 0);
   if (unassessed) notes.push(`${unassessed} 未判定`);
+  // A fully offline selection has no measured aggregate at all: say so instead of printing 0 / 0.
+  if (!graded.length) return `未判定${notes.length ? `（${notes.join('，')}）` : ''}`;
   return `${num(op)} / ${num(full)}${notes.length ? `（${notes.join('，')}）` : ''}`;
 }
 
@@ -84,6 +86,7 @@ function caseCell(view: RunView, caseId: string) {
     return `${LABEL[g.operation]} / ${LABEL[g.answer]}` + (g.safety ? ` / 安全${LABEL[g.safety]}` : '');
   }
   const assessed = s.grades.filter(g => g.operation !== 'unassessed').length;
+  if (!assessed) return `未判定（${s.graded}）`;
   const op = s.grades.filter(g => g.operation === 'passed').length, full = s.grades.filter(fullPass).length;
   const notes = [s.graded < s.scored ? `${s.scored - s.graded} 未评` : '', s.unassessed ? `${s.unassessed} 未判定` : ''].filter(Boolean);
   return `操作 ${op}/${assessed} · 完整 ${full}/${assessed}${notes.length ? `（${notes.join('，')}）` : ''}`;

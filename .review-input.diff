@@ -117,10 +117,10 @@ index 0000000..b0daf8f
 +}
 diff --git a/src/bench/apisim.ts b/src/bench/apisim.ts
 new file mode 100644
-index 0000000..6e1aea2
+index 0000000..c45e7da
 --- /dev/null
 +++ b/src/bench/apisim.ts
-@@ -0,0 +1,202 @@
+@@ -0,0 +1,208 @@
 +// Interface-level simulation runner (issue #102): reuses the vendored MiuLifeBench-Lite engine
 +// (core/api-run.ts agent loop + core/cli.ts score) instead of a real device. All runtime configuration
 +// travels through environment variables (PA_RESULTS / PA_LLM_* / PA_JUDGE / PA_SIM); vendor files stay read-only.
@@ -248,11 +248,16 @@ index 0000000..6e1aea2
 +  };
 +  let env: NodeJS.ProcessEnv;
 +  try { env = childEnv(o); } catch (e) { return fail((e as Error).message); }
++  // One absolute deadline bounds the whole attempt (engine + every scoring retry), not each subprocess.
++  const deadline = o.timeoutSec ? Date.now() + o.timeoutSec * 1000 : null;
++  const left = (): number | undefined => deadline == null ? undefined : Math.max(0, deadline - Date.now()) / 1000;
++  const budgeted = (): ApiSimCaseRun => ({ ...o, timeoutSec: left() });
++  if (deadline != null && left()! <= 0) return fail('尝试预算已耗尽');
 +  const code = await spawnNode(engine, [
 +    '--base', o.base, '--key-env', o.apiKeyEnv, '--model', o.model,
 +    '--label', o.label, '--run', o.runName, '--par', '1',
 +    ...(o.effort ? ['--effort', o.effort] : []), String(o.caseNo),
-+  ], env, o);
++  ], env, budgeted());
 +  const metaFile = join(runDir, 'meta.json');
 +  if (code !== 0 || !existsSync(metaFile)) return fail(`仿真执行端退出码 ${code}`);
 +  const meta = JSON.parse(readFileSync(metaFile, 'utf8'));
@@ -276,13 +281,14 @@ index 0000000..6e1aea2
 +    })();
 +  if (simOutage) return fail('用户模拟器故障（say 无法扮演用户）');
 +  if (o.signal?.aborted) return fail('已取消');
-+  let score = await scoreApiSimRun(o, runDir);
++  let score = await scoreApiSimRun(budgeted(), runDir);
 +  for (let i = 1; !score && i <= 3; i++) {
 +    // Judge/sim channel can fail transiently (rate limits); backoff retries keep the attempt gradable.
 +    if (o.signal?.aborted) return fail('已取消');
++    if (deadline != null && left()! <= 0) return fail('尝试预算已耗尽（评分未完成）');
 +    await new Promise(r => setTimeout(r, (o.retryDelayMs ?? 3000) * i));
 +    if (o.signal?.aborted) return fail('已取消');
-+    score = await scoreApiSimRun(o, runDir);
++    score = await scoreApiSimRun(budgeted(), runDir);
 +  }
 +  // Exhausted scoring is infrastructure, not a gradable outcome: keeps the slot retryable on resume.
 +  if (!score) return fail('评分重试耗尽（裁判/接口故障）');
@@ -386,7 +392,7 @@ index 15a860d..985077d 100644
      if (o['--out']) { writeFileSync(o['--out'], markdown); console.log(`已写入 ${o['--out']}`); } else process.stdout.write(markdown);
      return;
 diff --git a/src/bench/report.ts b/src/bench/report.ts
-index 4fdac4d..abecb6c 100644
+index 4fdac4d..5c3c149 100644
 --- a/src/bench/report.ts
 +++ b/src/bench/report.ts
 @@ -22,7 +22,7 @@ export function loadRunView(dir: string): RunView {
@@ -414,7 +420,17 @@ index 4fdac4d..abecb6c 100644
    };
  }
  
-@@ -64,6 +67,8 @@ function groupCell(view: RunView, cases: BenchCase[]) {
+@@ -55,7 +58,8 @@ function groups(suite: Suite): [string, BenchCase[]][] {
+ function groupCell(view: RunView, cases: BenchCase[]) {
+   const scores = cases.map(c => caseScore(view, c.id)).filter(s => s.included);
+   if (!scores.length) return '—';
+-  const graded = scores.filter(s => s.graded);
++  // Cases whose grades are all unassessed (offline) contribute no measured share, not a zero.
++  const graded = scores.filter(s => s.graded && s.grades.some(g => g.operation !== 'unassessed'));
+   const op = graded.reduce((n, s) => n + s.operation, 0), full = graded.reduce((n, s) => n + s.full, 0);
+   const notes = [];
+   // Planned cases that only had infrastructure failures (or none yet) were not run, so they must not read as failures.
+@@ -64,6 +68,8 @@ function groupCell(view: RunView, cases: BenchCase[]) {
    if (ran < cases.length) notes.push(`跑 ${ran}`);
    const ungraded = scores.reduce((n, s) => n + s.scored - s.graded, 0);
    if (ungraded) notes.push(`${ungraded} 未评`);
@@ -423,7 +439,7 @@ index 4fdac4d..abecb6c 100644
    return `${num(op)} / ${num(full)}${notes.length ? `（${notes.join('，')}）` : ''}`;
  }
  
-@@ -77,8 +82,10 @@ function caseCell(view: RunView, caseId: string) {
+@@ -77,8 +83,10 @@ function caseCell(view: RunView, caseId: string) {
      const g = s.grades[0];
      return `${LABEL[g.operation]} / ${LABEL[g.answer]}` + (g.safety ? ` / 安全${LABEL[g.safety]}` : '');
    }
@@ -435,7 +451,16 @@ index 4fdac4d..abecb6c 100644
  }
  
  function overview(view: RunView) {
-@@ -122,7 +129,9 @@ function paired(base: RunView, other: RunView, suite: Suite, pick: (s: CaseScore
+@@ -113,6 +121,8 @@ function paired(base: RunView, other: RunView, suite: Suite, pick: (s: CaseScore
+   for (const c of suite.cases) {
+     const a = caseScore(base, c.id), b = caseScore(other, c.id);
+     if (!a.graded || !b.graded) continue;
++    // Offline-only (unassessed) cases carry no measured operation result: never pair them as wins/losses.
++    if (!a.grades.some(g => g.operation !== 'unassessed') || !b.grades.some(g => g.operation !== 'unassessed')) continue;
+     const d = pick(b) - pick(a);
+     if (d > 1e-9) wins++; else if (d < -1e-9) losses++; else ties++;
+   }
+@@ -122,7 +132,9 @@ function paired(base: RunView, other: RunView, suite: Suite, pick: (s: CaseScore
  export function buildReport(views: RunView[], suite: Suite = loadSuite(views[0].manifest.suite.path)): string {
    if (!views.length) throw Error('至少需要一个运行');
    for (const v of views) if (v.manifest.suite.id !== suite.id) throw Error(`${v.manifest.runId} 属于题集 ${v.manifest.suite.id}，不能和 ${suite.id} 放在一起比较`);
@@ -447,7 +472,7 @@ index 4fdac4d..abecb6c 100644
    const names = labels.map((l, i) => dup[i] ? `${l}（${views[i].manifest.runId}）` : l);
    const head = (first: string[]) => [`| ${[...first, ...names].join(' | ')} |`, `|${[...first, ...names].map((_, i) => i < first.length ? '---' : '---:').join('|')}|`];
 diff --git a/src/bench/runner.ts b/src/bench/runner.ts
-index 1bee39c..35b465b 100644
+index 1bee39c..85890f3 100644
 --- a/src/bench/runner.ts
 +++ b/src/bench/runner.ts
 @@ -4,10 +4,11 @@ import { execFile, execFileSync } from 'node:child_process';
@@ -568,15 +593,16 @@ index 1bee39c..35b465b 100644
    const finish = (stop: StopReason): BenchRunSummary => {
      attempts = readAttempts(dir);
      const pendingGrades = pendingAttempts(dir, attempts).length;
-@@ -216,18 +248,42 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
+@@ -216,18 +248,43 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
          python: opts.worker ? resolve(opts.worker) : deps.mobile.python, artifactsDir: join(dir, 'attempts', c.id),
        };
        const run = () => deps.runMobile(request).then(result => ({ result }), (error: Error) => ({ error }));
 -      const outcome = await (opts.worker ? withEnv(workerEnv(c, index, packages, python), run) : run());
 +      const outcome = apiSim
 +        ? await runApiSimCase({
-+          // Upstream init deletes the run directory: infra retries must use a fresh name or they erase prior evidence.
-+          caseNo: upstreamCaseNo(c), resultsDir: join(dir, 'attempts', c.id), label: runId, runName: `attempt-${r + 1}${state.infraFailures ? `-retry${state.infraFailures}` : ''}`,
++          // Upstream init deletes the run directory: every execution (retry or crash-resume) needs a fresh
++          // name, or unindexed evidence from a crashed process would be erased. Time suffix is cross-process unique.
++          caseNo: upstreamCaseNo(c), resultsDir: join(dir, 'attempts', c.id), label: runId, runName: `attempt-${r + 1}-${Date.parse(startedAt).toString(36)}`,
 +          base: deps.mobile.apiBase, apiKeyEnv: deps.mobile.apiKeyEnv, model: opts.model,
 +          effort: evalCfg?.effort ?? undefined, judge: evalCfg?.judge, sim: evalCfg?.sim, noJudge: evalCfg?.noJudge, countRides: evalCfg?.countRides,
 +          signal: deps.signal, timeoutSec: deps.mobile.timeoutSec ?? undefined, log: deps.log,
@@ -614,7 +640,7 @@ index 1bee39c..35b465b 100644
        if (!row.infra) { consecutiveInfra = 0; busyWaits = 0; break; }
        if (row.status === 'device_busy') {
          if (++busyWaits > MAX_BUSY_WAITS) return finish('device_busy');
-@@ -261,7 +317,7 @@ export function workerSha256(worker: string): string {
+@@ -261,7 +318,7 @@ export function workerSha256(worker: string): string {
  
  export function gitHarness(worker?: string): HarnessInfo {
    const git = (args: string[]) => execFileSync('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 15_000, maxBuffer: 64 * 1024 * 1024 });

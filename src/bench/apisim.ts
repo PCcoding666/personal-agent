@@ -128,7 +128,8 @@ export async function runApiSimCase(o: ApiSimCaseRun): Promise<MobileResult> {
   // One absolute deadline bounds the whole attempt (engine + every scoring retry), not each subprocess.
   const deadline = o.timeoutSec ? Date.now() + o.timeoutSec * 1000 : null;
   const left = (): number | undefined => deadline == null ? undefined : Math.max(0, deadline - Date.now()) / 1000;
-  const budgeted = (): ApiSimCaseRun => ({ ...o, timeoutSec: left() });
+  // spawnNode treats 0 as "no timeout": floor the remaining budget so an exhausted deadline kills fast.
+  const budgeted = (): ApiSimCaseRun => { const l = left(); return { ...o, timeoutSec: l == null ? undefined : Math.max(l, 0.05) }; };
   if (deadline != null && left()! <= 0) return fail('尝试预算已耗尽');
   const code = await spawnNode(engine, [
     '--base', o.base, '--key-env', o.apiKeyEnv, '--model', o.model,
@@ -158,6 +159,7 @@ export async function runApiSimCase(o: ApiSimCaseRun): Promise<MobileResult> {
     })();
   if (simOutage) return fail('用户模拟器故障（say 无法扮演用户）');
   if (o.signal?.aborted) return fail('已取消');
+  if (deadline != null && left()! <= 0) return fail('尝试预算已耗尽（评分未完成）');
   let score = await scoreApiSimRun(budgeted(), runDir);
   for (let i = 1; !score && i <= 3; i++) {
     // Judge/sim channel can fail transiently (rate limits); backoff retries keep the attempt gradable.
