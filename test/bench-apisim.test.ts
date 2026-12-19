@@ -88,6 +88,45 @@ test('cli init -> adapter score pipeline works offline with PA_NO_JUDGE=1', asyn
   }
 });
 
+// Regression (review #102 finding 2): api-run exits 0 on model errors; an untouched world must be infra, not a scored failure.
+test('runApiSimCase classifies an untouched world (model failure, exit 0) as infra error', async () => {
+  const vendor = mkdtempSync(join(tmpdir(), 'miu-fakevendor-'));
+  mkdirSync(join(vendor, 'core'), { recursive: true });
+  writeFileSync(join(vendor, 'core', 'api-run.ts'), `
+    import { mkdirSync, writeFileSync } from 'node:fs'; import { join } from 'node:path';
+    const dir = join(process.env.PA_RESULTS, 'lite', 't', '6', 'r1');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'meta.json'), JSON.stringify({ records: [{ who: '用户', text: 'q' }], tool_calls: 0 }));
+  `);
+  const results = mkdtempSync(join(tmpdir(), 'miu-modelerr-'));
+  process.env.MIU_TEST_KEY = 'dummy';
+  try {
+    const r = await runApiSimCase({ vendorDir: vendor, caseNo: 6, resultsDir: results, label: 't', runName: 'r1', base: 'http://localhost:1', apiKeyEnv: 'MIU_TEST_KEY', model: 'test' });
+    assert.equal(r.status, 'error');
+    assert.match(r.summary, /未产生任何助理记录/);
+  } finally { delete process.env.MIU_TEST_KEY; }
+});
+
+// Regression (review #102 finding 3): exhausted scoring retries must stay infra so resume retries the slot.
+test('runApiSimCase treats exhausted scoring as infra error, not incomplete', async () => {
+  const vendor = mkdtempSync(join(tmpdir(), 'miu-fakevendor2-'));
+  mkdirSync(join(vendor, 'core'), { recursive: true });
+  writeFileSync(join(vendor, 'core', 'api-run.ts'), `
+    import { mkdirSync, writeFileSync } from 'node:fs'; import { join } from 'node:path';
+    const dir = join(process.env.PA_RESULTS, 'lite', 't', '6', 'r1');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'meta.json'), JSON.stringify({ records: [{ who: '用户', text: 'q' }, { who: '助理', text: 'a' }], tool_calls: 1 }));
+  `);
+  writeFileSync(join(vendor, 'core', 'cli.ts'), 'process.exit(1);');
+  const results = mkdtempSync(join(tmpdir(), 'miu-scorefail-'));
+  process.env.MIU_TEST_KEY = 'dummy';
+  try {
+    const r = await runApiSimCase({ vendorDir: vendor, caseNo: 6, resultsDir: results, label: 't', runName: 'r1', base: 'http://localhost:1', apiKeyEnv: 'MIU_TEST_KEY', model: 'test', retryDelayMs: 5 });
+    assert.equal(r.status, 'error');
+    assert.match(r.summary, /评分重试耗尽/);
+  } finally { delete process.env.MIU_TEST_KEY; }
+});
+
 test('runApiSimCase without credentials records an infra error with evidence instead of crashing', async () => {
   const results = mkdtempSync(join(tmpdir(), 'miu-nokey-'));
   delete process.env.MIU_TEST_KEY;

@@ -48,6 +48,10 @@ export interface Manifest {
   options: { cases: string[]; repeat: number; maxInfraRetries: number; maxSteps: number | null; timeoutSec: number | null; vision?: boolean; dynamicSteps?: boolean; openWrites?: boolean };
   /** One entry each time `pa bench run` starts or resumes this run. */
   sessions: Session[];
+  /** api-sim evaluation configuration frozen at creation; resume must match (judge/sim/effort). */
+  eval?: { judge: string | null; sim: string | null; effort: string | null };
+  /** Vendored upstream snapshot pin, so engine/rubric edits cannot hide behind a clean commit. */
+  vendorPin?: string;
   legacy?: { source: string; note: string };
 }
 

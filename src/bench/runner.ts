@@ -4,7 +4,7 @@ import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import type { MobileOptions, MobileRequest, MobileResult } from '../mobile/runtime.ts';
-import { gradeAxes, runApiSimCase, upstreamCaseNo } from './apisim.ts';
+import { gradeAxes, runApiSimCase, upstreamCaseNo, vendorPin } from './apisim.ts';
 import { attemptRow, rawFromRun } from './classify.ts';
 import { caseGoal, loadSuite, selectCases, sha256, type BenchCase, type Suite } from './suite.ts';
 import {
@@ -121,6 +121,13 @@ function compatible(m: Manifest, suite: Suite, opts: BenchRunOptions) {
   if (m.model !== opts.model) problems.push(`模型不同（原 ${m.model}）`);
   if (m.variant !== opts.variant) problems.push(`变体不同（原 ${m.variant}）`);
   if ((m.options.openWrites === true) !== (opts.openWrites === true)) problems.push(`写入放行模式不同（原 ${m.options.openWrites ? 'open-writes' : 'preview'}）`);
+  if (m.suite.runner === 'api-sim') {
+    // Judge/sim/effort materially change the evaluation; mixing them inside one resumed run is invalid.
+    const ev = m.eval ?? { judge: null, sim: null, effort: null };
+    if (ev.judge !== (opts.judge ?? null)) problems.push(`裁判模型不同（原 ${ev.judge ?? '上游默认'}）`);
+    if (ev.sim !== (opts.sim ?? null)) problems.push(`用户模拟器不同（原 ${ev.sim ?? '上游默认'}）`);
+    if (ev.effort !== (opts.effort ?? null)) problems.push(`effort 不同（原 ${ev.effort ?? '无'}）`);
+  }
   if (problems.length) throw Error(`不能续跑 ${m.runId}：${problems.join('；')}。请用新的运行名。`);
 }
 
@@ -165,6 +172,7 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
   const manifest: Manifest = existing ?? {
     schema: SCHEMA, runId, createdAt: session.startedAt,
     suite: { id: suite.id, path: suite.path, casesSha256: suite.casesSha256, suiteSha256: suite.suiteSha256, ...(apiSim ? { runner: 'api-sim' as const } : {}) },
+    ...(apiSim ? { eval: { judge: opts.judge ?? null, sim: opts.sim ?? null, effort: opts.effort ?? null }, vendorPin: vendorPin() } : {}),
     model: opts.model, variant: opts.variant,
     options: { cases: caseIds, repeat, maxInfraRetries: opts.maxInfraRetries, maxSteps: deps.mobile.maxSteps ?? null, timeoutSec: deps.mobile.timeoutSec ?? null, vision: deps.mobile.vision === true, dynamicSteps, openWrites: opts.openWrites === true },
     sessions: [],
@@ -225,7 +233,8 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
       const run = () => deps.runMobile(request).then(result => ({ result }), (error: Error) => ({ error }));
       const outcome = apiSim
         ? await runApiSimCase({
-          caseNo: upstreamCaseNo(c), resultsDir: join(dir, 'attempts', c.id), label: runId, runName: `attempt-${r + 1}`,
+          // Upstream init deletes the run directory: infra retries must use a fresh name or they erase prior evidence.
+          caseNo: upstreamCaseNo(c), resultsDir: join(dir, 'attempts', c.id), label: runId, runName: `attempt-${r + 1}${state.infraFailures ? `-retry${state.infraFailures}` : ''}`,
           base: deps.mobile.apiBase, apiKeyEnv: deps.mobile.apiKeyEnv, model: opts.model,
           effort: opts.effort, judge: opts.judge, sim: opts.sim,
           signal: deps.signal, timeoutSec: deps.mobile.timeoutSec ?? undefined, log: deps.log,
@@ -249,7 +258,7 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
           appendGrades(dir, [{
             schema: SCHEMA, caseId: c.id, attempt: row.attempt, operation: ax.operation, answer: ax.answer, reason: ax.reason,
             evidence: ['score.json'],
-            grader: { kind: score.judged?.length ? 'llm' : 'rule', id: `miu:${opts.judge ?? 'nojudge'}` },
+            grader: { kind: score.judged?.length ? 'llm' : 'rule', id: process.env.PA_NO_JUDGE ? 'miu:nojudge' : `miu:${opts.judge ?? 'gpt-6.2-sol'}` },
             gradedAt: deps.now().toISOString(),
           }]);
         }
@@ -288,7 +297,7 @@ export function workerSha256(worker: string): string {
 
 export function gitHarness(worker?: string): HarnessInfo {
   const git = (args: string[]) => execFileSync('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 15_000, maxBuffer: 64 * 1024 * 1024 });
-  const paths = ['src', 'scripts', 'benchmarks'];
+  const paths = ['src', 'scripts', 'benchmarks', 'vendor'];
   let gitCommit: string | null = null, gitDirty: boolean | null = null, diffSha256: string | null = null;
   try {
     gitCommit = git(['rev-parse', 'HEAD']).trim();

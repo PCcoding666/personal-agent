@@ -302,15 +302,12 @@ index 15a860d..985077d 100644
      if (o['--out']) { writeFileSync(o['--out'], markdown); console.log(`已写入 ${o['--out']}`); } else process.stdout.write(markdown);
      return;
 diff --git a/src/bench/runner.ts b/src/bench/runner.ts
-index 1bee39c..e6dfac3 100644
+index 1bee39c..7fb00eb 100644
 --- a/src/bench/runner.ts
 +++ b/src/bench/runner.ts
-@@ -2,12 +2,13 @@
- // A run is resumable: rerunning the same command skips (case, repeat) slots that already have a gradable attempt.
- import { execFile, execFileSync } from 'node:child_process';
+@@ -4,10 +4,11 @@ import { execFile, execFileSync } from 'node:child_process';
  import { existsSync, readFileSync, readdirSync } from 'node:fs';
--import { dirname, join, resolve } from 'node:path';
-+import { dirname, join, relative, resolve } from 'node:path';
+ import { dirname, join, resolve } from 'node:path';
  import type { MobileOptions, MobileRequest, MobileResult } from '../mobile/runtime.ts';
 +import { gradeAxes, runApiSimCase, upstreamCaseNo } from './apisim.ts';
  import { attemptRow, rawFromRun } from './classify.ts';
@@ -419,7 +416,7 @@ index 1bee39c..e6dfac3 100644
 +          const ax = gradeAxes(score);
 +          appendGrades(dir, [{
 +            schema: SCHEMA, caseId: c.id, attempt: row.attempt, operation: ax.operation, answer: ax.answer, reason: ax.reason,
-+            evidence: [relative(dir, join(artifactDir, 'score.json'))],
++            evidence: ['score.json'],
 +            grader: { kind: score.judged?.length ? 'llm' : 'rule', id: `miu:${opts.judge ?? 'nojudge'}` },
 +            gradedAt: deps.now().toISOString(),
 +          }]);

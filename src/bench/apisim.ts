@@ -27,7 +27,16 @@ export interface ApiSimCaseRun {
   sim?: string;
   signal?: AbortSignal;
   timeoutSec?: number;
+  /** Backoff base for scoring retries (tests use a small value). */
+  retryDelayMs?: number;
   log?: (line: string) => void;
+}
+
+/** Upstream snapshot pin recorded in run manifests so vendored-engine edits cannot hide behind a clean commit. */
+export function vendorPin(vendor: string = VENDOR_DIR): string {
+  const f = join(vendor, 'PIN.md');
+  const m = existsSync(f) ? readFileSync(f, 'utf8').match(/`([0-9a-f]{7,40})`/) : null;
+  return m?.[1] ?? 'unknown';
 }
 
 export function upstreamCaseNo(c: BenchCase): number {
@@ -56,12 +65,15 @@ function childEnv(o: ApiSimCaseRun): NodeJS.ProcessEnv {
 
 function spawnNode(script: string, args: string[], env: NodeJS.ProcessEnv, o: ApiSimCaseRun): Promise<number> {
   return new Promise((resolvePromise, reject) => {
-    const child = spawn(process.execPath, [script, ...args], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    // Detached so timeout/cancel can kill the whole process group: api-run spawns cli children
+    // (user sim / scoring) that would otherwise keep running and writing into the attempt directory.
+    const child = spawn(process.execPath, [script, ...args], { env, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+    const killGroup = (sig: NodeJS.Signals) => { try { process.kill(-child.pid!, sig); } catch { child.kill(sig); } };
     let stderr = '';
     child.stdout.on('data', d => o.log?.(String(d).trimEnd()));
     child.stderr.on('data', d => { stderr += String(d); });
-    const timer = o.timeoutSec ? setTimeout(() => child.kill('SIGKILL'), o.timeoutSec * 1000) : null;
-    const onAbort = () => child.kill('SIGTERM');
+    const timer = o.timeoutSec ? setTimeout(() => killGroup('SIGKILL'), o.timeoutSec * 1000) : null;
+    const onAbort = () => killGroup('SIGTERM');
     o.signal?.addEventListener('abort', onAbort, { once: true });
     child.on('error', reject);
     child.on('close', code => {
@@ -110,15 +122,20 @@ export async function runApiSimCase(o: ApiSimCaseRun): Promise<MobileResult> {
   // Trace page compatibility: expose the upstream journal as transcript.jsonl.
   const records: { who: string; text: string }[] = meta.records ?? [];
   writeFileSync(join(runDir, 'transcript.jsonl'), records.map(r => JSON.stringify({ role: r.who, text: r.text })).join('\n') + '\n');
+  // api-run swallows per-case model errors and still exits 0; an untouched world must be an infra
+  // failure (retryable), never a scored "assistant failed" attempt.
+  if (!meta.tool_calls && !records.some(r => r.who === '助理')) return fail('被测模型未产生任何助理记录（模型/接口故障）');
   let score = await scoreApiSimRun(o, runDir);
   for (let i = 1; !score && i <= 3; i++) {
     // Judge/sim channel can fail transiently (rate limits); backoff retries keep the attempt gradable.
-    await new Promise(r => setTimeout(r, 3000 * i));
+    await new Promise(r => setTimeout(r, (o.retryDelayMs ?? 3000) * i));
     score = await scoreApiSimRun(o, runDir);
   }
+  // Exhausted scoring is infrastructure, not a gradable outcome: keeps the slot retryable on resume.
+  if (!score) return fail('评分重试耗尽（裁判/接口故障）');
   const lastSay = [...records].reverse().find(r => r.who === '助理');
   const result: MobileResult = {
-    status: score ? 'preview_ready' : 'incomplete',
+    status: 'preview_ready',
     summary: lastSay?.text ?? '',
     artifactDir: runDir,
     steps: meta.tool_calls ?? 0,
