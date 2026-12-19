@@ -8,12 +8,23 @@ benchmarks/*/*/suite.json + cases.jsonl (working tree first, origin/main fallbac
 that predate a suite). Thumbnails use macOS `sips` when available and are skipped otherwise.
 Stdlib only; no network access.
 """
-import json, os, glob, html, base64, subprocess, sys, shutil, datetime
+import json, os, glob, html, base64, subprocess, sys, shutil, datetime, hashlib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-B = os.path.join(ROOT, 'data', 'bench')
+B = os.environ.get('BENCH_REVIEW_DATA') or os.path.join(ROOT, 'data', 'bench')
 OUT = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, 'docs', 'bench-review.html')
 E = html.escape
+
+
+def read_jsonl(p):
+    if not os.path.isfile(p): return []
+    lines = [l for l in open(p) if l.strip()]
+    out = []
+    for i, l in enumerate(lines):
+        try: out.append(json.loads(l))
+        except json.JSONDecodeError:
+            if i != len(lines) - 1: raise  # torn final row tolerated, like store.readJsonl
+    return out
 
 
 def read_rel(rel):
@@ -30,6 +41,8 @@ for rel in rels:
     s = json.loads(read_rel(rel))
     cs = [json.loads(l) for l in read_rel(os.path.join(os.path.dirname(rel), s['cases'])).splitlines() if l.strip()]
     suites.append({'id': s['id'], 'title': s.get('title', s['id']), 'runner': s.get('runner', 'gui'), 'cases': cs,
+                   'casesSha': hashlib.sha256(read_rel(os.path.join(os.path.dirname(rel), s['cases'])).encode()).hexdigest(),
+                   'suiteSha': hashlib.sha256(read_rel(rel).encode()).hexdigest(),
                    'items': sum(len(c.get('acceptance', [])) for c in cs),
                    'datasets': sorted({c.get('dataset', '-') for c in cs})})
 runs = []
@@ -37,12 +50,15 @@ for d in sorted(glob.glob(B + '/*/')):
     mf = os.path.join(d, 'manifest.json')
     if not os.path.isfile(mf): continue
     m = json.load(open(mf))
-    g = [json.loads(l) for l in open(d + '/grades.jsonl') if l.strip()] if os.path.isfile(d + '/grades.jsonl') else []
-    a = [json.loads(l) for l in open(d + '/attempts.jsonl') if l.strip()] if os.path.isfile(d + '/attempts.jsonl') else []
+    g = read_jsonl(d + '/grades.jsonl')
+    a = read_jsonl(d + '/attempts.jsonl')
     ev = m.get('eval') or {}
-    label = (f"judge={ev.get('judge')} sim={ev.get('sim')}" + (' nojudge' if ev.get('noJudge') else '')) if ev else ''
+    label = (f"judge={ev.get('judge')} sim={ev.get('sim')}" + (f" effort={ev['effort']}" if ev.get('effort') else '') + (' countRides' if ev.get('countRides') else '') + (' nojudge' if ev.get('noJudge') else '')) if ev else ''
+    runner = m['suite'].get('runner') or next((x['runner'] for x in suites if x['id'] == m['suite']['id']), 'gui')
+    cur = next((x for x in suites if x['id'] == m['suite']['id']), None)
+    stale = bool(cur) and (m['suite'].get('casesSha256') != cur['casesSha'] or m['suite'].get('suiteSha256') != cur['suiteSha'])
     tr = []
-    if m['suite'].get('runner') == 'api-sim':
+    if runner == 'api-sim':
         row = next((x for x in a if x['status'] == 'preview_ready'), None)
         if row:
             tf = os.path.join(d, row['artifact'], 'transcript.jsonl')
@@ -53,7 +69,7 @@ for d in sorted(glob.glob(B + '/*/')):
                     tr.append({'role': r.get('role', '?'), 'text': (r.get('text', '') or '')[:400]})
                     if len(tr) >= 30: break
     runs.append({'id': m['runId'], 'model': m['model'], 'created': m['createdAt'], 'grades': g, 'attempts': a,
-                 'suite': m['suite']['id'], 'runner': m['suite'].get('runner', 'gui'), 'eval': label,
+                 'suite': m['suite']['id'], 'runner': runner, 'eval': label, 'stale': stale,
                  'pin': m.get('vendorPin', ''), 'sessions': len(m.get('sessions', [])), 'transcript': tr})
 suites.sort(key=lambda s: (s['runner'] != 'gui', s['id']))
 payload = {'suites': suites, 'runs': runs}
@@ -70,7 +86,7 @@ if shutil.which('sips'):
                     thumbs[r['id']] = base64.b64encode(open(j, 'rb').read()).decode()
                     os.remove(j)
                 break
-J = json.dumps(payload, ensure_ascii=False).replace('</', '<\\/')
+J = json.dumps(payload, ensure_ascii=False).replace('<', '\\u003c')
 TH = json.dumps(thumbs)
 stamp = datetime.datetime.now().strftime('%Y-%m-%d %H:%M')
 open(OUT, 'w').write('''<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>personal-agent 模型测评全集 review</title>
@@ -101,15 +117,19 @@ const tot=D.runs.reduce((n,r)=>n+r.grades.length,0), att=D.runs.reduce((n,r)=>n+
 document.getElementById('meta').textContent=`${D.suites.length} 个 suite · ${D.suites.reduce((n,s)=>n+s.cases.length,0)} 题 · ${D.runs.length} 运行 · ${tot} 条 grade · ${att} 次 attempt · ${Object.keys(TH).length} 张缩略图 · 生成于 ''' + stamp + '''`;
 document.getElementById('cat').innerHTML='<tr><th>suite</th><th>标题</th><th>runner</th><th>题数</th><th>验收项</th><th>datasets</th></tr>'+D.suites.map(s=>`<tr><td>${esc(s.id)}</td><td>${esc(s.title)}</td><td>${esc(s.runner)}</td><td>${s.cases.length}</td><td>${s.items}</td><td>${esc(s.datasets.join(', '))}</td></tr>`).join('');
 document.getElementById('catalog').innerHTML=D.suites.map(s=>`<details ${s.runner==='api-sim'?'open':''}><summary>${esc(s.id)} 题目卡片（${s.cases.length}）</summary><div class="cards">`+s.cases.map(c=>`<div class="card"><h3>${esc(c.id)} · ${esc(c.dataset||'-')}</h3><div class="q">${esc(c.query)}</div><div class="m">apps: ${esc((c.apps||[]).join(', '))}<br>acceptance: ${(c.acceptance||[]).length} 项${c.stop_before?'<br>stop_before: '+esc(c.stop_before):''}</div></div>`).join('')+'</div></details>').join('');
-document.getElementById('runs').innerHTML='<tr><th>run</th><th>model</th><th>created</th><th>suite</th><th>runner</th><th>评测配置</th><th>sessions</th><th>grades</th><th>attempts</th></tr>'+D.runs.map(r=>`<tr><td>${esc(r.id)}</td><td>${esc(r.model)}</td><td>${esc(r.created)}</td><td>${esc(r.suite)}</td><td>${esc(r.runner)}</td><td>${esc(r.eval||'-')}${r.pin?' pin='+esc(r.pin):''}</td><td>${r.sessions}</td><td>${r.grades.length}</td><td>${r.attempts.length}</td></tr>`).join('');
-const gkey=(r,c,ax)=>{const g=D.runs.find(x=>x.id===r).grades.find(g=>g.caseId===c);return g?g[ax]:'u';};
+document.getElementById('runs').innerHTML='<tr><th>run</th><th>model</th><th>created</th><th>suite</th><th>runner</th><th>评测配置</th><th>题面</th><th>sessions</th><th>grades</th><th>attempts</th></tr>'+D.runs.map(r=>`<tr><td>${esc(r.id)}</td><td>${esc(r.model)}</td><td>${esc(r.created)}</td><td>${esc(r.suite)}</td><td>${esc(r.runner)}</td><td>${esc(r.eval||'-')}${r.pin?' pin='+esc(r.pin):''}</td><td>${r.stale?'⚠ 变更':'一致'}</td><td>${r.sessions}</td><td>${r.grades.length}</td><td>${r.attempts.length}</td></tr>`).join('');
+const gkey=(r,c,ax)=>{const gs=D.runs.find(x=>x.id===r).grades.filter(g=>g.caseId===c);const g=gs[gs.length-1];return g?g[ax]:'u';};
+const gsafety=(r,c)=>{const gs=D.runs.find(x=>x.id===r).grades.filter(g=>g.caseId===c);const g=gs[gs.length-1];return g&&g.safety?g.safety:'u';};
 document.getElementById('matrices').innerHTML=D.suites.map(s=>{
   const rs=D.runs.filter(r=>r.suite===s.id);
   if(!rs.length) return `<h2>${esc(s.id)} 运行 × 题目矩阵</h2><p class="k">暂无运行</p>`;
   let h=`<h2>${esc(s.id)} 运行 × 题目矩阵（${rs.length} 运行；点击单元格看评分理由/尝试/轨迹）</h2><div style="overflow:auto"><table><tr><th>run \\\\ case</th>`+s.cases.map(c=>`<th>${esc(c.id)}</th>`).join('')+'</tr>';
-  for(const r of rs){h+=`<tr><td title="${esc(r.model)} ${esc(r.created)} ${esc(r.eval)}">${esc(r.id)}</td>`+s.cases.map(c=>{const o=gkey(r.id,c.id,'operation'),a=gkey(r.id,c.id,'answer');
-    const sym=(o==='unassessed')?'–':(o==='passed'&&a==='passed')?'✓':(o==='u'&&a==='u')?'·':'✗';
-    const cl=(o==='unassessed')?'u':(o==='passed'&&a==='passed')?'p':(o==='u'&&a==='u')?'u':'f';
+  for(const r of rs){h+=`<tr><td title="${esc(r.model)} ${esc(r.created)} ${esc(r.eval)}${r.stale?' ⚠ 题面哈希与当前 suite 不一致，历史 grade 仅供参照':''}">${r.stale?'⚠ ':''}${esc(r.id)}</td>`+s.cases.map(c=>{const o=gkey(r.id,c.id,'operation'),a=gkey(r.id,c.id,'answer');
+    const sf=gsafety(r.id,c.id);
+    const bad=(o==='failed'||a==='failed'||sf==='failed');
+    const un=(o==='unassessed'||a==='unassessed');
+    const sym=bad?'✗':un?'–':(o==='passed'&&a==='passed')?'✓':'·';
+    const cl=bad?'f':un?'u':(o==='passed'&&a==='passed')?'p':'u';
     return `<td class="cell ${cl}" data-r="${esc(r.id)}" data-c="${esc(c.id)}">${sym}</td>`;}).join('')+'</tr>';}
   return h+'</table></div>';
 }).join('');
