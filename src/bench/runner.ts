@@ -74,7 +74,8 @@ export function planSlots(cases: BenchCase[], repeat: number) {
 
 export function slotState(attempts: Attempt[], caseId: string, repeat: number) {
   const mine = attempts.filter(a => a.caseId === caseId && a.repeat === repeat);
-  return { done: mine.some(a => !a.infra), infraFailures: mine.filter(a => a.infra && a.status !== 'device_busy').length };
+  // Cancellation (interrupted) must not consume the infra retry budget or skip the slot on resume.
+  return { done: mine.some(a => !a.infra), infraFailures: mine.filter(a => a.infra && a.infra !== 'interrupted' && a.status !== 'device_busy').length };
 }
 
 function paused(controlFile: string) {
@@ -133,7 +134,11 @@ function compatible(m: Manifest, suite: Suite, opts: BenchRunOptions, evalCfg: {
       if ((m.eval.countRides ?? false) !== evalCfg.countRides) problems.push(`打车计数口径不同（原 ${m.eval.countRides ? 'count-rides' : '默认'}）`);
       if ((m.eval.baseUrl ?? null) !== evalCfg.baseUrl) problems.push(`接口 base 不同（原 ${m.eval.baseUrl ?? '未记录'}）`);
     }
-    if (m.vendorPin && m.vendorPin !== vendorPin()) problems.push(`vendor 快照 pin 不同（原 ${m.vendorPin}）`);
+    // Resume requires a recognized, exactly matching engine pin: missing/unknown pins cannot prove identity.
+    const pin = vendorPin();
+    if (!m.vendorPin || m.vendorPin === 'unknown' || pin === 'unknown' || m.vendorPin !== pin) {
+      problems.push(`vendor 快照 pin 缺失或不同（原 ${m.vendorPin ?? '未记录'}，现 ${pin}）`);
+    }
   }
   if (problems.length) throw Error(`不能续跑 ${m.runId}：${problems.join('；')}。请用新的运行名。`);
 }

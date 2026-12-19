@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { loadSuite } from '../src/bench/suite.ts';
 import { gradeAxes, upstreamCaseNo, apiSimRunDir, scoreApiSimRun, runApiSimCase, vendorPin, VENDOR_DIR } from '../src/bench/apisim.ts';
+import { infraCause } from '../src/bench/classify.ts';
 
 const ROOT = process.cwd();
 const MIU = join(ROOT, 'benchmarks/life/miu-23');
@@ -71,6 +72,12 @@ test('gradeAxes maps 交互/unconfirmed to operation and the rest to answer', ()
   const long = gradeAxes({ total: 50, pass: false, parts: [], items: [{ part: '办成', got: 0, max: 10, ok: false, text: 'x'.repeat(5000) }] });
   assert.ok(long.reason.length <= 4000);
   assert.match(long.reason, /截断/);
+});
+
+// Regression (review round 7 finding 2): cancellation is interrupted, not provider infra (no retry budget consumed).
+test('api-sim cancellation classifies as interrupted, not provider', () => {
+  assert.equal(infraCause({ status: 'error', summary: '已取消', steps: 0, submitted: false, device: 'api-sim' }, []), 'interrupted');
+  assert.equal(infraCause({ status: 'error', summary: '被测模型未完成对话（接口/模型故障，无 transcript）', steps: 0, submitted: false, device: 'api-sim' }, []), 'provider');
 });
 
 // Regression (review round 3 finding 1): a normal loop end with zero world changes is an assistant failure, not infra.
@@ -195,7 +202,7 @@ test('child env evaluator config is explicit, never inherited from ambient env',
     const d = join(process.env.PA_RESULTS, 'lite', 't', '6', run);
     mkdirSync(d, { recursive: true });
     writeFileSync(join(d, 'meta.json'), JSON.stringify({ records: [{ who: '助理', text: 'a' }], tool_calls: 1, open: false,
-      judgeSeen: process.env.PA_JUDGE, simSeen: process.env.PA_SIM, noJudgeSeen: process.env.PA_NO_JUDGE ?? null, effortSeen: process.env.PA_LLM_EFFORT ?? null }));
+      judgeSeen: process.env.PA_JUDGE, simSeen: process.env.PA_SIM, noJudgeSeen: process.env.PA_NO_JUDGE ?? null, effortSeen: process.env.PA_LLM_EFFORT ?? null, llmSeen: process.env.PA_LLM ?? null }));
     writeFileSync(join(d, 'transcript.json'), '[]');
   `);
   writeFileSync(join(vendor, 'core', 'cli.ts'), `
@@ -204,9 +211,9 @@ test('child env evaluator config is explicit, never inherited from ambient env',
     writeFileSync(join(d, 'score.json'), JSON.stringify({ total: 100, pass: true, parts: [], items: [] }));
   `);
   const results = mkdtempSync(join(tmpdir(), 'miu-ambient-'));
-  const ambient = { PA_JUDGE: process.env.PA_JUDGE, PA_SIM: process.env.PA_SIM, PA_NO_JUDGE: process.env.PA_NO_JUDGE, PA_LLM_EFFORT: process.env.PA_LLM_EFFORT, MIU_TEST_KEY: process.env.MIU_TEST_KEY };
+  const ambient = { PA_JUDGE: process.env.PA_JUDGE, PA_SIM: process.env.PA_SIM, PA_NO_JUDGE: process.env.PA_NO_JUDGE, PA_LLM_EFFORT: process.env.PA_LLM_EFFORT, PA_LLM: process.env.PA_LLM, MIU_TEST_KEY: process.env.MIU_TEST_KEY };
   process.env.MIU_TEST_KEY = 'dummy';
-  process.env.PA_JUDGE = 'ambient-judge'; process.env.PA_SIM = 'ambient-sim'; process.env.PA_NO_JUDGE = '1'; process.env.PA_LLM_EFFORT = 'high';
+  process.env.PA_JUDGE = 'ambient-judge'; process.env.PA_SIM = 'ambient-sim'; process.env.PA_NO_JUDGE = '1'; process.env.PA_LLM_EFFORT = 'high'; process.env.PA_LLM = 'command';
   try {
     const base = { vendorDir: vendor, caseNo: 6, resultsDir: results, label: 't', runName: 'r1', base: 'http://localhost:1', apiKeyEnv: 'MIU_TEST_KEY', model: 'test' };
     await runApiSimCase({ ...base, judge: 'explicit-judge', sim: 'explicit-sim', noJudge: false });
@@ -214,12 +221,16 @@ test('child env evaluator config is explicit, never inherited from ambient env',
     assert.equal(m1.judgeSeen, 'explicit-judge');
     assert.equal(m1.simSeen, 'explicit-sim');
     assert.equal(m1.noJudgeSeen, null);
-    assert.equal(m1.effortSeen, null);
+    // Round 7: effort unset must be an explicit empty string (upstream ?? would fall back to pa.config.json).
+    assert.equal(m1.effortSeen, '');
+    assert.equal(m1.llmSeen, 'openai');
     await runApiSimCase(base);
     const m2 = JSON.parse(readFileSync(join(apiSimRunDir(base), 'meta.json'), 'utf8'));
     assert.equal(m2.judgeSeen, 'gpt-6.2-sol');
     assert.equal(m2.simSeen, 'gpt-6.2-sol');
     assert.equal(m2.noJudgeSeen, null);
+    assert.equal(m2.effortSeen, '');
+    assert.equal(m2.llmSeen, 'openai');
   } finally {
     for (const [k, v] of Object.entries(ambient)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
   }

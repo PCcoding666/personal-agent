@@ -56,8 +56,8 @@ export function infraCause(raw: RawResult, reasonCodes: string[]): InfraCause | 
   if (reasonCodes.includes('provider_rate_limit') || PROVIDER_TEXT.test(raw.summary)) return 'provider';
   if (raw.steps === 0 && DEVICE_REASONS.some(code => reasonCodes.includes(code))) return 'device';
   // Interface-level simulation has no phone: adapter infra errors are channel failures, and must not
-  // trigger the real-device health check on retry.
-  if (raw.device === 'api-sim' && raw.status === 'error') return 'provider';
+  // trigger the real-device health check on retry. Cancellation is not an infra failure at all.
+  if (raw.device === 'api-sim' && raw.status === 'error') return /已取消/.test(raw.summary) ? 'interrupted' : 'provider';
   // An error before the assistant took a single step cannot be its doing (e.g. adb reporting "device offline"
   // mid-connect, recorded only as execution_error); provider errors were already sorted out above.
   if (raw.status === 'error' && raw.steps === 0) return 'device';

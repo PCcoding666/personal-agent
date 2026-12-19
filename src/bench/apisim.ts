@@ -67,10 +67,12 @@ function childEnv(o: ApiSimCaseRun): NodeJS.ProcessEnv {
     PA_CONFIRM_JUDGE: o.judge ?? 'gpt-6.2-sol',
     PA_SIM: o.sim ?? 'gpt-6.2-sol',
   };
-  // Force the OpenAI-compatible HTTP channel: ambient command/codex channels would change evaluation
-  // behavior without appearing in the frozen manifest configuration.
-  delete env.PA_LLM; delete env.PA_LLM_CMD; delete env.PA_CODEX;
-  if (o.effort) env.PA_LLM_EFFORT = o.effort; else delete env.PA_LLM_EFFORT;
+  // Force the OpenAI-compatible HTTP channel: the vendored evaluator falls back to pa.config.json
+  // (llm/command/codex/effort) when env is absent, which would bypass the frozen manifest config.
+  env.PA_LLM = 'openai';
+  delete env.PA_LLM_CMD; delete env.PA_CODEX;
+  // Upstream uses ?? for effort: an explicit empty string means "send no effort param", overriding file.effort.
+  env.PA_LLM_EFFORT = o.effort ?? '';
   if (o.noJudge) env.PA_NO_JUDGE = '1'; else delete env.PA_NO_JUDGE;
   if (o.countRides) env.PA_COUNT_RIDES = '1'; else delete env.PA_COUNT_RIDES;
   return env;
@@ -167,6 +169,7 @@ export async function runApiSimCase(o: ApiSimCaseRun): Promise<MobileResult> {
     if (deadline != null && left()! <= 0) return fail('尝试预算已耗尽（评分未完成）');
     await new Promise(r => setTimeout(r, (o.retryDelayMs ?? 3000) * i));
     if (o.signal?.aborted) return fail('已取消');
+    if (deadline != null && left()! <= 0) return fail('尝试预算已耗尽（评分未完成）');
     score = await scoreApiSimRun(budgeted(), runDir);
   }
   // Exhausted scoring is infrastructure, not a gradable outcome: keeps the slot retryable on resume.
