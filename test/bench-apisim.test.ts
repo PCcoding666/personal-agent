@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { loadSuite } from '../src/bench/suite.ts';
-import { gradeAxes, upstreamCaseNo, apiSimRunDir, scoreApiSimRun, runApiSimCase, VENDOR_DIR } from '../src/bench/apisim.ts';
+import { gradeAxes, upstreamCaseNo, apiSimRunDir, scoreApiSimRun, runApiSimCase, vendorPin, VENDOR_DIR } from '../src/bench/apisim.ts';
 
 const ROOT = process.cwd();
 const MIU = join(ROOT, 'benchmarks/life/miu-23');
@@ -40,6 +40,10 @@ test('loadSuite: runner validation separates sim identifiers from real packages'
   assert.throws(() => loadSuite(dir), /runner 必须是/);
   write({ ...base, apps: { a: 'com.real.app' } });
   assert.equal(loadSuite(dir).runner, 'gui');
+});
+
+test('vendorPin reads the snapshot pin from PIN.md', () => {
+  assert.equal(vendorPin(), '0ff9685ab2ac');
 });
 
 test('upstreamCaseNo parses miu-lite source ids and rejects others', () => {

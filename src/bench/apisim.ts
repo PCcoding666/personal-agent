@@ -35,7 +35,7 @@ export interface ApiSimCaseRun {
 /** Upstream snapshot pin recorded in run manifests so vendored-engine edits cannot hide behind a clean commit. */
 export function vendorPin(vendor: string = VENDOR_DIR): string {
   const f = join(vendor, 'PIN.md');
-  const m = existsSync(f) ? readFileSync(f, 'utf8').match(/`([0-9a-f]{7,40})`/) : null;
+  const m = existsSync(f) ? readFileSync(f, 'utf8').match(/pin commit:\s*([0-9a-f]{7,40})/) : null;
   return m?.[1] ?? 'unknown';
 }
 
