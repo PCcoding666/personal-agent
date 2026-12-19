@@ -1,0 +1,28 @@
+{
+  "id": "miu-23",
+  "title": "MiuLifeBench-Lite 判断层（接口级仿真，23 题）",
+  "runner": "api-sim",
+  "cases": "cases.jsonl",
+  "timezone": "Asia/Shanghai",
+  "goalTemplate": "{query}",
+  "apps": {
+    "baichuan": "sim.miu.baichuan",
+    "beichen": "sim.miu.beichen",
+    "dongyao": "sim.miu.dongyao",
+    "hangji": "sim.miu.hangji",
+    "hanxing": "sim.miu.hanxing",
+    "huipay": "sim.miu.huipay",
+    "huisheng": "sim.miu.huisheng",
+    "kuaima": "sim.miu.kuaima",
+    "phone": "sim.miu.phone",
+    "qilan": "sim.miu.qilan",
+    "qiming": "sim.miu.qiming",
+    "shiguang": "sim.miu.shiguang",
+    "shiji": "sim.miu.shiji",
+    "wanhe": "sim.miu.wanhe",
+    "xiandaojia": "sim.miu.xiandaojia",
+    "xiezuo": "sim.miu.xiezuo",
+    "yuntu": "sim.miu.yuntu",
+    "zhibei": "sim.miu.zhibei"
+  }
+}

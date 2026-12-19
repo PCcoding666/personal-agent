@@ -1,0 +1,21 @@
+MiuLifeBench Lite 的题目和数据 © 2026 Jin Shang
+
+以 Creative Commons Attribution 4.0 International（CC BY 4.0）许可发布。
+The benchmark cases and data of MiuLifeBench Lite are licensed under
+Creative Commons Attribution 4.0 International (CC BY 4.0).
+
+许可全文 / Full legal code:
+https://creativecommons.org/licenses/by/4.0/legalcode
+
+适用范围：
+- 题目：用户的开场白、题目专属的注入数据、用户事实、参考做法、计分规则的文字说明（cases/）
+- 用户档案和记忆（persona/、world/facts.ts 里的内容）
+- 仿真世界里的虚构数据：商品、航班、酒店、餐厅、聊天记录、邮件、账单等（world/、apps/ 各 app 里的数据部分，以及 docs/world/ 的数据快照）
+- 说明文档（README.md、SPEC.md、CASES.md）
+
+程序代码按 MIT 许可（见 LICENSE）。同一个文件里既有程序逻辑又有上述内容的，程序逻辑按 MIT，内容按 CC BY 4.0。
+
+署名方式：使用、转载或在其基础上修改时，请注明“MiuLifeBench Lite”并附上本仓库的链接，说明是否做过修改。
+
+所有人物、公司、品牌、订单和付款都是虚构的，不对应任何真实的人或机构。
+这是公开评测数据，请不要用于训练模型。

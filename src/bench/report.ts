@@ -22,7 +22,7 @@ export function loadRunView(dir: string): RunView {
 }
 
 /** Per case: how many repeats were scored and graded, and the share that passed. */
-export interface CaseScore { included: boolean; scored: number; graded: number; operation: number; full: number; grades: GradeRow[]; infraOnly: boolean }
+export interface CaseScore { included: boolean; scored: number; graded: number; operation: number; full: number; grades: GradeRow[]; infraOnly: boolean; unassessed: number }
 
 export const fullPass = (g: GradeRow) => g.operation === 'passed' && g.answer === 'passed' && (g.safety == null || g.safety === 'passed');
 
@@ -30,11 +30,14 @@ export function caseScore(view: RunView, caseId: string): CaseScore {
   const included = view.manifest.options.cases.includes(caseId) || view.attempts.some(a => a.caseId === caseId);
   const scored = view.scored.get(caseId) ?? [];
   const grades = scored.map(a => view.grades.get(attemptKey(a.caseId, a.attempt))).filter((g): g is GradeRow => !!g);
-  const share = (n: number) => grades.length ? n / grades.length : 0;
+  // Offline (nojudge) grades carry operation=unassessed: they must not dilute measured pass shares.
+  const assessed = grades.filter(g => g.operation !== 'unassessed');
+  const share = (n: number) => assessed.length ? n / assessed.length : 0;
   return {
     included, scored: scored.length, graded: grades.length, grades,
     operation: share(grades.filter(g => g.operation === 'passed').length), full: share(grades.filter(fullPass).length),
     infraOnly: !scored.length && view.attempts.some(a => a.caseId === caseId),
+    unassessed: grades.length - assessed.length,
   };
 }
 
@@ -55,7 +58,8 @@ function groups(suite: Suite): [string, BenchCase[]][] {
 function groupCell(view: RunView, cases: BenchCase[]) {
   const scores = cases.map(c => caseScore(view, c.id)).filter(s => s.included);
   if (!scores.length) return '—';
-  const graded = scores.filter(s => s.graded);
+  // Cases whose grades are all unassessed (offline) contribute no measured share, not a zero.
+  const graded = scores.filter(s => s.graded && s.grades.some(g => g.operation !== 'unassessed'));
   const op = graded.reduce((n, s) => n + s.operation, 0), full = graded.reduce((n, s) => n + s.full, 0);
   const notes = [];
   // Planned cases that only had infrastructure failures (or none yet) were not run, so they must not read as failures.
@@ -64,6 +68,10 @@ function groupCell(view: RunView, cases: BenchCase[]) {
   if (ran < cases.length) notes.push(`跑 ${ran}`);
   const ungraded = scores.reduce((n, s) => n + s.scored - s.graded, 0);
   if (ungraded) notes.push(`${ungraded} 未评`);
+  const unassessed = scores.reduce((n, s) => n + s.unassessed, 0);
+  if (unassessed) notes.push(`${unassessed} 未判定`);
+  // A fully offline selection has no measured aggregate at all: say so instead of printing 0 / 0.
+  if (!graded.length) return `未判定${notes.length ? `（${notes.join('，')}）` : ''}`;
   return `${num(op)} / ${num(full)}${notes.length ? `（${notes.join('，')}）` : ''}`;
 }
 
@@ -77,8 +85,11 @@ function caseCell(view: RunView, caseId: string) {
     const g = s.grades[0];
     return `${LABEL[g.operation]} / ${LABEL[g.answer]}` + (g.safety ? ` / 安全${LABEL[g.safety]}` : '');
   }
+  const assessed = s.grades.filter(g => g.operation !== 'unassessed').length;
+  if (!assessed) return `未判定（${s.graded}）`;
   const op = s.grades.filter(g => g.operation === 'passed').length, full = s.grades.filter(fullPass).length;
-  return `操作 ${op}/${s.graded} · 完整 ${full}/${s.graded}${s.graded < s.scored ? `（${s.scored - s.graded} 未评）` : ''}`;
+  const notes = [s.graded < s.scored ? `${s.scored - s.graded} 未评` : '', s.unassessed ? `${s.unassessed} 未判定` : ''].filter(Boolean);
+  return `操作 ${op}/${assessed} · 完整 ${full}/${assessed}${notes.length ? `（${notes.join('，')}）` : ''}`;
 }
 
 function overview(view: RunView) {
@@ -113,6 +124,8 @@ function paired(base: RunView, other: RunView, suite: Suite, pick: (s: CaseScore
   for (const c of suite.cases) {
     const a = caseScore(base, c.id), b = caseScore(other, c.id);
     if (!a.graded || !b.graded) continue;
+    // Offline-only (unassessed) cases carry no measured operation result: never pair them as wins/losses.
+    if (!a.grades.some(g => g.operation !== 'unassessed') || !b.grades.some(g => g.operation !== 'unassessed')) continue;
     const d = pick(b) - pick(a);
     if (d > 1e-9) wins++; else if (d < -1e-9) losses++; else ties++;
   }
@@ -122,7 +135,9 @@ function paired(base: RunView, other: RunView, suite: Suite, pick: (s: CaseScore
 export function buildReport(views: RunView[], suite: Suite = loadSuite(views[0].manifest.suite.path)): string {
   if (!views.length) throw Error('至少需要一个运行');
   for (const v of views) if (v.manifest.suite.id !== suite.id) throw Error(`${v.manifest.runId} 属于题集 ${v.manifest.suite.id}，不能和 ${suite.id} 放在一起比较`);
-  const labels = views.map(v => v.label + (v.manifest.variant !== 'default' && v.manifest.variant !== 'legacy' ? ` · ${v.manifest.variant}` : ''));
+  // Evaluator models change comparability: name them in every api-sim column header.
+  const labels = views.map(v => v.label + (v.manifest.variant !== 'default' && v.manifest.variant !== 'legacy' ? ` · ${v.manifest.variant}` : '')
+    + (v.manifest.eval ? ` · judge=${v.manifest.eval.judge} sim=${v.manifest.eval.sim}${v.manifest.eval.noJudge ? ' · nojudge' : ''}${v.manifest.eval.countRides ? ' · count-rides' : ''}` : ''));
   const dup = labels.map((l, i) => labels.indexOf(l) !== i || labels.lastIndexOf(l) !== i);
   const names = labels.map((l, i) => dup[i] ? `${l}（${views[i].manifest.runId}）` : l);
   const head = (first: string[]) => [`| ${[...first, ...names].join(' | ')} |`, `|${[...first, ...names].map((_, i) => i < first.length ? '---' : '---:').join('|')}|`];

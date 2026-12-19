@@ -1,0 +1,12 @@
+{
+  "name": "miu-life-bench-lite",
+  "version": "0.1.0",
+  "description": "MiuLifeBench Lite：首个针对中国场景的 Personal Agent Benchmark。",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "test": "PA_NO_JUDGE=1 node --test test/*.test.ts cases/*/test.ts",
+    "cases": "node core/cli.ts cases"
+  }
+}
