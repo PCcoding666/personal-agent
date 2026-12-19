@@ -138,6 +138,8 @@ export async function runApiSimCase(o: ApiSimCaseRun): Promise<MobileResult> {
     '--label', o.label, '--run', o.runName, '--par', '1',
     ...(o.effort ? ['--effort', o.effort] : []), String(o.caseNo),
   ], env, budgeted());
+  // Cancellation kills the process group (nonzero exit): it must not be recorded as provider infra.
+  if (o.signal?.aborted) return fail('已取消');
   const metaFile = join(runDir, 'meta.json');
   if (code !== 0 || !existsSync(metaFile)) return fail(`仿真执行端退出码 ${code}`);
   const meta = JSON.parse(readFileSync(metaFile, 'utf8'));

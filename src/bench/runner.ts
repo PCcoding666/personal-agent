@@ -156,6 +156,11 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
     countRides: !!process.env.PA_COUNT_RIDES,
     baseUrl: deps.mobile.apiBase,
   } : null;
+  // The simulation engine is the vendored upstream loop: a custom worker never executes, so refuse it
+  // instead of recording provenance for a worker that did not run.
+  if (apiSim && opts.worker) throw Error('api-sim runner 不支持 --worker（仿真引擎固定为 vendor 上游）');
+  // Fail fast: an unrecognized pin makes every resume impossible, so do not spend model budget on it.
+  if (apiSim && vendorPin() === 'unknown') throw Error('vendor PIN.md 缺失或不可识别：不能开始 api-sim 运行（续跑要求可校验 pin）');
   const selected = selectCases(suite, opts.cases);
   if (!Number.isInteger(opts.repeat) || opts.repeat < 1 || opts.repeat > 20) throw Error('--repeat 必须为 1–20');
   if (!Number.isInteger(opts.maxInfraRetries) || opts.maxInfraRetries < 0 || opts.maxInfraRetries > 10) throw Error('--max-infra-retries 必须为 0–10');

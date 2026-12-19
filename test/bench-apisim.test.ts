@@ -74,6 +74,22 @@ test('gradeAxes maps 交互/unconfirmed to operation and the rest to answer', ()
   assert.match(long.reason, /截断/);
 });
 
+// Regression (review round 8 finding 1): a killed engine (nonzero exit) under abort is cancellation, not provider infra.
+test('runApiSimCase reports cancellation when the engine was killed by abort', async () => {
+  const vendor = mkdtempSync(join(tmpdir(), 'miu-fakevendor6-'));
+  mkdirSync(join(vendor, 'core'), { recursive: true });
+  writeFileSync(join(vendor, 'core', 'api-run.ts'), 'process.exit(1);');
+  const results = mkdtempSync(join(tmpdir(), 'miu-abort-'));
+  process.env.MIU_TEST_KEY = 'dummy';
+  const ac = new AbortController();
+  ac.abort();
+  try {
+    const r = await runApiSimCase({ vendorDir: vendor, caseNo: 6, resultsDir: results, label: 't', runName: 'r1', base: 'http://localhost:1', apiKeyEnv: 'MIU_TEST_KEY', model: 'test', signal: ac.signal, retryDelayMs: 5 });
+    assert.equal(r.status, 'error');
+    assert.match(r.summary, /已取消/);
+  } finally { delete process.env.MIU_TEST_KEY; }
+});
+
 // Regression (review round 7 finding 2): cancellation is interrupted, not provider infra (no retry budget consumed).
 test('api-sim cancellation classifies as interrupted, not provider', () => {
   assert.equal(infraCause({ status: 'error', summary: '已取消', steps: 0, submitted: false, device: 'api-sim' }, []), 'interrupted');
