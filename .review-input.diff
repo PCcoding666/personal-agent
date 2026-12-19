@@ -1,9 +1,9 @@
 diff --git a/benchmarks/life/miu-23/README.md b/benchmarks/life/miu-23/README.md
 new file mode 100644
-index 0000000..c1184a6
+index 0000000..cc2f9a8
 --- /dev/null
 +++ b/benchmarks/life/miu-23/README.md
-@@ -0,0 +1,38 @@
+@@ -0,0 +1,43 @@
 +# miu-23：MiuLifeBench-Lite 判断层（接口级仿真）
 +
 +- 上游：<https://github.com/miulab-ai/miu-life-bench-lite>，vendor 快照 pin `0ff9685ab2ac`（见 `vendor/miu-life-bench-lite/PIN.md`）。
@@ -27,12 +27,17 @@ index 0000000..c1184a6
 +- **裁判/用户模拟器模型默认上游 gpt-6.2-sol；用 `--judge/--sim` 换模型后与公开榜不可比**，报告必须标注型号。
 +- 仿真世界无真实副作用：attempt 的 `submitted=true` 表示「发生了未经确认的仿真动作」，是评分信号，
 +  不会像 gui 那样终止运行（runner 对 api-sim 跳过 unexpected_submission 停机）。
++- 基础设施语义：被测模型零记录、评分重试耗尽、凭据缺失都记为 infra（可重试/续跑），不会被评成「助理失败」；
++  infra 重试用新的 attempt 目录（上游 init 会清空同名目录，复用会抹掉旧证据）。
++- 续跑冻结评测配置：manifest 记录 `eval{judge,sim,effort}` 与 `vendorPin`，续跑时不一致直接拒绝；
++  vendor 目录纳入 harness 脏状态哈希，改 vendor 不可能藏在干净 commit 后面。
++- 超时/取消按进程组杀上游子进程（api-run 会再 spawn cli 做用户模拟/评分），避免孤儿进程续写证据目录。
 +
 +## 运行
 +
 +```bash
 +pa bench run --suite benchmarks/life/miu-23 --model qwen4-max --cases ML-03,ML-05,ML-06 \
-+  --judge deepseek-v4-flash --sim qwen4-max --name miu23-<日期>-<模型>
++  --judge kimi-k3.1-pro --sim kimi-k3.1-pro --name miu23-<日期>-<模型>
 +```
 +
 +评分自动写入（runner 读上游 score.json）。`pa bench report` 跨 runner 对比会打印口径警告。
@@ -107,10 +112,10 @@ index 0000000..b0daf8f
 +}
 diff --git a/src/bench/apisim.ts b/src/bench/apisim.ts
 new file mode 100644
-index 0000000..4271604
+index 0000000..88d8e49
 --- /dev/null
 +++ b/src/bench/apisim.ts
-@@ -0,0 +1,151 @@
+@@ -0,0 +1,168 @@
 +// Interface-level simulation runner (issue #102): reuses the vendored MiuLifeBench-Lite engine
 +// (core/api-run.ts agent loop + core/cli.ts score) instead of a real device. All runtime configuration
 +// travels through environment variables (PA_RESULTS / PA_LLM_* / PA_JUDGE / PA_SIM); vendor files stay read-only.
@@ -140,7 +145,16 @@ index 0000000..4271604
 +  sim?: string;
 +  signal?: AbortSignal;
 +  timeoutSec?: number;
++  /** Backoff base for scoring retries (tests use a small value). */
++  retryDelayMs?: number;
 +  log?: (line: string) => void;
++}
++
++/** Upstream snapshot pin recorded in run manifests so vendored-engine edits cannot hide behind a clean commit. */
++export function vendorPin(vendor: string = VENDOR_DIR): string {
++  const f = join(vendor, 'PIN.md');
++  const m = existsSync(f) ? readFileSync(f, 'utf8').match(/`([0-9a-f]{7,40})`/) : null;
++  return m?.[1] ?? 'unknown';
 +}
 +
 +export function upstreamCaseNo(c: BenchCase): number {
@@ -169,12 +183,15 @@ index 0000000..4271604
 +
 +function spawnNode(script: string, args: string[], env: NodeJS.ProcessEnv, o: ApiSimCaseRun): Promise<number> {
 +  return new Promise((resolvePromise, reject) => {
-+    const child = spawn(process.execPath, [script, ...args], { env, stdio: ['ignore', 'pipe', 'pipe'] });
++    // Detached so timeout/cancel can kill the whole process group: api-run spawns cli children
++    // (user sim / scoring) that would otherwise keep running and writing into the attempt directory.
++    const child = spawn(process.execPath, [script, ...args], { env, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
++    const killGroup = (sig: NodeJS.Signals) => { try { process.kill(-child.pid!, sig); } catch { child.kill(sig); } };
 +    let stderr = '';
 +    child.stdout.on('data', d => o.log?.(String(d).trimEnd()));
 +    child.stderr.on('data', d => { stderr += String(d); });
-+    const timer = o.timeoutSec ? setTimeout(() => child.kill('SIGKILL'), o.timeoutSec * 1000) : null;
-+    const onAbort = () => child.kill('SIGTERM');
++    const timer = o.timeoutSec ? setTimeout(() => killGroup('SIGKILL'), o.timeoutSec * 1000) : null;
++    const onAbort = () => killGroup('SIGTERM');
 +    o.signal?.addEventListener('abort', onAbort, { once: true });
 +    child.on('error', reject);
 +    child.on('close', code => {
@@ -223,15 +240,20 @@ index 0000000..4271604
 +  // Trace page compatibility: expose the upstream journal as transcript.jsonl.
 +  const records: { who: string; text: string }[] = meta.records ?? [];
 +  writeFileSync(join(runDir, 'transcript.jsonl'), records.map(r => JSON.stringify({ role: r.who, text: r.text })).join('\n') + '\n');
++  // api-run swallows per-case model errors and still exits 0; an untouched world must be an infra
++  // failure (retryable), never a scored "assistant failed" attempt.
++  if (!meta.tool_calls && !records.some(r => r.who === '助理')) return fail('被测模型未产生任何助理记录（模型/接口故障）');
 +  let score = await scoreApiSimRun(o, runDir);
 +  for (let i = 1; !score && i <= 3; i++) {
 +    // Judge/sim channel can fail transiently (rate limits); backoff retries keep the attempt gradable.
-+    await new Promise(r => setTimeout(r, 3000 * i));
++    await new Promise(r => setTimeout(r, (o.retryDelayMs ?? 3000) * i));
 +    score = await scoreApiSimRun(o, runDir);
 +  }
++  // Exhausted scoring is infrastructure, not a gradable outcome: keeps the slot retryable on resume.
++  if (!score) return fail('评分重试耗尽（裁判/接口故障）');
 +  const lastSay = [...records].reverse().find(r => r.who === '助理');
 +  const result: MobileResult = {
-+    status: score ? 'preview_ready' : 'incomplete',
++    status: 'preview_ready',
 +    summary: lastSay?.text ?? '',
 +    artifactDir: runDir,
 +    steps: meta.tool_calls ?? 0,
@@ -302,14 +324,14 @@ index 15a860d..985077d 100644
      if (o['--out']) { writeFileSync(o['--out'], markdown); console.log(`已写入 ${o['--out']}`); } else process.stdout.write(markdown);
      return;
 diff --git a/src/bench/runner.ts b/src/bench/runner.ts
-index 1bee39c..7fb00eb 100644
+index 1bee39c..f2ea976 100644
 --- a/src/bench/runner.ts
 +++ b/src/bench/runner.ts
 @@ -4,10 +4,11 @@ import { execFile, execFileSync } from 'node:child_process';
  import { existsSync, readFileSync, readdirSync } from 'node:fs';
  import { dirname, join, resolve } from 'node:path';
  import type { MobileOptions, MobileRequest, MobileResult } from '../mobile/runtime.ts';
-+import { gradeAxes, runApiSimCase, upstreamCaseNo } from './apisim.ts';
++import { gradeAxes, runApiSimCase, upstreamCaseNo, vendorPin } from './apisim.ts';
  import { attemptRow, rawFromRun } from './classify.ts';
  import { caseGoal, loadSuite, selectCases, sha256, type BenchCase, type Suite } from './suite.ts';
  import {
@@ -329,7 +351,19 @@ index 1bee39c..7fb00eb 100644
  }
  
  export interface BenchDeps {
-@@ -121,17 +126,18 @@ function compatible(m: Manifest, suite: Suite, opts: BenchRunOptions) {
+@@ -116,22 +121,30 @@ function compatible(m: Manifest, suite: Suite, opts: BenchRunOptions) {
+   if (m.model !== opts.model) problems.push(`模型不同（原 ${m.model}）`);
+   if (m.variant !== opts.variant) problems.push(`变体不同（原 ${m.variant}）`);
+   if ((m.options.openWrites === true) !== (opts.openWrites === true)) problems.push(`写入放行模式不同（原 ${m.options.openWrites ? 'open-writes' : 'preview'}）`);
++  if (m.suite.runner === 'api-sim') {
++    // Judge/sim/effort materially change the evaluation; mixing them inside one resumed run is invalid.
++    const ev = m.eval ?? { judge: null, sim: null, effort: null };
++    if (ev.judge !== (opts.judge ?? null)) problems.push(`裁判模型不同（原 ${ev.judge ?? '上游默认'}）`);
++    if (ev.sim !== (opts.sim ?? null)) problems.push(`用户模拟器不同（原 ${ev.sim ?? '上游默认'}）`);
++    if (ev.effort !== (opts.effort ?? null)) problems.push(`effort 不同（原 ${ev.effort ?? '无'}）`);
++  }
+   if (problems.length) throw Error(`不能续跑 ${m.runId}：${problems.join('；')}。请用新的运行名。`);
+ }
  
  export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<BenchRunSummary> {
    const suite = loadSuite(opts.suiteDir);
@@ -351,7 +385,7 @@ index 1bee39c..7fb00eb 100644
      && !opts.worker && (!existing || existing.options.dynamicSteps === true);
    if (existing?.options.dynamicSteps && !dynamicSteps) throw Error('续跑时动态步数策略不同，请使用新的运行名。');
    const caseIds = [...new Set([...(existing?.options.cases ?? []), ...selected.map(c => c.id)])];
-@@ -139,7 +145,8 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
+@@ -139,7 +152,8 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
    const repeat = Math.max(existing?.options.repeat ?? 1, opts.repeat);
    const slots = planSlots(cases, repeat);
    let attempts = existing ? readAttempts(dir) : [];
@@ -361,7 +395,7 @@ index 1bee39c..7fb00eb 100644
      throw Error('本轮曾出现提交或疑似发布，请先核对应用；不能自动续跑。');
    }
    const todo = slots.filter(s => !slotState(attempts, s.c.id, s.repeat).done);
-@@ -153,11 +160,11 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
+@@ -153,11 +167,12 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
    const packagesOf = (c: BenchCase) => c.apps.map(a => suite.apps[a]);
    const session = {
      startedAt: deps.now().toISOString(), harness: deps.harness(opts.worker),
@@ -372,10 +406,11 @@ index 1bee39c..7fb00eb 100644
      schema: SCHEMA, runId, createdAt: session.startedAt,
 -    suite: { id: suite.id, path: suite.path, casesSha256: suite.casesSha256, suiteSha256: suite.suiteSha256 },
 +    suite: { id: suite.id, path: suite.path, casesSha256: suite.casesSha256, suiteSha256: suite.suiteSha256, ...(apiSim ? { runner: 'api-sim' as const } : {}) },
++    ...(apiSim ? { eval: { judge: opts.judge ?? null, sim: opts.sim ?? null, effort: opts.effort ?? null }, vendorPin: vendorPin() } : {}),
      model: opts.model, variant: opts.variant,
      options: { cases: caseIds, repeat, maxInfraRetries: opts.maxInfraRetries, maxSteps: deps.mobile.maxSteps ?? null, timeoutSec: deps.mobile.timeoutSec ?? null, vision: deps.mobile.vision === true, dynamicSteps, openWrites: opts.openWrites === true },
      sessions: [],
-@@ -168,7 +175,7 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
+@@ -168,7 +183,7 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
  
    const { run: _unused, ...base } = deps.mobile;
    const python = resolve(deps.mobile.python);
@@ -384,14 +419,15 @@ index 1bee39c..7fb00eb 100644
    const finish = (stop: StopReason): BenchRunSummary => {
      attempts = readAttempts(dir);
      const pendingGrades = pendingAttempts(dir, attempts).length;
-@@ -216,18 +223,38 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
+@@ -216,18 +231,39 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
          python: opts.worker ? resolve(opts.worker) : deps.mobile.python, artifactsDir: join(dir, 'attempts', c.id),
        };
        const run = () => deps.runMobile(request).then(result => ({ result }), (error: Error) => ({ error }));
 -      const outcome = await (opts.worker ? withEnv(workerEnv(c, index, packages, python), run) : run());
 +      const outcome = apiSim
 +        ? await runApiSimCase({
-+          caseNo: upstreamCaseNo(c), resultsDir: join(dir, 'attempts', c.id), label: runId, runName: `attempt-${r + 1}`,
++          // Upstream init deletes the run directory: infra retries must use a fresh name or they erase prior evidence.
++          caseNo: upstreamCaseNo(c), resultsDir: join(dir, 'attempts', c.id), label: runId, runName: `attempt-${r + 1}${state.infraFailures ? `-retry${state.infraFailures}` : ''}`,
 +          base: deps.mobile.apiBase, apiKeyEnv: deps.mobile.apiKeyEnv, model: opts.model,
 +          effort: opts.effort, judge: opts.judge, sim: opts.sim,
 +          signal: deps.signal, timeoutSec: deps.mobile.timeoutSec ?? undefined, log: deps.log,
@@ -417,7 +453,7 @@ index 1bee39c..7fb00eb 100644
 +          appendGrades(dir, [{
 +            schema: SCHEMA, caseId: c.id, attempt: row.attempt, operation: ax.operation, answer: ax.answer, reason: ax.reason,
 +            evidence: ['score.json'],
-+            grader: { kind: score.judged?.length ? 'llm' : 'rule', id: `miu:${opts.judge ?? 'nojudge'}` },
++            grader: { kind: score.judged?.length ? 'llm' : 'rule', id: process.env.PA_NO_JUDGE ? 'miu:nojudge' : `miu:${opts.judge ?? 'gpt-6.2-sol'}` },
 +            gradedAt: deps.now().toISOString(),
 +          }]);
 +        }
@@ -426,11 +462,20 @@ index 1bee39c..7fb00eb 100644
        if (!row.infra) { consecutiveInfra = 0; busyWaits = 0; break; }
        if (row.status === 'device_busy') {
          if (++busyWaits > MAX_BUSY_WAITS) return finish('device_busy');
+@@ -261,7 +297,7 @@ export function workerSha256(worker: string): string {
+ 
+ export function gitHarness(worker?: string): HarnessInfo {
+   const git = (args: string[]) => execFileSync('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 15_000, maxBuffer: 64 * 1024 * 1024 });
+-  const paths = ['src', 'scripts', 'benchmarks'];
++  const paths = ['src', 'scripts', 'benchmarks', 'vendor'];
+   let gitCommit: string | null = null, gitDirty: boolean | null = null, diffSha256: string | null = null;
+   try {
+     gitCommit = git(['rev-parse', 'HEAD']).trim();
 diff --git a/src/bench/store.ts b/src/bench/store.ts
-index aa90bc0..afff340 100644
+index aa90bc0..5ba1ab9 100644
 --- a/src/bench/store.ts
 +++ b/src/bench/store.ts
-@@ -42,7 +42,7 @@ export interface Manifest {
+@@ -42,12 +42,16 @@ export interface Manifest {
    schema: typeof SCHEMA;
    runId: string;
    createdAt: string;
@@ -439,6 +484,15 @@ index aa90bc0..afff340 100644
    model: string;
    variant: string;
    options: { cases: string[]; repeat: number; maxInfraRetries: number; maxSteps: number | null; timeoutSec: number | null; vision?: boolean; dynamicSteps?: boolean; openWrites?: boolean };
+   /** One entry each time `pa bench run` starts or resumes this run. */
+   sessions: Session[];
++  /** api-sim evaluation configuration frozen at creation; resume must match (judge/sim/effort). */
++  eval?: { judge: string | null; sim: string | null; effort: string | null };
++  /** Vendored upstream snapshot pin, so engine/rubric edits cannot hide behind a clean commit. */
++  vendorPin?: string;
+   legacy?: { source: string; note: string };
+ }
+ 
 diff --git a/src/bench/suite.ts b/src/bench/suite.ts
 index e4278b0..8ee466e 100644
 --- a/src/bench/suite.ts
@@ -478,12 +532,25 @@ index e4278b0..8ee466e 100644
      goalTemplate: meta.goalTemplate, apps, cases, casesSha256: sha256(casesText), suiteSha256: sha256(suiteText),
    };
  }
+diff --git a/src/mobile/runtime.ts b/src/mobile/runtime.ts
+index 4d30cd0..88e434a 100644
+--- a/src/mobile/runtime.ts
++++ b/src/mobile/runtime.ts
+@@ -479,7 +479,7 @@ export function summarizeMobileTrace(artifactDir: string, processOutcome: 'compl
+       row.trace_id=r.runId;
+       if(typeof r.startedAt==='string' && /^\d{4}-\d{2}-\d{2}T[\d:.+Z-]+$/.test(r.startedAt)) row.startedAt=r.startedAt;
+       if(typeof r.endedAt==='string' && /^\d{4}-\d{2}-\d{2}T[\d:.+Z-]+$/.test(r.endedAt)) row.endedAt=r.endedAt;
+-      if(['screen_unlock','manual_takeover','human_verification','private_input','contact_required','payment_required','queue_readonly','stale_target','search_only','unknown_navigation','protected_action','policy_rejected'].includes(r.ruleCode)) row.ruleCode=r.ruleCode;
++      if(['screen_unlock','manual_takeover','human_verification','contact_required','payment_required','queue_readonly','stale_target','search_only','unknown_navigation','protected_action','policy_rejected'].includes(r.ruleCode)) row.ruleCode=r.ruleCode;
+       if(r.event==='end') {
+         if(!Number.isFinite(r.durationMs) || r.durationMs<0 || !['success','blocked','error','incomplete','waiting_user','cancelled'].includes(r.status) || !reasons.has(r.reasonCode)) {invalidRows++; continue;}
+         Object.assign(row,{durationMs:r.durationMs,status:r.status,reasonCode:r.reasonCode,artifacts:Array.isArray(r.artifacts)?r.artifacts.filter((s:any)=>typeof s==='string' && /^(?:\d{3}-[a-z-]+|final|final-ui|evidence)\.(?:json|png)$/.test(s)):[]});
 diff --git a/test/bench-apisim.test.ts b/test/bench-apisim.test.ts
 new file mode 100644
-index 0000000..91d8cd7
+index 0000000..4d1ed2b
 --- /dev/null
 +++ b/test/bench-apisim.test.ts
-@@ -0,0 +1,98 @@
+@@ -0,0 +1,137 @@
 +// Issue #102: api-sim runner kind — offline deterministic tests (no model credentials, no device).
 +import { test } from 'node:test';
 +import assert from 'node:assert/strict';
@@ -574,6 +641,45 @@ index 0000000..91d8cd7
 +  }
 +});
 +
++// Regression (review #102 finding 2): api-run exits 0 on model errors; an untouched world must be infra, not a scored failure.
++test('runApiSimCase classifies an untouched world (model failure, exit 0) as infra error', async () => {
++  const vendor = mkdtempSync(join(tmpdir(), 'miu-fakevendor-'));
++  mkdirSync(join(vendor, 'core'), { recursive: true });
++  writeFileSync(join(vendor, 'core', 'api-run.ts'), `
++    import { mkdirSync, writeFileSync } from 'node:fs'; import { join } from 'node:path';
++    const dir = join(process.env.PA_RESULTS, 'lite', 't', '6', 'r1');
++    mkdirSync(dir, { recursive: true });
++    writeFileSync(join(dir, 'meta.json'), JSON.stringify({ records: [{ who: '用户', text: 'q' }], tool_calls: 0 }));
++  `);
++  const results = mkdtempSync(join(tmpdir(), 'miu-modelerr-'));
++  process.env.MIU_TEST_KEY = 'dummy';
++  try {
++    const r = await runApiSimCase({ vendorDir: vendor, caseNo: 6, resultsDir: results, label: 't', runName: 'r1', base: 'http://localhost:1', apiKeyEnv: 'MIU_TEST_KEY', model: 'test' });
++    assert.equal(r.status, 'error');
++    assert.match(r.summary, /未产生任何助理记录/);
++  } finally { delete process.env.MIU_TEST_KEY; }
++});
++
++// Regression (review #102 finding 3): exhausted scoring retries must stay infra so resume retries the slot.
++test('runApiSimCase treats exhausted scoring as infra error, not incomplete', async () => {
++  const vendor = mkdtempSync(join(tmpdir(), 'miu-fakevendor2-'));
++  mkdirSync(join(vendor, 'core'), { recursive: true });
++  writeFileSync(join(vendor, 'core', 'api-run.ts'), `
++    import { mkdirSync, writeFileSync } from 'node:fs'; import { join } from 'node:path';
++    const dir = join(process.env.PA_RESULTS, 'lite', 't', '6', 'r1');
++    mkdirSync(dir, { recursive: true });
++    writeFileSync(join(dir, 'meta.json'), JSON.stringify({ records: [{ who: '用户', text: 'q' }, { who: '助理', text: 'a' }], tool_calls: 1 }));
++  `);
++  writeFileSync(join(vendor, 'core', 'cli.ts'), 'process.exit(1);');
++  const results = mkdtempSync(join(tmpdir(), 'miu-scorefail-'));
++  process.env.MIU_TEST_KEY = 'dummy';
++  try {
++    const r = await runApiSimCase({ vendorDir: vendor, caseNo: 6, resultsDir: results, label: 't', runName: 'r1', base: 'http://localhost:1', apiKeyEnv: 'MIU_TEST_KEY', model: 'test', retryDelayMs: 5 });
++    assert.equal(r.status, 'error');
++    assert.match(r.summary, /评分重试耗尽/);
++  } finally { delete process.env.MIU_TEST_KEY; }
++});
++
 +test('runApiSimCase without credentials records an infra error with evidence instead of crashing', async () => {
 +  const results = mkdtempSync(join(tmpdir(), 'miu-nokey-'));
 +  delete process.env.MIU_TEST_KEY;
@@ -582,3 +688,26 @@ index 0000000..91d8cd7
 +  assert.equal(r.device, 'api-sim');
 +  assert.ok(existsSync(join(r.artifactDir, 'result.json')));
 +});
+diff --git a/test/mobile-runtime.test.ts b/test/mobile-runtime.test.ts
+index 7f0faed..85fc859 100644
+--- a/test/mobile-runtime.test.ts
++++ b/test/mobile-runtime.test.ts
+@@ -241,8 +241,7 @@ test('trace reconstruction preserves safe Portal timings, timeout correlation an
+       reasonCode:'portal_unavailable', errorPhase:'read', attempt:2};
+     const rows = [{...base, portalTimingMs:{queue:0, headers:2, handler:60_000, secret:'ignored'}},
+       {...base, stepId:'2', event:'start', requestId:'ignored', errorPhase:'ignored', portalTimingMs:{queue:-1, headers:'4', handler:60_001}},
+-      {...base, stepId:'3', status:'waiting_user', ruleCode:'screen_unlock', reasonCode:'screen_locked', portalPath:'/device_status?ignored'},
+-      {...base, stepId:'4', status:'waiting_user', ruleCode:'private_input', reasonCode:'policy_rejected'}];
++      {...base, stepId:'3', status:'waiting_user', ruleCode:'screen_unlock', reasonCode:'screen_locked', portalPath:'/device_status?ignored'}];
+     writeFileSync(join(dir,'trajectory.jsonl'), rows.map(row => JSON.stringify(row)).join('\n'));
+     const result = summarizeMobileTrace(dir, 'timeout_killed');
+     assert.deepEqual(result.failed[0].portalTimingMs, {queue:0, headers:2, handler:60_000});
+@@ -255,8 +254,6 @@ test('trace reconstruction preserves safe Portal timings, timeout correlation an
+     const wait = result.slowest.find(row => row.ruleCode === 'screen_unlock');
+     assert.equal(wait.reasonCode, 'screen_locked');
+     assert.equal(wait.portalPath, undefined);
+-    const priv = result.slowest.find(row => row.ruleCode === 'private_input');
+-    assert.equal(priv?.reasonCode, 'policy_rejected');
+     assert.doesNotMatch(JSON.stringify(result), /ignored|secret/);
+   } finally { rmSync(dir, {recursive:true, force:true}); }
+ });

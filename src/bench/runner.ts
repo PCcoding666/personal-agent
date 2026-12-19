@@ -123,10 +123,13 @@ function compatible(m: Manifest, suite: Suite, opts: BenchRunOptions) {
   if ((m.options.openWrites === true) !== (opts.openWrites === true)) problems.push(`写入放行模式不同（原 ${m.options.openWrites ? 'open-writes' : 'preview'}）`);
   if (m.suite.runner === 'api-sim') {
     // Judge/sim/effort materially change the evaluation; mixing them inside one resumed run is invalid.
-    const ev = m.eval ?? { judge: null, sim: null, effort: null };
-    if (ev.judge !== (opts.judge ?? null)) problems.push(`裁判模型不同（原 ${ev.judge ?? '上游默认'}）`);
-    if (ev.sim !== (opts.sim ?? null)) problems.push(`用户模拟器不同（原 ${ev.sim ?? '上游默认'}）`);
-    if (ev.effort !== (opts.effort ?? null)) problems.push(`effort 不同（原 ${ev.effort ?? '无'}）`);
+    // Manifests created before the freeze carry no eval record; nothing to compare against there.
+    const ev = m.eval;
+    if (ev) {
+      if (ev.judge !== (opts.judge ?? null)) problems.push(`裁判模型不同（原 ${ev.judge ?? '上游默认'}）`);
+      if (ev.sim !== (opts.sim ?? null)) problems.push(`用户模拟器不同（原 ${ev.sim ?? '上游默认'}）`);
+      if (ev.effort !== (opts.effort ?? null)) problems.push(`effort 不同（原 ${ev.effort ?? '无'}）`);
+    }
   }
   if (problems.length) throw Error(`不能续跑 ${m.runId}：${problems.join('；')}。请用新的运行名。`);
 }
