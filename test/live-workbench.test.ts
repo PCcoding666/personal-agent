@@ -1221,6 +1221,12 @@ test('waiting_user humanVerification resumes via utterance/resume_task, while in
     assert.equal(amapTask.waitingFor, 'mobile_user_wait');
     assert.equal(routerCalls, 0, 'all 3 independent read-only tasks must bypass slow Router');
 
+    for (const text of ['', '还没好', '验证好了吗？', '没解锁好了']) {
+      const denied = await fetch(server.url + '/api/live/tool', {method:'POST',headers:{'content-type':'application/json'},
+        body:JSON.stringify({sessionId:sid,name:'resume_task',arguments:{taskId:meituanTask.id,text}})});
+      assert.equal((await denied.json() as any).result.ok,false);
+    }
+    assert.equal(meituanAttempts,1);
     // 4. User speaks spoken completion after unlocking captcha -> /api/live/utterance deterministically resumes Meituan!
     // Once Meituan finishes, queued Amap auto-runs right after!
     const uttRes = await fetch(`${server.url}/api/live/utterance`, {

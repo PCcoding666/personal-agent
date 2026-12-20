@@ -116,6 +116,8 @@ export function selectRunEvidence(
   if (!EVIDENCE_RUN_RE.test(runId) || opts.isProtected) return [];
   const dir = join(artifactRoot, runId);
   if (!existsSync(dir)) return [];
+  const req = readArtifactJson(join(dir, 'request.json'));
+  if (req?.expectedPackage === 'com.tencent.mm' || req?.appName === '微信' || req?.switchApps?.length || req?.switchAppNames?.length) return [];
   if (existsSync(join(dir, PRIVATE_MOBILE_EVIDENCE)) || (opts.holdFile && existsSync(opts.holdFile))) return [];
 
   let files: string[];

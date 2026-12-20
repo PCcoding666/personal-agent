@@ -5,7 +5,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { App } from '../app.ts';
@@ -1708,8 +1708,9 @@ export class LiveWorkbench {
     const active = this.listTasksSnapshot(sessionId).filter((t) => ACTIVE_TASK_STATES.has(t.state));
     const activeSummary = active.map((t) => `${t.id}: ${t.goal} [${t.state}${t.waitingFor ? `/${t.waitingFor}` : ''}]`).join('；');
     const choices = active.filter(t=>t.needsChoice);
+    const resumable = active.filter(t => t.state === 'waiting_user' && t.canResume && !t.needsChoice);
     const waitingTaskItem = choices.length && isLookupReply(cleaned)
-      ? choices[0] : active.find(t => t.state === 'waiting_user' && t.canResume && !t.needsChoice);
+      ? choices[0] : resumable.length === 1 ? resumable[0] : undefined;
     const routerModelName = this.app.config.router.model || 'qwen3.8-flash';
     const providerName = this.app.config.router.provider === 'auto' ? 'dashscope' : this.app.config.router.provider;
     const modelProvider = this.app.ctx.models.get(providerName) ?? this.app.ctx.models.get('dashscope');
@@ -1983,8 +1984,12 @@ export class LiveWorkbench {
         }
       }
     }
-    if (origin === 'model') this.recentModelTool.set(name, { at: this.now().getTime(), sessionId: validSid, query });
+    // A refused resume must not suppress the user's subsequent genuine confirmation.
+    if (origin === 'model' && name !== 'resume_task') this.recentModelTool.set(name, { at: this.now().getTime(), sessionId: validSid, query });
     const finalize = (result: Record<string, unknown>) => {
+      if (origin === 'model' && name === 'resume_task' && result.ok === true) {
+        this.recentModelTool.set(name, {at:this.now().getTime(),sessionId:validSid,query});
+      }
       const durationMs = Date.now() - started;
       this.recordToolAudit({
         at: this.now().toISOString(),
@@ -2255,11 +2260,16 @@ export class LiveWorkbench {
         const scopedActive = validSid
           ? this.listTasksSnapshot(validSid).find((t) => ACTIVE_TASK_STATES.has(t.state))
           : undefined;
-        const latestActive = scopedActive ?? this.app.store.activeTasks(ownerId)[0];
+        const latestActive = validSid ? scopedActive : this.app.store.activeTasks(ownerId)[0];
         if (latestActive) requestedId = latestActive.id;
       }
       if (!requestedId) return finalize({ ok: false, error: '当前没有运行中的真实后台任务' });
+      const task = this.app.store.getTask(requestedId);
+      if (!task || task.ownerId !== ownerId || (validSid && this.resolveTaskSessionId(task.id,task.requestId ?? undefined) !== validSid)) {
+        return finalize({ok:false,error:'当前会话没有这个任务。'});
+      }
       const res = await this.app.control.command(ownerId, { type: 'cancel', taskId: requestedId, cmdId: randomUUID() });
+      if (res.outcome === 'error') return finalize({ok:false,error:res.error});
       const detail = 'text' in res && typeof res.text === 'string' && res.text ? res.text
         : 'error' in res && typeof res.error === 'string' ? res.error
         : '已发送取消指令';
@@ -2286,12 +2296,10 @@ export class LiveWorkbench {
         return finalize({ok:false,error:'当前会话没有这个任务。'});
       }
       if (!targetTask) {
-        const scopedWaiting = validSid
-          ? this.listTasksSnapshot(validSid).find((t) => t.state === 'waiting_user' && t.waitingFor === 'question')
-          : undefined;
-        const fallback = scopedWaiting
-          ? this.app.store.getTask(scopedWaiting.id)
-          : validSid ? undefined : this.app.store.activeTasks(ownerId).find((t) => t.state === 'waiting_user' && t.waitingFor === 'question');
+        const waiting = this.app.store.activeTasks(ownerId).filter(t => t.state === 'waiting_user' && t.waitingFor === 'question'
+          && (!validSid || this.resolveTaskSessionId(t.id,t.requestId ?? undefined) === validSid));
+        if (waiting.length > 1) return finalize({ok:false,error:'有多项任务等待处理，请在对应任务卡选择。'});
+        const fallback = waiting[0];
         if (fallback) {
           targetTask = fallback;
           requestedId = fallback.id;
@@ -2317,8 +2325,16 @@ export class LiveWorkbench {
       }
       const cp = targetTask.checkpoint as Record<string, unknown> | undefined;
       const isHumanWait = Boolean(cp?.humanVerification || cp?.waitReason === 'human_verification' || cp?.waitReason === 'manual_takeover');
-      const rawText = typeof args.text === 'string' && args.text.trim() ? args.text.trim() : '好了';
-      // 人工安全验证/接管等待时，把自然口语（如“好，我的美团已经解锁好了”）规范为 ControlService 认可的“好了”
+      const rawText = typeof args.text === 'string' ? args.text.trim() : '';
+      if (!rawText) return finalize({ok:false,error:'没有收到明确的用户回复，任务仍在等待。'});
+      if (isHumanWait) {
+        const actual = rawText.replace(/[\s。！!，,]/gu,'');
+        const confirmed = !/没|未|不|吗|[?？]/u.test(actual)
+          && /(?:好了|已完成|完成了|已验证|验证完了|解完了|验证码过了|滑块过了|搞定了|ok了)$/iu.test(actual);
+        if (!confirmed || (origin === 'model' && callId)) {
+          return finalize({ok:false,error:'请本人处理后通过语音旁路或任务卡确认完成，任务仍在等待。'});
+        }
+      }
       const answerText = isHumanWait ? '好了' : rawText;
       const cmdRes = await this.app.control.command(ownerId, {
         type: 'answer',
@@ -2334,10 +2350,13 @@ export class LiveWorkbench {
       const taskSid = validSid ?? this.resolveTaskSessionId(targetTask.id, targetTask.requestId ?? undefined);
       if (cp?.waitReason === 'call_user') {
         const taskState = this.app.store.getTask(requestedId)?.state;
-        const note = taskState === 'done' ? '已按要求保留当前结果并结束查询。' : '已将补充条件交给原任务继续查询。';
+        const note = taskState === 'done' ? '已按要求保留当前结果并结束查询。'
+          : taskState === 'cancelled' ? '已取消本次查询。'
+          : taskState === 'running' ? '已将补充条件交给原任务继续查询。'
+          : taskState === 'queued' ? '已补充条件，原任务正在排队。' : '当前状态为 ' + taskState + '，请查看任务卡。';
         this.emitEvent({kind:'pa_message',sessionId:taskSid,taskId:requestedId,taskState,
           title:'已处理补充条件',detail:note,announce:false});
-        return finalize({ok:true, taskId:requestedId, lookupReply:true,note});
+        return finalize({ok:true, taskId:requestedId, taskState, lookupReply:true,note});
       }
       if (cp?.waitReason === 'queue_budget') {
         this.emitEvent({kind:'pa_message',sessionId:taskSid,taskId:requestedId,
@@ -2371,7 +2390,17 @@ export class LiveWorkbench {
 
     if (name === 'get_phone_screen') {
       try {
+        const protectedScreen = () => existsSync(this.holdFile) || this.app.store.activeTasks(ownerId).some(t => {
+          if (t.state !== 'running' || t.kind !== 'mobile_task') return false;
+          const checkpoint = t.checkpoint as {args?:{expectedPackage?:string;appName?:string;goal?:string}} | undefined;
+          const args = checkpoint?.args;
+          return /微信|com\.tencent\.mm|wechat/iu.test([t.title,args?.appName,args?.expectedPackage,args?.goal].join(' '))
+            || Boolean(validSid && this.resolveTaskSessionId(t.id,t.requestId ?? undefined) !== validSid);
+        });
+        const unavailable = () => finalize({ok:false,error:'正在处理受保护或其他会话的任务，无法共享手机画面。请看任务状态。'});
+        if (protectedScreen()) return unavailable();
         const inspected = await this.inspectScreenFn();
+        if (protectedScreen()) return unavailable();
         if (inspected.screenState === 'screen_off' || !inspected.png) {
           const recent = latestValidRunEvidence(this.artifactRoot, {
             maxItems: 2,

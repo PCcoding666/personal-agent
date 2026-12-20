@@ -57,6 +57,13 @@ test('Live keeps local WeChat content out of status, trace, events and Gemini up
     assert.match(reply.task.progress,/完整群名/);
     const path='tasks/'+task.id+'/private-result?sessionId=';
     assert.equal((await fetch(url+path+sid)).status,404);
+    const sid2=(await (await fetch(url+'sessions',{method:'POST',body:'{}'})).json() as any).session.id;
+    for (const args of [{},{taskId:task.id}]) {
+      const cross = await fetch(url+'tool',{method:'POST',headers:{'content-type':'application/json'},
+        body:JSON.stringify({sessionId:sid2,name:'cancel_task',arguments:args})});
+      assert.equal((await cross.json() as any).result.ok,false);
+      assert.equal(app.store.getTask(task.id)?.state,'waiting_user');
+    }
     const receipts:string[]=[];
     await new Promise<void>((resolve,reject)=>{
       ws=new WebSocket(url.replace('http:','ws:')+'gemini-ws?sessionId='+sid);
