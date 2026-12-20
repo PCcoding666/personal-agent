@@ -135,6 +135,9 @@ def scrcpy_server(scrcpy='scrcpy'):
 
 
 DEFAULT_VIRTUAL_DISPLAY_SIZE = '540x1200/195'
+# On the Redmi, WeChat clipped conversation names even at a 1220px width.
+# Keep the low-bandwidth default for other apps.
+WECHAT_DISPLAY_SIZE = '1600x2900/480'
 VIRTUAL_DISPLAY_SIZE_RE = re.compile(r'^([1-9]\d{2,3})x([1-9]\d{2,3})/([1-9]\d{1,2})$', re.ASCII)
 
 
@@ -147,25 +150,32 @@ def valid_virtual_display_size(value):
             and width % 2 == 0 and height % 2 == 0)
 
 
-def resolve_virtual_display_size(size=None, env=None):
-    """Virtual display geometry: keeps ~443x985dp layout while cutting wireless screencap PNG bytes ~2x."""
+def resolve_virtual_display_size(size=None, env=None, *, package=None):
+    """Explicit size, app override, global override, then app default."""
     if size is not None:
         cleaned = str(size).strip()
         if not valid_virtual_display_size(cleaned):
             raise ValueError(f'无效的后台虚拟屏尺寸：{size}')
         return cleaned
-    configured = str((os.environ if env is None else env).get('PA_MOBILE_VIRTUAL_DISPLAY_SIZE') or '').strip()
+    env = os.environ if env is None else env
+    wechat = package == 'com.tencent.mm'
+    if wechat:
+        specific = str(env.get('PA_MOBILE_WECHAT_DISPLAY_SIZE') or '').strip()
+        if valid_virtual_display_size(specific):
+            return specific
+    configured = str(env.get('PA_MOBILE_VIRTUAL_DISPLAY_SIZE') or '').strip()
     if valid_virtual_display_size(configured):
         return configured
-    return DEFAULT_VIRTUAL_DISPLAY_SIZE
+    return WECHAT_DISPLAY_SIZE if wechat else DEFAULT_VIRTUAL_DISPLAY_SIZE
 
 
 class VirtualDisplay:
     max_fps = 1
     bit_rate = 50_000
 
-    def __init__(self, serial, log_path, size=None, scrcpy='scrcpy'):
-        self.serial, self.log_path, self.size, self.scrcpy = serial, Path(log_path), resolve_virtual_display_size(size), scrcpy
+    def __init__(self, serial, log_path, size=None, scrcpy='scrcpy', *, package=None):
+        self.serial, self.log_path, self.scrcpy = serial, Path(log_path), scrcpy
+        self.size = resolve_virtual_display_size(size, package=package)
         self.proc = None
         self.display_id = None
         self.port = None

@@ -4,6 +4,7 @@ Only public, app-specific facts leave the process. Other pages are compared
 using hashes. A navigation budget alone never implies that a result was found.
 """
 import hashlib
+import io
 import re
 import unicodedata
 from collections import deque
@@ -32,6 +33,32 @@ def digest(text):
     return hashlib.sha256(text.encode()).digest()
 
 
+def visual_page_key(screenshot, rows):
+    """Local, lossy navigation hint only. No raw pixels or chat strings are retained."""
+    if not screenshot:
+        return None
+    from PIL import Image
+    try:
+        with Image.open(io.BytesIO(screenshot)) as image:
+            width, height = image.size
+            # Reject privacy placeholders, corrupt images and implausible frames.
+            if min(width, height) < 200 or max(width, height) > 4096:
+                return None
+            # Ignore the changing header, right scrollbar and bottom controls.
+            body = image.crop((0, height//5, width*19//20, height*9//10))
+            grid = body.convert('L').resize((8, 16), Image.Resampling.BOX)
+            layout = bytes(level // 32 for level in grid.tobytes())
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return None
+
+    # Only stable navigation anchors may disambiguate similar layouts.
+    # A message, unread count or timestamp must not count as new progress.
+    controls = {'通讯录', '发现', '最近在搜', '搜索历史', '搜索指定内容', '可按住转文字', '按住说话'}
+    anchors = {label for row in rows if row.get('confidence', 0) >= .5
+               and (label := compact(row.get('text'))) in controls}
+    return hashlib.sha256(layout + '|'.join(sorted(anchors)).encode()).digest()
+
+
 class DeadlockDetector:
     def __init__(self, *, max_same_state=5, max_repeat_query=3, max_swipe_streak=6):
         self.max_same_state = max_same_state
@@ -53,6 +80,10 @@ class DeadlockDetector:
     def record(self, ui_obj, action, *, typed_text=None, target=None, page=None, evidence=()):
         fp = self._fingerprint(ui_obj)
         state = (fp[:2], page or fp[2])
+        # A slightly different tap on the same visual-only row can still
+        # reproduce the same A-B-A-B path. Keep normal element targets exact.
+        if fp[0] == 'com.tencent.mm' and isinstance(page, bytes) and action == 'tap_point':
+            target = None
         # New results reset the no-progress budget. Clocks, ad counters and
         # a refreshed fare for the same route are not new candidates.
         facts = {digest(str(v)) for v in evidence}
@@ -71,9 +102,11 @@ class DeadlockDetector:
         if action == 'type' and isinstance(typed_text, str):
             norm = compact(typed_text)
             if len(norm) >= 2:
-                self.query_counts[norm] = self.query_counts.get(norm, 0) + 1
-                if self.query_counts[norm] >= self.max_repeat_query:
-                    raise DeadlockDetected(f'重复搜索「{norm[:20]}」没有新结果，已停止重搜。')
+                key = digest(norm)
+                self.query_counts[key] = self.query_counts.get(key, 0) + 1
+                if self.query_counts[key] >= self.max_repeat_query:
+                    detail = '' if fp[0] == 'com.tencent.mm' else f'「{norm[:20]}」'
+                    raise DeadlockDetected(f'重复搜索{detail}没有新结果，已停止重搜。')
         self.history.append((state, action, target, len(self.seen)))
         seq = list(self.history)
         for period in (2, 3, 4):
@@ -164,7 +197,8 @@ class LookupProgress:
     def wants_ocr(self, items):
         if self.disabled:
             return False
-        return ((self.route and 'taxi' not in self.legs and any('特惠快车' in s for s in items))
+        return ((self.package == 'com.tencent.mm' and not items)
+                or (self.route and 'taxi' not in self.legs and any('特惠快车' in s for s in items))
                 or (self.dining and self._rated_list(items) and
                     any(re.fullmatch(r'[1-5]\.\d',s) and float(s) >= self.menu.min_rating for s in items))
                 or (self.ranking and not self.board and any('本榜单第' in s for s in items)))
@@ -213,7 +247,7 @@ class LookupProgress:
                         '保留最后一道作衔接。不要把网友推荐或未显示的条目当成招牌。若没有更多再返回换店。')
         return ''
 
-    def observe(self, ui, rows, frame):
+    def observe(self, ui, rows, frame, *, screenshot=None):
         self.page = None
         self.visible_candidates.clear()
         if self.disabled or (ui.phone_state or {}).get('packageName') != self.package:
@@ -221,6 +255,9 @@ class LookupProgress:
                 self.menu.active = None
             return
         items = labels(ui)
+        if self.package == 'com.tencent.mm' and not items:
+            self.page = visual_page_key(screenshot, rows)
+            return
         before = self.facts.copy()
         if self.route:
             self._route(items, ocr_lines(rows))
