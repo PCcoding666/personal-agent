@@ -1,5 +1,6 @@
 """Local, read-only WeChat group query. No chat pixels or text enter the model loop."""
 import asyncio
+import hashlib
 import io
 import json
 import os
@@ -93,13 +94,54 @@ def list_target(rows, name, width, height):
     return matches[0]
 
 
-def group_header(rows, name, width, height):
+def _muted_icon(image, box):
+    """Check the isolated crossed-bell shape at the right edge of the title."""
+    from PIL import ImageChops
+    x,y,right,bottom = box
+    patch = image.crop(box).convert('L')
+    bg = patch.getpixel((0,0))
+    ink = ImageChops.difference(patch, patch.point(lambda _: bg)).point(lambda n: 255 if n > 70 else 0)
+    runs = _runs(ink.getprojection()[0])
+    if len(runs) < 2:
+        return False
+    start, stop = runs[-1]
+    if start-runs[-2][1] < .2*patch.height or not .35*patch.height < stop-start < .9*patch.height:
+        return False
+    last = ink.crop((start,0,stop,patch.height))
+    icon = last.crop(last.getbbox())
+    if not .8 < icon.width/icon.height < 1.2:
+        return False
+    # Slashed from upper left to lower right, with a flat base.
+    return (sum(bool(icon.getpixel((round(t*icon.width),round((.07+.9*t)*icon.height))))
+                for t in (.1,.2,.3,.4,.5,.6,.7,.8,.9)) >= 7
+            and sum(bool(icon.getpixel((round(t*icon.width),round(.85*icon.height))))
+                    for t in (.1,.2,.3,.4,.5,.6,.7)) >= 6)
+
+
+def _runs(bits):
+    runs = []
+    for pos,on in enumerate(bits):
+        if not on:
+            continue
+        if runs and runs[-1][1] == pos:
+            runs[-1][1] = pos+1
+        else:
+            runs.append([pos,pos+1])
+    return runs
+
+
+def group_header(rows, name, width, height, image=None):
     if not is_list(rows, height):
         for r in rows:
             x,y,right,bottom = r['box']
+            # Vision may append a mute bell as 'A', with or without a space.
+            text = r['text'].strip()
+            if (image is not None and bottom <= .1*height and re.search(r'[)）] *A$', text)
+                    and _muted_icon(image, r['box'])):
+                text = text[:-1].rstrip()
             if (y >= 0 and bottom <= .1*height and x > .04*width and right < .96*width
                     and r['confidence'] >= .45 and abs((x+right)/2-width/2) < .16*width
-                    and re.fullmatch(re.escape(name) + r'\([1-9]\d{0,3}\)', normalize(r['text']))):
+                    and re.fullmatch(re.escape(name) + r'\([1-9]\d{0,3}\)', normalize(text))):
                 return r
     raise NeedsInput('无法同时核实聊天页的完整群名和群人数，已停止读取。请核对群名后重新查询。')
 
@@ -108,6 +150,8 @@ def group_header(rows, name, width, height):
 class Bubble:
     side: str
     text: str
+    kind: str = 'text'
+    visual_key: bytes = b''
 
 
 def join_pages(older, newer):
@@ -152,39 +196,68 @@ def avatars(image, font):
     return sorted(result)
 
 
+def _bubble_box(image, start, end, side, font):
+    """Separate a message from the avatar, sender label and subsequent clock."""
+    from PIL import ImageChops
+    width = image.width
+    left = round(3.25*font)
+    top = round(start + (.85 if side == 'left' else 0)*font)
+    if end <= top:
+        return
+    area = image.crop((left,top,width-left,end))
+    bg = image.getpixel((0,top))
+    mask = ImageChops.difference(area, area.point(
+        [v for channel in bg for v in [channel]*256])).convert('L').point(lambda v: 255 if v > 12 else 0)
+    for y,bottom in _runs(mask.getprojection()[1]):
+        if bottom-y < font:
+            continue
+        if y > 1.4*font:
+            break
+        x,_,r,_ = mask.crop((0,y,area.width,bottom)).getbbox()
+        if r-x > font and (x if side=='left' else area.width-r) < 2.5*font:
+            return left+x, top+y, left+r, top+bottom
+
+
 def bubbles(image, rows, title):
     width, height = image.size
     font = row_height(title)
+    # A merged icon increases Vision's reported line height.
+    if title['text'].strip().endswith('A'):
+        font = round(.8*font)
     if not .018*width < font < .066*width:
         raise NeedsInput('微信聊天页面缩放异常，无法区分消息气泡。请在手机上核对页面。')
-    marks = [(y,s) for y,s in avatars(image,font)
-             if y > title['box'][3] + .7*font and y < height - 4.7*font]
+    all_marks = avatars(image,font)
+    marks = [(y,s) for y,s in all_marks
+             if y > title['box'][3] + .7*font and y < height - 4.7*font
+             and not any(side!=s and abs(other-y)<font for other,side in all_marks)]
     if not marks:
         raise NeedsInput('已经确认群名，但未找到可以可靠读取的消息气泡。请先在手机上核对聊天页面。')
     messages = []
     for i,(start,side) in enumerate(marks):
-        end = marks[i+1][0] if i+1<len(marks) else height - 3*font
-        lines = []
-        for row in sorted(rows,key=lambda r:(r['box'][1], r['box'][0])):
-            x,y,right,bottom = row['box']
-            # Group members' nicknames are level with the avatar. Incoming
-            # message text starts below them; outgoing bubbles have no nickname.
-            near = x if side == 'left' else width-right
-            if (row['confidence'] >= .3 and start + (1.05 if side=='left' else .1)*font < y
-                    and bottom < end and .55*font <= row_height(row) <= 1.6*font
-                    and 3.2*font < near < 7*font):
-                if not lines and y > start + 2.8*font:
-                    break
-                if lines and y - lines[-1]['box'][3] > .8*font:
-                    break
-                lines.append(row)
-        text = ''.join(x['text'].strip() for x in lines)
+        end = marks[i+1][0] if i+1<len(marks) else height - round(3*font)
+        box = _bubble_box(image, start, end, side, font)
+        if not box:
+            messages = []  # Never replace a gap with an older entry.
+            continue
+        x,y,right,bottom = box
+        body = image.crop(box)
+        # Photographic content or a sticker, never use OCR printed on it as
+        # chat text. Keep only an ephemeral digest for page-boundary matching.
+        if min(body.size) > 2.1*font and body.getcolors(2048) is None:
+            digest = hashlib.sha256(body.resize((16,16)).tobytes()).digest()
+            messages.append(Bubble(side, '[图片或表情，未读取图内内容]', 'media', digest))
+            continue
+        lines = [r for r in rows if r['confidence'] >= .3
+                 and x <= r['box'][0] and r['box'][2] <= right
+                 and y <= r['box'][1] and r['box'][3] <= bottom
+                 and .55*font <= row_height(r) <= 1.6*font]
+        text = ''.join(r['text'].strip() for r in sorted(lines,key=lambda r:(r['box'][1],r['box'][0])))
         if not text or '…' in text or re.search('验证码|支付密码|安全码|动态口令|密码是|登录码', text):
-            messages = []  # Older entries cannot replace a gap in the requested suffix.
+            messages = []
             continue
         messages.append(Bubble(side,text))
     if not messages:
-        raise NeedsInput('已核实群名，但最近消息包含无法核实的图片、语音或文字。请在手机上查看。')
+        raise NeedsInput('已核实群名，但最近消息含无法核实的内容。请在手机上查看。')
     return messages
 
 
@@ -264,7 +337,7 @@ async def read_group(req, provider, ocr, check_tap):
         latest = False
         seen = set()
         for _ in range(5):
-            title = group_header(rows, name, *image.size)
+            title = group_header(rows, name, *image.size, image=image)
             page = bubbles(image, rows, title)
             pages += 1
             # The conversation can reopen partway through history. Confirm
@@ -282,9 +355,13 @@ async def read_group(req, provider, ocr, check_tap):
                 print(f'PA_PROGRESS 微信群名已核实，本机已核对 {min(len(newer),count)}/{count} 条消息', file=sys.stderr, flush=True)
                 if len(newer) >= count:
                     safe()
-                    write_result(root, newer[-count:])
+                    selected = newer[-count:]
+                    media = sum(b.kind=='media' for b in selected)
+                    write_result(root, selected)
+                    detail = (f'最近 {count} 条中识别到 {count-media} 条文字，另有 {media} 条图片或表情，未读取图内内容。'
+                              if media else f'已读取最近 {count} 条消息。')
                     return dict(status='preview_ready', steps=steps, wechatMessagesCount=count, wechatPages=pages,
-                                summary=f'已核实目标微信群，已读取最近 {count} 条消息。请在本机任务卡查看。')
+                                wechatMediaCount=media, summary='已核实目标微信群，'+detail+'请在本机任务卡查看。')
             if pages == 5:
                 break
             top, bottom = int(.35*image.height), int(.60*image.height)

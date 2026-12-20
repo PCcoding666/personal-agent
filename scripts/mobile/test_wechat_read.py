@@ -72,11 +72,24 @@ class QueryTests(unittest.TestCase):
                 wx.list_target(changed,GROUP,1200,2200)
 
     def test_header_must_confirm_exact_name_and_member_count(self):
-        for s in ('测试室(7)', GROUP,'测试室(+3.14)…(7)', '其他群(7)'):
+        for s in ('测试室(7)', GROUP,'测试室(+3.14)…(7)', '其他群(7)',
+                  GROUP+'(7)A',GROUP+'(7) Another',GROUP+' A(7)',GROUP+'(7) B'):
             with self.assertRaises(wx.NeedsInput):
                 wx.group_header([row(s,410,32,380)], GROUP,1200,2200)
         with self.assertRaises(wx.NeedsInput):
             wx.group_header([row(GROUP+'(7)',410,450,380)], GROUP,1200,2200)
+        muted = row('测试室 （+3.14）（7） A',410,32,380,70)
+        im = Image.new('RGB',(1200,2200),'black')
+        draw = ImageDraw.Draw(im)
+        draw.rectangle((420,44,709,87), fill='white')
+        with self.assertRaises(wx.NeedsInput):
+            wx.group_header([muted], GROUP,1200,2200,im)
+        draw.ellipse((760,49,766,55), fill='white')
+        draw.line((749,52,786,88), fill='white',width=3)
+        draw.line((749,83,776,83), fill='white',width=4)
+        for suffix in (' A','A'):
+            muted['text'] = '测试室 （+3.14）（7）' + suffix
+            self.assertIs(wx.group_header([muted], GROUP,1200,2200,im), muted)
 
     def test_avatars_separate_multiline_and_nickname_and_preserve_duplicates(self):
         image,rows=chat_page('第一条','>第二条','多行\n消息','重复','重复')
@@ -133,6 +146,21 @@ class ReadTests(unittest.IsolatedAsyncioTestCase):
         self.driver.tap.assert_awaited_once()
         self.assertEqual(self.driver.swipe.await_count,2)
         self.assertEqual(list(self.root.iterdir()),[self.result])
+
+    async def test_media_keeps_its_own_slot_without_transcribing_the_image(self):
+        image, rows = chat_page('正文一','图片上的字','正文三','正文四','正文五')
+        # Rich-colour media is anchored to an avatar like a text bubble.
+        texture = Image.new('RGB',(440,160))
+        texture.putdata([(i%256,(i//256)%256,i%70) for i in range(440*160)])
+        image.paste(texture, (185,545))
+        res = await self.replay((image,rows),(image,rows))
+        self.assertEqual(res['status'],'preview_ready')
+        self.assertEqual(res['wechatMediaCount'],1)
+        self.assertIn('4 条文字',res['summary'])
+        text = json.loads(self.result.read_text())['text']
+        self.assertNotIn('图片上的字',text)
+        self.assertIn('4. [图片或表情',text)
+        self.assertIn('5. 正文一',text)
 
     async def test_does_not_deliver_a_previous_page_or_cross_chats(self):
         page=chat_page('消息一','消息二')

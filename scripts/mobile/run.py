@@ -1441,6 +1441,11 @@ async def execute(req, trace=None):
                 span.finish('error', 'device_offline')
                 print('PA_PROGRESS 网络调试（adb）未连上，改用主屏模式：需要手机保持解锁', file=sys.stderr, flush=True)
     requested_package = req.get('expectedPackage') or ('com.tencent.mm' if req.get('appName') == '微信' else None)
+    local_group = group_read(req, requested_package)
+    if local_group and not virtual:
+        lock.close()
+        return dict(status='waiting_user', waitReason='call_user', steps=0,
+                    summary='微信后台虚拟屏不可用，未打开主屏。请恢复手机调试连接后回复“重新查询”。')
     if virtual:
         virtual_screen = VirtualDisplay(device, root / 'virtual-display.log', package=requested_package)
     if device.startswith(('http://', 'https://')):
@@ -1483,8 +1488,7 @@ async def execute(req, trace=None):
             from registration_browser import inspect_registration
             guard = PrivateInput(private_req, driver, 'com.android.chrome', latch)
             return await inspect_registration(driver, req['registrationTarget'], trace, latch, root, private_input=guard)
-        key = None if nearby else os.environ.get(req['apiKeyEnv'])
-        local_group = group_read(req, requested_package)
+        key = None if nearby or local_group else os.environ.get(req['apiKeyEnv'])
         if not nearby and not fill_only and not local_group and not key: raise RuntimeError('没有配置模型凭据：' + req['apiKeyEnv'])
         if not nearby and not fill_only and not local_group and not req.get('model'): raise RuntimeError('没有配置手机模型')
         with trace.span("device_connect","check_lock"):
@@ -1560,6 +1564,7 @@ async def execute(req, trace=None):
             if not lookup or package != 'com.tencent.mm':
                 return dict(status='blocked', steps=0, summary='微信群消息只允许在微信单应用只读任务中核对。')
             # No auto-fill, retained frames, app switching or external model calls.
+            req['_wechatLocal'] = True
             provider.allowed = {package}
             provider.retain_evidence = False
             provider.private_input.view_only = True
@@ -2344,7 +2349,11 @@ def main():
             result['summary'] = req['_lookup'].evidence() + result['summary']
         if isinstance(exc, TimeoutError) and req.get('_lookup') and not req.get('_handedOver'):
             reason = lookup_timeout_reason(req, time.monotonic() - started)
-            result = lookup_outcome(req['_lookup'], root, reason, observed_steps)
+            if req.get('_wechatLocal') and not (root / 'private-evidence').exists():
+                result = dict(status='waiting_user', waitReason='call_user', steps=req.get('_liveSteps', 0),
+                              summary=reason + '微信查询未完成，未返回未经核实的消息。请回复“重新查询”。')
+            else:
+                result = lookup_outcome(req['_lookup'], root, reason, observed_steps)
             code = 0
     trace.summary()
     if result['status'] == 'waiting_user' and req.get('_handedOver'):
