@@ -107,3 +107,15 @@ test('Live keeps local WeChat content out of status, trace, events and Gemini up
     rmSync(root,{recursive:true,force:true});
   }
 });
+
+import {wechatReadStage} from '../src/mobile/live-status.ts';
+import {isTaskStatusQuery, isLookupReply} from '../src/web/live-sidecar.ts';
+test('WeChat status questions stay with the original task, and progress has no raw screen text', () => {
+  assert.equal(isTaskStatusQuery('刚才的微信任务到底是遇到了什么样的问题？'),true);
+  assert.equal(isTaskStatusQuery('现在到底遇到什么问题了'),true);
+  assert.equal(isTaskStatusQuery('帮我用微信查群里的五条消息'),false);
+  assert.equal(isLookupReply('群名是测试群（+12.34）'),true);
+  assert.match(wechatReadStage(['正在本机核对微信完整群名','正在读取目标应用界面'])!,/尚未确认/);
+  assert.equal(wechatReadStage(['微信群名已核实，本机已核对 2/5 条消息','微信对话：私密消息']), '已核实群名，正在本机核对消息，已核对 2/5 条。');
+  assert.equal(wechatReadStage(['微信群名已核实，本机已核对 2/5 条消息 secret']),undefined);
+});

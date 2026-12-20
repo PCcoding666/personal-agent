@@ -12,6 +12,7 @@ import type { App } from '../app.ts';
 import type { OutboundMessage } from '../core/plugin.ts';
 import { looksLikePrivateIdentity, privateInputNotice } from '../private/inbox.ts';
 import { newRequestId } from '../control/trace.ts';
+import { wechatReadStage } from '../mobile/live-status.ts';
 import { LiveInputPacer } from './live-input.ts';
 import { phoneScreen } from './lab.ts';
 import { activeAdbTarget, automaticTransport, inspectTransport } from '../mobile/transport.ts';
@@ -190,6 +191,8 @@ export interface LiveTaskItem {
 
 // Do not echo raw accessibility labels, coordinates or arbitrary worker logs to Live.
 function phoneStage(logs:readonly string[]):string {
+  const wechat = wechatReadStage(logs);
+  if (wechat) return wechat;
   for(let i=logs.length-1;i>=0;i--){
     const line=logs[i];
     if(/^手机读取未成功/.test(line)) return '刚才没读到新画面，正在重试一次。';
@@ -400,7 +403,9 @@ export function geminiStatusTools(tasks: LiveTaskItem[]): Array<Record<string, u
       /排队/.test(t.progress) ? '等待重新排队' :
       /重复操作|没有新信息/.test(t.progress) ? '页面无进展，已停止操作' : '等待本人补充信息'
     ) : '';
-    return [t.id, t.state, waiting].filter(Boolean).join(' ');
+    const stage = t.state === 'running' && /^(?:正在本机核对微信群名|已核实群名)/.test(t.progress)
+      ? (t.progress.startsWith('已核实群名') ? '群名已核实，正在核对消息' : '正在核对微信群名') : '';
+    return [t.id, t.state, waiting || stage].filter(Boolean).join(' ');
   });
   status.description += '\n最近一次后台快照 ' + lines.join('，') +
     '。状态追问必须调用本工具确认。waiting_user 已暂停，禁止让用户继续等待。未收到恢复工具成功回执前不得宣称恢复。';

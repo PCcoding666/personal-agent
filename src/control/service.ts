@@ -18,6 +18,7 @@ import { initPersonal, recordPreferenceRead, recordQueue } from './personal.ts';
 import { CaseManager } from '../events/cases.ts';
 import { ExecutionTrace, isRequestId, newRequestId } from './trace.ts';
 import { NEARBY_SELECTION_TTL_MS, nearbySelectionDecision } from './nearby-selection.ts';
+import { wechatReadStage } from '../mobile/live-status.ts';
 import type { NearbyCard } from '../mobile/nearby.ts';
 import { ContextStore, renderBundle } from '../context/store.ts';
 import { PreferencesStore, defaultPreferencesPath } from '../core/preferences.ts';
@@ -1033,7 +1034,9 @@ export class ControlService {
     const notice=this.timedLookup(execTask)?setTimeout(()=>{
       if(this.store.getTask(taskId)?.state!=='running') return;
       const partial=this.liveLookupProgress(taskId);
-      const text='「'+task.title+'」已执行 '+LIVE_STATUS_SECONDS+' 秒。'+(partial?'已核实部分信息，仍在核对。'+partial.slice(0,240):'还没拿到可核实的结果。')+
+      const wechat = wechatReadStage(this.taskProgressLogs(taskId));
+      const text=(wechat ? '微信任务' : '「'+task.title+'」')+'已执行 '+LIVE_STATUS_SECONDS+' 秒。'+
+        (wechat ?? (partial?'已核实部分信息，仍在核对。'+partial.slice(0,240):'还没拿到可核实的结果。'))+
         '本轮最多查询 '+Math.min(LIVE_LOOKUP_SECONDS,this.config.mobile.timeoutSec)+' 秒，可随时取消。';
       const sent=this.send(task.ownerId,{type:'text',taskId,requestId,text,data:{quiet:true}})
         .catch(err=>this.log('进度提醒失败 '+String(err))).finally(()=>this.inflight.delete(sent));

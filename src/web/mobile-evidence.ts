@@ -268,7 +268,8 @@ export function wechatResultFile(root: string, traceId: string | undefined, hold
       if (req.expectedPackage !== 'com.tencent.mm' || req.mode !== 'preview' ||
           req.writeAction || !req.liveLookup || existsSync(join(dir,PRIVATE_MOBILE_EVIDENCE))) return;
       const meta = readArtifactJson(join(dir,'result.json'));
-      if (meta?.status !== 'preview_ready' || meta.submitted !== false || meta.wechatMessagesCount !== 5) return;
+      if (meta?.status !== 'preview_ready' || meta.submitted !== false || !Number.isInteger(meta.wechatMessagesCount) ||
+          meta.wechatMessagesCount < 1 || meta.wechatMessagesCount > 10) return;
       const file = join(dir,'wechat-result.json');
       if (realpathSync(file) !== file) return;
       const st = statSync(file);
