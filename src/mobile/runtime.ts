@@ -21,11 +21,15 @@ export interface MobileOptions {
   tokenFile?: string;
   /** Generic phone tasks: send the model a screenshot with every step. The model must accept images (e.g. qwen4-max). */
   vision?: boolean;
+  /** Optional vision throttling: 'on_demand' skips uploading screenshots on text-rich initial navigation steps. */
+  visionMode?: 'always' | 'on_demand';
   /** Run the app on a hidden display so the main screen stays free and a locked phone still works.
    * Needs adb: a USB serial as `device`, or `adbSerial` (adb over the network, `adb tcpip`) next to an HTTP Portal. */
   virtualDisplay?: boolean;
   /** adb address of the same phone over the network, e.g. 100.86.1.119:5555. Falls back to the Portal when unreachable. */
   adbSerial?: string;
+  /** With a Portal URL, prefer this exact USB phone and verify the network ADB peer against it. */
+  usbSerial?: string;
   /** Every 3 minutes the service checks the phone (Portal, network adb, accessibility, battery whitelist) and messages
    * the owner when something breaks or recovers. On by default for a wireless Portal; false turns it off. */
   healthCheck?: boolean;
@@ -153,6 +157,7 @@ export interface MobileWaitContext {
 }
 
 export interface MobileResult {
+  transport?: 'usb' | 'network_adb' | 'portal';
   status: 'preview_ready' | 'action_completed' | 'incomplete' | 'blocked' | 'error' | 'ready' | 'waiting_user' | 'ticket_taken' | 'device_busy';
   summary: string;
   artifactDir: string;
@@ -298,6 +303,7 @@ export async function runMobile(request: MobileRequest, progress?: (text: string
         const privateFilled=raw.privateOutcome==='filled'&&raw.status==='preview_ready'&&!raw.submitted;
         const summary=privateFilled?PRIVATE_MOBILE_FILLED:privateWait||onPrivateScreen?PRIVATE_MOBILE_WAIT:redact(raw.summary);
         const result: MobileResult = {status:raw.status, summary, steps:raw.steps, submitted:raw.submitted, artifactDir, requestId, device:request.device, model:request.model, scenario:request.scenario ?? 'meituan_booking',...(commitRun&&request.writeAction?{writeAction:request.writeAction}:{}),trajectorySummary:join(artifactDir,'trajectory-summary.json')};
+        if (['usb', 'network_adb', 'portal'].includes(raw.transport)) result.transport = raw.transport;
         if(privateFilled)result.privateOutcome='filled';
         if (raw.deviceBusy===true && raw.status==='error' && !raw.submitted && raw.steps===0) {
           return accept({...result,status:'device_busy'});

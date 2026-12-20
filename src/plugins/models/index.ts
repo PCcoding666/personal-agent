@@ -127,7 +127,7 @@ export class OpenAICompatibleModel implements ModelProvider {
       result => ({ urls: result.sources, summary: result.complete ? '检索服务返回完整结论。' : '检索服务返回部分结论。' }));
   }
 
-  async chat(model: string, messages: ChatMessage[], opts?: { json?: boolean; timeoutMs?: number }): Promise<string> {
+  async chat(model: string, messages: ChatMessage[], opts?: { json?: boolean; timeoutMs?: number; noThinking?: boolean }): Promise<string> {
     const res = await fetch(`${this.baseUrl.replace(/\/$/, '')}/chat/completions`, {
       method: 'POST',
       ...(opts?.timeoutMs ? { signal: AbortSignal.timeout(opts.timeoutMs) } : {}),
@@ -136,6 +136,7 @@ export class OpenAICompatibleModel implements ModelProvider {
         model,
         messages,
         ...(opts?.json ? { response_format: { type: 'json_object' } } : {}),
+        ...(opts?.noThinking && this.baseUrl.includes('dashscope.aliyuncs.com') ? { enable_thinking: false } : {}),
       }),
     });
     if (!res.ok) throw new Error(`${this.name} ${res.status}: ${(await res.text()).slice(0, 300)}`);

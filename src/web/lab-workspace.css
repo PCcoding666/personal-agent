@@ -324,3 +324,9 @@ main { position: relative; display: flex; flex-direction: column; min-width: 0; 
 }
 
 .readonly :is(#new,#quick-new,#compose,#starters,.session-more){display:none!important}
+
+.task-evidence-gallery { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 10px; }
+.task-evidence-item { display: flex; flex-direction: column; gap: 4px; width: 132px; text-decoration: none; color: inherit; border: 1px solid var(--line, #dbe1d8); border-radius: 8px; padding: 5px; background: #fff; }
+.task-evidence-item:hover { border-color: var(--accent, #194d3b); }
+.task-evidence-img { width: 100%; height: 180px; object-fit: cover; border-radius: 5px; background: #f3f5f2; }
+.task-evidence-cap { font-size: 11px; color: var(--muted, #5a6861); text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

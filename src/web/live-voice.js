@@ -1,0 +1,116 @@
+// One monitor per WebSocket. GPT Live sends continuous PCM (including silence).
+// A commentary receipt confirms ingestion only. Audio frames alone are not speech.
+const FALLBACK_MS = 5000;
+const STALL_MS = 8000;
+
+export class LiveVoiceMonitor {
+  constructor(now = () => performance.now()) {
+    this.now = now;
+    this.opened = now();
+    this.readyAt = null;
+    this.firstAudio = null;
+    this.lastAudio = null;
+    this.audioMs = 0;
+    this.receipts = [];
+    this.responses = [];
+    this.pauseUntil = 0;
+    this.lastRateError = -Infinity;
+    this.nextCapture = 0;
+  }
+
+  capture(buffered, ageMs) {
+    const now = this.now();
+    // ScriptProcessor callbacks can arrive back-to-back after a main thread stall.
+    // Allow normal callback jitter, but no accumulating credit for time asleep.
+    if (now < this.pauseUntil || ageMs > 350 || buffered >= 3 * 6500 || now + 100 < this.nextCapture) return false;
+    this.nextCapture = Math.max(now, this.nextCapture) + 100;
+    return true;
+  }
+
+  rateLimited() {
+    const now = this.now();
+    this.pauseUntil = now + 500;
+    const repeated = now - this.lastRateError < 5000;
+    this.lastRateError = now;
+    return repeated;
+  }
+
+  audio(ms) {
+    const now = this.now();
+    if (this.firstAudio == null) this.firstAudio = now;
+    this.lastAudio = now;
+    this.audioMs += ms;
+  }
+
+  // session.commentary.appended does not always echo a client ID. Track *all*
+  // append calls, including delegation acknowledgements, in wire order.
+  sent(results = []) {
+    this.receipts.push({ at: this.now(), results });
+  }
+
+  receipt(event) {
+    const entry = this.receipts.shift();
+    if (!entry) return;
+    const now = this.now();
+    for (const row of entry.results) {
+      row.ack = now;
+      row.startMs = event.start_ms;
+    }
+    if (!entry.results.length) return;
+    this.responses.push(entry);
+    // The first subtitle can precede its receipt by a fraction of a second.
+    const prev = entry.first;
+    if (prev && now - prev.at <= 750 && Number.isFinite(event.start_ms)
+        && prev.ms >= event.start_ms && prev.ms <= event.start_ms + 600) {
+      this.finish(entry, prev.at);
+    }
+  }
+
+  subtitle(event) {
+    const now = this.now();
+    const entry = this.responses[0];
+    if (entry && !(event.start_ms < entry.results[0].startMs)) {
+      this.finish(entry, now);
+    } else {
+      const pending = this.receipts[0];
+      if (pending?.results.length && Number.isFinite(event.start_ms)) {
+        pending.first = { ms: event.start_ms, at: now };
+      }
+    }
+  }
+
+  finish(entry, at) {
+    this.responses.splice(this.responses.indexOf(entry), 1);
+    for (const row of entry.results) row.subtitle = at;
+  }
+
+  problem() {
+    const now = this.now();
+    if (this.readyAt == null) return now - this.opened >= 12000 ? '语音建连超时' : '';
+    if (this.receipts.length && now - this.receipts[0].at >= 10000) return '语音回执超时';
+    this.responses = this.responses.filter((entry) => now - entry.at < 10000);
+    if (this.firstAudio == null) return now - this.readyAt >= 12000 ? '未收到语音流' : '';
+    if (now - this.lastAudio >= STALL_MS || now - this.firstAudio - this.audioMs >= STALL_MS) return '语音流滞后超过 8 秒';
+    return '';
+  }
+}
+
+export function checkDelivery(row, now) {
+  if (!row.enabled || row.subtitle != null || row.warning || now - row.received < FALLBACK_MS) return false;
+  row.warning = row.ack == null ? '5 秒内未收到语音回执' : '5 秒内未收到回复字幕';
+  return true;
+}
+
+export function latencyText(row, now) {
+  const format = (ms) => ms < 1000 ? Math.round(ms) + ' ms' : (ms / 1000).toFixed(1) + ' s';
+  const parts = [];
+  if (row.transfer != null) parts.push('结果回传 ' + format(row.transfer));
+  if (!row.enabled) parts.push('语音未启用');
+  else {
+    if (row.ack != null) parts.push('回执 ' + format(row.ack - row.received));
+    if (row.subtitle != null) parts.push('语音首字幕 ' + format(row.subtitle - row.received));
+    else if (row.warning) parts.push(row.warning);
+    else parts.push('等待语音 ' + format(now - row.received));
+  }
+  return parts.join(' · ');
+}

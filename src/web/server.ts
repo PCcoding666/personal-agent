@@ -14,6 +14,8 @@ import { LocalLab } from './lab.ts';
 import { TaskTraces } from './tasks.ts';
 import { WebAuth } from './auth.ts';
 import { ComputerPage } from './computer.ts';
+import { LiveWorkbench, type LivePageOptions } from './live.ts';
+import { rejectUpgrade } from './live-ws.ts';
 import { newRequestId } from '../control/trace.ts';
 
 const HTML = readFileSync(new URL('./index.html', import.meta.url), 'utf8');
@@ -40,9 +42,10 @@ function weixinStatus(app: App): { bound: boolean; status?: string; lastPollAt?:
   return w ? { bound: !!w.bound, status: w.status, lastPollAt: w.lastPollAt, lastError: w.lastError } : { bound: false };
 }
 
-export function startWeb(app: App, port: number, opts: {captureScreen?:()=>Promise<Buffer>;deviceBusy?:()=>boolean} = {}): Promise<{ url: string; adminToken: string; publicUrl?: string; close(): void }> {
+export function startWeb(app: App, port: number, opts: {captureScreen?:()=>Promise<Buffer>;deviceBusy?:()=>boolean;live?:LivePageOptions} = {}): Promise<{ url: string; adminToken: string; publicUrl?: string; close(): void }> {
   const { control, store } = app;
   const lab=new LocalLab(app,opts.captureScreen,opts.deviceBusy);
+  const liveWorkbench=new LiveWorkbench(app,{captureScreen:opts.captureScreen,...opts.live});
   const taskTraces=new TaskTraces(app);
   const adminToken=randomBytes(32).toString('base64url'); // 每次启动换一个，只写进 0600 的 data/server.json 给本机命令行用
   const gatewaySockets=new WeakSet<Socket>(); // 公网入口上的连接：只来自网关
@@ -108,6 +111,7 @@ export function startWeb(app: App, port: number, opts: {captureScreen?:()=>Promi
       // 命令行不带 Origin，不受影响。
       if (req.method !== 'GET' && req.headers.origin && req.headers.origin !== `http://${req.headers.host}`) return json(res, 403, { error: '仅允许本机同源访问' });
       if(await taskTraces.handle(req,res,url))return;
+      if(await liveWorkbench.handle(req,res,url))return;
       if(await lab.handle(req,res,url,principal))return;
       // 云电脑页只给管理员：访客分支在上面已经返回。
       if (await computerPage.handle(req, res, url)) return;
@@ -232,6 +236,15 @@ export function startWeb(app: App, port: number, opts: {captureScreen?:()=>Promi
     }
   };
   const server = createServer(handler);
+  server.on('upgrade', (req, socket, head) => {
+    let url: URL;
+    try { url = new URL(req.url ?? '/', 'http://localhost'); }
+    catch { return rejectUpgrade(socket, 400, 'Bad Request'); }
+    const principal = auth.principal(req);
+    if (!principal || principal.role !== 'admin') return rejectUpgrade(socket, 403, 'Forbidden');
+    if (req.headers.origin && req.headers.origin !== `http://${req.headers.host}`) return rejectUpgrade(socket, 403, 'Forbidden');
+    if (!liveWorkbench.handleUpgrade(req, socket, head, url)) rejectUpgrade(socket, 404, 'Not Found');
+  });
 
   return new Promise((done, reject) => {
     server.once('error', reject);
@@ -250,7 +263,7 @@ export function startWeb(app: App, port: number, opts: {captureScreen?:()=>Promi
         /* 写不了也不影响服务 */
       }
       const gateway=startGatewayListener(app,handler,gatewaySockets);
-      void gateway.ready.then((publicUrl)=>done({ url, adminToken, publicUrl, close: () => {gateway.close();server.closeAllConnections();server.close();} }));
+      void gateway.ready.then((publicUrl)=>done({ url, adminToken, publicUrl, close: () => {liveWorkbench.close();gateway.close();server.closeAllConnections();server.close();} }));
     });
   });
 }

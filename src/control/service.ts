@@ -531,12 +531,16 @@ export class ControlService {
     const traceId=ev.kind === 'dm' ? this.trace.id(`event:${ev.id}`) : undefined;
     if (traceId && reqId) this.trace.link(`request:${reqId}`, traceId);
     const routeSpan=traceId ? this.trace.start(traceId,'route','execution',undefined,reqId) : undefined;
-    // 工作台的「重试」「换一种方式」：任务已由工作台按规则定好，不再经过模型。只认工作台来的事件。
+    // 工作台的「重试」「换一种方式」或全双工前脑只读直通：任务已按确定性规则定好，不再经过慢模型 Router。仅认本机管理员 lab: 事件。
+    // 全双工前脑拆出的独立只读任务（mobile_task / public_lookup）允许在同一事件已有其他任务时并发入队，不阻塞在慢路由上。
     const followUp = ev.kind === 'dm' && ev.source.startsWith('lab:') ? followUpPayload(ev.payload) : undefined;
+    const fastPath = !followUp && ev.kind === 'dm' && ev.source.startsWith('lab:') && !this.access.guestOfSource(ev.source)
+      ? liveFastPathPayload(ev.payload)
+      : undefined;
     let decision: RouterDecision;
     try {
       const selection = ev.kind === 'dm' ? nearbySelectionDecision(this.store.db, ev, this.now(), this.weixinBinding()) : undefined;
-      decision = followUp?.decision ?? selection ?? await router.decide(ev, this.tasksForEvent(ev), this.routerContext(ev));
+      decision = followUp?.decision ?? fastPath ?? selection ?? await router.decide(ev, this.tasksForEvent(ev), this.routerContext(ev));
       // 重试沿用的是当初已经核对过的报名入口，不再按这次的显示文字重新核对。
       if (!followUp && (decision.action === 'new_task' || decision.action === 'append') && decision.args?.scenario === 'event_registration') {
         const prevUrl = decision.action === 'append'
@@ -1498,4 +1502,47 @@ function followUpPayload(payload: unknown): { from: string; decision: RouterDeci
   const d = f?.decision;
   if (typeof f?.from !== 'string' || d?.action !== 'new_task' || typeof d.kind !== 'string' || typeof d.title !== 'string') return undefined;
   return { from: f.from, decision: d };
+}
+
+/** 全双工前脑只读直通参数（仅限本机管理员 lab: 事件，跳过慢 Router，保留全部审批、队列与私密护栏）。 */
+function liveFastPathPayload(payload: unknown): (RouterDecision & { action: 'new_task' }) | undefined {
+  const fp = (payload as { liveFastPath?: { decision?: any } } | undefined)?.liveFastPath;
+  const d = fp?.decision;
+  if (!d || d.action !== 'new_task') return undefined;
+  if (typeof d.title !== 'string' || !d.title.trim()) return undefined;
+  const args = d.args;
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return undefined;
+
+  if (d.kind === 'public_lookup') {
+    if (typeof args.query !== 'string' || !args.query.trim()) return undefined;
+    if (looksLikePrivateIdentity(args.query)) return undefined;
+    return {
+      action: 'new_task',
+      kind: 'public_lookup',
+      title: d.title.trim().slice(0, 48),
+      args: { query: args.query.trim() },
+      ...(typeof d.ack === 'string' && d.ack.trim() ? { ack: d.ack.trim() } : {}),
+    };
+  }
+
+  if (d.kind !== 'mobile_task') return undefined;
+  if (args.scenario !== 'generic_mobile') return undefined;
+  if (typeof args.goal !== 'string' || !args.goal.trim()) return undefined;
+  if (typeof args.appName !== 'string' || !args.appName.trim()) return undefined;
+  if (typeof args.expectedPackage !== 'string' || !/^[a-zA-Z0-9_]+(\.[a-zA-Z0-9_]+)+$/.test(args.expectedPackage)) return undefined;
+  // 严格只允许只读浏览直通；写入/取号/私密填表一律走完整 Router 与审批链路
+  if (args.writeAction !== undefined || args.takeTicket === true || args.privateFormOnly === true) return undefined;
+  return {
+    action: 'new_task',
+    kind: 'mobile_task',
+    title: d.title.trim().slice(0, 48),
+    args: {
+      goal: args.goal.trim(),
+      scenario: 'generic_mobile',
+      appName: args.appName.trim(),
+      expectedPackage: args.expectedPackage.trim(),
+      ...(args.visionMode === 'on_demand' ? { visionMode: 'on_demand' } : {}),
+    },
+    ...(typeof d.ack === 'string' && d.ack.trim() ? { ack: d.ack.trim() } : {}),
+  };
 }

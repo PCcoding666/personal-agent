@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>PA 全双工前脑 · /lab/live</title>
+  <link rel="stylesheet" href="/lab/live.css">
+</head>
+<body class="debug-on">
+  <header class="topbar">
+    <div class="brand">
+      <a class="back" href="/lab">← 返回工作台</a>
+      <h1>PA 全双工前脑</h1>
+      <span id="conn-badge" class="badge idle">未连接</span>
+      <label class="debug-switch" title="开启后显示 WebRTC 统计、原始事件 JSON、Session 协议和后端诊断">
+        <input id="debug-toggle" type="checkbox" checked>
+        <span>Debug Mode</span>
+      </label>
+    </div>
+    <div class="metrics">
+      <div class="metric"><span>首响延迟</span><strong id="m-ttfa">—</strong></div>
+      <div class="metric"><span>打断次数</span><strong id="m-barge">0</strong></div>
+      <div class="metric"><span>工具耗时</span><strong id="m-tool">—</strong></div>
+      <div class="metric"><span>RTT</span><strong id="m-rtt">—</strong></div>
+      <div class="metric"><span>Token / 估价</span><strong id="m-tokens">0</strong></div>
+      <div class="metric"><span>活跃任务</span><strong id="m-tasks">0</strong></div>
+    </div>
+  </header>
+
+  <div id="stale-banner" class="stale-banner" hidden>
+    <span id="stale-banner-text">检测到 8799 后端已重启更新，当前页面脚本已过期（可能导致委派或追踪失效），请立即刷新页面。</span>
+    <button id="btn-reload-page" class="mini-ok" type="button">立即刷新页面</button>
+  </div>
+
+  <main class="grid">
+    <!-- 左栏：连接与真实链路配置 -->
+    <section class="panel left">
+      <h2>连接与参数</h2>
+      <div id="cred-status" class="notice">正在加载配置…</div>
+      <div id="runtime-summary" class="runtime-pills"></div>
+
+      <label class="field">
+        <span>实时前脑 Provider</span>
+        <select id="provider-select"></select>
+      </label>
+
+      <label class="field">
+        <span>模型</span>
+        <select id="model-select"></select>
+      </label>
+
+      <div class="row2">
+        <label class="field">
+          <span>打断检测 (VAD)</span>
+          <select id="vad-select"></select>
+        </label>
+        <label class="field">
+          <span>音色</span>
+          <select id="voice-select"></select>
+        </label>
+      </div>
+
+      <label class="field">
+        <span>停顿判结束：<strong id="vad-silence-val" class="mono">1100ms</strong>（报菜名/长句建议 ≥1000ms）</span>
+        <input id="vad-silence" type="range" min="400" max="2500" step="100" value="1100">
+      </label>
+
+      <label class="toggle">
+        <input id="sidecar-toggle" type="checkbox" checked>
+        <span>旁路确定性工具路由（推荐：不看语音模型脸色，截屏/派单/取消由旁路兜底）</span>
+      </label>
+
+      <label class="toggle">
+        <input id="ptt-toggle" type="checkbox">
+        <span>按住说话模式 PTT（开启后默认闭麦，按住空格或下方按钮才说话，防环境音）</span>
+      </label>
+
+      <label class="toggle">
+        <input id="screen-toggle" type="checkbox">
+        <span>同时共享屏幕（1 FPS 视觉流）</span>
+      </label>
+
+      <label class="toggle">
+        <input id="auto-announce-toggle" type="checkbox" checked>
+        <span>PA 后台结果到达时主动插话播报</span>
+      </label>
+
+      <div class="actions">
+        <button id="btn-start" class="primary" type="button">开始全双工通话</button>
+        <button id="btn-stop" class="danger" type="button" disabled>挂断</button>
+      </div>
+      <div class="actions secondary">
+        <button id="btn-mute" type="button" disabled>静音麦克风</button>
+        <button id="btn-cancel-reply" type="button" disabled>打断当前回复</button>
+      </div>
+      <button id="btn-ptt" class="ptt-btn" type="button" hidden disabled>按住说话（或按住 Space 空格键）</button>
+
+      <div class="meter-box">
+        <div class="meter-head">
+          <span>麦克风电平</span>
+          <span id="mic-db" class="mono">—</span>
+        </div>
+        <div class="meter-track"><div id="mic-bar" class="meter-fill"></div></div>
+      </div>
+
+      <div class="audio-box">
+        <span>远端语音输出</span>
+        <audio id="remote-audio" controls autoplay></audio>
+      </div>
+
+      <div class="card">
+        <h3>已注入的 PA 热记忆</h3>
+        <pre id="hot-context" class="mono-box">加载中…</pre>
+      </div>
+    </section>
+
+    <!-- 中栏：事件会话切换 + 实时对话流 + 真实 PA 后台任务板 -->
+    <section class="panel center">
+      <div class="session-bar">
+        <div class="session-bar-main">
+          <span class="session-label">事件会话</span>
+          <select id="session-select" aria-label="选择事件会话"></select>
+          <button id="btn-copy-session-trace" class="trace-pill" type="button" title="点击复制本事件追踪码，发给助手即可一键反查全链路（含未触发任务的轮次）">sess_…</button>
+          <button id="btn-new-session" class="mini-ok" type="button">+ 新建事件</button>
+          <button id="btn-rename-session" class="ghost" type="button">重命名</button>
+          <button id="btn-delete-session" class="ghost danger-text" type="button">删除</button>
+        </div>
+        <div id="global-busy-banner" class="busy-banner" hidden></div>
+      </div>
+
+      <div class="panel-head">
+        <h2>实时对话流</h2>
+        <span id="speaking-indicator" class="pill">待机</span>
+      </div>
+      <div id="draft-card" class="draft-card" hidden>
+        <div class="draft-head">
+          <strong>旁路捕捉到的意图草稿</strong>
+          <div class="draft-actions">
+            <button id="btn-draft-dispatch" class="mini-ok" type="button">立即派发</button>
+            <button id="btn-draft-clear" class="mini-btn" type="button">清空</button>
+          </div>
+        </div>
+        <div id="draft-goal" class="draft-goal"></div>
+        <div id="draft-missing" class="draft-missing"></div>
+      </div>
+      <div id="voice-notice" class="voice-notice" role="status" hidden></div>
+      <div id="transcript" class="transcript">
+        <div class="empty">点击左侧「开始全双工通话」，允许麦克风权限后直接说话；所有工具调用均直连真实 Personal Agent 后端。</div>
+      </div>
+
+      <div class="tasks-section">
+        <div class="panel-head">
+          <h3>真实 PA 后台任务板（与语音解耦）</h3>
+          <button id="btn-refresh-config" class="ghost" type="button">刷新状态</button>
+        </div>
+        <div id="tasks-list" class="tasks-list">
+          <div class="empty-sm">暂无后台任务</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 右栏：Debug Mode 调试器 -->
+    <section id="debug-panel" class="panel right debug-only">
+      <div class="panel-head">
+        <h2>Debug Mode 调试器</h2>
+        <div class="log-actions">
+          <button id="btn-copy-diag" class="ghost" type="button" title="复制本事件 + 最近轮次追踪码，直接发给助手反查">复制追踪码</button>
+          <button id="btn-refresh-debug" class="ghost" type="button">刷新诊断</button>
+          <button id="btn-export-log" class="ghost" type="button">导出 JSONL</button>
+          <button id="btn-clear-log" class="ghost" type="button">清空</button>
+        </div>
+      </div>
+
+      <div class="tabs" role="tablist">
+        <button class="tab active" data-tab="events" type="button">事件流</button>
+        <button class="tab" data-tab="webrtc" type="button">WebRTC / 音频</button>
+        <button class="tab" data-tab="protocol" type="button">Session 协议</button>
+        <button class="tab" data-tab="backend" type="button">PA 后端</button>
+      </div>
+
+      <!-- Tab 1: 原始事件流（可过滤 + 点击展开 Raw JSON） -->
+      <div class="tab-pane active" data-pane="events">
+        <div class="filter-bar">
+          <button class="chip active" data-filter="all" type="button">ALL</button>
+          <button class="chip" data-filter="vad" type="button">VAD</button>
+          <button class="chip" data-filter="tool" type="button">TOOL</button>
+          <button class="chip" data-filter="model" type="button">MODEL</button>
+          <button class="chip" data-filter="pa" type="button">PA</button>
+          <button class="chip" data-filter="err" type="button">ERR</button>
+          <label class="delta-toggle"><input id="show-deltas-toggle" type="checkbox"> 含 delta 帧</label>
+        </div>
+        <div id="event-log" class="event-log"></div>
+      </div>
+
+      <!-- Tab 2: WebRTC / 音频指标 -->
+      <div class="tab-pane" data-pane="webrtc">
+        <div id="webrtc-stats" class="kv-grid">
+          <div class="empty-sm">建立通话后每秒采样一次 WebRTC 实时统计。</div>
+        </div>
+        <h3 class="subhead">DataChannel 状态</h3>
+        <pre id="dc-stats" class="mono-box tall">未建立</pre>
+      </div>
+
+      <!-- Tab 3: Session 协议与 Token 统计 -->
+      <div class="tab-pane" data-pane="protocol">
+        <h3 class="subhead">本会话累计 Token &amp; 估算费用（北京按量单价）</h3>
+        <pre id="usage-stats" class="mono-box">等待首个 response.done…</pre>
+        <h3 class="subhead">最近一次发送的 session.update（含完整 instructions &amp; tools）</h3>
+        <pre id="session-payload" class="mono-box tall">尚未发送</pre>
+      </div>
+
+      <!-- Tab 4: PA 后端真实快照 -->
+      <div class="tab-pane" data-pane="backend">
+        <h3 class="subhead">执行通道与运行时状态 (/api/live/debug)</h3>
+        <pre id="backend-runtime" class="mono-box">加载中…</pre>
+        <h3 class="subhead">SDP 交换与工具调用审计</h3>
+        <pre id="backend-audit" class="mono-box tall">加载中…</pre>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="/lab/live.js"></script>
+</body>
+</html>
