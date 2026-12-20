@@ -71,6 +71,24 @@ class ObservationPairTests(unittest.IsolatedAsyncioTestCase):
         self.provider.private_input = self.private
         self.provider.screenshot_cache = self.cache
 
+    async def test_text_first_still_reads_model_and_tool_trees_and_guards_explicit_capture(self):
+        self.setup_device()
+        ledger = run.LookupProgress('高德地图地铁和打车多少钱', APP)
+        self.cache.skip_model_image = lambda: run.live_text_navigation(ledger, 'model', None)
+        self.assertIsNone(await self.device.screenshot())
+        await self.provider.get_state()
+        nav = await self.provider.get_state(fresh=True)
+        self.assertTrue(run.live_text_navigation(ledger, 'before-click', nav))
+        self.assertEqual((self.device.reads, self.device.shots), (2, 0))
+        for op in ('before-read-text', 'before-tap-point', 'before-tap-text', 'final'):
+            self.assertFalse(run.live_text_navigation(ledger, op, nav))
+        for args in (dict(protected=True), dict(repeated=2)):
+            self.assertFalse(run.live_text_navigation(ledger, 'before-click', nav, **args))
+        nav.elements = [{'text':'特惠快车'}]
+        self.assertFalse(run.live_text_navigation(ledger, 'before-click', nav))
+        await self.cache.capture(fresh=True)
+        self.assertEqual((self.device.reads, self.device.shots), (4, 1))
+
     async def test_stable_model_and_tool_share_one_frame_and_keep_fresh_tool_validation(self):
         for paired in (False, True):
             self.setup_device(paired)

@@ -604,6 +604,34 @@ def ui_tree_fingerprint(data):
     return hashlib.sha256(payload.encode('utf-8')).hexdigest()
 
 
+def live_text_navigation(lookup, name, ui, *, protected=False, repeated=0):
+    """For known Live read-only flows, postpone pixels until needed. Never
+    replace a fresh tool read, an explicit visual operation or a final frame."""
+    if not lookup or lookup.disabled or not (lookup.dining or lookup.route) or protected or repeated >= 2:
+        return False
+    if re.search(r'截[图屏]|照片|图片|图像|拍照|看图', lookup.goal):
+        return False
+    if name not in ('model', 'before-click', 'before-button', 'before-swipe',
+                    'before-type', 'focused-search', 'after-search-entry'):
+        return False
+    if not ui:
+        # FastAgent reads and validates the current tree immediately after
+        # this optional image. A sparse page requests vision on the next turn.
+        return name == 'model'
+    if (ui.phone_state or {}).get('packageName') != lookup.package:
+        return False
+    items = lookup_labels(ui)
+    if any(re.search('验证码|安全验证|滑块|身份验证|拼图|请登录', text) for text in items):
+        return False
+    if name == 'model':
+        # The previous page only decides whether to attach pixels, never
+        # which control is safe to operate on the next page.
+        return len(items) >= 8 or any('搜索' in text for text in items)
+    if lookup.wants_ocr(items) or any(re.search('商家招牌|头部评价区域|特惠快车|行程约|票价', text) for text in items):
+        return False
+    return True
+
+
 class ScreenshotCache:
     """Reuse a verified non-private screenshot within the same action epoch when the UI tree is unchanged."""
     MUTATING_METHODS = ('tap', 'click', 'swipe', 'drag', 'long_press', 'press_key_code', 'press_button',
@@ -622,6 +650,7 @@ class ScreenshotCache:
         self._raw_screenshot = driver.screenshot
         self._active_span = False
         self.model_package = None
+        self.skip_model_image = None
         self._pending_tree = None
 
     def invalidate(self):
@@ -740,6 +769,10 @@ class ScreenshotCache:
 
     def install(self):
         async def wrapped_screenshot(*args, **kwargs):
+            self.latch.ensure()
+            if self.skip_model_image and self.skip_model_image():
+                self._pending_tree = None
+                return None
             return await self.capture(*args, for_model=True, **kwargs)
         self.driver.screenshot = wrapped_screenshot
         for method_name in self.MUTATING_METHODS:
@@ -1591,6 +1624,13 @@ async def execute(req, trace=None):
                 req['_liveSteps'] = step
             filename = f'{step:03d}-{name}'
             save(root / (filename + '.json'), {'text': ui.formatted_text, 'phone_state': ui.phone_state, 'elements': ui.elements})
+            if (live_display and not fresh_screenshot and
+                    live_text_navigation(lookup, name, ui, protected=provider.private_input.protected,
+                                         repeated=repeat_action_count) and not (root / 'private-evidence').exists()):
+                # Only this tree is evidence. Do not register a phantom image.
+                lookup.observe(ui, [], None)
+                check_lookup(lookup, budget, step, count=name.startswith('before-'))
+                return ui
             with trace.span("observe","screenshot") as shot_span:
                 shot = await screenshot_cache.capture(known_tree=provider.last_raw_tree, fresh=fresh_screenshot,
                                                       inside_span=True, span=shot_span)
@@ -1912,6 +1952,10 @@ async def execute(req, trace=None):
         # that will expire before the first action on a slow wireless link.
         live_display = bool(virtual_screen is not None and provider.private_input.live_io and
                             req.get('vision') and req.get('visionMode') == 'on_demand')
+        if live_display:
+            screenshot_cache.skip_model_image = lambda: live_text_navigation(
+                lookup, 'model', provider.recent[-1] if provider.recent else None,
+                protected=provider.private_input.protected, repeated=repeat_action_count)
         ocr = generic and (live_display or await real_screenshots(driver))
         latch.ensure()
         if lookup and virtual_screen is not None and package != 'com.tencent.mobileqq' and req.get('vision') is True:
@@ -2014,6 +2058,12 @@ async def execute(req, trace=None):
                             events.write(json.dumps(metadata, ensure_ascii=False) + '\n')
                         print('PA_PROGRESS 运行事件：' + json.dumps(metadata, ensure_ascii=False), file=sys.stderr, flush=True)
                 result = await handler
+            except asyncio.CancelledError:
+                # The SDK workflow may outlive its event iterator. Fence it
+                # before tearing down the display, including in-flight inference.
+                if not latch.failure:
+                    latch.failure = LookupStop('本轮查询已停止。')
+                raise
             except LookupStop as exc:
                 # The last pre-action frame is already on disk. Do not perform
                 # another state read/gesture after the stop or clear the latch.
