@@ -150,6 +150,14 @@ class TestProgress(unittest.TestCase):
         self.assertEqual(provider.get_state.await_count, 3)
 
 
+    def test_live_lookup_separates_early_timeout_and_cleanup_from_budget(self):
+        req = dict(liveLookup=True, timeoutSec=90)
+        self.assertNotIn('90秒', run.lookup_timeout_reason(req, 10))
+        self.assertIn('90秒', run.lookup_timeout_reason(req, 91))
+        req['_cleanupTimeout'] = '恢复输入法'
+        self.assertIn('恢复输入法超时', run.lookup_timeout_reason(req, 92))
+        self.assertNotIn('90秒', run.lookup_timeout_reason(req, 92))
+
     def test_adapter_timeout_returns_partial_without_another_device_call(self):
         import io
         import json

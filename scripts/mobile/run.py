@@ -2125,22 +2125,31 @@ async def execute(req, trace=None):
     finally:
         # HTTP mode uses only Portal APIs; it never changes the keyboard through ADB.
         try:
-            if virtual_screen is not None:
-                with trace.span('cleanup','virtual_display'):
-                    # Only clear what was set; a phone that never connected has nothing to clear.
-                    try:
-                        if getattr(driver, 'display_id', None) is not None and getattr(driver, 'device', None) is not None:
-                            await asyncio.wait_for(driver.set_target_display(None), 5)
-                    finally:
+            try:
+                if virtual_screen is not None:
+                    with trace.span('cleanup','virtual_display'):
+                        # Only clear what was set; a phone that never connected has nothing to clear.
                         try:
-                            if handoff:
-                                req['_handedOver'] = await virtual_screen.hand_over(package)
+                            if getattr(driver, 'display_id', None) is not None and getattr(driver, 'device', None) is not None:
+                                await asyncio.wait_for(driver.set_target_display(None), 5)
                         finally:
-                            # Anything still on the hidden display closes with it.
-                            await virtual_screen.close()
-            if keyboard:
-                with trace.span('cleanup','restore_keyboard'):
-                    await asyncio.wait_for(keyboard.restore(), timeout=5)
+                            try:
+                                if handoff:
+                                    req['_handedOver'] = await virtual_screen.hand_over(package)
+                            finally:
+                                # Anything still on the hidden display closes with it.
+                                await virtual_screen.close()
+            except TimeoutError:
+                req['_cleanupTimeout'] = '关闭虚拟屏'
+                raise
+            finally:
+                if keyboard:
+                    with trace.span('cleanup','restore_keyboard'):
+                        try:
+                            await asyncio.wait_for(keyboard.restore(), timeout=5)
+                        except TimeoutError:
+                            req['_cleanupTimeout'] = '恢复输入法'
+                            raise
         finally:
             lock.close()
             trace.summary()
@@ -2207,6 +2216,14 @@ async def run_with_fallback(req, trace):
         req.update({k: v for k, v in fallback.items() if k.startswith('_')})
 
 
+def lookup_timeout_reason(req, elapsed):
+    if req.get('_cleanupTimeout'):
+        return f"手机{req['_cleanupTimeout']}超时，请先核对手机状态。"
+    if req.get('liveLookup') and elapsed >= req['timeoutSec']:
+        return f"已到本轮{req['timeoutSec']}秒查询上限，已暂停。"
+    return '查询超时，已暂停。'
+
+
 def main():
     os.umask(0o077)
     from portal_connection import bypass_proxy_for_loopback
@@ -2254,7 +2271,7 @@ def main():
             # Never turn a policy refusal into a resumable request.
             result['summary'] = req['_lookup'].evidence() + result['summary']
         if isinstance(exc, TimeoutError) and req.get('_lookup') and not req.get('_handedOver'):
-            reason = (f"已到本轮{req['timeoutSec']}秒查询上限，已暂停。" if req.get('liveLookup') else '查询超时，已暂停。')
+            reason = lookup_timeout_reason(req, time.monotonic() - started)
             result = lookup_outcome(req['_lookup'], root, reason, observed_steps)
             code = 0
     trace.summary()
