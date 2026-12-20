@@ -150,6 +150,8 @@ class LookupProgress:
         self.visible_candidates = []
         self.board = ''
         self.legs = {}
+        self.minutes = {}
+        self.metro_first = False
         self.driving = None
         self.destination = ''
         self.page = None
@@ -282,6 +284,8 @@ class LookupProgress:
             return
         if self.destination and self.destination != dest:
             self.legs.clear()
+            self.minutes.clear()
+            self.metro_first = False
             self.driving = None
         self.destination = dest
         self.page = (mode, start, end)
@@ -302,12 +306,17 @@ class LookupProgress:
         # A fare must always come from the same page as its duration.
         if mode in self.legs and self.legs[mode][:2] != (start, end):
             del self.legs[mode]
+            self.minutes.pop(mode, None)
+            if mode == 'metro':
+                self.metro_first = False
         if mode == 'taxi':
             times = {m[1] for s,_,_,_ in lines if (m := re.search(r'(?:行程约|(?:公里|km)(?:[|丨/·]|(?!1\d)))(\d{1,3})分钟', s))}
             fares = {m[0] for s,x,y,h in lines if (m := re.fullmatch(r'\d+(?:\.\d+)?[-~至]\d+(?:\.\d+)?元', s))
                      and any('特惠快车' in title and left < x and abs(top-y)<h for title,left,top,_ in lines)}
             if len(times)==len(fares)==1:
-                self.legs[mode] = (start, end, f'打车约{times.pop()}分钟，特惠快车{fares.pop()}')
+                duration = times.pop()
+                self.minutes[mode] = int(duration)
+                self.legs[mode] = (start, end, f'打车约{duration}分钟，特惠快车{fares.pop()}')
         else:
             for i, item in enumerate(items):
                 match = re.match(r'方案\d+,((?:\d+小时)?\d+分(?:钟)?),.*?站,(\d+(?:\.\d+)?元),', item)
@@ -316,6 +325,12 @@ class LookupProgress:
                 detail = item + (items[i+1] if i+1<len(items) and not items[i+1].startswith('方案') else '')
                 if '号线' in detail and not re.search('打车|公交车|[0-9]路',detail):
                     self.legs[mode] = (start, end, f'地铁{match[1]}，{match[2]}')
+                    hours, _, mins = match[1].rpartition('小时')
+                    self.minutes[mode] = int(hours or 0) * 60 + int(mins.rstrip('分钟'))
+                    # Amap's recommended first itinerary is one comparable
+                    # option. It is not proof of the fastest possible train.
+                    self.metro_first = (item.startswith('方案1,') and
+                                        '高德推荐,已选中,按钮' in items)
                     break
         if mode in self.legs:
             self.facts.add(('leg',mode))
@@ -323,13 +338,21 @@ class LookupProgress:
             metro, taxi = self.legs['metro'], self.legs['taxi']
             same = metro[0] == taxi[0] and (metro[0] in self.goal or metro[0] == '我的位置')
             local = metro[0] == '我的位置' and re.search(r'现在的位置|当前位置|我这里|我的位置|从这里|从我这', self.goal)
-            self.ready = bool((same or local) and ('最快' not in self.goal or '地铁优先,已选中' in text) and not re.search(r'途经|截图|换乘|最早|最晚|末班|出发时间|明天|后天|顺路|绕路|公交车|步行多久|再去|几号线', self.goal))
+            compare = (self.metro_first and re.search(r'交通方式|出行方式|哪个快|哪个更快|哪种快|哪种更快', self.goal)
+                       and not re.search(r'最快的?(?:公交|地铁)|地铁优先|最短|全部方案|所有方案', self.goal))
+            extra = re.search(r'途经|截图|换乘|最早|最晚|末班|出发时间|明天|后天|顺路|绕路|公交车|步行多久|再去|几号线', self.goal)
+            self.ready = bool((same or local) and not extra and
+                              ('最快' not in self.goal or '地铁优先,已选中' in text or compare))
 
     def evidence(self):
         if self.disabled:
             return ''
         if self.legs:
             parts = [f'{a}到{b}，{info}' for a,b,info in self.legs.values()]
+            if self.ready and '最快' in self.goal and len(self.minutes) == 2:
+                taxi, metro = self.minutes['taxi'], self.minutes['metro']
+                faster = '打车用时较短' if taxi < metro else '地铁用时较短' if metro < taxi else '预计用时相同'
+                parts.append('仅比较这两条方案的预计时长，' + faster)
             if len(parts)>1 and self.legs['metro'][:2] != self.legs['taxi'][:2]:
                 parts.append('两页标注的起终点有差异，时间和价格仅供参考')
             return '；'.join(parts)+'。'

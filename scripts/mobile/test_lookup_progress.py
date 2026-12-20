@@ -107,6 +107,34 @@ class TestProgress(unittest.TestCase):
         other.observe(drive, [], None)
         self.assertFalse(other.evidence())
 
+    def test_amap_compare_only_priced_schemes_on_selected_recommendation(self):
+        goal = GOAL + '，当前最快的交通方式是啥'
+        recommended = screen('高德推荐，已选中，按钮','地铁优先，按钮',
+                             '方案1，44分钟，步行2.3公里，1站，⁦2元⁩，测试站进站',
+                             '步行24分钟，18号线，步行13分钟','起点，我的位置','终点，测试站','切换起终点，按钮')
+        for reverse in (False,True):
+            p = LookupProgress(goal, AMAP)
+            observations = [(cab(),CAB_OCR),(recommended,[])]
+            for ui, ocr in observations[::(-1 if reverse else 1)]:
+                p.observe(ui,ocr,None)
+            self.assertTrue(p.ready)
+            summary = p.evidence()
+            for phrase in ('44分钟','2元','36分钟','25.9-41.8元','有差异','仅比较','打车用时较短'):
+                self.assertIn(phrase, summary)
+            self.assertNotIn('最快', summary)
+        for extra in ('，还要截图','，换乘详情','，最快的地铁路线','，只看地铁优先'):
+            p = LookupProgress(goal+extra, AMAP)
+            p.observe(cab(),CAB_OCR,None)
+            p.observe(recommended,[],None)
+            self.assertFalse(p.ready)
+        for changed in ('高德推荐，按钮', '方案2，44分钟，1站，2元，测试站进站','方案1，44分钟，1站，测试站进站'):
+            p = LookupProgress(goal, AMAP)
+            p.observe(cab(),CAB_OCR,None)
+            texts = [e['text'] for e in recommended.elements]
+            texts[0 if '高德' in changed else 2] = changed
+            p.observe(screen(*texts),[],None)
+            self.assertFalse(p.ready)
+
     def test_route_requires_matching_destination_and_both_prices(self):
         p = LookupProgress(GOAL, AMAP)
         p.observe(cab(), CAB_OCR, 'cab')
