@@ -1,0 +1,104 @@
+"""Bound only observation I/O for interactive single-app searches.
+
+One screenshot attempt includes cache validation, both privacy reads and
+capture. Their spans are nested, not additive. For a virtual display the
+driver's screencap -p -d shell call returns a complete PNG: device capture,
+encoding and transport cannot be timed separately without device telemetry.
+"""
+import asyncio
+from contextvars import ContextVar
+import sys
+
+from lookup_progress import LookupStop
+from mobile_trace import DeviceConnectionError, DeviceLinkLost, PolicyRejection
+from portal_availability import PortalReadFailure, StaleSnapshot, _require_fresh
+
+
+class LiveReadStop(LookupStop):
+    """A failed observation also stops the SDK if it catches tool errors."""
+
+
+class LiveIO:
+    TREE_SECONDS = 6
+    SCREENSHOT_SECONDS = 8
+    RETRY_DELAY = 0.3
+
+    def __init__(self, private):
+        self.private = private
+        self.latch = private.latch
+        self.trace = self.latch.trace
+        self.in_capture = ContextVar('live_capture', default=False)
+
+    def install(self):
+        """Wire below privacy and OCR, above the SDK and guarded HTTP reader."""
+        driver = self.private.driver
+        read, capture = driver.get_ui_tree, driver.screenshot
+
+        async def get_ui_tree(*args, **kwargs):
+            async def fresh_tree():
+                data = await read(*args, **kwargs)
+                # Cover guard/cache reads too. A degraded tree is never
+                # evidence and must not start the normal six-read ADB loop.
+                _require_fresh(data)
+                return data
+            return await self._observe('ui_tree', self.TREE_SECONDS, fresh_tree)
+
+        async def screenshot(*args, **kwargs):
+            return await self._observe('capture_transfer', self.SCREENSHOT_SECONDS,
+                                       lambda: capture(*args, **kwargs))
+
+        driver.get_ui_tree = get_ui_tree
+        driver.screenshot = screenshot
+        self.private.live_io = self
+        return self
+
+    async def capture(self, operation, invalidate):
+        async def guarded():
+            token = self.in_capture.set(True)
+            try:
+                return await operation()
+            finally:
+                self.in_capture.reset(token)
+        return await self._observe('screenshot_io', self.SCREENSHOT_SECONDS, guarded, invalidate)
+
+    async def _observe(self, name, seconds, read, invalidate=None):
+        nested = self.in_capture.get()
+        for attempt in (1, 2):
+            self.latch.ensure()
+            try:
+                # Keep the same task for the one-use screenshot/state pair.
+                # Parent cancellation must propagate without recovery.
+                with self.trace.span('observe', name):
+                    async with asyncio.timeout(seconds) as deadline:
+                        result = await read()
+                    if deadline.expired():
+                        raise TimeoutError()
+                self.latch.ensure()
+                return result
+            except (TimeoutError, DeviceLinkLost, StaleSnapshot, PortalReadFailure) as exc:
+                # A failed guard invalidates the entire image, including
+                # pixels already obtained before a failed post-capture read.
+                if nested:
+                    raise
+                if invalidate:
+                    invalidate()
+                    self.private.last_clean_tree = None
+                self.latch.ensure()
+                if isinstance(exc, PortalReadFailure) and not exc.retryable:
+                    self.latch.fail(exc)
+                # HTTP already retries its GET once with lock rechecks.
+                if (attempt == 2 or isinstance(exc, PortalReadFailure) or self.private.protected
+                        or (self.trace.root / 'private-evidence').exists()):
+                    if isinstance(exc, StaleSnapshot):
+                        if getattr(self.private.driver, 'display_id', None) is not None:
+                            self.latch.fail(PortalReadFailure('/state_full', 'stale'))
+                        self.latch.fail(LiveReadStop('手机返回了旧画面。'))
+                    label = '界面读取' if name == 'ui_tree' else '截图或隐私核对'
+                    cause = '超时' if isinstance(exc, TimeoutError) else '失败'
+                    self.latch.fail(LiveReadStop(f'手机{label}{cause}。'))
+                print('PA_PROGRESS 手机读取未成功，重新核对一次界面', file=sys.stderr, flush=True)
+                await asyncio.sleep(self.RETRY_DELAY)
+            except (DeviceConnectionError, PolicyRejection) as exc:
+                # FastAgent swallows screenshot exceptions. A lock, takeover
+                # or policy refusal must survive that boundary.
+                self.latch.fail(exc)

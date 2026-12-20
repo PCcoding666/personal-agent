@@ -1,6 +1,7 @@
 """Mediate private Android input before observations reach models or artifacts."""
 import asyncio
 import base64
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -212,6 +213,7 @@ class PrivateInput:
         self.notified = False
         self.screenshot_changed = False
         self.last_clean_tree = None
+        self.live_io = None
         self.on_state_change = None
 
     @property
@@ -446,19 +448,21 @@ class PrivateInput:
             first_data = last_data = None
             from public_result_ocr import INTERNAL_TREE_CHECK
             for before in (True, False):
-                token = INTERNAL_TREE_CHECK.set(True)
-                try:
-                    data = await self.driver.get_ui_tree(filter=False)
-                finally:
-                    INTERNAL_TREE_CHECK.reset(token)
-                if not isinstance(data, dict) or data.get('degraded') is True or not isinstance(data.get('a11y_tree'), dict) or not (data.get('phone_state') or {}).get('packageName'):
-                    self.last_clean_tree = None
-                    return PRIVATE_IMAGE
-                if self.fields(data):
-                    self.last_clean_tree = None
-                    self.mark(data['phone_state'])
-                    self.screenshot_changed = True
-                    return PRIVATE_IMAGE
+                check = 'privacy_before' if before else 'privacy_after'
+                with self.live_io.trace.span('observe', check) if self.live_io else nullcontext():
+                    token = INTERNAL_TREE_CHECK.set(True)
+                    try:
+                        data = await self.driver.get_ui_tree(filter=False)
+                    finally:
+                        INTERNAL_TREE_CHECK.reset(token)
+                    if not isinstance(data, dict) or data.get('degraded') is True or not isinstance(data.get('a11y_tree'), dict) or not (data.get('phone_state') or {}).get('packageName'):
+                        self.last_clean_tree = None
+                        return PRIVATE_IMAGE
+                    if self.fields(data):
+                        self.last_clean_tree = None
+                        self.mark(data['phone_state'])
+                        self.screenshot_changed = True
+                        return PRIVATE_IMAGE
                 if before:
                     first_data = data
                     image = await original(*args, **kwargs)

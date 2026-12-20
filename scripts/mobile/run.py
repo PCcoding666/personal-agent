@@ -18,6 +18,7 @@ from portal_availability import (install_guarded_http_reader, read_ui, require_u
 from mobile_trace import Trajectory, reason_code, PolicyRejection, HumanVerification, ManualTakeover, DeviceConnectionError, DeviceLinkLost, is_connection_error, error_cause_chain
 from private_input import PrivateInput, PrivateHandoff
 from mobile_transport import choose_adb
+from live_io import LiveIO, LiveReadStop
 from lookup_budget import LookupBudget, check_lookup
 from lookup_progress import DeadlockDetected, DeadlockDetector, LookupProgress, LookupStop, checked_route_rows, labels as lookup_labels
 
@@ -446,6 +447,8 @@ async def real_screenshots(driver):
         from PIL import Image
         with Image.open(io.BytesIO(await driver.screenshot())) as shot:
             return shot.width >= 200 and shot.height >= 200
+    except LiveReadStop:
+        raise
     except Exception:
         return False
 
@@ -686,7 +689,13 @@ class ScreenshotCache:
         finally:
             INTERNAL_TREE_CHECK.reset(token)
 
-    async def capture(self, *args, known_tree=None, fresh=False, inside_span=False, for_model=False, span=None, **kwargs):
+    async def capture(self, *args, **kwargs):
+        live_io = getattr(self.private_input, 'live_io', None)
+        if live_io:
+            return await live_io.capture(lambda: self._capture(*args, **kwargs), self.invalidate)
+        return await self._capture(*args, **kwargs)
+
+    async def _capture(self, *args, known_tree=None, fresh=False, inside_span=False, for_model=False, span=None, **kwargs):
         self._pending_tree = None
         self.latch.ensure()
         if self.private_input is not None and self.private_input.protected:
@@ -784,7 +793,7 @@ async def _reset_llm_client(llm):
 
 
 async def traced_inference_call(original, trace, *args, retries=3, delay=1.0,
-                                connection_delays=CONNECTION_BACKOFF_SCHEDULE, **kwargs):
+                                connection_delays=CONNECTION_BACKOFF_SCHEDULE, latch=None, **kwargs):
     """Preserve upstream response validation; expose each retry and backoff.
     A screenshot the provider's content filter refuses is dropped and the call sent once more without images."""
     from mobilerun.agent.utils.inference import _is_permanent_http_client_error
@@ -792,6 +801,10 @@ async def traced_inference_call(original, trace, *args, retries=3, delay=1.0,
     attempt = 1
     max_attempts = max(1, retries)
     while attempt <= max_attempts:
+        # FastAgent catches observation exceptions before calling the LLM.
+        # Never send the previous state after a failed Live observation.
+        if latch:
+            latch.ensure()
         try:
             with trace.span('model' if attempt == 1 else 'retry', 'inference_attempt'):
                 return await original(*args, retries=1, delay=delay, **kwargs)
@@ -1478,8 +1491,20 @@ async def execute(req, trace=None):
         )
         if isinstance(req.get('allowedPackages'), list):
             provider.allowed = set(req['allowedPackages'])
+        deadlock = DeadlockDetector() if (generic and not commit_mode) else None
+
+        lookup = None
+        if (deadlock and req.get('mode') == 'preview' and not current_app and not fill_only
+                and not req.get('privateViewOnly') and not req.get('writeAction') and not req.get('preparingWrite')
+                and switch_apps == [package] and not isinstance(req.get('allowedPackages'), list)):
+            lookup = LookupProgress(req['goal'], package)
+            req['_lookup'] = lookup
+        budget = (LookupBudget(lookup, root, req.get('runId'))
+                  if lookup and req.get('liveLookup') else None)
         install_guarded_http_reader(driver, trace)
         provider.private_input = PrivateInput(private_req, driver, package, latch)
+        if budget and not provider.private_input.view_only and not req.get('switchApps') and not req.get('switchAppNames'):
+            LiveIO(provider.private_input).install()
         if generic and package == 'com.tencent.mobileqq' and os.environ.get('PA_MOBILE_PUBLIC_RESULT_OCR') == '1':
             from public_result_ocr import guard_with_public_results
             guard_with_public_results(provider.private_input, req['goal'].split('用户原话：')[-1], root)
@@ -1510,16 +1535,6 @@ async def execute(req, trace=None):
         write_presses = 0
         last_action_state = None
         repeat_action_count = 0
-        deadlock = DeadlockDetector() if (generic and not commit_mode) else None
-
-        lookup = None
-        if (deadlock and req.get('mode') == 'preview' and not current_app and not fill_only
-                and not req.get('privateViewOnly') and not req.get('writeAction') and not req.get('preparingWrite')
-                and switch_apps == [package] and not isinstance(req.get('allowedPackages'), list)):
-            lookup = LookupProgress(req['goal'], package)
-            req['_lookup'] = lookup
-        budget = (LookupBudget(lookup, root, req.get('runId'))
-                  if lookup and req.get('liveLookup') else None)
         ocr_frame = None
         ocr_rows = []
 
@@ -1570,6 +1585,8 @@ async def execute(req, trace=None):
             ui = (await provider.observation_for_read(ctx.ui)
                   if lookup and name == 'before-read-text' else await ctx.state_provider.get_state(fresh=True))
             step += 1
+            if provider.private_input.live_io:
+                req['_liveSteps'] = step
             filename = f'{step:03d}-{name}'
             save(root / (filename + '.json'), {'text': ui.formatted_text, 'phone_state': ui.phone_state, 'elements': ui.elements})
             with trace.span("observe","screenshot") as shot_span:
@@ -1889,6 +1906,7 @@ async def execute(req, trace=None):
                                               prefer_message=generic and not (root / 'private-evidence').exists())
 
         ocr = generic and await real_screenshots(driver)
+        latch.ensure()
         if lookup and virtual_screen is not None and package != 'com.tencent.mobileqq' and req.get('vision') is True:
             screenshot_cache.model_package = package
         custom = {
@@ -1940,7 +1958,8 @@ async def execute(req, trace=None):
         )
         from mobilerun.agent.fast_agent import fast_agent as fast_module
         from functools import partial
-        fast_module.acall_with_retries=partial(traced_inference_call,fast_module.acall_with_retries,trace)
+        fast_module.acall_with_retries = partial(traced_inference_call, fast_module.acall_with_retries, trace,
+                                                 latch=latch if provider.private_input.live_io else None)
         if vision:
             on_demand = req.get('visionMode') == 'on_demand'
             fast_module.ImageBlock = model_image_block(
@@ -1991,7 +2010,7 @@ async def execute(req, trace=None):
             except LookupStop as exc:
                 # The last pre-action frame is already on disk. Do not perform
                 # another state read/gesture after the stop or clear the latch.
-                outcome = lookup_outcome(lookup, root, str(exc), step)
+                outcome = lookup_outcome(lookup, root, str(exc), step, interrupted=isinstance(exc, LiveReadStop))
                 with trace.span('verification', 'completion_gate') as gate:
                     if outcome['status'] == 'waiting_user':
                         gate.finish('waiting_user','user_input_required')
@@ -2094,6 +2113,10 @@ async def execute(req, trace=None):
         if provider.private_input.filled:
             summary += '本机已填入并核对本次识别到的私密字段。'
         return dict(status='preview_ready' if form and not error else 'incomplete', summary=summary, steps=result.steps)
+    except LiveReadStop as exc:
+        # Includes the initial OCR probe and the independent final read,
+        # both of which run outside the SDK event stream.
+        return lookup_outcome(lookup, root, str(exc), step, interrupted=True)
     except HumanVerification:
         # The person has to act (verification, private input, workbench pause): show them this page.
         cancelled = latch.cancel_file and Path(latch.cancel_file).exists()
@@ -2123,12 +2146,16 @@ async def execute(req, trace=None):
             trace.summary()
 
 
-def lookup_outcome(lookup, root, reason, steps):
+def lookup_outcome(lookup, root, reason, steps, *, interrupted=False):
     if (root / 'private-evidence').exists() or (lookup and lookup.disabled):
         return dict(status='incomplete', summary='受保护页面，未返回界面内容。', steps=steps)
     if not lookup:
         return dict(status='incomplete', summary=reason, steps=steps)
     outcome = lookup.fallback(reason, steps)
+    if interrupted and outcome.get('waitReason') == 'call_user':
+        partial = outcome.get('partialResult', '')
+        retry = '可先看已有结果，或回复「重新查询」再试。' if partial else '可回复「重新查询」再试。'
+        outcome['summary'] = partial + reason + '本轮读取中断。' + retry
     if lookup.frames:
         outcome['evidenceFrames'] = [f + '.png' for f in lookup.frames[-6:]]
     return outcome
@@ -2162,6 +2189,9 @@ async def run_with_fallback(req, trace):
         frozen = await app_frozen(active_adb, package, since) if active_adb and package else None
         if frozen:
             req['_appFrozen'] = frozen
+        if req.get('liveLookup') and req.get('_lookup'):
+            return lookup_outcome(req['_lookup'], Path(req['artifactDir']), '手机只返回了旧画面。',
+                                  req.get('_liveSteps', 0), interrupted=True)
         # Only read-only lookups are repeated; a general app task may already have clicked things.
         if not read_only_lookup(req):
             raise
