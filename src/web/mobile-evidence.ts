@@ -253,3 +253,32 @@ export function latestValidRunEvidence(
   }
   return undefined;
 }
+
+/** Only the local task detail page may read verified WeChat messages. The
+ * polling path checks metadata only. Never fall back to another attempt. */
+export function wechatResultFile(root: string, traceId: string | undefined, holdFile: string): string | undefined {
+  if (!traceId || existsSync(holdFile)) return;
+  try {
+    const base = realpathSync(root);
+    for (const name of readdirSync(base).filter(s => EVIDENCE_RUN_RE.test(s)).sort().reverse()) {
+      const dir = join(base, name);
+      if (realpathSync(dir) !== dir) continue;
+      const req = readArtifactJson(join(dir,'request.json'));
+      if (req?.traceId !== traceId) continue;
+      if (req.expectedPackage !== 'com.tencent.mm' || req.mode !== 'preview' ||
+          req.writeAction || !req.liveLookup || existsSync(join(dir,PRIVATE_MOBILE_EVIDENCE))) return;
+      const meta = readArtifactJson(join(dir,'result.json'));
+      if (meta?.status !== 'preview_ready' || meta.submitted !== false || meta.wechatMessagesCount !== 5) return;
+      const file = join(dir,'wechat-result.json');
+      if (realpathSync(file) !== file) return;
+      const st = statSync(file);
+      if (!st.isFile() || st.nlink !== 1 || st.size > 65536 || (st.mode & 0o077) !== 0) return;
+      return file;
+    }
+  } catch { return; }
+}
+
+export function readWechatResult(file: string): string | undefined {
+  const data = readArtifactJson(file);
+  return typeof data?.text === 'string' && data.text.trim() ? data.text : undefined;
+}

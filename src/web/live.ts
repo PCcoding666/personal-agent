@@ -19,6 +19,7 @@ import {
   EVIDENCE_FRAME_RE,
   EVIDENCE_RUN_RE,
   findRunEvidenceByTrace,
+  wechatResultFile, readWechatResult,
   latestValidRunEvidence,
   readSafeEvidencePng,
   type VisualEvidenceItem,
@@ -180,6 +181,7 @@ export interface LiveTaskItem {
   requestId?: string;
   sessionId?: string;
   images?: VisualEvidenceItem[];
+  localOnly?: boolean;
   createdAt: string;
   updatedAt: string;
   elapsedSec: number;
@@ -253,6 +255,7 @@ export interface LiveEventPayload {
   id: string;
   at: string;
   taskState?: string;
+  localOnly?: boolean;
   kind: 'task_started' | 'task_wait' | 'task_done' | 'task_cancelled' | 'pa_message' | 'health_alert';
   sessionId?: string;
   taskId?: string;
@@ -382,6 +385,26 @@ export function buildBailianWebRtcUrl(workspaceId: string, region: LiveRegion, m
   if (!REGION_SET.has(region)) throw new Error('不支持的百炼地域');
   if (!BAILIAN_MODEL_SET.has(model)) throw new Error(`不支持的实时模型：${model}`);
   return `https://${workspaceId}.${region}.maas.aliyuncs.com/api/v1/webrtc/realtime?model=${encodeURIComponent(model)}`;
+}
+
+// Only controlled states go into the live tool description. Never use a goal,
+// an app-provided label, a result or a client-reported state here.
+export function geminiStatusTools(tasks: LiveTaskItem[]): Array<Record<string, unknown>> {
+  const tools = buildGeminiToolsPayload();
+  const status = tools.find(t => t.name === 'get_task_status')!;
+  const lines = tasks.slice(0, 6).map(t => {
+    const waiting = t.state === 'waiting_user' ? (
+      /群名|群聊|聊天标题/.test(t.progress) ? '需要确认群聊或群名' :
+      /验证/.test(t.progress) ? '等待本人验证' :
+      /解锁/.test(t.progress) ? '等待解锁' :
+      /排队/.test(t.progress) ? '等待重新排队' :
+      /重复操作|没有新信息/.test(t.progress) ? '页面无进展，已停止操作' : '等待本人补充信息'
+    ) : '';
+    return [t.id, t.state, waiting].filter(Boolean).join(' ');
+  });
+  status.description += '\n最近一次后台快照 ' + lines.join('，') +
+    '。状态追问必须调用本工具确认。waiting_user 已暂停，禁止让用户继续等待。未收到恢复工具成功回执前不得宣称恢复。';
+  return tools;
 }
 
 export function buildGeminiToolsPayload(): Array<Record<string, unknown>> {
@@ -722,10 +745,40 @@ export class LiveWorkbench {
       }
     };
 
+    let startedGemini = false;
     client.onMessage((raw) => {
       let msg: Record<string, unknown>;
       try { msg = JSON.parse(raw); } catch { return; }
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'pa.sync_tasks') {
+        const eventId = typeof msg.eventId === 'string' ? msg.eventId.slice(0, 128) : '';
+        const taskId = typeof msg.taskId === 'string' ? msg.taskId.slice(0, 128) : '';
+        const answer = (event_type: string) => client.sendText(JSON.stringify({ event_type, sessionId: sid, taskId, eventId }));
+        // Duplex accepts custom tool updates only. The bridge receipt confirms
+        // forwarding to the open socket, not model consumption or speech.
+        if (!startedGemini || !upstreamOpen || upstream?.readyState !== 1 || !sid ||
+            msg.sessionId !== sid || !eventId || !this.validSessionId(sid)) {
+          answer('pa.tasks.failed');
+          return;
+        }
+        const tasks = this.listTasksSnapshot(sid);
+        const target = tasks.find(t => t.id === taskId);
+        if (!tasks.length || (taskId && !target)) {
+          answer('pa.tasks.failed');
+          return;
+        }
+        const tools = geminiStatusTools(target ? [target,...tasks.filter(t => t !== target)] : tasks);
+        try {
+          upstream.send(JSON.stringify({event_type:'interaction.update',tools}));
+        } catch {
+          answer('pa.tasks.failed');
+          return;
+        }
+        answer('pa.tasks.forwarded');
+        return;
+      }
       if (msg.type === 'pa.start') {
+        startedGemini = true;
         const model = typeof msg.model === 'string' && GEMINI_MODEL_SET.has(msg.model) ? msg.model : 'gemini-live-duplex-1';
         const voice = typeof msg.voice === 'string' && msg.voice.trim() ? msg.voice.trim() : 'Puck';
         const instructions = typeof msg.instructions === 'string' ? msg.instructions : '';
@@ -741,6 +794,11 @@ export class LiveWorkbench {
           },
         };
         forwardUpstream(JSON.stringify(createPayload));
+        return;
+      }
+      // Ignore obsolete system_instruction updates from a tab loaded before the upgrade.
+      if (msg.event_type === 'interaction.update') {
+        client.sendText(JSON.stringify({event_type:'pa.tasks.failed',reason:'reload_required'}));
         return;
       }
       if (typeof msg.event_type === 'string') {
@@ -1509,6 +1567,8 @@ export class LiveWorkbench {
       out.push({
         id,
         goal: String(row.title || ''),
+        ...(requestId && state === 'done' && row.kind === 'mobile_task' && String(row.title).includes('微信')
+          && wechatResultFile(this.artifactRoot, this.app.control.trace.lookup('task:'+id), this.holdFile) ? {localOnly:true} : {}),
         kind: String(row.kind || ''),
         state,
         ...(outcome ? { outcome } : {}),
@@ -1820,6 +1880,7 @@ export class LiveWorkbench {
       this.emitEvent({
         kind: 'pa_message',
         ...(sessionId ? { sessionId } : {}),
+        ...(top ? {taskId:top.id, taskState:top.state, localOnly:top.localOnly} : {}),
         title: '旁路进度查询',
         detail: summary,
         ...(top?.images?.length ? { images: top.images } : {}),
@@ -2135,6 +2196,7 @@ export class LiveWorkbench {
               title: real.title,
               kind: real.kind,
               state: real.state,
+              progress: this.listTasksSnapshot(validSid).find(t => t.id === real.id)?.progress,
               outcome: real.outcome ?? undefined,
               waitingFor: real.waitingFor ?? undefined,
               result: real.result ?? undefined,
@@ -2201,6 +2263,7 @@ export class LiveWorkbench {
         kind: 'task_cancelled',
         ...(taskSid ? { sessionId: taskSid } : {}),
         taskId: requestedId,
+        taskState: this.app.store.getTask(requestedId)?.state,
         title: `已请求取消任务（${requestedId}）`,
         detail,
         announce: false,
@@ -2265,11 +2328,15 @@ export class LiveWorkbench {
       this.broadcastDraft(validSid, undefined);
       const taskSid = validSid ?? this.resolveTaskSessionId(targetTask.id, targetTask.requestId ?? undefined);
       if (cp?.waitReason === 'call_user') {
-        const ended = this.app.store.getTask(requestedId)?.state === 'done';
-        return finalize({ok:true, taskId:requestedId, lookupReply:true,
-          note:ended ? '已按要求保留当前结果并结束查询。' : '已将补充条件交给原任务继续查询。'});
+        const taskState = this.app.store.getTask(requestedId)?.state;
+        const note = taskState === 'done' ? '已按要求保留当前结果并结束查询。' : '已将补充条件交给原任务继续查询。';
+        this.emitEvent({kind:'pa_message',sessionId:taskSid,taskId:requestedId,taskState,
+          title:'已处理补充条件',detail:note,announce:false});
+        return finalize({ok:true, taskId:requestedId, lookupReply:true,note});
       }
       if (cp?.waitReason === 'queue_budget') {
+        this.emitEvent({kind:'pa_message',sessionId:taskSid,taskId:requestedId,
+          taskState:this.app.store.getTask(requestedId)?.state,title:'重新排队',detail:'原查询已重新排队。',announce:false});
         return finalize({ok:true,taskId:requestedId,note:'原查询已重新排队。'});
       }
       const detail = `已确认人工验证完成，原任务「${targetTask.title}」（${targetTask.id}）已重新进入执行队列继续处理。`;
@@ -2280,6 +2347,7 @@ export class LiveWorkbench {
         kind: 'pa_message',
         ...(taskSid ? { sessionId: taskSid } : {}),
         taskId: targetTask.id,
+        taskState: this.app.store.getTask(targetTask.id)?.state,
         requestId: targetTask.requestId ?? undefined,
         title: `已恢复原任务继续执行（${targetTask.id}）`,
         detail,
@@ -2383,6 +2451,30 @@ export class LiveWorkbench {
       const session = this.createSession(typeof body.title === 'string' ? body.title : undefined);
       this.broadcastSessionsDirty();
       json(res, 201, { session, sessions: this.listSessions() });
+      return true;
+    }
+
+    const privateResult = url.pathname.match(/^\/api\/live\/tasks\/(task_[a-z0-9_-]+)\/private-result$/);
+    if (privateResult && req.method === 'GET') {
+      const sid = this.validSessionId(url.searchParams.get('sessionId'));
+      const task = this.app.store.getTask(privateResult[1]);
+      const site = req.headers['sec-fetch-site'];
+      const local = ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress || '');
+      if (!local || (site && site !== 'same-origin') ||
+          (req.headers.origin && req.headers.origin !== 'http://' + req.headers.host)) {
+        json(res, 403, {error:'仅允许从本机工作台查看'});
+        return true;
+      }
+      if (sid && task?.ownerId === this.app.config.owner.id && task.kind === 'mobile_task' &&
+          task.state === 'done' && task.requestId && this.resolveTaskSessionId(task.id,task.requestId) === sid) {
+        const file = wechatResultFile(this.artifactRoot,this.app.control.trace.lookup('task:'+task.id),this.holdFile);
+        const text = file && readWechatResult(file);
+        if (text) {
+          json(res,200,{text});
+          return true;
+        }
+      }
+      json(res,404,{error:'此任务没有可查看的本机结果。'});
       return true;
     }
 
