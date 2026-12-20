@@ -102,9 +102,14 @@ class LiveIO:
                 # Parent cancellation must propagate without recovery.
                 with self.trace.span('observe', name) as span:
                     async with asyncio.timeout(seconds) as deadline:
-                        result = await read()
-                        if name == 'ui_tree' and getattr(self.private.driver, 'compress_live_tree', False):
-                            span.row['source'] = 'adb_gzip'
+                        try:
+                            result = await read()
+                        finally:
+                            if name == 'ui_tree' and getattr(self.private.driver, 'compress_live_tree', False):
+                                timing = getattr(self.private.driver, 'live_timing', None)
+                                span.row['source'] = 'portal_live' if timing is not None else 'adb_gzip'
+                                if timing is not None:
+                                    span.row['portalTiming'] = dict(timing)
                     if deadline.expired():
                         raise TimeoutError()
                 self.latch.ensure()

@@ -307,12 +307,64 @@ def decode_portal_tree(packet):
     return value
 
 
+async def read_live_display(portal, display, timing):
+    """One authenticated request on the SDK's own loopback ADB forward.
+    Screen identity, authorization and freshness failures never downgrade.
+    """
+    import httpx
+    from portal_availability import _require_fresh, validate_tree, PortalReadFailure, StaleSnapshot
+    port = getattr(portal, 'local_tcp_port', None)
+    if type(port) is not int or not 0 < port <= 65535 or type(display) is not int or display <= 0:
+        raise PortalReadFailure('/state_full', 'display')
+    path = f'http://127.0.0.1:{port}/pa/live-state?display={display}'
+    try:
+        async with httpx.AsyncClient(trust_env=False, follow_redirects=False) as client:
+            response = await portal._tcp_request(client, 'GET', path, timeout=4.6)
+    except (httpx.TimeoutException, httpx.TransportError):
+        raise TimeoutError('Portal transport') from None
+    if response.status_code != 200:
+        raise PortalReadFailure('/state_full', 'auth' if response.status_code in (401,403) else 'display')
+    for key in ('read','json','gzip'):
+        value = response.headers.get('x-pa-' + key + '-ms','')
+        if value.isdigit() and len(value) <= 6:
+            timing[key] = int(value)
+    timing['bytes'] = response.num_bytes_downloaded
+    try:
+        envelope = response.json()
+        _require_fresh(envelope)
+        if not isinstance(envelope, dict):
+            raise ValueError()
+        if envelope.get('status') != 'success':
+            error = envelope.get('error')
+            if error in ('live_timeout','live_busy','live_unavailable'):
+                timing['failure'] = error
+                raise TimeoutError(error)
+            raise PortalReadFailure('/state_full', 'display')
+        tree = envelope['result']
+        _require_fresh(tree)
+        validate_tree(tree)
+        if type(tree.get('pa_display')) is not int or tree.pop('pa_display') != display:
+            raise PortalReadFailure('/state_full', 'display')
+        stats = tree.pop('pa_timing', {})
+        if isinstance(stats, dict):
+            for key in ('roots','focus','tree'):
+                if type(stats.get(key)) is int and 0 <= stats[key] <= 60_000:
+                    timing[key] = stats[key]
+        return tree
+    except StaleSnapshot:
+        raise
+    except (KeyError, TypeError, ValueError):
+        raise PortalReadFailure('/state_full', 'invalid') from None
+
+
 def display_driver_class(base):
     """Subclass the Mobilerun Android driver so every gesture targets one display."""
     class DisplayDriver(base):
         display_id = None
         surface_id = None
         compress_live_tree = False
+        supports_live_state = False
+        live_timing = None
 
         async def _bounded(self, coro, seconds):
             deadline = asyncio.timeout(seconds)
@@ -374,6 +426,9 @@ def display_driver_class(base):
                 info = await self.device.shell('dumpsys package com.mobilerun.portal | grep versionName')
                 if not portal_supports_target_display(info):
                     raise DeviceConnectionError('virtual_display_unavailable', '手机上的 Portal 不是支持后台虚拟屏的改版（版本名需以 -pa 结尾），不能在后台运行。手机未执行任何操作。')
+                self.supports_live_state = 'versionName=0.7.28-pa4' in info.split()
+            else:
+                self.supports_live_state = False
             value = int(display_id) if display_id is not None else 0
             await self.device.shell(f'content insert --uri content://com.mobilerun.portal/target_display --bind display_id:i:{value}')
 
@@ -432,6 +487,11 @@ def display_driver_class(base):
         async def _get_ui_tree(self, filter):
             # Patched Portal reads only the target display; the package check upstream still applies.
             await self.ensure_connected()
+            self.live_timing = None
+            if (self.compress_live_tree and self.supports_live_state and not filter and self.display_id
+                    and getattr(getattr(self, 'portal', None), 'tcp_available', False)):
+                self.live_timing = {}
+                return await read_live_display(self.portal, self.display_id, self.live_timing)
             # Between activities (or right after launch) the hidden display briefly has no app window.
             for attempt in range(8):
                 # Keep the original target display, Portal and filter. Only change
