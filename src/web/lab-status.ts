@@ -54,7 +54,7 @@ export function formatTaskProgress(raw: unknown): string | undefined {
   if (/^已在手机后台虚拟屏\s+\d+\s+运行/.test(normalized)) normalized = '正在手机后台虚拟屏运行';
   else if (/^网络调试（adb）未连上/.test(normalized)) normalized = '改用手机主屏模式继续';
   else if (/^和手机的网络调试连接断了/.test(normalized)) normalized = '手机连接中断，正在重连后重试';
-  else if (/被小米省电冻结了/.test(normalized)) normalized = '目标应用被系统省电冻结，改用手机主屏继续';
+  else if (/被小米省电冻结了/.test(normalized)) normalized = '目标应用进程被冻结，改用手机主屏继续';
   if (looksLikePrivateIdentity(normalized) || PROGRESS_PII.some(re => re.test(normalized))) return undefined;
   const safe = scrubEnvSecrets(redact(normalized)).trim();
   if (!safe || /\[[^\]]*已脱敏\]/.test(safe)) {

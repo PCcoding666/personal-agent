@@ -6,15 +6,16 @@ import type { MobileOptions } from './runtime.ts';
 
 // Phone health check: catch the failures that used to surface only as a failed task.
 // 2026-11-23 15:30 every accessibility service was switched off and phone tasks failed until
-// the user noticed; HyperOS also freezes task apps on the hidden display unless set to 无限制.
+// the user noticed; deviceidle does not expose HyperOS process freezes.
 // Read-only: it never changes a phone setting, it only tells the owner what to fix.
 
 export const PORTAL_PACKAGE = 'com.mobilerun.portal';
 const PORTAL_A11Y_CLASS = 'MobilerunAccessibilityService';
 
-/** Apps phone tasks open on the hidden display. Installed ones must be on the battery whitelist (省电策略「无限制」). */
+/** Apps phone tasks open on the hidden display. Check Android deviceidle whitelist membership only. */
 export const TASK_APPS: Record<string, string> = {
   'com.sankuai.meituan': '美团',
+  'com.tencent.mm': '微信',
   'com.dianping.v1': '大众点评',
   'com.taobao.taobao': '淘宝',
   'ctrip.android.view': '携程旅行',
@@ -196,7 +197,7 @@ export function describeHealth(h: PhoneHealth, serial?: string): string {
     `网络调试：${h.adb === 'ok' ? `连得上（${serial}）` : h.adb === 'unreachable' ? `连不上（${serial}）` : '未配置 mobile.adbSerial'}`,
   ];
   if (h.accessibility) lines.push(`Portal 无障碍服务：${{ on: '已开启', off: '已关闭', crashed: '已崩溃' }[h.accessibility]}`);
-  if (h.restricted) lines.push(`省电策略不是「无限制」：${h.restricted.length ? h.restricted.join('、') : '无'}`);
+  if (h.restricted) lines.push(`未列入 Android 待机白名单：${h.restricted.length ? h.restricted.join('、') : '无'}`);
   return lines.join('\n');
 }
 
@@ -209,7 +210,7 @@ const RECOVERED: Record<string, string> = {
   portal: '手机上的 Portal 已重新连上。',
   adb: '手机的网络调试已重新连上，任务恢复在后台虚拟屏运行。',
   a11y: 'Mobilerun Portal 的无障碍服务已恢复。',
-  battery: '任务用到的 App 都已设为「无限制」。',
+  battery: '已巡检的任务应用均在 Android 待机白名单内。',
 };
 
 /** null = checked and healthy; a missing key = not observable this round, so its last state stands. */
@@ -234,7 +235,7 @@ function issues(h: PhoneHealth, misses: { portal: number; adb: number }, serial?
   });
   if (h.restricted) out.set('battery', h.restricted.length ? {
     signature: h.restricted.join('、'),
-    text: `这些 App 的省电策略还不是「无限制」：${h.restricted.join('、')}。锁屏后在后台虚拟屏跑任务时，小米省电会冻结它们。请在手机的应用信息里把省电策略设为「无限制」。`,
+    text: `未列入 Android 待机白名单：${h.restricted.join('、')}。此项不能判断小米省电策略或进程是否被冻结。`,
   } : null);
   return out;
 }

@@ -273,7 +273,7 @@ async def clear_target_display(serial, timeout=15):
 
 MEITUAN = 'com.sankuai.meituan'
 def app_frozen_hint(app):
-    return f'{app}在锁屏时被小米省电冻结了，后台虚拟屏没法继续：把手机里{app}的省电策略设为「无限制」后，锁屏也能在后台运行。'
+    return f' 系统日志记录了{app}进程冻结，未见后续解冻。即使省电策略为「无限制」也可能发生。请先在手机上打开{app}核对当前状态。'
 
 
 async def adb_text(*args, timeout=15):
@@ -288,22 +288,26 @@ async def adb_text(*args, timeout=15):
 
 
 async def app_frozen(serial, package, since):
-    """Why HyperOS froze package after epoch second `since`, from its freezer's log; None if it did not.
-
-    With the main screen off, GreezeManager treats an app on a virtual display as gone to the
-    background and freezes it about 5-8 s after launch (2026-11-23: "FZ uid = 10290 reason =tobg").
-    A frozen app answers no accessibility reads, so the Portal serves only its last snapshot.
+    """Report only a successful freeze with no subsequent thaw of this user’s UID.
+    Neither power settings nor lock state can be inferred from the freezer log.
     """
     try:
-        listed = await adb_text('-s', serial, 'shell', f'cmd package list packages -U {shlex.quote(package)}')
-        uid = re.search(rf'package:{re.escape(package)} uid:(\d+)', listed)
+        listed = await adb_text('-s', serial, 'shell', f'cmd package list packages --user 0 -U {shlex.quote(package)}', timeout=2)
+        uid = re.search(rf'package:{re.escape(package)} uid:(\d+)(?=[,\s]|$)', listed)
         if not uid:
             return None
-        log = await adb_text('-s', serial, 'logcat', '-d', '-b', 'system', '-t', f'{since:.3f}', '-s', 'GreezeManager')
+        log = await adb_text('-s', serial, 'logcat', '-d', '-b', 'system', '-t', f'{since:.3f}', '-s', 'GreezeManager', timeout=3)
     except OSError:
         return None
-    found = re.findall(rf'FZ uid = {uid[1]} reason =(.+?) success', log)
-    return found[0].strip() if found else None
+    reason = None
+    for entry in re.finditer(rf'\b(FZ|THAW)\s+uid\s*=\s*{uid[1]}\b([^\n]*)', log):
+        if entry[1] == 'THAW':
+            reason = None
+        elif match := re.search(r'\breason\s*=\s*(.*?)\s+success\b', entry[2]):
+            # Never echo arbitrary logcat content into a task artifact.
+            code = match[1].strip()
+            reason = code if code in {'PACKET', 'tobg', 'from system', 'new process'} else 'other'
+    return reason
 
 
 def queue_answer(final_ui, earlier, target):
@@ -2122,12 +2126,10 @@ def lookup_outcome(lookup, root, reason, steps):
 async def run_with_fallback(req, trace):
     """A hidden display whose app stops answering falls back once to the main screen.
 
-    On HyperOS, Meituan on a virtual display is frozen as a background app while the main screen
-    is off, unless its battery policy is unrestricted. Read-only lookups are safe to run again on
-    the main screen, which needs the phone unlocked.
+    Only explicitly repeatable lookups may move to the unlocked main screen.
     """
     from portal_availability import PortalReadFailure
-    since = time.time() - 5
+    since = time.time()
     try:
         return await execute(req, trace)
     except DeviceLinkLost:
@@ -2145,16 +2147,17 @@ async def run_with_fallback(req, trace):
         if not (req.get('_hiddenDisplay') and exc.phase == 'stale'):
             raise
         active_adb = req.get('_activeAdb') or req.get('adbSerial')
-        frozen = await app_frozen(active_adb, req.get('_package') or MEITUAN, since) if active_adb else None
+        package = req.get('_package') or req.get('expectedPackage') or (MEITUAN if read_only_lookup(req) else None)
+        frozen = await app_frozen(active_adb, package, since) if active_adb and package else None
         if frozen:
             req['_appFrozen'] = frozen
         # Only read-only lookups are repeated; a general app task may already have clicked things.
         if not read_only_lookup(req):
             raise
     if req.get('_appFrozen'):
-        print('PA_PROGRESS 美团在锁屏时被小米省电冻结了，改用手机主屏继续（手机锁着时会提醒解锁）', file=sys.stderr, flush=True)
+        print('PA_PROGRESS 系统日志显示目标应用进程被冻结，改用手机主屏继续（手机锁着时会提醒解锁）', file=sys.stderr, flush=True)
     else:
-        print('PA_PROGRESS 后台虚拟屏里的美团没有响应，改用手机主屏继续（手机锁着时会提醒解锁）', file=sys.stderr, flush=True)
+        print('PA_PROGRESS 后台虚拟屏里的目标应用没有响应，改用手机主屏继续（手机锁着时会提醒解锁）', file=sys.stderr, flush=True)
     fallback = {**req, 'virtualDisplay': False, '_portalOnly': True}
     fallback.pop('_hiddenDisplay', None)
     try:
@@ -2241,7 +2244,7 @@ def main():
         cost = task_cost(usage, req.get('model'))
         if cost is not None: result['costCny'] = cost
     if req.get('_appFrozen') and result['status'] != 'preview_ready':
-        result['summary'] += app_frozen_hint(req.get('appName') or '美团')
+        result['summary'] += app_frozen_hint(req.get('appName') or ('美团' if read_only_lookup(req) else '目标应用'))
         result['appFrozen'] = req['_appFrozen']
     if req.get('_transport'):
         result['transport'] = req['_transport']

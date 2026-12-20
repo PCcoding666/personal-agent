@@ -493,10 +493,19 @@ class AppFrozenTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_freeze_is_read_from_the_system_log_for_this_app_only(self):
         reason, calls = await self.frozen('package:com.sankuai.meituan uid:10290\n', self.LOG)
-        self.assertEqual(reason, 'tobg')
+        self.assertEqual(reason, 'from system')
         self.assertIn(('-s', '100.86.1.119:5555', 'logcat', '-d', '-b', 'system', '-t', '1795410630.000', '-s', 'GreezeManager'), calls)
         self.assertIsNone((await self.frozen('package:com.sankuai.meituan uid:10385\n', self.LOG))[0])
         self.assertIsNone((await self.frozen('', self.LOG))[0])
+
+
+    async def test_thaw_clears_only_same_uid_and_freeze_must_succeed(self):
+        listing = 'package:com.sankuai.meituan uid:10290,99910290\n'
+        events = 'FZ uid = 10290 reason =PACKET success !\nTHAW uid = 99910290 pid = [1]\n'
+        self.assertEqual((await self.frozen(listing, events))[0], 'PACKET')
+        events += 'THAW uid = 10290 pid = [1]\nFZ uid = 10290 reason =tobg failed\n'
+        self.assertIsNone((await self.frozen(listing, events))[0])
+        self.assertEqual((await self.frozen(listing, events+'FZ uid = 10290 reason =sensitive log success !'))[0], 'other')
 
 
 class QueueFallbackTests(unittest.IsolatedAsyncioTestCase):
@@ -544,8 +553,8 @@ class QueueFallbackTests(unittest.IsolatedAsyncioTestCase):
             result = json.loads(output.getvalue().strip().splitlines()[-1].removeprefix('PA_RESULT '))
         self.assertEqual(len(calls), 1)
         self.assertEqual(frozen.await_args.args[1], 'ctrip.android.view')
-        self.assertIn('携程在锁屏时被小米省电冻结了', result['summary'])
-        self.assertIn('把手机里携程的省电策略设为「无限制」', result['summary'])
+        self.assertIn('携程进程冻结，未见后续解冻', result['summary'])
+        self.assertNotIn('设为「无限制」', result['summary'])
 
     def test_failed_reply_tells_how_to_stop_the_freeze(self):
         import io, json
@@ -565,7 +574,7 @@ class QueueFallbackTests(unittest.IsolatedAsyncioTestCase):
             result = json.loads(output.getvalue().strip().splitlines()[-1].removeprefix('PA_RESULT '))
         self.assertEqual(result['status'], 'error')
         self.assertTrue(result['summary'].startswith('手机已熄屏或锁屏'))
-        self.assertIn('省电策略设为「无限制」', result['summary'])
+        self.assertIn('即使省电策略为「无限制」也可能发生', result['summary'])
         self.assertEqual(result['appFrozen'], 'tobg')
 
 

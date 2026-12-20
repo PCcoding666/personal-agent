@@ -154,7 +154,7 @@ test('手机任务进行中不巡检', async () => {
 test('省电白名单：同一批 App 只提醒一次，服务重启后也不重复；都设好后确认一次', async () => {
   const h = harness({ ...OK, restricted: ['大众点评', '淘宝'] });
   await h.make()();
-  assert.match(h.sent[0], /省电策略还不是「无限制」：大众点评、淘宝/);
+  assert.match(h.sent[0], /未列入 Android 待机白名单：大众点评、淘宝/);
   await h.make()();  // a restarted service reads the saved state
   assert.equal(h.sent.length, 1);
   h.set({ ...OK, restricted: ['淘宝'] });
@@ -162,7 +162,7 @@ test('省电白名单：同一批 App 只提醒一次，服务重启后也不重
   assert.match(h.sent[1], /：淘宝。/);
   h.set(OK);
   await h.make()();
-  assert.equal(h.sent[2], '手机巡检：任务用到的 App 都已设为「无限制」。');
+  assert.equal(h.sent[2], '手机巡检：已巡检的任务应用均在 Android 待机白名单内。');
 });
 
 test('同一轮的多个问题合成一条消息', async () => {
@@ -174,7 +174,7 @@ test('同一轮的多个问题合成一条消息', async () => {
 
 test('pa mobile health 的输出', () => {
   assert.equal(describeHealth({ portal: 'ok', adb: 'ok', accessibility: 'on', restricted: ['大众点评'] }, '100.86.1.119:5555'),
-    'Portal：连得上\n网络调试：连得上（100.86.1.119:5555）\nPortal 无障碍服务：已开启\n省电策略不是「无限制」：大众点评');
+    'Portal：连得上\n网络调试：连得上（100.86.1.119:5555）\nPortal 无障碍服务：已开启\n未列入 Android 待机白名单：大众点评');
   assert.equal(describeHealth({ portal: 'unreachable', portalReason: 'TIMEOUT', adb: 'not_configured' }),
     'Portal：连不上（TIMEOUT）\n网络调试：未配置 mobile.adbSerial');
 });
