@@ -186,6 +186,27 @@ export interface LiveTaskItem {
   timing?: {queueSec:number; runSec:number; currentRunSec:number};
 }
 
+// Do not echo raw accessibility labels, coordinates or arbitrary worker logs to Live.
+function phoneStage(logs:readonly string[]):string {
+  for(let i=logs.length-1;i>=0;i--){
+    const line=logs[i];
+    if(/^手机读取未成功/.test(line)) return '刚才没读到新画面，正在重试一次。';
+    if(/^正在核对手机画面/.test(line)) return '正在截取画面，核对前后两次界面信息。';
+    if(/^正在读取目标应用界面/.test(line)) return '正在读取应用界面。';
+    if(/^目标应用界面读取完成/.test(line)) return '已读到界面，正在核对下一步。';
+    if(/^模型接口连接异常/.test(line)) return '模型连接中断，正在重试。';
+    if(/^正在打开|^已在手机后台虚拟屏/.test(line)) return '已连接后台虚拟屏，正在打开应用。';
+    if(/^(?:尝试点击|点击|文字识别点击|坐标点击|滑动)/.test(line)) return '刚操作了应用，正在等待界面更新。';
+  }
+  return '正在准备手机查询。';
+}
+
+function describeLiveTask(t:LiveTaskItem):string {
+  const state:Record<string,string>={running:'执行中',queued:'排队中',waiting_user:'已暂停，等待处理',done:'已结束',failed:'执行失败',cancelled:'已取消'};
+  const timing=t.timing ? '排队 '+t.timing.queueSec+' 秒，执行 '+t.timing.runSec+' 秒' : '已用 '+t.elapsedSec+' 秒';
+  return '「'+t.goal+'」'+(state[t.state]??t.state)+'，'+timing+'。'+(t.result || (t.progress===t.state?'':t.progress));
+}
+
 export interface LiveSessionSummary {
   id: string;
   shortCode: string;
@@ -1481,6 +1502,7 @@ export class LiveWorkbench {
           : '继续任务';
       }
       const timing=row.kind==='mobile_task' ? this.app.control.phoneTiming(id) : undefined;
+      const phase=state==='running' && row.kind==='mobile_task' ? phoneStage(this.app.control.taskProgressLogs(id)) : '';
       const queueProgress=state==='queued' ? this.app.control.liveQueueProgress(id) : '';
       const partial = state === 'running' ? this.app.control.liveLookupProgress(id) : '';
       const images = this.resolveTaskImages(id, requestId);
@@ -1494,7 +1516,7 @@ export class LiveWorkbench {
         ...(canResume ? { canResume, resumeLabel } : {}),
         ...(choicePrompt ? {needsChoice:true, resumeLabel:choicePrompt.includes('重新查询')?'重新查询':'补充条件'} : {}),
         ...(timing ? {timing} : {}),
-        progress: queuePrompt || queueProgress || choicePrompt || (partial ? '阶段结果（仍在核对） '+partial : '') || (waitingFor ? `等待处理：${waitingFor}` : result ? result.slice(0, 140) : state),
+        progress: queuePrompt || queueProgress || choicePrompt || (partial ? '阶段结果（仍在核对） '+partial : '') || phase || (waitingFor ? `等待处理：${waitingFor}` : result ? result.slice(0, 140) : state),
         ...(result ? { result } : {}),
         ...(requestId ? { requestId } : {}),
         ...(taskSessionId ? { sessionId: taskSessionId } : {}),
@@ -1790,7 +1812,7 @@ export class LiveWorkbench {
       const tasks = result.tasks as LiveTaskItem[];
       const top = tasks[0];
       const summary = typeof result.note === 'string' ? result.note : top
-        ? `最近任务「${top.goal}」当前状态：${top.state}（${top.progress}，已用 ${top.elapsedSec}s）`
+        ? describeLiveTask(top)
         : '本事件当前没有后台任务。';
       if (sessionId) {
         this.appendSessionMessage(sessionId, { role: 'system', label: '旁路进度查询', text: summary, ...(top?.images?.length ? { images: top.images } : {}) });
@@ -2148,7 +2170,7 @@ export class LiveWorkbench {
           return [{ t, wechatSend, score: (shared ? 2 : 0) + Number(stateMatch) * (failure ? 3 : 1) }];
         }).sort((a, b) => b.score - a.score);
         const top = scored[0]?.t;
-        let note = top ? '「' + top.goal + '」' + top.state + '，已用 ' + top.elapsedSec + ' 秒。' + (top.result || top.progress)
+        let note = top ? describeLiveTask(top)
           : '当前会话没有找到对应任务。';
         if (scored[0]?.wechatSend || (sendStatus && mentioned === '微信')) {
           note = (top ? '原任务状态为 ' + top.state + '。' : '') + '当前工作台不支持代发微信联系人消息，PA 没有发送回执。请在微信中核对。';

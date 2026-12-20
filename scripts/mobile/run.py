@@ -1504,6 +1504,8 @@ async def execute(req, trace=None):
         install_guarded_http_reader(driver, trace)
         provider.private_input = PrivateInput(private_req, driver, package, latch)
         if budget and not provider.private_input.view_only and not req.get('switchApps') and not req.get('switchAppNames'):
+            if virtual_screen is not None and ':' in device:
+                driver.compress_live_tree = True
             LiveIO(provider.private_input).install()
         if generic and package == 'com.tencent.mobileqq' and os.environ.get('PA_MOBILE_PUBLIC_RESULT_OCR') == '1':
             from public_result_ocr import guard_with_public_results
@@ -1905,7 +1907,12 @@ async def execute(req, trace=None):
                 return await complete_preview(success, reason, message, ctx=ctx,
                                               prefer_message=generic and not (root / 'private-evidence').exists())
 
-        ocr = generic and await real_screenshots(driver)
+        # The on-demand virtual driver already checks PNG bytes on capture.
+        # OCR taps require a new, guarded frame. Don't transfer a probe frame
+        # that will expire before the first action on a slow wireless link.
+        live_display = bool(virtual_screen is not None and provider.private_input.live_io and
+                            req.get('vision') and req.get('visionMode') == 'on_demand')
+        ocr = generic and (live_display or await real_screenshots(driver))
         latch.ensure()
         if lookup and virtual_screen is not None and package != 'com.tencent.mobileqq' and req.get('vision') is True:
             screenshot_cache.model_package = package

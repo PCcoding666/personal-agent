@@ -62,6 +62,8 @@ test('model and sidecar use original requests, skip old status jobs, and prepare
     const count = await sent();
     const a = await tool('dispatch_task', { goal: stuck, allowParallel: true, replaceActive: true });
     assert.equal(a.statusOnly, true);
+    assert.match(a.note, /执行中.*正在准备手机查询/);
+    assert.doesNotMatch(a.note, /running/);
     assert.equal(a.taskId, real);
     assert.equal((await utter(progress)).toolResult.taskId, real, 'another question must not be suppressed');
     assert.equal((await tool('recall_context', { query: stuck })).taskId, real);

@@ -65,12 +65,16 @@ class LiveIO:
         nested = self.in_capture.get()
         for attempt in (1, 2):
             self.latch.ensure()
+            if not nested and name == 'screenshot_io':
+                print('PA_PROGRESS 正在核对手机画面', file=sys.stderr, flush=True)
             try:
                 # Keep the same task for the one-use screenshot/state pair.
                 # Parent cancellation must propagate without recovery.
-                with self.trace.span('observe', name):
+                with self.trace.span('observe', name) as span:
                     async with asyncio.timeout(seconds) as deadline:
                         result = await read()
+                        if name == 'ui_tree' and getattr(self.private.driver, 'compress_live_tree', False):
+                            span.row['source'] = 'adb_gzip'
                     if deadline.expired():
                         raise TimeoutError()
                 self.latch.ensure()

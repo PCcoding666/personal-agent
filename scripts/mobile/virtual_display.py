@@ -11,6 +11,8 @@ never switched. When the person has to take over, the app's task moves to the ma
 """
 import asyncio
 import hashlib
+import json
+import zlib
 import os
 import random
 import re
@@ -283,11 +285,34 @@ class VirtualDisplay:
             self.port = None
 
 
+def decode_portal_tree(packet):
+    """Decode the same state_full content-provider row used by the Android SDK."""
+    from portal_availability import _require_fresh, validate_tree
+    # Cap the inflated row and reject incomplete streams. Never log the row.
+    stream = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    raw = stream.decompress(packet, 16 * 1024 * 1024)
+    if not stream.eof or stream.unused_data:
+        raise ValueError('invalid compressed Portal response')
+    row = raw.decode('utf-8').strip()
+    if not row.startswith('Row: 0 result='):
+        raise ValueError('unsupported Portal response')
+    value = json.loads(row.partition('result=')[2])
+    _require_fresh(value)
+    if isinstance(value, dict) and ('result' in value or 'data' in value):
+        value = value.get('result', value.get('data'))
+        if isinstance(value, str):
+            value = json.loads(value)
+    _require_fresh(value)
+    validate_tree(value)
+    return value
+
+
 def display_driver_class(base):
     """Subclass the Mobilerun Android driver so every gesture targets one display."""
     class DisplayDriver(base):
         display_id = None
         surface_id = None
+        compress_live_tree = False
 
         async def _bounded(self, coro, seconds):
             deadline = asyncio.timeout(seconds)
@@ -409,6 +434,18 @@ def display_driver_class(base):
             await self.ensure_connected()
             # Between activities (or right after launch) the hidden display briefly has no app window.
             for attempt in range(8):
+                # Keep the original target display, Portal and filter. Only change
+                # transport encoding for interactive wireless ADB. No disk cache.
+                if self.compress_live_tree and self.display_id is not None:
+                    from portal_availability import StaleSnapshot
+                    uri = 'content://com.mobilerun.portal/state_full' + ('' if filter else '?filter=false')
+                    packet = await self.device.shell(f'content query --uri {shlex.quote(uri)} | gzip -1', encoding=None)
+                    try:
+                        return decode_portal_tree(packet)
+                    except StaleSnapshot:
+                        raise
+                    except (ValueError, zlib.error, TypeError):
+                        self.compress_live_tree = False  # SDK fallback remains within this read's budget.
                 tree = await super().get_ui_tree(filter=filter)
                 if isinstance(tree, dict) and isinstance(tree.get('a11y_tree'), dict) and (tree.get('phone_state') or {}).get('packageName'): break
                 await asyncio.sleep(0.6)
