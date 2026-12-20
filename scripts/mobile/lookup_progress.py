@@ -150,6 +150,7 @@ class LookupProgress:
         self.visible_candidates = []
         self.board = ''
         self.legs = {}
+        self.driving = None
         self.destination = ''
         self.page = None
         self.facts = set()
@@ -260,10 +261,10 @@ class LookupProgress:
             if i >= 2:
                 start, end = items[i-2:i]
             mode = 'taxi'
-        elif '地铁优先' in text:
+        elif '地铁优先' in text or any(re.fullmatch(r'驾车,\d+分钟,已选中,按钮', s) for s in items):
             start = next((s[3:] for s in items if s.startswith('起点,')), '')
             end = next((s[3:] for s in items if s.startswith('终点,')), '')
-            mode = 'metro'
+            mode = 'drive' if any(re.fullmatch(r'驾车,\d+分钟,已选中,按钮', s) for s in items) else 'metro'
         else:
             return
         dest = re.sub(r'\([^()]{1,15}(?:口|站)\)$', '', end)
@@ -272,13 +273,32 @@ class LookupProgress:
         # comparison when the caller did not specify a different entrance.
         if not re.search(r'进站口|出站口|接送区|停车场|[Pp]\d+', self.goal):
             dest = re.sub(r'(?<=站)P\d+(?:快速)?接送区$', '', dest)
+        # Amap displays some POIs as “name·city” while speech puts the city
+        # first. Keep both components and never strip a branch or parking suffix.
+        point, sep, city = dest.rpartition('·')
+        if sep and len(point) >= 2 and re.fullmatch('[一-龥]{2,4}', city) and city + point in self.goal:
+            dest = city + point
         if not start or len(dest) < 2 or dest not in self.goal or len(start)>40 or len(end)>45:
             return
         if self.destination and self.destination != dest:
             self.legs.clear()
+            self.driving = None
         self.destination = dest
         self.page = (mode, start, end)
         self.facts.add(self.page)
+        if mode == 'drive':
+            # A selected driving plan is useful context, never a ride quote.
+            # “预估收入” on a rideshare teaser is a driver's income.
+            if ('最快' in self.goal or '驾车' in self.goal) and (start in self.goal or
+                    (start == '我的位置' and re.search(r'从我这|当前位置|现在的位置|从这里', self.goal))):
+                routes = {m.groups() for s in items if (m := re.fullmatch(
+                    r'方案\d+,(\d+分钟),(\d+(?:\.\d+)?公里),.{0,100}已选中', s))}
+                if len(routes) == 1:
+                    minutes, distance = routes.pop()
+                    if '驾车,' + minutes + ',已选中,按钮' in items:
+                        self.driving = (start, end, f'驾车约{minutes}、{distance}')
+                        self.facts.add(('leg', 'drive'))
+            return
         # A fare must always come from the same page as its duration.
         if mode in self.legs and self.legs[mode][:2] != (start, end):
             del self.legs[mode]
@@ -313,6 +333,9 @@ class LookupProgress:
             if len(parts)>1 and self.legs['metro'][:2] != self.legs['taxi'][:2]:
                 parts.append('两页标注的起终点有差异，时间和价格仅供参考')
             return '；'.join(parts)+'。'
+        if self.driving:
+            start, end, detail = self.driving
+            return f'{start}到{end}，{detail}。仅核实驾车方案，尚不能判断哪种方式最快。'
         if self.menu and self.menu.matches():
             if self.ready:
                 return self.menu.summary(True) + '。'

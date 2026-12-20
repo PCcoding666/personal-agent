@@ -88,6 +88,25 @@ class TestProgress(unittest.TestCase):
         self.assertIn('49分钟', p.evidence())
         self.assertFalse(p.ready)
 
+    def test_amap_name_city_order_and_driver_income_never_becomes_a_fare(self):
+        goal = '从我这儿到广州阿里中心最快的交通方式，打车和公交地铁需要多少钱'
+        drive = screen('切换起终点，按钮', '起点，我的位置', '终点，阿里中心·广州',
+                       '方案1，9分钟，4公里，红绿灯8个，大众常选，已选中',
+                       '驾车，9分钟，已选中，按钮', '打车，顺风车，4公里，预估收入¥5')
+        lookup = LookupProgress(goal, AMAP)
+        lookup.observe(drive, [], None)
+        self.assertIn('驾车约9分钟、4公里', lookup.evidence())
+        self.assertNotIn('¥5', lookup.evidence())
+        self.assertFalse(lookup.ready)
+        self.assertFalse(lookup.legs)
+        self.assertIn('还缺打车、地铁',lookup.fallback('读取中断', 2)['summary'])
+        lookup.observe(rail('阿里中心·广州'), [], '3')
+        self.assertIn('metro',lookup.legs)
+        self.assertFalse(lookup.ready)
+        other = LookupProgress(goal.replace('广州','上海'), AMAP)
+        other.observe(drive, [], None)
+        self.assertFalse(other.evidence())
+
     def test_route_requires_matching_destination_and_both_prices(self):
         p = LookupProgress(GOAL, AMAP)
         p.observe(cab(), CAB_OCR, 'cab')
