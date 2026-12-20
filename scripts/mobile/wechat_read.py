@@ -300,8 +300,12 @@ async def read_group(req, provider, ocr, check_tap):
             with tempfile.NamedTemporaryFile(suffix='.png') as tmp:
                 tmp.write(raw)
                 tmp.flush()
-                rows = await asyncio.wait_for(ocr(Path(tmp.name)), timeout=6)
-        except (TimeoutError, OSError, ValueError):
+                # Vision cold-start can exceed six seconds on the wider screen.
+                # Bound the read separately from the existing whole-task budget.
+                rows = await asyncio.wait_for(ocr(Path(tmp.name)), timeout=12)
+        except TimeoutError:
+            raise NeedsInput('本机微信文字识别超时，未返回消息。请回复“重新查询”。') from None
+        except (OSError, ValueError):
             raise NeedsInput('本机微信文字识别失败，未返回消息。请回复“重新查询”。') from None
         safe()
         if not rows:
@@ -338,6 +342,8 @@ async def read_group(req, provider, ocr, check_tap):
         seen = set()
         for _ in range(5):
             title = group_header(rows, name, *image.size, image=image)
+            if not pages:
+                print('PA_PROGRESS 微信群名已核实，正在确认最新消息', file=sys.stderr, flush=True)
             page = bubbles(image, rows, title)
             pages += 1
             # The conversation can reopen partway through history. Confirm

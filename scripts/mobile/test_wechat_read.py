@@ -170,6 +170,17 @@ class ReadTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.result.exists())
         self.driver.tap.assert_not_awaited()
 
+    async def test_ocr_timeout_is_recoverable_and_never_taps(self):
+        for failure, reason in ((TimeoutError(), '识别超时'), (OSError(), '识别失败')):
+            with self.subTest(reason=reason):
+                result = await self.replay((self.listing[0], failure))
+                self.assertEqual((result['status'], result['waitReason']), ('waiting_user', 'call_user'))
+                self.assertIn(reason, result['summary'])
+                self.assertIn('重新查询', result['summary'])
+                self.driver.tap.assert_not_awaited()
+                self.driver.swipe.assert_not_awaited()
+                self.assertFalse(self.result.exists())
+
     async def test_no_unconfirmed_tap_or_disclosure(self):
         for frames in ((self.listing,(self.listing[0],chat_list('测试室…'))),
                        ((self.listing[0],chat_list('测试室')),)):
