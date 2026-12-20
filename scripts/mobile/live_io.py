@@ -8,6 +8,8 @@ encoding and transport cannot be timed separately without device telemetry.
 import asyncio
 from contextvars import ContextVar
 import sys
+import time
+from copy import deepcopy
 
 from lookup_progress import LookupStop
 from mobile_trace import DeviceConnectionError, DeviceLinkLost, PolicyRejection
@@ -28,6 +30,8 @@ class LiveIO:
         self.latch = private.latch
         self.trace = self.latch.trace
         self.in_capture = ContextVar('live_capture', default=False)
+        self._last_read = None
+        self._candidate = ContextVar('live_guard_candidate', default=None)
 
     def install(self):
         """Wire below privacy and OCR, above the SDK and guarded HTTP reader."""
@@ -41,7 +45,14 @@ class LiveIO:
                 # evidence and must not start the normal six-read ADB loop.
                 _require_fresh(data)
                 return data
-            return await self._observe('ui_tree', self.TREE_SECONDS, fresh_tree)
+            self._last_read = None
+            data = await self._observe('ui_tree', self.TREE_SECONDS, fresh_tree)
+            display = getattr(driver, 'display_id', None)
+            if (display and not self.in_capture.get() and kwargs.get('filter') is False and
+                    not self.private.protected and (data.get('phone_state') or {}).get('packageName') == self.private.package):
+                # Independent copy before the UI formatter touches the SDK tree.
+                self._last_read = (asyncio.current_task(), time.monotonic(), display, data, deepcopy(data))
+            return data
 
         async def screenshot(*args, **kwargs):
             return await self._observe('capture_transfer', self.SCREENSHOT_SECONDS,
@@ -52,12 +63,31 @@ class LiveIO:
         self.private.live_io = self
         return self
 
-    async def capture(self, operation, invalidate):
+    def invalidate(self):
+        self._last_read = None
+
+    def take_before(self):
+        # Only the exact, immediately preceding unfiltered read may serve as
+        # the pre-check. Always run field detection and always re-read after.
+        row, self._last_read = self._last_read, None
+        if not row or self.private.protected or self.private.screenshot_changed:
+            return None
+        task, at, display, original, raw = row
+        if (task is asyncio.current_task() and original is self._candidate.get()
+                and display == getattr(self.private.driver, 'display_id', None)
+                and 0 <= time.monotonic()-at <= .25 and 'snapshotAgeMs' not in raw):
+            return raw
+        return None
+
+    async def capture(self, operation, invalidate, known_tree=None):
         async def guarded():
             token = self.in_capture.set(True)
+            marker = self._candidate.set(known_tree)
             try:
                 return await operation()
             finally:
+                self.invalidate()
+                self._candidate.reset(marker)
                 self.in_capture.reset(token)
         return await self._observe('screenshot_io', self.SCREENSHOT_SECONDS, guarded, invalidate)
 

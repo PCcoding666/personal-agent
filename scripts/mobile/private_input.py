@@ -449,10 +449,14 @@ class PrivateInput:
             from public_result_ocr import INTERNAL_TREE_CHECK
             for before in (True, False):
                 check = 'privacy_before' if before else 'privacy_after'
-                with self.live_io.trace.span('observe', check) if self.live_io else nullcontext():
+                with self.live_io.trace.span('observe', check) if self.live_io else nullcontext() as privacy_span:
                     token = INTERNAL_TREE_CHECK.set(True)
                     try:
-                        data = await self.driver.get_ui_tree(filter=False)
+                        data = self.live_io.take_before() if before and self.live_io else None
+                        if data is None:
+                            data = await self.driver.get_ui_tree(filter=False)
+                        else:
+                            privacy_span.row['source'] = 'fresh_tool_read'
                     finally:
                         INTERNAL_TREE_CHECK.reset(token)
                     if not isinstance(data, dict) or data.get('degraded') is True or not isinstance(data.get('a11y_tree'), dict) or not (data.get('phone_state') or {}).get('packageName'):

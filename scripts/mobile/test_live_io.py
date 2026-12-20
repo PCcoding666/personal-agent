@@ -46,6 +46,33 @@ class LiveIOTests(unittest.IsolatedAsyncioTestCase):
         self.provider.private_input = self.private
         self.provider.screenshot_cache = self.cache
 
+    async def test_immediate_tool_read_can_supply_only_the_before_guard(self):
+        await self.provider.get_state(fresh=True)
+        await self.cache.capture(known_tree=self.provider.last_raw_tree)
+        self.assertEqual(self.driver.read.await_count, 2)
+        self.assertEqual(self.ends('privacy_before')[0]['source'], 'fresh_tool_read')
+        self.assertEqual(len(self.ends('privacy_after')), 1)
+        # Repeated use of the same object after the capture must issue both reads.
+        await self.cache.capture(known_tree=self.provider.last_raw_tree, fresh=True)
+        self.assertEqual(self.driver.read.await_count, 4)
+
+    async def test_action_or_wrong_task_invalidates_pre_guard_candidate(self):
+        for reason in ('action', 'task', 'age', 'copy', 'display'):
+            await self.provider.get_state(fresh=True)
+            raw = self.provider.last_raw_tree
+            if reason == 'action':
+                self.cache.invalidate()
+            elif reason == 'display':
+                self.driver.display_id += 1
+            elif reason == 'age':
+                await asyncio.sleep(.26)
+            elif reason == 'copy':
+                raw = dict(raw)
+            previous = self.driver.read.await_count
+            shot = self.cache.capture(known_tree=raw, fresh=True)
+            await (asyncio.create_task(shot) if reason=='task' else shot)
+            self.assertEqual(self.driver.read.await_count - previous, 2, reason)
+
     def ends(self, name):
         return [r for r in self.trace.rows if r['event'] == 'end' and r['name'] == name]
 

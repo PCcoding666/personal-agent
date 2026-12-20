@@ -654,6 +654,8 @@ class ScreenshotCache:
         self._pending_tree = None
 
     def invalidate(self):
+        if getattr(self.private_input, 'live_io', None):
+            self.private_input.live_io.invalidate()
         self.epoch += 1
         self._entry = None
         self._pending_tree = None
@@ -721,7 +723,7 @@ class ScreenshotCache:
     async def capture(self, *args, **kwargs):
         live_io = getattr(self.private_input, 'live_io', None)
         if live_io:
-            return await live_io.capture(lambda: self._capture(*args, **kwargs), self.invalidate)
+            return await live_io.capture(lambda: self._capture(*args, **kwargs), self.invalidate, kwargs.get('known_tree'))
         return await self._capture(*args, **kwargs)
 
     async def _capture(self, *args, known_tree=None, fresh=False, inside_span=False, for_model=False, span=None, **kwargs):
