@@ -20,6 +20,7 @@ from private_input import PrivateInput, PrivateHandoff
 from mobile_transport import choose_adb
 from live_io import LiveIO, LiveReadStop
 from lookup_budget import LookupBudget, check_lookup
+from wechat_read import group_read, read_group
 from lookup_progress import DeadlockDetected, DeadlockDetector, LookupProgress, LookupStop, checked_route_rows, labels as lookup_labels
 
 from policy import (APP_PRIVACY_CONSENT_INSTRUCTION, BUTTON_LABEL_MAX, GENERIC_PROTECTED,
@@ -1050,6 +1051,7 @@ class RestrictedProvider:
         self.expected = {package, *switch_apps}
         # Guest runs carry an allow-list: once the foreground app is outside it, nothing is read, returned or tapped.
         self.allowed = None
+        self.retain_evidence = True
         self.recent = []  # the last few pages read in this run, newest last
         self.verification = None
         self.private_input = None
@@ -1116,7 +1118,7 @@ class RestrictedProvider:
                     # Re-read the device after every GUI attempt; never trust a model's success claim.
                     return None
                 trace=self.latch.trace
-                if trace:
+                if trace and self.retain_evidence:
                     save(trace.root/'final-ui.json',{'text':ui.formatted_text,'phone_state':ui.phone_state,'elements':ui.elements})
                     with trace.span('observe','screenshot') as shot:
                         frame = await (self.screenshot_cache.capture(fresh=True, inside_span=True)
@@ -1142,7 +1144,7 @@ class RestrictedProvider:
                 self._login_wall_streak += 1
                 if self._login_wall_streak >= 2:
                     trace = self.latch.trace
-                    if trace and not (trace.root / 'private-evidence').exists():
+                    if trace and self.retain_evidence and not (trace.root / 'private-evidence').exists():
                         save(trace.root / 'final-ui.json', {'text': ui.formatted_text, 'phone_state': ui.phone_state, 'elements': ui.elements})
                         with trace.span('observe', 'screenshot') as shot:
                             frame = await (self.screenshot_cache.capture(fresh=True, inside_span=True)
@@ -1438,7 +1440,9 @@ async def execute(req, trace=None):
                 virtual = False
                 span.finish('error', 'device_offline')
                 print('PA_PROGRESS 网络调试（adb）未连上，改用主屏模式：需要手机保持解锁', file=sys.stderr, flush=True)
-    if virtual: virtual_screen = VirtualDisplay(device, root / 'virtual-display.log')
+    requested_package = req.get('expectedPackage') or ('com.tencent.mm' if req.get('appName') == '微信' else None)
+    if virtual:
+        virtual_screen = VirtualDisplay(device, root / 'virtual-display.log', package=requested_package)
     if device.startswith(('http://', 'https://')):
         driver = portal_driver(device, token_file=req.get('tokenFile'), **({'timeout': 5} if auto else {}))
     else:
@@ -1480,8 +1484,9 @@ async def execute(req, trace=None):
             guard = PrivateInput(private_req, driver, 'com.android.chrome', latch)
             return await inspect_registration(driver, req['registrationTarget'], trace, latch, root, private_input=guard)
         key = None if nearby else os.environ.get(req['apiKeyEnv'])
-        if not nearby and not fill_only and not key: raise RuntimeError('没有配置模型凭据：' + req['apiKeyEnv'])
-        if not nearby and not fill_only and not req.get('model'): raise RuntimeError('没有配置手机模型')
+        local_group = group_read(req, requested_package)
+        if not nearby and not fill_only and not local_group and not key: raise RuntimeError('没有配置模型凭据：' + req['apiKeyEnv'])
+        if not nearby and not fill_only and not local_group and not req.get('model'): raise RuntimeError('没有配置手机模型')
         with trace.span("device_connect","check_lock"):
             # The hidden display keeps running while the phone is locked (verified 2026-11-18 on the Redmi).
             if virtual_screen is None:
@@ -1551,6 +1556,14 @@ async def execute(req, trace=None):
         latch.on_action = screenshot_cache.invalidate
         provider.private_input.on_state_change = screenshot_cache.invalidate
         provider.screenshot_cache = screenshot_cache
+        if local_group or group_read(req, package):
+            if not lookup or package != 'com.tencent.mm':
+                return dict(status='blocked', steps=0, summary='微信群消息只允许在微信单应用只读任务中核对。')
+            # No auto-fill, retained frames, app switching or external model calls.
+            provider.allowed = {package}
+            provider.retain_evidence = False
+            provider.private_input.view_only = True
+            return await read_group(req, provider, ocr_screen, check_ocr_tap)
         if fill_only:
             await provider.get_state()
             if provider.private_input.filled:
@@ -1653,7 +1666,7 @@ async def execute(req, trace=None):
                         ocr_frame = filename
                     except (TimeoutError, OSError, ValueError):
                         pass  # An unavailable OCR engine leaves the field unverified.
-                lookup.observe(ui, ocr_rows if ocr_frame == filename else [], filename)
+                lookup.observe(ui, ocr_rows if ocr_frame == filename else [], filename, screenshot=shot)
                 check_lookup(lookup, budget, step, count=name.startswith('before-'))
             if queue:
                 # Captchas are handled by the state provider; only paid tickets stop here.
