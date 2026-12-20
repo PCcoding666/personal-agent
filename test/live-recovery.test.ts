@@ -450,3 +450,46 @@ test('local-only result requires a dedicated click and is erased on close, never
   assert.equal(p.state.privateDialog,null);
   assert.equal(result.textContent,'');
 });
+
+test('Gemini follow-up protection works on both transcription protocols and releases fresh topics', async t => {
+  const p = await geminiPage(t);
+  p.live({id:'paused',kind:'task_wait',taskState:'waiting_user',detail:'请确认群名'});
+  for (const text of ['现在是什么情况？','查完了吗','好了没有','重新查询','好了','遇到什么问题','恢复任务','取消','重试一下']) {
+    p.say('user',text);
+    assert.equal(p.state.geminiTaskTurn,true,text);
+    p.ws.event({inputTranscription:{text}});
+    assert.equal(p.state.geminiTaskTurn,true,text);
+  }
+  p.ws.event({inputTranscription:{text:'继续聊音乐吧'}});
+  assert.equal(p.state.geminiTaskTurn,false);
+  p.stopCall();
+});
+
+test('Gemini direct status success and failure replace missing sidecar SSE without a false timeout', async t => {
+  const p = await geminiPage(t);
+  p.live({id:'paused',kind:'task_wait',taskState:'waiting_user',detail:'请确认群名'});
+  for (const [id,result] of [['one',{ok:true,note:'已暂停，需要验证'}],['two',{ok:false,error:'未找到任务'}]] as const) {
+    p.say('user','进度怎么样');
+    p.context.fetch = async () => ({ok:true,json: async () => ({result})});
+    p.ws.event({event_type:'function_call',name:'get_task_status',call_id:id,arguments:{}});
+    await new Promise(resolve=>setImmediate(resolve));
+    p.tick(5001);
+    assert.equal(p.speech.at(-1).text,result.ok ? result.note : result.error);
+  }
+  p.stopCall();
+});
+
+test('Gemini status received before the user caption closes cancels the fallback too', async t => {
+  const p = await geminiPage(t);
+  const part = {source:'user',transcript_id:'u'};
+  p.ws.event({...part,event_type:'output.transcript.start'});
+  p.ws.event({...part,event_type:'output.transcript.delta',text:'现在是什么情况'});
+  p.live({id:'progress',taskState:'waiting_user',detail:'请确认群名'});
+  p.ws.event({...part,event_type:'output.transcript.stop'});
+  p.speech[0].onstart();
+  p.speech[0].onend();
+  p.tick(5001);
+  assert.equal(p.speech.length,1);
+  assert.match(p.speech[0].text,/请确认群名/);
+  p.stopCall();
+});

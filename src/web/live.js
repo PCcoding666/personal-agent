@@ -72,6 +72,7 @@ const state = {
   globalBusy: null,
   geminiTranscripts: new Map(),
   geminiTaskTurn: false,
+  geminiNoticeVersion: 0,
   geminiQueryTimer: 0,
   geminiSpeech: null,
   geminiSpeechQueue: new Map(),
@@ -576,6 +577,30 @@ function claimGeminiTaskTurn() {
   }
 }
 
+// Both caption protocols must leave follow-ups under PA control. Do not
+// mistake phrases like “继续聊音乐” or “怎么恢复体力” for task commands.
+function finishGeminiUserTurn(text, noticeAtStart = state.geminiNoticeVersion) {
+  clearTimeout(state.geminiQueryTimer);
+  state.userSpeaking = false;
+  const query = text.replace(/[\s，。！、？,.!?]/gu, '');
+  if (query && (state.geminiTaskTurn || state.tasks.length)) {
+    const status = /进度|到哪一步|跑到哪|怎么样了|什么(?:状态|情况)|(?:现在|当前|任务|执行)(?:的|是)?状态|(?:卡住|卡在|失败|超时|没反应)|(?:遇到|碰到|出了|出现).{0,8}(?:问题|异常|错误)|出了什么|还在(?:跑|查|排队|执行)|(?:跑|查|执行|处理|读)(?:完|到了|好了)|(?:好了|完成了|结束了)(?:吗|没|没有)|还没好|^(?:状态|进展|结果)(?:呢|如何)?$/u.test(query);
+    const control = /(?:继续|恢复|重试|再试|重新|取消|停止)(?:一下|执行|跑|查询|查|原任务|任务|之前的|刚才的|那个|这[个张]|吧|$)|(?:验证|解锁|处理|弄|搞定)好了$|^(?:好了|已完成|验证完了|别查了|不查了|仅看已有结果)$/u.test(query);
+    const received = noticeAtStart !== state.geminiNoticeVersion;
+    state.geminiTaskTurn = received || status || control;
+    if (state.geminiTaskTurn && !received) {
+      claimGeminiTaskTurn();
+      state.geminiQueryTimer = setTimeout(() => {
+        const detail = '没有收到新的任务回执，请查看任务卡上的最新状态。';
+        showVoiceNotice(detail);
+        geminiNotification({id:newTurnId(), kind:'pa_message', announce:true, detail});
+      }, 5000);
+    }
+  }
+  speakNextPA();
+  if (state.geminiSpeech) claimGeminiTaskTurn();
+}
+
 function finishGeminiSync(id, sync) {
   const row = state.deliveries.get(id);
   if (!row?.gemini || row.socket !== state.proxyWs || row.sync !== 'pending') return;
@@ -645,6 +670,7 @@ function speakNextPA() {
 
 function geminiNotification(item) {
   if (!state.active) return;
+  state.geminiNoticeVersion++;
   if (item.kind === 'task_started') {
     clearTimeout(state.geminiQueryTimer);
     claimGeminiTaskTurn();
@@ -1525,6 +1551,16 @@ function flushPendingToolOutputs() {
   }
 }
 
+// A direct status tool call can suppress the duplicate sidecar SSE.
+function geminiStatusResult(id, result) {
+  const task = result?.task || result?.tasks?.[0];
+  const detail = !result?.ok ? result?.error || '查询状态失败，请查看任务卡。'
+    : task?.localOnly ? '微信消息仅限本机查看。'
+    : result.note || task?.progress || task?.result || (task ? '请查看任务卡上的最新状态。' : '当前会话没有对应任务。');
+  geminiNotification({ id, kind: 'pa_message', announce: true, taskId: task?.id, taskState: task?.state,
+    localOnly: task?.localOnly, detail });
+}
+
 async function handleGeminiToolCalls(calls) {
   if (!Array.isArray(calls) || !calls.length) return;
   const origin = state.proxyWs;
@@ -1538,6 +1574,7 @@ async function handleGeminiToolCalls(calls) {
     if (!name || state.handledCalls.has(callId)) continue;
     state.handledCalls.add(callId);
     const turnId = newTurnId();
+    const noticeVersion = state.geminiNoticeVersion;
     state.lastTurnId = turnId;
     const callEl = appendMessage('tool', `Gemini 工具调用 → ${name}`, typeof rawArgs === 'string' ? rawArgs : JSON.stringify(rawArgs));
     attachTurnBadge(callEl, turnId, '执行中…', 'muted');
@@ -1572,8 +1609,13 @@ async function handleGeminiToolCalls(calls) {
       } else if (Array.isArray(data.result?.recentEvidence?.items)) {
         attachEvidenceGallery(msgEl, data.result.recentEvidence.items);
       }
+      if (name === 'get_task_status' && noticeVersion === state.geminiNoticeVersion) {
+        geminiStatusResult(turnId, data.result);
+      }
       responses.push({ id: callId, name, response: data.result ?? data });
     } catch (err) {
+      if (name === 'get_task_status' && state.active && origin === state.proxyWs && sid === state.activeSessionId
+          && noticeVersion === state.geminiNoticeVersion) geminiStatusResult(turnId);
       logEvent('err', `[Gemini] 工具异常：${err.message}`);
       responses.push({ id: callId, name, response: { ok: false, error: err.message } });
     }
@@ -1659,7 +1701,7 @@ async function handleGeminiEvent(event) {
   if (et === 'output.transcript.start') {
     const tid = String(event.transcript_id || `tr_${Date.now()}`);
     const source = event.source === 'user' ? 'user' : 'model';
-    state.geminiTranscripts.set(tid, { source, text: '', interim: '', el: null, suppressed: source === 'model' && state.geminiTaskTurn });
+    state.geminiTranscripts.set(tid, { source, noticeAtStart: state.geminiNoticeVersion, text: '', interim: '', el: null, suppressed: source === 'model' && state.geminiTaskTurn });
     if (source === 'user') {
       state.userSpeaking = true;
       clearTimeout(state.geminiQueryTimer);
@@ -1709,25 +1751,7 @@ async function handleGeminiEvent(event) {
     if (slot) {
       const finalText = (slot.text || slot.interim || '').trim();
       state.geminiTranscripts.delete(tid);
-      if (slot.source === 'user') {
-        state.userSpeaking = false;
-        if (finalText) {
-          // Keep automatic filler off while the sidecar handles a status or
-          // resume turn. A fresh conversational turn can speak normally.
-          const followUp = /进度|到哪一步|怎么样了|什么状态|好了吗|卡住|执行完|还在查|查到了吗|(?:继续|恢复)(?:执行|原任务|任务|查询|吧|[。！!]*$)/u.test(finalText.replace(/\s/g, ''));
-          state.geminiTaskTurn = Boolean(followUp && (state.geminiTaskTurn || state.tasks.length) && $('sidecar-toggle').checked);
-          if (state.geminiTaskTurn) {
-            state.geminiQueryTimer = setTimeout(() => {
-              // If a follow-up did not produce a PA event, do not infer success.
-              const detail = '没有收到新的任务回执，请查看任务卡上的最新状态。';
-              showVoiceNotice(detail);
-              geminiNotification({id:newTurnId(), kind:'pa_message', announce:true, detail});
-            }, 5000);
-          }
-        }
-        speakNextPA();
-        if (state.geminiSpeech) claimGeminiTaskTurn();
-      }
+      if (slot.source === 'user') finishGeminiUserTurn(finalText, slot.noticeAtStart);
       if (finalText && !slot.suppressed && (slot.source === 'user' || !state.geminiTaskTurn)) {
         const role = slot.source === 'user' ? 'user' : 'assistant';
         const label = slot.source === 'user' ? '你' : 'Gemini 前脑';
@@ -1762,8 +1786,8 @@ async function handleGeminiEvent(event) {
     || (event.role === 'user' && typeof event.transcript === 'string' ? event.transcript : '');
   if (inText && inText.trim()) {
     const clean = inText.trim();
-    state.geminiTaskTurn = false;
     cancelGeminiSpeech();
+    finishGeminiUserTurn(clean);
     const msgEl = appendMessage('user', '你', clean);
     persistSessionMessage('user', '你', clean, { provider: 'gemini-live' });
     void routeUtteranceToSidecar(clean, msgEl, newTurnId());
