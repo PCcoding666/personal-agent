@@ -1182,10 +1182,11 @@ async def resolve_switch_apps(driver, req, base_package):
 
 
 def nearest_meituan_search(req):
-    """Only distance-ranked restaurant lists. A nearby search may have a different primary ranking."""
+    """Use distance by default for nearby menus unless another sort is requested."""
     goal = re.sub(r'\s+', '', req.get('goal') or '')
     return (req.get('appName') == '美团'
-            and bool(re.search(r'离我最近|离.{1,8}最近|距离最近|距离(?:升序|从近到远|优先)|从近到远|最近的?[一二两三四五六七八九十\d]+家', goal))
+            and (bool(re.search(r'离我最近|离.{1,8}最近|距离最近|距离(?:升序|从近到远|优先)|从近到远|最近的?[一二两三四五六七八九十\d]+家', goal))
+                 or ('附近' in goal and '招牌菜' in goal and not re.search(r'最高|最低|最便宜|人气|排名|排行|好评榜|综合排序|优先|按.{0,4}排序', goal)))
             and bool(re.search(r'餐厅|饭店|美食|菜|人均|餐馆|吃饭|火锅|烧烤|小吃', goal))
             and not re.search(r'最近(?:一|半|几|\d+)(?:月|年|天|周)|不要.{0,5}(?:距离|最近)|(?:按|优先看).{0,3}(?:评分|人均|销量)(?:排序|优先|升序|降序)', goal))
 
@@ -1232,6 +1233,8 @@ def build_generic_goal(req, *, vision=False, ocr=False, switch_apps=(), commit_m
         '按距离由近到远核对每家店的实际评分、人均、距离并去重，不以“高分餐厅”代替评分门槛。'
         '“人均约/左右”要比较实际价格，不选仅以目标价为端点的宽区间（例如100左右不要选100–300），以免漏掉稍低于预算的店。'
         '只在排序后合格数量不够时翻页，足数即停，明显偏离预算的店只能单列为备选。若无法排序，说明限制。'
+        '若要求每家招牌菜，发现一家符合条件就点进「菜品」记录商家招牌，再返回查下一家。'
+        '要前几道时按商家招牌展示顺序看，首屏不足请小幅横向左滑保留一项衔接，不要将展示顺序称作销量或人气排名。'
         if nearest else ''
     )
     convergence_instruction = (
@@ -1698,6 +1701,9 @@ async def execute(req, trace=None):
             if provider.private_input.protected and str(button).lower() not in ('back', 'home'):
                 raise PrivateHandoff('请在手机上核对该步骤。')
             ctx.ui = ui
+            if budget and not provider.private_input.protected and str(button).lower() == 'back':
+                if hint := lookup.dining_hint('back'):
+                    raise RecoverableObservation('尚未返回。' + hint)
             if deadlock is not None:
                 record_action(ui, 'button')
             btn_label = {'back': '返回键', 'enter': '确认键', 'home': '主屏键'}.get(str(button).lower(), single_line(button, 20))
@@ -1710,11 +1716,13 @@ async def execute(req, trace=None):
             if provider.private_input.protected:
                 raise PrivateHandoff('请在手机上核对并操作私密页面。')
             ctx.ui = ui
+            if budget and (hint := lookup.dining_hint('swipe')):
+                raise RecoverableObservation('尚未滑动。' + hint)
             if deadlock is not None:
                 record_action(ui, 'swipe')
             print('PA_PROGRESS 滑动页面', file=sys.stderr, flush=True)
             outcome = await latch.action(lambda: actions.swipe(coordinate, coordinate2, duration=min(max(duration,.2),1), ctx=ctx), 'swipe')
-            if lookup and lookup.dining and lookup.stores and not lookup.page and not lookup.disabled and hasattr(outcome, 'summary'):
+            if lookup and lookup.dining and lookup.stores and lookup.page == ('list',) and not lookup.disabled and hasattr(outcome, 'summary'):
                 hint = '请按原条件去重核对，足够后点进详情找缺项，不要继续翻列表。'
                 outcome.summary = str(outcome.summary or '') + lookup.evidence() + hint
             return outcome
@@ -2010,6 +2018,9 @@ async def execute(req, trace=None):
                 budget.observe(step, count=False)
                 if lookup.ready:
                     return lookup_outcome(lookup, root, '', result.steps)
+                if (lookup.menu and lookup.menu.simple and lookup.menu.requested and lookup.evidence()
+                        and (lookup.menu.ordered or lookup.menu.stores_needed > 1)):
+                    return lookup_outcome(lookup, root, '暂未核齐各店招牌菜。', result.steps)
             if not result.success and lookup and (lookup.evidence() or result.steps >= req['maxSteps']):
                 reason = '达到步数上限。' if result.steps >= req['maxSteps'] else '暂未核齐要求。'
                 return lookup_outcome(lookup, root, reason, result.steps)

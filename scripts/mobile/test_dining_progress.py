@@ -1,7 +1,7 @@
 import unittest
 from types import SimpleNamespace
 
-from lookup_progress import LookupProgress
+from lookup_progress import DeadlockDetected, DeadlockDetector, LookupProgress
 
 
 MT = 'com.sankuai.meituan'
@@ -116,10 +116,6 @@ class DiningProgressTests(unittest.TestCase):
         self.assertFalse(p.ready)
 
 
-if __name__ == '__main__':
-    unittest.main()
-
-
 class DineInTests(unittest.TestCase):
     @staticmethod
     def ui(*rows):
@@ -158,3 +154,113 @@ class DineInTests(unittest.TestCase):
             for ui in middle+[self.signature(), self.prices()]:
                 p.observe(ui,[],'x')
             self.assertFalse(p.ready or p.evidence())
+
+
+SPOKEN = ('嗯,我需要你去帮我呃,尝试在 这个；呃,美团上面去帮我找一下有没有在我附近呃粤菜评分在4.5分以上。'
+          '然后呃大概的这个,人均消费在 人均消费在 100块钱人民币左右的。然后你帮我找到 找两家这样的店,'
+          '然后分别帮我列举一下他们前五的 头牌的招牌菜（只读查询，不预订、不下单、不付款）')
+FIRST = ('原味白切鸡','黄精椰黄鸡','传统豉油鸡')
+MORE = ('传统豉油鸡','蒸腐竹','小鲜鲍')
+
+
+class SpokenMenuTests(unittest.TestCase):
+    ui = staticmethod(DineInTests.ui)
+
+    def detail(self, name='粤菜小馆(测试店)', price='¥99/人', rating='4.5'):
+        return self.ui(name,'头部评价区域',rating,'分','505条评价', price,'头部地址区域',
+                       '距您365米 · 步行6分钟','优惠','菜品','评价','更多推荐','¥39/人')
+
+    def dishes(self,*names):
+        return self.ui('优惠','菜品','更多推荐','推荐菜',('商家招牌','20,240,90,270'),
+                       *((name, f'{20+i*130},330,{135+i*130},350') for i,name in enumerate(names)),
+                       ('未看全的长菜名','502,330,529,350'),('边缘菜品','529,330,540,350'),
+                       ('网友推荐','20,460,150,480'),('普通凉菜','20,590,100,618'))
+
+    def rows(self,name,price='99',rating='4.5',cuisine='广州菜',confidence=.99):
+        return [dict(text=t, confidence=confidence, box=[x,y,x+100,y+20]) for t,x,y in
+                [(name,120,100), (f'★{rating}505条 人均¥{price} {cuisine}',120,130), ('108m',480,130)]]
+
+    def test_nearby_default_sort_and_unsupported_ranking(self):
+        import run
+        req = dict(appName='美团',goal=SPOKEN)
+        self.assertTrue(run.nearest_meituan_search(req))
+        self.assertIn('横向左滑',run.build_generic_goal(req))
+        for ranking in ('按人均排序','评分最高','人气榜','综合排序'):
+            self.assertFalse(run.nearest_meituan_search(dict(req,goal=SPOKEN+ranking)))
+
+    def test_filter_and_guide_only_from_rated_list(self):
+        p = LookupProgress(SPOKEN,MT)
+        self.assertTrue(p.wants_ocr(['综合排序','4.5']))
+        self.assertFalse(p.wants_ocr(['综合排序','4.4']))
+        self.assertFalse(p.wants_ocr(['头部评价区域','4.6']))
+        listing = self.ui('综合排序','4.5','4.4')
+        for rows in (self.rows('低分饭店',rating='4.4'),self.rows('综合排序~'),
+                     self.rows('错菜饭店',cuisine='川菜'),self.rows('不可靠店',confidence=.3)):
+            p.observe(listing,rows,'list')
+            self.assertFalse(p.evidence() or p.dining_hint('swipe'))
+        p.observe(listing,self.rows('昂贵饭店',price='299'),'list')
+        self.assertFalse(p.dining_hint('swipe') or p.evidence())
+        p.observe(listing,self.rows('美味小馆(甲店)'),'list')
+        self.assertIn('美味小馆(甲店)',p.dining_hint('swipe'))
+        self.assertFalse(p.dining_hint('swipe'))
+        p.observe(listing,self.rows('美味小馆(错店)'),'list')
+        self.assertNotIn('错店',p.evidence())
+        cap = LookupProgress('美团附近粤菜人均不超过100元，各五道招牌菜',MT)
+        cap.observe(listing,self.rows('超预算店',price='101'),'list')
+        self.assertFalse(cap.evidence())
+
+    def test_changing_unqualified_promotions_cannot_extend_swipe_budget(self):
+        p = LookupProgress(SPOKEN,MT)
+        d = DeadlockDetector()
+        with self.assertRaises(DeadlockDetected):
+            for i in range(10):
+                ui = self.ui('综合排序','4.5',f'优惠券{i}元')
+                p.observe(ui,self.rows(f'不合适的店{i}',price='300'),str(i))
+                d.record(ui,'swipe',page=p.page,evidence=p.facts)
+        self.assertLessEqual(i,5)
+
+    def test_actual_spoken_query_partial_after_first_three(self):
+        p = LookupProgress(SPOKEN,MT)
+        self.assertEqual((p.menu.count,p.menu.stores_needed,p.menu.target),(5,2,100))
+        self.assertTrue(p.menu.simple)
+        p.observe(self.detail(),[],'detail')
+        self.assertIn('人均99元',p.evidence())
+        p.observe(self.dishes(*FIRST),[],'menu')
+        result = p.fallback('超时。',16)
+        self.assertEqual(result['waitReason'],'call_user')
+        for field in ('4.5分','人均99元','距您365米',*FIRST,'还缺2道','还缺1家','未核实独立排名'):
+            self.assertIn(field,result['partialResult'])
+        for field in ('普通凉菜','未看全','边缘菜品','39元','单价待核对'):
+            self.assertNotIn(field,result['partialResult'])
+        self.assertIn('3/5',p.dining_hint('back'))
+        self.assertFalse(p.dining_hint('back'))
+
+    def test_two_distinct_menus_with_ordered_overlap_and_no_cross_store_join(self):
+        p = LookupProgress(SPOKEN,MT)
+        for page in (self.detail(),self.dishes(*FIRST),self.dishes('无关菜品','不能拼接')):
+            p.observe(page,[],'first')
+        self.assertNotIn('不能拼接',p.evidence())
+        for name in ('粤菜小馆(测试店)','粤菜小馆(测试店)','另一家粤菜'):
+            p.observe(self.detail(name),[],'detail')
+            p.observe(self.dishes(*FIRST),[],'row')
+            self.assertFalse(p.ready or p.question)
+            p.observe(self.dishes(*MORE),[],'more')
+            self.assertEqual(p.ready,name=='另一家粤菜')
+        self.assertEqual(p.fallback('',6)['status'],'preview_ready')
+        self.assertEqual(p.evidence().count('原味白切鸡、黄精椰黄鸡、传统豉油鸡、蒸腐竹、小鲜鲍'),2)
+        self.assertNotIn('还缺',p.evidence())
+
+    def test_no_completion_for_unknown_budget_additional_constraints_or_private_input(self):
+        for goal,price in [(SPOKEN,'¥90代金券'),(SPOKEN,'¥199/人'),(SPOKEN+'，销量排名','¥99/人'),
+                           (SPOKEN+'，价格','¥99/人'), (SPOKEN+'，看差评','¥99/人')]:
+            p = LookupProgress(goal,MT)
+            for name in ('粤菜甲店','粤菜乙店'):
+                for page in (self.detail(name,price),self.dishes(*FIRST),self.dishes(*MORE)):
+                    p.observe(page,[],'detail')
+            self.assertFalse(p.ready)
+            p.disabled = True
+            self.assertFalse(p.evidence() or p.dining_hint('back') or p.wants_ocr(['综合排序','4.5']))
+
+
+if __name__ == '__main__':
+    unittest.main()

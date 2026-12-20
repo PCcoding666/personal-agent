@@ -8,7 +8,7 @@ import re
 import unicodedata
 from collections import deque
 
-from dining_progress import CATEGORY, DiningProgress
+from dining_progress import CATEGORY, DiningProgress, cuisine_match, store_name
 
 
 class LookupStop(RuntimeError):
@@ -100,8 +100,8 @@ def restaurants(rows, ratings, cuisine=''):
                  and 3 <= len(s) <= 42 and re.search('[一-龥]', s) and not re.search(r'优惠|领券|¥|团购|人均', s)]
         distances = {m[0] for s, left, top, _ in rows if abs(top-y) < h*.65 and left >= x-h
                      if (m := re.search(r'\d+(?:\.\d+)?(?:km|m|米|公里)$', s))}
-        if len(names) == 1 and len(distances) == 1 and (cuisine in names[0] or cuisine in text):
-            yield names[0], match[1], distances.pop(), match[2]
+        if len(names) == 1 and len(distances) == 1 and cuisine_match(cuisine, names[0]+' '+text):
+            yield store_name(names[0]), match[1], distances.pop(), match[2]
 
 
 def ocr_lines(rows):
@@ -146,6 +146,8 @@ class LookupProgress:
         self.ranking = package == 'com.taobao.taobao' and '榜' in goal
         self.menu = DiningProgress(self.goal) if self.dining else None
         self.stores = {}
+        self.listed = {}
+        self.visible_candidates = []
         self.board = ''
         self.legs = {}
         self.destination = ''
@@ -160,20 +162,65 @@ class LookupProgress:
         if self.disabled:
             return False
         return ((self.route and 'taxi' not in self.legs and any('特惠快车' in s for s in items))
-                or (self.dining and '离我最近' in items and any(re.fullmatch(r'[1-5]\.\d', s) for s in items))
+                or (self.dining and self._rated_list(items) and
+                    any(re.fullmatch(r'[1-5]\.\d',s) and float(s) >= self.menu.min_rating for s in items))
                 or (self.ranking and not self.board and any('本榜单第' in s for s in items)))
+
+    def _rated_list(self, items):
+        return bool({'综合排序','离我最近','距离最近'}.intersection(items)
+                    and any(re.fullmatch(r'[1-5]\.\d', s) for s in items))
+
+    def _candidates(self, lines, items):
+        for name, rating, distance, price in restaurants(lines, items, self.menu.cuisine):
+            if not self.menu.accepts(name, rating, distance, price):
+                continue
+            # OCR can alter the branch suffix between swipes. Don't count
+            # multiple readings of the same card as distinct stores.
+            key = (name.partition('(')[0], rating, distance, price)
+            if self.listed.setdefault(key, name) != name:
+                continue
+            self.menu.listings[name] = rating, price
+            if not self.menu.budget_met(price):
+                continue
+            self.stores[name] = f'{name} {rating}分、{distance}、人均{price}元'
+            self.facts.add(('store', name, rating, price))
+            self.visible_candidates.append(name)
+        if self.menu.target:
+            self.stores = dict(sorted(self.stores.items(),
+                                      key=lambda s:abs(int(self.menu.listings[s[0]][1])-self.menu.target)))
+
+    def dining_hint(self, action):
+        """One recoverable hint per candidate or menu. Never tap on the user's behalf."""
+        menu = self.menu
+        if self.disabled or not menu or not menu.requested or self.ready:
+            return ''
+        if action == 'swipe' and self.page == ('list',):
+            visited = {store.name for store in menu.matches()}
+            for name in self.visible_candidates:
+                if name in visited or name in menu.reminded:
+                    continue
+                menu.reminded.add(name)
+                return '当前页有候选「' + self.stores[name] + '」，先进入详情核对「菜品」的商家招牌，再换店。'
+        if action == 'back' and menu.active and menu.active[0] == 'signatures':
+            store = menu.active[1]
+            key = ('row',store.name)
+            if len(store.signatures) < menu.count and key not in menu.reminded:
+                menu.reminded.add(key)
+                return (f'此店仅核实{len(store.signatures)}/{menu.count}道。请在「商家招牌」横向小幅左滑，'
+                        '保留最后一道作衔接。不要把网友推荐或未显示的条目当成招牌。若没有更多再返回换店。')
+        return ''
 
     def observe(self, ui, rows, frame):
         self.page = None
+        self.visible_candidates.clear()
         if self.disabled or (ui.phone_state or {}).get('packageName') != self.package:
             if self.menu:
                 self.menu.active = None
             return
         items = labels(ui)
         before = self.facts.copy()
-        lines = ocr_lines(rows)
         if self.route:
-            self._route(items, lines)
+            self._route(items, ocr_lines(rows))
         elif self.menu:
             # Only the category node's own selection flag is relevant. Parent
             # guard labels contain unrelated descendants; never parse as menu text.
@@ -185,19 +232,16 @@ class LookupProgress:
                     self.question = '已核实一家店。请告诉我还想查哪家，或回复“仅看已有结果”。'
                 else:
                     self.ready = True
-            if '离我最近' in items:
-                for name, rating, distance, price in restaurants(lines, items, self.menu.cuisine):
-                    if not self.menu.accepts(name, rating, distance):
-                        continue
-                    self.stores[name] = f'{name} {rating}分、{distance}、人均{price}元'
-                    self.facts.add(('store', name, rating, price))
-                # Even if a title is clipped, a new rated list is useful progress.
-                if any(re.fullmatch(r'[1-5]\.\d', s) for s in items):
-                    identity = [s for s in items if re.search(r'^[1-5]\.\d$|人均|人气榜|好评榜|[馆店厅]$|\d+(?:m|米)$', s)]
-                    self.facts.add(('list', digest('|'.join(identity))))
+            if self._rated_list(items):
+                # Do not let rotating promotions reset the swipe detector.
+                # A changing results list needs a new verified candidate.
+                self.page = ('list',)
+                rated = [r for r in rows if '人均' not in compact(r['text']) or r.get('confidence',0) >= .5]
+                self._candidates(ocr_lines(rated), items)
+                self.facts.add(('list',))
         elif self.ranking:
             if any('本榜单第' in s for s in items):
-                board = next((s for s, _, _, _ in lines if re.fullmatch(r'[\w·]{2,25}(?:好评|热销|人气)榜', s)), '')
+                board = next((s for s, _, _, _ in ocr_lines(rows) if re.fullmatch(r'[\w·]{2,25}(?:好评|热销|人气)榜', s)), '')
                 if board:
                     self.board = board
                     self.facts.add(('board', board))
@@ -296,7 +340,9 @@ class LookupProgress:
             prompt = '请指定要查的榜单名称，或回复“仅看已有结果”。'
         elif self.dining:
             missing = '还没核实差评。' if '差评' in self.goal else ''
-            if '招牌菜' in self.goal and not any(store.dishes or store.signatures for store in self.menu.matches()):
+            if self.menu.requested and not self.menu.matches():
+                missing += f'还没核实{self.menu.stores_needed}家店各{self.menu.count}道招牌菜。'
+            elif '招牌菜' in self.goal and not any(store.dishes or store.signatures for store in self.menu.matches()):
                 missing += '还没核实招牌菜。'
             prompt = missing + '请指定一家店继续查，或回复“仅看已有结果”。'
         elif self.route:
