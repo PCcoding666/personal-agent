@@ -1335,3 +1335,96 @@ test('sidecar blocks hallucinated resume without waitingTask, holds trailing-con
     await app.close();
   }
 });
+
+test('live lookup asks for a choice without holding mobile and answers status locally', async () => {
+  const calls:string[]=[];
+  const root=mkdtempSync(join(tmpdir(),'lookup-109-'));
+  const app=await setup({
+    web:{port:0,localAdmin:true},weixin:{enabled:false,tokenSource:'own'},
+    approval:{auto:['mobile_task']} as any,
+    mobile:{enabled:true,device:'test-phone',python:'python3',model:'fake',apiBase:'https://invalid.example',
+      apiKeyEnv:'MOCK',maxSteps:80,timeoutSec:600,artifactsDir:root,vision:true,
+      run:async (req:any)=>{
+        calls.push(req.goal);
+        const base={artifactDir:root,submitted:false,steps:3,device:req.device,model:req.model};
+        if(req.appName==='高德地图') return {...base,status:'incomplete',summary:'路线未齐，缺少车费'};
+        if(req.goal.includes('用户补充的筛选条件')) return {...base,status:'preview_ready',summary:'已按补充条件核对。'};
+        return {...base,status:'waiting_user',waitReason:'call_user',partialResult:'已有候选甲店。',summary:'请指定要查哪一家。'};
+      }} as any,
+  });
+  app.ctx.router!.decide=async()=>{throw new Error('unexpected slow router');};
+  const server=await startWeb(app,0);
+  try {
+    const base=server.url+'/api/live/';
+    const get=async(path:string)=>await (await fetch(base+path)).json() as any;
+    const sid=(await get('config')).activeSessionId;
+    const tasks=async()=> (await get('sessions/'+sid)).tasks as any[];
+    const post=async(path:string,data:any)=> (await (await fetch(base+path,{method:'POST',
+      headers:{'content-type':'application/json'},body:JSON.stringify({sessionId:sid,...data})})).json()) as any;
+    const tool=async(name:string,args:any)=>(await post('tool',{name,arguments:args})).result;
+    const dispatch=async(goal:string)=>tool('dispatch_task',{goal,target:'auto',allowParallel:true});
+    await dispatch('在美团看看附近三家餐厅的招牌菜');
+    await app.control.idle();
+    const first=(await tasks())[0];
+    assert.equal(first.state,'waiting_user');
+    assert.equal(first.needsChoice,true);
+    assert.match(first.progress,/候选甲店/);
+    assert.equal((await tool('resume_task',{taskId:first.id,text:'好了'})).ok,false);
+    await dispatch('高德地图去广州南站地铁和打车分别多少钱');
+    await app.control.idle();
+    const route=(await tasks()).find(t=>t.goal.includes('高德'));
+    assert.equal(route.state,'failed');
+    const a=await dispatch('前面的那个美团的任务看起来好像有最初的结果，然后fail掉了');
+    assert.equal(a.statusOnly,true);
+    assert.equal(a.taskId,first.id);
+    const b=await dispatch('看起来广州南站的那个任务还在跑，对吗');
+    assert.equal(b.taskId,route.id);
+    assert.match(b.note,/缺少车费/);
+    assert.equal((await dispatch('你可以帮我')).ok,false);
+    assert.equal((await tool('recall_context',{query:'看一下他的fail的原因啥吗'})).taskId,route.id);
+    assert.equal((await tasks()).length,2);
+    const resume=await dispatch('我选甲店');
+    assert.equal(resume.lookupReply,true);
+    await app.control.idle();
+    assert.equal(calls.length,3);
+    assert.match(calls[2],/已有候选甲店.*\n用户补充的筛选条件：我选甲店/);
+    assert.equal((await tasks()).find(t=>t.id===first.id).state,'done');
+    await dispatch('淘宝查一下办公鼠标榜');
+    await app.control.idle();
+    const tb=(await tasks()).find(t=>t.goal.includes('淘宝'));
+    assert.equal(tb.needsChoice,true);
+    const accepted=await tool('resume_task',{taskId:tb.id,text:'仅看已有结果'});
+    assert.equal(accepted.ok,true);
+    await app.control.idle();
+    assert.equal(calls.length,4);
+    assert.match((await tasks()).find(t=>t.id===tb.id).result,/仅返回部分结果/);
+    assert.equal((await tasks()).length,3);
+  } finally {server.close();await app.close();rmSync(root,{recursive:true,force:true});}
+});
+
+test('status fragments and choice answers bypass the sidecar LLM even after completion',async()=>{
+  const sidecar=new LiveSidecarRouter();
+  const opts={hasActiveTask:false,activeTaskSummary:''};
+  for(const q of ['美团的任务好像fail掉了','看一下他的fail的原因啥吗','那个任务还在跑，对吗','高德任务进度怎么样']){
+    assert.equal((await sidecar.classify(q,opts)).action,'status',q);
+  }
+  const choice=await sidecar.classify('仅看已有结果',{...opts,waitingTask:{id:'task_demo',goal:'查店',needsChoice:true}});
+  assert.equal(choice.action,'resume');
+  assert.equal(choice.taskId,'task_demo');
+  assert.notEqual((await sidecar.classify('在美团帮我查一下附近可排队的粤菜店',opts)).action,'status');
+});
+
+test('lookup shows adjacent evidence frames and ignores untrusted frame paths',()=>{
+  const root=mkdtempSync(join(tmpdir(),'lookup-frames-'));
+  const id='2026-12-20T10-00-00-000Z-aabbccdd';
+  const dir=join(root,id);
+  try {
+    mkdirSync(dir);
+    const files=['001-before-click.png','002-before-click.png','003-before-click.png','004-before-click.png'];
+    for(const [idx,file] of files.entries()) writeFileSync(join(dir,file),fakePngBytes(40000-idx*500));
+    writeFileSync(join(dir,'result.json'),JSON.stringify({evidenceFrames:[files[1],files[2],'../bad.png']}));
+    assert.deepEqual(selectRunEvidence(root,id).map(f=>f.file),files.slice(1));
+    writeFileSync(join(dir,'private-evidence'),'');
+    assert.deepEqual(selectRunEvidence(root,id),[]);
+  } finally {rmSync(root,{recursive:true,force:true});}
+});

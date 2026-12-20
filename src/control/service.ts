@@ -763,6 +763,29 @@ export class ControlService {
           return {outcome:'error',error:'任务正在等待手机解锁，检测到后会自动继续。'};
         }
         if (task.waitingFor!=='question') throw new Error('此任务不接受普通回复。');
+        if (cp?.waitReason === 'call_user') {
+          const answer = cmd.text.trim();
+          if (task.kind !== 'mobile_task' || cp.args?.scenario !== 'generic_mobile' || cp.args.writeAction ||
+              !answer || answer.length > 160 || verificationDone.test(answer) || /^(继续|继续吧|好|确定)[。！!]*$/u.test(answer)) {
+            return {outcome:'error', error:'请补充具体查询条件，或回复“仅看已有结果”。'};
+          }
+          if (/^(取消|算了|不用了|不查了|停止)[。！!]*$/u.test(answer)) {
+            return this.command(ownerId, {type:'cancel', taskId, cmdId:cmd.cmdId});
+          }
+          if (/^(?:仅看|先看|只看)(?:已有|当前|部分)(?:结果|列表)[。！!]*$/u.test(answer)) {
+            const ev = this.store.insertEvent({source:'control', externalId:cmd.cmdId, ownerId,
+              kind:'system', senderId:ownerId, text:answer, payload:cmd});
+            if (!ev) return {outcome:'duplicate'};
+            this.store.setEventStatus(ev.id,'delivered',taskId);
+            const traceId=this.trace.lookup('task:'+taskId);
+            if (traceId) this.trace.finishWait(traceId,'success','user_answered');
+            await this.applyOutcome(task, {status:'done', summary:'已按要求结束查询。'+
+              (cp.partialResult ? '仅返回部分结果，未核齐全部条件。'+cp.partialResult : '暂时没有可核实的结果。')});
+            this.dispatchQueued(ownerId);
+            return {outcome:'routed',decision:'reply',taskId};
+          }
+          this.store.updateTask(taskId,{checkpoint:{...resumedCheckpoint(cp), lookupAnswer:answer, holdMobileQueue:false}});
+        }
         if (cp?.waitReason === 'registration_choice') {
           const name = cmd.text.trim().replace(/^(?:我选|我要|选择|选|要)/u, '').trim();
           if (!cp.registrationChoices?.includes(name)) return { outcome: 'error', error: '请选择报名页上列出的票种。' };

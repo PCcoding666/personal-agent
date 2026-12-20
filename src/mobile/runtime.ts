@@ -55,6 +55,7 @@ export interface MobileRequest extends Omit<MobileOptions, 'run'> {
   traceId?: string;
   requestId?: string;
   goal: string;
+  preparingWrite?: true;
   mode: 'preview' | 'doctor' | 'take_ticket' | 'commit_action';
   writeAction?: MobileWriteAction;
   nearbyQuery?: string;
@@ -176,7 +177,8 @@ export interface MobileResult {
   registrationChoices?: string[];
   registrationTab?: { id: string; key: string };
   unlockBeforeLaunch?: boolean;
-  waitReason?: 'screen_unlock' | 'human_verification' | 'manual_takeover' | 'registration_choice' | 'registration_form' | 'private_input' | 'private_review';
+  partialResult?: string;
+  waitReason?: 'call_user' | 'screen_unlock' | 'human_verification' | 'manual_takeover' | 'registration_choice' | 'registration_form' | 'private_input' | 'private_review';
   privateOutcome?: 'filled';
   pausedApp?: string;
   pausedBarrier?: string;
@@ -311,6 +313,13 @@ export async function runMobile(request: MobileRequest, progress?: (text: string
         if (request.scenario === 'event_registration' && Array.isArray(raw.registrationChoices)) result.registrationChoices = raw.registrationChoices.filter((v: unknown) => typeof v === 'string');
         if (request.scenario === 'event_registration' && /^[a-zA-Z0-9-]{1,96}$/.test(raw.registrationTab?.id ?? '') && /^[a-f0-9]{64}$/.test(raw.registrationTab?.key ?? '')) {
           result.registrationTab = { id: raw.registrationTab.id, key: raw.registrationTab.key };
+        }
+        if (raw.waitReason === 'call_user' && raw.status === 'waiting_user') {
+          if (request.scenario !== 'generic_mobile' || request.mode !== 'preview' || request.preparingWrite || request.writeAction ||
+              request.allowedPackages || request.privateFormOnly || request.privateViewOnly || raw.submitted ||
+              onPrivateScreen || existsSync(privateMarker)) throw new Error('当前任务不能通过查询追问继续。');
+          result.waitReason = 'call_user';
+          if (typeof raw.partialResult === 'string') result.partialResult = redact(raw.partialResult).slice(0, 640);
         }
         if(raw.waitReason==='screen_unlock' && raw.status==='waiting_user') {
           result.waitReason='screen_unlock';

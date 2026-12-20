@@ -27,6 +27,7 @@ export interface SidecarWaitingTask {
   id: string;
   goal: string;
   waitingFor?: string;
+  needsChoice?: boolean;
 }
 
 export interface SidecarDecision {
@@ -50,6 +51,20 @@ const FAST_NEW_QUERY_RE = /(?:搜一下|查一下|帮我查|帮我搜|查查|搜
 const FAST_RESUME_RE = /(?:解锁好了|解好了|解完了|验证好了|验证完了|验证码好了|验证码过了|滑块过了|登录好了|登好了|操作好了|弄好了|搞定了|处理好了|已完成|完成了|已验证|ok了|继续原任务|可以继续|继续吧|继续查|接着查|好了)/iu;
 const FAST_CANCEL_RE = /(?:取消|停止|别查了|别跑了|别弄了|算了别).{0,8}(?:刚才|那个|这个)?(?:任务|排队|点餐|搜索|操作)?/u;
 const FAST_STATUS_RE = /(?:状态好了吗|跑完了吗|查完了吗|做好了吗|完成了吗|进度怎么样|现在到哪一步|好了没有)/u;
+// Applies to completed tasks as well as active ones, before app selection.
+export function isTaskStatusQuery(input: string): boolean {
+  const text = input.replace(/[\s，,。；;—]/gu, '');
+  if (/(?:重新|再帮我|再)(?:查|跑|试|搜|执行)|(?:取消|停止|别查了).{0,6}任务/u.test(text)) return false;
+  return FAST_STATUS_RE.test(text) ||
+    /(?:任务|前面那个|刚才那个|美团|高德|淘宝).{0,26}(?:失败|fail|超时|卡住|没反应|还在排队|跑到哪|还在跑|还在查|在执行|到哪一步|什么状态|怎么样了)/iu.test(text) ||
+    /(?:失败|fail(?:掉了|了)?|超时)(?:的)?(?:原因|为什么|咋回事)|(?:为啥|为什么|怎么).{0,12}(?:失败|超时|fail|还没好|这么慢)|(?:那个任务|任务|查询)(?:的)?(?:状态|进度|结果)(?:呢|怎么样|如何|吗|是什么|$)|还在跑(?:吗|对吗|的嘛|$)|轮到.{0,8}了[没吗]/iu.test(text);
+}
+
+export function isLookupReply(text: string): boolean {
+  if (/帮我|搜索|搜一下|查一下|打开|帮忙|新任务|另一个|附近|推荐|改查|换个应用/u.test(text)) return false;
+  return /^(?:(?:仅看|先看|只看)(?:已有|当前|部分)(?:结果|列表)|(?:我选|就选|选第|继续查|接着查|只查|优先查|换成|我要看|筛选条件是|目的地是).{1,100}|[\w一-龥·（）() ]{2,30}(?:热销榜|人气榜|好评榜|鼠标榜|分店|餐厅|酒家))[。！!，,\s]*$/u.test(text.trim());
+}
+
 const CONFIRM_DRAFT_RE = /^(?:好|好的|行|可以|对|没错|就这些|就这样|开始吧|派发吧|去吧|帮我弄吧|确认|发吧)[，。！？!.,\s]*$/u;
 const TRAILING_CONTINUE_RE = /(?:然后|并且|还有|另外|顺便|看看|再|呃|嗯|和|或者|就是|那个)[，。,.、\s]*$/u;
 const IMPLICIT_MOBILE_RE = /(?:美团|大众点评|点评|高德|百度地图|淘宝|京东|拼多多|小红书|哔哩哔哩|b站|bilibili|抖音|微博|今日头条|携程|12306|飞猪|饿了么|盒马|路线|导航|通勤|从.{0,12}(?:当前|现在).{0,6}位置|怎么去|交通方式|地铁.{0,8}打车|打车.{0,8}地铁|耗时.{0,6}费用|附近.{0,10}(?:餐厅|菜|美食|火锅|评分)|招牌菜|差评|人均\s*\d+|评分\s*\d)/iu;
@@ -128,8 +143,15 @@ export class LiveSidecarRouter {
       return { action: 'none', source: 'ignored', reason: 'empty', durationMs: Date.now() - started };
     }
 
+    if (isTaskStatusQuery(text)) {
+      return {action:'status', query:text, source:'fast_rule', reason:'task_followup', durationMs:0};
+    }
+    if (opts.waitingTask?.needsChoice && isLookupReply(text)) {
+      return { action:'resume', taskId:opts.waitingTask.id, answerText:text,
+        source:'fast_rule', reason:'lookup_reply', durationMs:0 };
+    }
     // 0. 最高优先级：本事件有 waiting_user（如验证码/人工解锁）任务，且用户口语明确回复已完成/解锁好了 → 0ms 确定性恢复原任务
-    if (opts.waitingTask && FAST_RESUME_RE.test(text) && !FAST_NEW_QUERY_RE.test(text)) {
+    if (opts.waitingTask && !opts.waitingTask.needsChoice && FAST_RESUME_RE.test(text) && !FAST_NEW_QUERY_RE.test(text)) {
       this.utterances = [];
       return {
         action: 'resume',
@@ -166,9 +188,6 @@ export class LiveSidecarRouter {
     }
     if (opts.hasActiveTask && FAST_CANCEL_RE.test(text)) {
       return { action: 'cancel', source: 'fast_rule', reason: 'matched_cancel_rule', durationMs: Date.now() - started };
-    }
-    if (opts.hasActiveTask && FAST_STATUS_RE.test(text)) {
-      return { action: 'status', source: 'fast_rule', reason: 'matched_status_rule', durationMs: Date.now() - started };
     }
 
     const history = this.pushUtterance(text);
@@ -228,7 +247,7 @@ export class LiveSidecarRouter {
         : opts.waitingTask?.id;
 
       // 护栏 1：没有 waitingTask 时，硬性禁止模型误输出 action="resume"（例如把 existingDraft 错当 waitingTask）
-      if (action === 'resume' && !opts.waitingTask) {
+      if (action === 'resume' && (!opts.waitingTask || opts.waitingTask.needsChoice)) {
         action = goal ? 'draft' : 'none';
       }
       // 护栏 2：最新一句明显以连接词收尾（“然后/看看/和/还有”），强制保持 draft 防抢跑截断后半句（如漏掉“两条差评”）

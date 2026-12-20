@@ -637,14 +637,52 @@ function updateTasksUI() {
     `;
   }).join('');
   box.querySelectorAll('[data-resume-task]').forEach((btn) => {
-    btn.addEventListener('click', () => resumeTaskManually(btn.dataset.resumeTask));
+    btn.addEventListener('click', () => {
+      const task = state.tasks.find(t => t.id === btn.dataset.resumeTask);
+      if (!task) return;
+      if (task.needsChoice) askLookupChoice(task);
+      else void resumeTaskManually(task.id, '好了');
+    });
   });
   box.querySelectorAll('[data-cancel-task]').forEach((btn) => {
     btn.addEventListener('click', () => cancelTaskManually(btn.dataset.cancelTask));
   });
 }
 
-async function resumeTaskManually(taskId) {
+function askLookupChoice(task) {
+  // Keep the audio event loop running while a choice is open. Task cards
+  // update from SSE, so the dialog lives outside the re-rendered list.
+  const dialog = document.createElement('dialog');
+  dialog.className = 'lookup-choice';
+  dialog.innerHTML = '<form method="dialog"><strong></strong><p></p>' +
+    '<label>补充查询条件<input maxlength="160" autocomplete="off" placeholder="例如：只查第一家店的招牌菜"></label>' +
+    '<small>请勿输入账号、密码或验证码</small>' +
+    '<footer><button value="later" class="mini-btn">稍后</button>' +
+    '<button value="partial" class="mini-btn">仅看已有结果</button>' +
+    '<button value="continue" class="mini-ok">继续查询</button></footer></form>';
+  dialog.querySelector('strong').textContent = task.goal;
+  dialog.querySelector('p').textContent = task.progress;
+  const input = dialog.querySelector('input');
+  dialog.querySelector('form').onsubmit = (event) => {
+    if (event.submitter?.value === 'continue' && !input.value.trim()) {
+      event.preventDefault();
+      input.focus();
+    }
+  };
+  dialog.addEventListener('close', () => {
+    const text = dialog.returnValue === 'partial' ? '仅看已有结果'
+      : dialog.returnValue === 'continue' ? input.value.trim() : '';
+    dialog.remove();
+    if (text && state.tasks.some(t => t.id === task.id && t.needsChoice)) {
+      void resumeTaskManually(task.id, text);
+    }
+  }, {once:true});
+  document.body.append(dialog);
+  dialog.showModal();
+  input.focus();
+}
+
+async function resumeTaskManually(taskId, text) {
   if (!taskId) return;
   const turnId = newTurnId();
   state.lastTurnId = turnId;
@@ -652,10 +690,11 @@ async function resumeTaskManually(taskId) {
   const res = await fetch('/api/live/tool', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ sessionId: state.activeSessionId, turnId, name: 'resume_task', arguments: { taskId, text: '好了' } }),
+    body: JSON.stringify({ sessionId: state.activeSessionId, turnId, name: 'resume_task', arguments: { taskId, text } }),
   });
   const data = await res.json();
   if (data.result?.ok) state.lastDispatchedMsgAt = Date.now();
+  if (!data.result?.ok) appendMessage('system', '未能继续任务', data.result?.error || '请检查任务当前状态。');
   logEvent('pa', `手动恢复结果 (${taskId})`, data);
   void refreshDebugSnapshot();
 }
@@ -737,6 +776,7 @@ function buildInstructions() {
     '1. 问近期在做什么或历史记忆：调用 recall_context。',
     '2. 若后台任务板中有 waiting_user 任务（例如手机 App 触发安全验证/验证码等待人工解锁），用户说“好了 / 解锁好了 / 验证完了 / 继续”时，必须调用 resume_task 恢复原任务继续执行，严禁调用 dispatch_task 新建重复任务！',
     '3. 让你查天气/查路线/查餐厅/点餐加购/操作手机/查云电脑/派编码任务：注意用户手机上的高德地图和美团自带实时 GPS 默认定位，问“到某地最快路线”或“附近餐厅”时无需追问出发位置，直接触发工具/委派后台使用默认定位查询！如果用户中途插入了一个新的独立需求（例如查广州天气或查高德通勤），只把新需求写进 dispatch_task 的 goal，严禁把前面已经派发过的旧任务再粘连合并进来！如果用户正在分句报多个菜品或条件，先简短说“记下了，还有吗？”，等用户说完后再把完整内容拼进非空字符串参数 goal 调用一次 dispatch_task（必须带 goal！）。若是餐厅推荐、商品挑选等视觉决策类需求，主动在 goal 里加上“顺便查看招牌菜品与用户评价页面以便留存清晰截图给用户看”。收到 ok=true 或委派提交确认后只能说“已在后台提交执行，有结果会同步给你”，绝不能重复多次提交或声称已经查完。',
+    '等待补充条件时，向用户简短说明已有结果和缺项。用户明确选择条件或“仅看已有结果”时，用 resume_task 传原 taskId 和原话 text。问进度或失败原因只调用 get_task_status，勿新派任务。',
     '4. 用户刚派完单后改条件：先 get_task_status 或传 replaceActive=true 替换旧任务，不要盲目连派两个重复任务。',
     '5. 用户说“给我看一眼手机照片/画面/主屏幕/现在什么状态”：必须先真实调用 get_phone_screen（不要调 dispatch_task），等工具真正返回后再按返回字段如实回答，绝不许未调工具就猜测手机状态。',
     '6. 用户普通插话（“嗯嗯/等一下”）只打断说话，绝不要调用 cancel_task；只有明确说“取消/停止那个任务”才调用 cancel_task。',
@@ -1586,7 +1626,7 @@ async function handleOpenAiDelegation(event) {
         && !/(?:搜一下|查一下|帮我查|帮我搜|查查|搜搜|找一家|找一个|对比一下|怎么走|路线|天气|价格|评分)/u.test(promptText);
       let chosenTool = 'dispatch_task';
       let chosenArgs = { goal: promptText, target: 'auto', allowParallel: true };
-      if (waitingTask && looksResume) {
+      if (waitingTask && !waitingTask.needsChoice && looksResume) {
         chosenTool = 'resume_task';
         chosenArgs = { taskId: waitingTask.id, text: promptText };
       } else if (/(?:截屏|截图|抓一眼|看一眼|拍一下).{0,10}(?:手机|屏幕|主屏|画面)|(?:手机|屏幕).{0,6}(?:什么状态|画面)/u.test(promptText)
@@ -1598,7 +1638,7 @@ async function handleOpenAiDelegation(event) {
         chosenArgs = {};
       } else if (/(?:状态好了吗|跑完了吗|查完了吗|进度怎么样|好了没有|调用到我的手机)/u.test(promptText)) {
         chosenTool = 'get_task_status';
-        chosenArgs = {};
+        chosenArgs = {query:promptText};
       } else if (/(?:刚才在改什么|之前怎么讨论|历史会话|历史记忆)/u.test(promptText)) {
         chosenTool = 'recall_context';
         chosenArgs = { query: promptText, limit: 5 };
@@ -1627,6 +1667,8 @@ async function handleOpenAiDelegation(event) {
         state.lastDispatchedMsgAt = Date.now();
       }
       const msgEl = appendMessage('tool', `GPT-Live 委派结果 ← ${toolLabel}`, JSON.stringify(toolResult));
+      if (toolResult.statusOnly) toolLabel = 'get_task_status';
+      if (toolResult.lookupReply) toolLabel = 'resume_task';
       const ok = toolResult.ok === true;
       const badgeStatus = ok
         ? (toolLabel === 'resume_task'
@@ -1644,7 +1686,9 @@ async function handleOpenAiDelegation(event) {
       } else if (Array.isArray(toolResult.recentEvidence?.items)) {
         attachEvidenceGallery(msgEl, toolResult.recentEvidence.items);
       }
-      if (toolLabel === 'resume_task' && toolResult.ok) {
+      if (toolResult.statusOnly || toolResult.lookupReply) {
+        commentary = toolResult.note;
+      } else if (toolLabel === 'resume_task' && toolResult.ok) {
         commentary = `已成功恢复等待中的原任务「${toolResult.title || ''}」继续执行，请简短告知用户已经继续原任务，不要新建重复任务。`;
       } else if (toolLabel === 'dispatch_task' && toolResult.ok) {
         const via = toolResult.fastPath && toolResult.appName
@@ -1985,7 +2029,9 @@ function flushPendingAnnouncement() {
       // One receipt per notice. Combining results can truncate the next task's answer.
       while (state.pendingAnnouncements.length) {
         const item = state.pendingAnnouncements[0];
-        const text = `${item.title}：${item.detail}`.slice(0, 1200);
+        const task = item.taskId && state.tasks.find(t => t.id === item.taskId);
+        const prefix = task ? '「' + task.goal + '」' : item.taskId ? '「' + item.taskId + '」' : '';
+        const text = `${prefix}${item.title}：${item.detail}`.slice(0, 1200);
         sendModelEvent({ type: 'session.commentary.append', delegation_id: null, content: text });
         const row = state.deliveries.get(item.id);
         state.voice?.sent(row?.enabled ? [row] : []);

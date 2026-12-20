@@ -34,7 +34,11 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
     return { status: 'failed', error: '访客手机任务仅支持只读查询，不能填写私密表单或执行写入操作。' };
   }
   if (!opts.enabled) return { status: 'failed', error: '手机工具未启用，请先配置 mobile.enabled 和 mobile.device' };
-  const goal = resolveMobileGoal(task, cp.args);
+  const baseGoal = resolveMobileGoal(task, cp.args);
+  const goal = cp.lookupAnswer && cp.args?.scenario === 'generic_mobile' && !cp.args?.writeAction
+    ? [baseGoal, cp.partialResult ? '上次仅供参考的部分结果：' + cp.partialResult : '',
+        '用户补充的筛选条件：' + cp.lookupAnswer, '仅继续本次只读查询，不执行写入。'].filter(Boolean).join('\n')
+    : baseGoal;
   if (!goal) return { status: 'failed', error: '缺少手机任务目标' };
   const scenario = cp.args?.scenario ?? 'meituan_booking';
   // 访客任务只能碰邀请码白名单里的应用。固定场景和写明包名的在这里拦，只给了应用名称的由手机端解析出包名后再拦。
@@ -149,7 +153,7 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
     // Unlock waits only come from the main-screen path; after the person unlocks, stay on it.
     const screen = cp.screenResumeAttempt && scenario==='nearby_restaurants' ? {virtualDisplay:false} : {};
     const visionMode = cp.args?.visionMode === 'on_demand' ? { visionMode: 'on_demand' as const } : {};
-    const result = await (opts.run ?? ((r) => runMobile(r, tools.log)))({ ...opts, ...plan, ...privateRun, ...screen, ...visionMode, traceId: cp.traceId, requestId });
+    const result = await (opts.run ?? ((r) => runMobile(r, tools.log)))({ ...opts, ...plan, ...privateRun, ...screen, ...visionMode, ...(writeAction ? {preparingWrite:true as const} : {}), traceId: cp.traceId, requestId });
     tools.reportHealth?.('phone', true);
     if (result.status==='device_busy') {
       tools.actions.retryUnstarted(action.id);
@@ -164,6 +168,17 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
     }
     result.scenario=scenario;
     if(result.status==='waiting_user') {
+      if (result.waitReason === 'call_user') {
+        tools.actions.fail(action.id, 'call_user');
+        if (scenario !== 'generic_mobile' || writeAction || tools.guestTask || result.submitted) {
+          return { status: 'failed', error: '该任务不支持普通查询追问。' };
+        }
+        const partialResult = result.partialResult || cp.partialResult || '';
+        const prompt = (partialResult && !result.summary.includes(partialResult) ? partialResult + '\n' : '') + result.summary;
+        return { status:'waiting_user', reason:'question', prompt, checkpoint:{
+          ...cp, humanVerification:false, holdMobileQueue:false, waitReason:'call_user', waitPrompt:prompt, partialResult,
+        }};
+      }
       if (scenario==='nearby_restaurants' && result.waitReason==='screen_unlock' && !result.submitted) {
         tools.actions.fail(action.id, 'screen_unlock');
         return {status:'waiting_user', reason:'question', prompt:result.summary, checkpoint:{

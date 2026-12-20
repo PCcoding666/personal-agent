@@ -17,6 +17,7 @@ from portal_availability import install_guarded_http_reader, read_ui, require_un
 from mobile_trace import Trajectory, reason_code, PolicyRejection, HumanVerification, ManualTakeover, DeviceConnectionError, DeviceLinkLost, is_connection_error, error_cause_chain
 from private_input import PrivateInput, PrivateHandoff
 from mobile_transport import choose_adb
+from lookup_progress import DeadlockDetected, DeadlockDetector, LookupProgress, LookupStop, labels as lookup_labels
 
 from policy import (APP_PRIVACY_CONSENT_INSTRUCTION, BUTTON_LABEL_MAX, GENERIC_PROTECTED,
                     HARD_PAYMENT_BLOCK, PRICE_OR_COUNT, PROTECTED, PROTECTED_REFUSAL,
@@ -68,65 +69,6 @@ class DeviceBusy(RuntimeError):
     """An incompatible process holds the lock. This attempt has not touched the device."""
 
 
-class DeadlockDetected(RuntimeError):
-    """Read-only generic run hit a clear no-progress loop (repeated same search / stagnant page / blind swiping)."""
-
-
-class DeadlockDetector:
-    """Detect unmistakable deadlocks on read-only generic runs so bad ASR queries fail fast instead of burning 35-80 steps."""
-
-    def __init__(self, *, max_same_state=5, max_repeat_query=3, max_swipe_streak=6):
-        self.max_same_state = max_same_state
-        self.max_repeat_query = max_repeat_query
-        self.max_swipe_streak = max_swipe_streak
-        self._last_fp = None
-        self.same_state_streak = 0
-        self.swipe_streak = 0
-        self.query_counts = {}
-
-    @staticmethod
-    def _fingerprint(ui_obj):
-        if ui_obj is None:
-            return None
-        phone = getattr(ui_obj, 'phone_state', None) or {}
-        # 对整段 formatted_text 做完整哈希，避免前 400 字固定头部/顶栏相同导致误判页面未变化
-        text = re.sub(r'\s+', ' ', str(getattr(ui_obj, 'formatted_text', '') or ''))
-        digest = hashlib.sha256(text.encode('utf-8')).hexdigest()
-        return (phone.get('packageName'), phone.get('activityName'), digest)
-
-    def record(self, ui_obj, action, *, typed_text=None):
-        fp = self._fingerprint(ui_obj)
-        if fp is not None and fp == self._last_fp:
-            self.same_state_streak += 1
-        else:
-            self._last_fp = fp
-            self.same_state_streak = 1
-
-        if action == 'swipe':
-            self.swipe_streak += 1
-        else:
-            self.swipe_streak = 0
-
-        if action == 'type' and isinstance(typed_text, str):
-            norm = re.sub(r'\s+', '', typed_text).strip()
-            if len(norm) >= 2:
-                self.query_counts[norm] = self.query_counts.get(norm, 0) + 1
-                if self.query_counts[norm] >= self.max_repeat_query:
-                    raise DeadlockDetected(
-                        f'已反复搜索「{norm[:20]}」{self.query_counts[norm]} 次仍无匹配结果，提前停止以免继续空转；若是语音听写错字，请确认正确名称后重试。'
-                    )
-
-        if self.swipe_streak >= self.max_swipe_streak:
-            raise DeadlockDetected(
-                f'已连续翻页 {self.swipe_streak} 次仍未找到目标内容，提前停止以免继续空转；请确认目标名称或换个说法重试。'
-            )
-
-        if self.same_state_streak >= self.max_same_state:
-            raise DeadlockDetected(
-                f'连续 {self.same_state_streak} 步页面内容无变化，提前停止以免继续空转；请核对搜索词或页面状态。'
-            )
-
-
 def should_attach_on_demand_vision(ui_obj, *, step=0, repeat_action_count=0):
     """For visionMode='on_demand', skip heavy image upload on text-rich initial navigation steps (e.g. search bar / typing)."""
     if repeat_action_count >= 2 or step >= 3 or ui_obj is None:
@@ -154,7 +96,7 @@ class SafetyLatch:
         self.on_action = None
 
     def ensure(self):
-        if isinstance(self.failure, (DeviceConnectionError, ScreenUnlockWait, DeadlockDetected)): raise self.failure
+        if isinstance(self.failure, (DeviceConnectionError, ScreenUnlockWait, LookupStop)): raise self.failure
         if self.failure: raise (ManualTakeover if self.manual_takeover else PrivateHandoff if self.private_handoff else HumanVerification if self.human_required else PolicyRejection if self.policy_failure else RuntimeError)(self.failure)
         if self.cancel_file and Path(self.cancel_file).exists():
             raise ManualTakeover('手机任务已取消。')
@@ -175,7 +117,7 @@ class SafetyLatch:
 
     def fail(self, reason):
         if not self.failure:
-            self.failure = reason if isinstance(reason, (DeviceConnectionError, ScreenUnlockWait, DeadlockDetected)) else str(reason) or '执行结果不明，停止操作'
+            self.failure = reason if isinstance(reason, (DeviceConnectionError, ScreenUnlockWait, LookupStop)) else str(reason) or '执行结果不明，停止操作'
             self.policy_failure = isinstance(reason,PolicyRejection)
             self.human_required = isinstance(reason,HumanVerification)
             self.manual_takeover = isinstance(reason,ManualTakeover)
@@ -1119,8 +1061,21 @@ class RestrictedProvider:
             self.last_raw_tree = None if (self.private_input and self.private_input.protected) else data
             print('PA_PROGRESS 目标应用界面读取完成', file=sys.stderr, flush=True)
             self.recent = (self.recent + [ui])[-3:]
+            self.observed_at = time.monotonic()
+            self.observed_epoch = self.screenshot_cache.epoch if self.screenshot_cache else None
             return ui
         except Exception as exc: self.latch.fail(exc)
+
+    async def observation_for_read(self, ui, max_age=2.5):
+        # Only a non-mutating OCR read can reuse the immediately preceding
+        # observation. Clicks, typing, payments and gestures always revalidate.
+        self.latch.ensure()
+        if (self.recent and ui is self.recent[-1] and self.screenshot_cache
+                and self.observed_epoch == self.screenshot_cache.epoch
+                and time.monotonic() - self.observed_at < max_age
+                and not self.private_input.protected and ui_tree_signature(self.last_raw_tree)):
+            return ui
+        return await self.get_state()
 
     async def get_final_state(self): return await self.get_state()
 
@@ -1497,6 +1452,20 @@ async def execute(req, trace=None):
         repeat_action_count = 0
         deadlock = DeadlockDetector() if (generic and not commit_mode) else None
 
+        lookup = None
+        if (deadlock and req.get('mode') == 'preview' and not current_app and not fill_only
+                and not req.get('privateViewOnly') and not req.get('writeAction') and not req.get('preparingWrite')
+                and switch_apps == [package] and not isinstance(req.get('allowedPackages'), list)):
+            lookup = LookupProgress(req['goal'], package)
+            req['_lookup'] = lookup
+        ocr_frame = None
+        ocr_rows = []
+
+        def record_action(ui, action, **kwargs):
+            if lookup and not lookup.disabled:
+                kwargs.update(page=lookup.page, evidence=lookup.facts)
+            deadlock.record(ui, action, **kwargs)
+
         def track_stuck(ui_obj, action_sig):
             nonlocal last_action_state, repeat_action_count
             if not generic:
@@ -1534,9 +1503,10 @@ async def execute(req, trace=None):
                 req['_writePressed'] = True
 
         async def snapshot(ctx, name, fresh_screenshot=False):
-            nonlocal step
+            nonlocal step, ocr_frame, ocr_rows
             latch.ensure()
-            ui = await ctx.state_provider.get_state()
+            ui = (await provider.observation_for_read(ctx.ui)
+                  if lookup and name == 'before-read-text' else await ctx.state_provider.get_state())
             step += 1
             filename = f'{step:03d}-{name}'
             save(root / (filename + '.json'), {'text': ui.formatted_text, 'phone_state': ui.phone_state, 'elements': ui.elements})
@@ -1548,6 +1518,18 @@ async def execute(req, trace=None):
             if provider.private_input.screenshot_changed:
                 provider.private_input.screenshot_changed = False
                 ui = await ctx.state_provider.get_state()
+            elif lookup:
+                if provider.private_input.protected or (root / 'private-evidence').exists():
+                    lookup.disabled = True
+                elif lookup.wants_ocr(lookup_labels(ui)) and screenshot_captured(root / (filename + '.png')):
+                    try:
+                        ocr_rows = await asyncio.wait_for(ocr_screen(root / (filename + '.png')), 3)
+                        ocr_frame = filename
+                    except (TimeoutError, OSError, ValueError):
+                        pass  # An unavailable OCR engine leaves the field unverified.
+                lookup.observe(ui, ocr_rows if ocr_frame == filename else [], filename)
+                if lookup.ready:
+                    raise LookupStop('路线信息已核齐。')
             if queue:
                 # Captchas are handled by the state provider; only paid tickets stop here.
                 if queue_barrier_reason(ui.formatted_text,ui.elements)=='payment_required': reject_policy(trace,'payment_required')
@@ -1601,7 +1583,7 @@ async def execute(req, trace=None):
                     traced_policy(trace, check_target, after, ui.formatted_text)
             ctx.ui = ui
             if deadlock is not None:
-                deadlock.record(ui, 'click')
+                record_action(ui, 'click', target=(labels(after), str(after.get('bounds'))))
             stuck_hint = track_stuck(ui, ('click', labels(after), after.get('bounds')))
             click_label = single_line((after or {}).get('text') or (after or {}).get('contentDescription'), 60)
             print('PA_PROGRESS 点击：' + (click_label or '界面按钮'), file=sys.stderr, flush=True)
@@ -1643,7 +1625,7 @@ async def execute(req, trace=None):
                 raise RecoverableObservation('目标不是可编辑输入框；未输入。请先点击输入框或地址搜索栏，等它变成可编辑后再输入。')
             ctx.ui = ui
             if deadlock is not None:
-                deadlock.record(ui, 'type', typed_text=text)
+                record_action(ui, 'type', typed_text=text)
             # Input may now be personal data: log only its length.
             print(f'PA_PROGRESS 输入文字：{len(text)}字', file=sys.stderr, flush=True)
             return await latch.action(lambda: actions.type_text(text, index=None, clear=clear, ctx=ctx), 'type')
@@ -1656,7 +1638,7 @@ async def execute(req, trace=None):
                 raise PrivateHandoff('请在手机上核对该步骤。')
             ctx.ui = ui
             if deadlock is not None:
-                deadlock.record(ui, 'button')
+                record_action(ui, 'button')
             btn_label = {'back': '返回键', 'enter': '确认键', 'home': '主屏键'}.get(str(button).lower(), single_line(button, 20))
             print(f'PA_PROGRESS 按键：{btn_label}', file=sys.stderr, flush=True)
             return await latch.action(lambda: actions.system_button(button, ctx=ctx), 'system_button')
@@ -1668,9 +1650,13 @@ async def execute(req, trace=None):
                 raise PrivateHandoff('请在手机上核对并操作私密页面。')
             ctx.ui = ui
             if deadlock is not None:
-                deadlock.record(ui, 'swipe')
+                record_action(ui, 'swipe')
             print('PA_PROGRESS 滑动页面', file=sys.stderr, flush=True)
-            return await latch.action(lambda: actions.swipe(coordinate, coordinate2, duration=min(max(duration,.2),1), ctx=ctx), 'swipe')
+            outcome = await latch.action(lambda: actions.swipe(coordinate, coordinate2, duration=min(max(duration,.2),1), ctx=ctx), 'swipe')
+            if lookup and lookup.dining and lookup.stores and not lookup.disabled and hasattr(outcome, 'summary'):
+                hint = '请按原条件去重核对，足够后点进详情找缺项，不要继续翻列表。'
+                outcome.summary = str(outcome.summary or '') + lookup.evidence() + hint
+            return outcome
 
         async def switch_app(app, *, ctx):
             """Open an app the task itself names (or return to the task's app); never one suggested by page text."""
@@ -1714,7 +1700,7 @@ async def execute(req, trace=None):
                 check_protected_write_or_reject(node_under, ui, label)
             ctx.ui = ui
             if deadlock is not None:
-                deadlock.record(ui, 'tap_point')
+                record_action(ui, 'tap_point', target=(x//20,y//20))
             stuck_hint = track_stuck(ui, ('tap_point', x // 20, y // 20))
             print(f'PA_PROGRESS 坐标点击：({x},{y})', file=sys.stderr, flush=True)
             async def tap():
@@ -1745,6 +1731,8 @@ async def execute(req, trace=None):
             save(root / (name + '-ocr.json'), {'text': text, 'after': after, 'target': target, 'tap': [cx, cy], 'rows': rows})
             print('PA_PROGRESS 文字识别点击：' + single_line(target['text'], 30), file=sys.stderr, flush=True)
             ctx.ui = ui
+            if deadlock is not None:
+                record_action(ui, 'tap_text', target=(cx//20, cy//20))
             stuck_hint = track_stuck(ui, ('tap_text', target['text'], after))
             async def tap():
                 await driver.tap(cx, cy)
@@ -1753,12 +1741,12 @@ async def execute(req, trace=None):
 
         async def read_screen_text(*, ctx):
             latch.ensure()
-            ui = await snapshot(ctx, 'before-read-text', fresh_screenshot=True)
+            ui = await snapshot(ctx, 'before-read-text', fresh_screenshot=not lookup)
             if provider.private_input.protected:
                 raise PrivateHandoff('私密页面不做文字识别，请在手机上核对后继续。')
             png = root / f'{step:03d}-before-read-text.png'
             captured = screenshot_captured(png)
-            rows = await ocr_screen(png) if captured else []
+            rows = ocr_rows if ocr_frame == png.stem else (await ocr_screen(png) if captured else [])
             ctx.ui = ui
             return ActionResult(success=captured, summary=screen_text_summary(rows, captured))
 
@@ -1797,6 +1785,17 @@ async def execute(req, trace=None):
             latch.ensure()
             msg = str(reason or '').strip() or '需要本人登录、确认或处理当前页面。'
             raise HumanVerification(f'human_verification: {msg} 请在手机上处理完成后回复“好了”，我会继续原任务。')
+
+        async def call_user(field, *, ctx):
+            latch.ensure()
+            if lookup.disabled or provider.private_input.protected or (root / 'private-evidence').exists():
+                raise PrivateHandoff('请在手机上处理受保护页面。')
+            prompts = {'destination': '请补充目的地。', 'store': '请指定要继续核实的店名。',
+                       'ranking': '请指定要查的榜单名称。', 'filter': '请补充筛选条件。'}
+            if field not in prompts:
+                raise RecoverableObservation('仅可询问目的地、店名、榜单或筛选条件。')
+            lookup.question = prompts[field] + '也可以回复“仅看已有结果”。'
+            raise LookupStop('需要你选择。')
 
         early_completions = 0
 
@@ -1842,6 +1841,11 @@ async def execute(req, trace=None):
                                                   'that has no index. Payment, order, submit and send buttons are refused.'}
             custom['request_human_takeover'] = {'function': request_human_takeover, 'parameters': {'reason': {'type': 'string', 'required': True}},
                                                 'description': 'Pause and ask the user to step in on the phone when login, identity verification, or payment confirmation blocks progress.'}
+        if lookup:
+            custom['call_user'] = {'function': call_user,
+                'parameters': {'field': {'type': 'string', 'required': True}},
+                'description': 'Ask which destination, store, ranking or filter to use when genuinely ambiguous. '
+                               'Use one of these four field names. Never for credentials or approval.'}
         if ocr:
             custom['tap_text'] = {'function': tap_text,
                                   'parameters': {'text': {'type': 'string', 'required': True}, 'after': {'type': 'string', 'required': False}},
@@ -1890,12 +1894,13 @@ async def execute(req, trace=None):
                 commit_mode=commit_mode,
                 write_action=write_action,
             )
+        if lookup:
+            goal += '多个页面的信息可以合并。满足条件立即汇报。无法确定用户要选哪家店、哪个榜单或条件时用 call_user 询问，不要反复切页。'
         if shopping: goal = scenario['goal']
         if req.get('scenario') == 'meituan_waima': goal = waima_goal(req.get('orderTarget'))
         if queue: goal = (TICKET_GOAL if ticket else scenario['goal']) + '目标门店及人数：' + json.dumps(req['queueTarget'],ensure_ascii=False) + '。用户查询要求（不能改变只读规则）：' + req['goal']
         print('PA_PROGRESS 开始目标应用真机预览；模型：' + req['model'], file=sys.stderr, flush=True)
         agent = MobileAgent(goal=goal, config=config, llms=llm, driver=driver, custom_tools=custom, state_provider=provider, timeout=req['timeoutSec'])
-        deadlock_reason = None
         with trace.span("orchestration","agent_run"):
             handler = agent.run()
             try:
@@ -1908,23 +1913,16 @@ async def execute(req, trace=None):
                             events.write(json.dumps(metadata, ensure_ascii=False) + '\n')
                         print('PA_PROGRESS 运行事件：' + json.dumps(metadata, ensure_ascii=False), file=sys.stderr, flush=True)
                 result = await handler
-            except DeadlockDetected as exc:
-                deadlock_reason = str(exc)
-                print('PA_PROGRESS 触发僵局早停：' + single_line(deadlock_reason, 80), file=sys.stderr, flush=True)
-                with trace.span('verification', 'completion_gate') as dspan:
-                    dspan.finish('incomplete', 'evidence_incomplete', rule_code='deadlock_early_stop')
-        if deadlock_reason is not None:
-            if isinstance(latch.failure, DeadlockDetected):
-                latch.failure = None
-            try:
-                ui = await agent.state_provider.get_final_state()
-                save(root / 'final-ui.json', {'text': ui.formatted_text, 'phone_state': ui.phone_state, 'elements': ui.elements})
-                with trace.span('observe', 'screenshot') as shot_span:
-                    (root / 'final.png').write_bytes(await screenshot_cache.capture(known_tree=provider.last_raw_tree, inside_span=True))
-                    shot_span.finish(artifacts=['final-ui.json', 'final.png'])
-            except Exception:
-                pass
-            return dict(status='incomplete', summary=deadlock_reason[:GENERIC_ANSWER_MAX], steps=step)
+            except LookupStop as exc:
+                # The last pre-action frame is already on disk. Do not perform
+                # another state read/gesture after the stop or clear the latch.
+                outcome = lookup_outcome(lookup, root, str(exc), step)
+                with trace.span('verification', 'completion_gate') as gate:
+                    if outcome['status'] == 'waiting_user':
+                        gate.finish('waiting_user','user_input_required')
+                    elif outcome['status'] != 'preview_ready':
+                        gate.finish('incomplete','evidence_incomplete',rule_code='deadlock_early_stop')
+                return outcome
         latch.ensure()
         ui = await agent.state_provider.get_final_state()
         save(root / 'final-ui.json', {'text': ui.formatted_text, 'phone_state':ui.phone_state, 'elements':ui.elements})
@@ -1937,6 +1935,9 @@ async def execute(req, trace=None):
                         summary=str(result.reason or '已完成受限写入操作，最终确认与付款由你本人操作')[:GENERIC_ANSWER_MAX],
                         steps=result.steps)
         if generic:
+            if not result.success and lookup and (lookup.evidence() or result.steps >= req['maxSteps']):
+                reason = '达到步数上限。' if result.steps >= req['maxSteps'] else '暂未核齐要求。'
+                return lookup_outcome(lookup, root, reason, result.steps)
             return dict(status='preview_ready' if result.success else 'incomplete',
                         summary=str(result.reason or '已结束本次手机任务')[:GENERIC_ANSWER_MAX], steps=result.steps)
         if ticket:
@@ -2036,6 +2037,17 @@ async def execute(req, trace=None):
             trace.summary()
 
 
+def lookup_outcome(lookup, root, reason, steps):
+    if (root / 'private-evidence').exists() or (lookup and lookup.disabled):
+        return dict(status='incomplete', summary='受保护页面，未返回界面内容。', steps=steps)
+    if not lookup:
+        return dict(status='incomplete', summary=reason, steps=steps)
+    outcome = lookup.fallback(reason, steps)
+    if lookup.frames:
+        outcome['evidenceFrames'] = [f + '.png' for f in lookup.frames[-6:]]
+    return outcome
+
+
 async def run_with_fallback(req, trace):
     """A hidden display whose app stops answering falls back once to the main screen.
 
@@ -2122,6 +2134,13 @@ def main():
                 result['unlockBeforeLaunch'] = True
         if isinstance(exc,DeviceConnectionError):result['connectIssue']=exc.code
         code = 0 if isinstance(exc,PolicyRejection) else 1
+        if (isinstance(exc, PolicyRejection) and not isinstance(exc, HumanVerification)
+                and req.get('_lookup') and not (root / 'private-evidence').exists()):
+            # Never turn a policy refusal into a resumable request.
+            result['summary'] = req['_lookup'].evidence() + result['summary']
+        if isinstance(exc, TimeoutError) and req.get('_lookup') and not req.get('_handedOver'):
+            result = lookup_outcome(req['_lookup'], root, '查询超时，已暂停。', observed_steps)
+            code = 0
     trace.summary()
     if result['status'] == 'waiting_user' and req.get('_handedOver'):
         result['summary'] += '已把这个页面移到手机主屏，解锁后可以直接接着操作。'

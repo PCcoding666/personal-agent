@@ -1,0 +1,176 @@
+import asyncio
+import time
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import run
+from lookup_progress import DeadlockDetected, DeadlockDetector, LookupProgress, labels
+
+
+AMAP = 'com.autonavi.minimap'
+MT = 'com.sankuai.meituan'
+TB = 'com.taobao.taobao'
+
+
+def screen(*texts, package=AMAP):
+    return SimpleNamespace(phone_state={'packageName': package}, formatted_text=' '.join(texts),
+                           elements=[{'text': t} for t in texts])
+
+
+def row(text, x, y):
+    return {'text': text, 'confidence': .95, 'box': [x, y, x+110, y+20]}
+
+
+def cab(end='测试站(东进站口)'):
+    return screen('车型:特惠快车', '打车', '返回', '测试路', end, '切换起终点')
+
+
+def rail(end='测试站', start='我的位置'):
+    return screen('地铁优先，按钮', '方案1，49分钟，最快，步行700米，11站，⁦6元⁩，测试站进站',
+                  '步行8分钟，1号线，3号线', '起点，'+start, '终点，'+end, '切换起终点，按钮')
+
+
+CAB_OCR = [row('20公里｜36分钟', 120, 200), row('特惠快车', 95, 900), row('25.9-41.8元', 400, 902)]
+GOAL = '从当前位置去测试站，地铁和打车各要多久多少钱'
+
+
+class TestProgress(unittest.TestCase):
+    def test_changing_rated_cards_do_not_trigger_swipe_limit(self):
+        detector = DeadlockDetector()
+        lookup = LookupProgress('附近评分4.5分以上的店，查招牌菜', MT)
+        for index in range(9):
+            ui = screen('离我最近', '4.6', '店'+str(index), package=MT)
+            lookup.observe(ui, [row(f'测试门店{index}', 120, 100), row('★4.6 50条 人均¥87', 120, 130),
+                                row(f'{index+100}m', 480, 130)], str(index))
+            detector.record(ui, 'swipe', evidence=lookup.facts)
+        self.assertEqual(len(lookup.stores), 9)
+        self.assertFalse(lookup.ready)
+        result = lookup.fallback('达到步数上限。', 80)
+        self.assertEqual(result['waitReason'], 'call_user')
+        self.assertIn('招牌菜', result['summary'])
+        self.assertIn('测试门店1', result['partialResult'])
+
+    def test_low_ratings_and_misaligned_titles_are_not_evidence(self):
+        lookup = LookupProgress('附近评分4.5分以上的店', MT)
+        for y,rating in ((100,'4.3'), (500,'4.7')):
+            lookup.observe(screen('离我最近', rating, package=MT), [
+                row('测试餐厅', 120, y), row(rating+' 50条 人均¥87', 120, 130), row('110m', 480, 130)], '1')
+        self.assertFalse(lookup.evidence())
+
+    def test_ab_and_abc_oscillations_even_with_different_timestamps(self):
+        for sequence in ('ABAB', 'ABCABC', 'ABCDABCD'):
+            d = DeadlockDetector()
+            with self.assertRaisesRegex(DeadlockDetected, '两轮'):
+                for i,char in enumerate(sequence):
+                    d.record(screen(char, f'12:0{i}'), 'click', target=char)
+            self.assertEqual(i, len(sequence)-1)
+
+    def test_new_evidence_and_changed_targets_break_cycle(self):
+        d = DeadlockDetector()
+        for i,char in enumerate('ABABABAB'):
+            d.record(screen(char), 'tap_point', target=i)
+        d = DeadlockDetector()
+        for i,char in enumerate('ABABABAB'):
+            d.record(screen(char), 'tap_point', evidence=[f'候选{i//2}'])
+
+    def test_round_trip_with_changing_traffic_still_stops(self):
+        p = LookupProgress(GOAL, AMAP)
+        d = DeadlockDetector()
+        with self.assertRaises(DeadlockDetected):
+            for i in range(2):
+                for u in [screen('选择进站口'),cab(),rail()]:
+                    u.elements.append({'text':f'{i}分钟到达'})
+                    p.observe(u, [], 'frame')
+                    d.record(u, 'tap_point', page=p.page, evidence=p.facts)
+        self.assertIn('49分钟', p.evidence())
+        self.assertFalse(p.ready)
+
+    def test_route_requires_matching_destination_and_both_prices(self):
+        p = LookupProgress(GOAL, AMAP)
+        p.observe(cab(), CAB_OCR, 'cab')
+        p.observe(rail('别的地方'), [], 'wrong')
+        self.assertFalse(p.ready)
+        p.observe(rail(), [], 'rail')
+        self.assertTrue(p.ready)
+        result = p.fallback('', 3)
+        self.assertEqual(result['status'], 'preview_ready')
+        for value in ('测试站','东进站口','49分钟','6元','36分钟','25.9-41.8元','有差异'):
+            self.assertIn(value, result['summary'])
+        for wrong in (CAB_OCR[:-1], [row('等候36分钟',100,240)]+CAB_OCR[1:]):
+            p = LookupProgress(GOAL, AMAP)
+            p.observe(rail(), [], 'rail')
+            p.observe(cab(), wrong, 'cab')
+            self.assertFalse(p.ready)
+            self.assertNotIn('打车约', p.evidence())
+
+    def test_do_not_complete_extra_requirement_or_unrelated_origin(self):
+        for goal in [GOAL+'还要截图', GOAL.replace('当前位置','图书馆')]:
+            p = LookupProgress(goal, AMAP)
+            p.observe(rail(), [], 'rail')
+            p.observe(cab(), CAB_OCR, 'cab')
+            self.assertFalse(p.ready)
+
+    def test_timeout_retains_board_without_claiming_rank_or_leaking_private_frames(self):
+        p = LookupProgress('淘宝办公鼠标榜前三', TB)
+        ui = screen('鼠标，本榜单第4名', package=TB)
+        self.assertTrue(p.wants_ocr(labels(ui)))
+        p.observe(ui, [row('静音鼠标好评榜', 30, 80)], 'board')
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            result = run.lookup_outcome(p, root, '查询超时。', 20)
+            self.assertEqual(result['status'], 'waiting_user')
+            self.assertIn('静音鼠标好评榜', result['partialResult'])
+            self.assertNotIn('第4名', result['summary'])
+            self.assertFalse(result.get('handedOver'))
+            (root/'private-evidence').touch()
+            private = run.lookup_outcome(p, root, '查询超时。', 20)
+            self.assertEqual(private['status'], 'incomplete')
+            self.assertNotIn('静音鼠标', str(private))
+
+    def test_read_only_observation_reuses_only_recent_clean_screen_within_epoch(self):
+        ui = screen('结果')
+        provider = SimpleNamespace(recent=[ui], latch=run.SafetyLatch(),
+            screenshot_cache=SimpleNamespace(epoch=1), observed_epoch=1, observed_at=time.monotonic(),
+            private_input=SimpleNamespace(protected=False), get_state=AsyncMock(return_value='fresh'),
+            last_raw_tree={'phone_state': ui.phone_state, 'a11y_tree': {'text':'结果'}})
+        def read():
+            return asyncio.run(run.RestrictedProvider.observation_for_read(provider, ui))
+        self.assertIs(read(), ui)
+        provider.private_input.protected = True
+        self.assertEqual(read(), 'fresh')
+        provider.private_input.protected = False
+        provider.screenshot_cache.epoch = 2
+        self.assertEqual(read(), 'fresh')
+        provider.observed_epoch = 2
+        provider.observed_at -= 5
+        self.assertEqual(read(), 'fresh')
+        self.assertEqual(provider.get_state.await_count, 3)
+
+
+    def test_adapter_timeout_returns_partial_without_another_device_call(self):
+        import io
+        import json
+        from unittest.mock import patch
+
+        async def timeout(req, trace):
+            ledger = LookupProgress(GOAL, AMAP)
+            ledger.observe(rail(), [], '011-before-tap-point')
+            req['_lookup'] = ledger
+            raise TimeoutError()
+
+        with TemporaryDirectory() as tmp:
+            request = json.dumps({'artifactDir':tmp,'device':'fixture','timeoutSec':1})
+            response = io.StringIO()
+            with (patch.object(run,'run_with_fallback', timeout), patch('mac_power.hold_awake', return_value=None),
+                  patch('mac_power.note_sleep'), patch('portal_connection.bypass_proxy_for_loopback'),
+                  patch('run.os.umask'), patch('sys.stdin', io.StringIO(request)), patch('sys.stdout',response)):
+                self.assertEqual(run.main(), 0)
+            res = json.loads(response.getvalue().split('PA_RESULT ')[1])
+            self.assertEqual(res['waitReason'],'call_user')
+            self.assertIn('查询超时',res['summary'])
+            self.assertIn('49分钟',res['partialResult'])
+            self.assertFalse(res['submitted'])
+            self.assertEqual(res['evidenceFrames'],['011-before-tap-point.png'])

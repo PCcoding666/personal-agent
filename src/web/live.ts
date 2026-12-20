@@ -23,7 +23,7 @@ import {
   readSafeEvidencePng,
   type VisualEvidenceItem,
 } from './mobile-evidence.ts';
-import { LiveSidecarRouter, type SidecarDecision, type SidecarDraft } from './live-sidecar.ts';
+import { isTaskStatusQuery, isLookupReply, LiveSidecarRouter, type SidecarDecision, type SidecarDraft } from './live-sidecar.ts';
 import { acceptLocalWebSocket, rejectUpgrade } from './live-ws.ts';
 
 const execFileAsync = promisify(execFile);
@@ -172,6 +172,7 @@ export interface LiveTaskItem {
   outcome?: string;
   waitingFor?: string;
   canResume?: boolean;
+  needsChoice?: boolean;
   resumeLabel?: string;
   progress: string;
   result?: string;
@@ -1315,7 +1316,11 @@ export class LiveWorkbench {
     const isWait = msg.type === 'approval_card' || msg.type === 'question' || Boolean(msg.waitReminder);
     const images = this.resolveTaskImages(msg.taskId, msg.requestId, msg.data?.previewImage);
     const sessionId = this.resolveTaskSessionId(msg.taskId, msg.requestId);
-    const title = isWait ? 'PA 需要人工确认或介入' : 'PA 后台任务回复';
+    const relatedTask = msg.taskId ? this.app.store.getTask(msg.taskId) : undefined;
+    const title = isWait
+      ? (relatedTask?.checkpoint as {waitReason?:string}|undefined)?.waitReason === 'call_user'
+        ? 'PA 等你补充查询条件' : 'PA 需要人工确认或介入'
+      : 'PA 后台任务回复';
     const detail = text.slice(0, 1600);
     if (sessionId) {
       this.appendSessionMessage(sessionId, {
@@ -1452,11 +1457,13 @@ export class LiveWorkbench {
       const result = typeof row.result === 'string' && row.result.trim() ? row.result.trim() : undefined;
       const outcome = typeof row.outcome === 'string' && row.outcome.trim() ? row.outcome.trim() : undefined;
       let canResume = false;
+      let choicePrompt = '';
       let resumeLabel: string | undefined;
       if (state === 'waiting_user' && waitingFor === 'question') {
         const fullTask = this.app.store.getTask(id);
         const cp = fullTask?.checkpoint as Record<string, unknown> | undefined;
         canResume = true;
+        if (cp?.waitReason === 'call_user') choicePrompt = String(cp.waitPrompt || '请补充查询条件。');
         resumeLabel = (cp?.humanVerification || cp?.waitReason === 'human_verification' || cp?.waitReason === 'manual_takeover')
           ? '已完成验证，继续'
           : '继续任务';
@@ -1470,7 +1477,8 @@ export class LiveWorkbench {
         ...(outcome ? { outcome } : {}),
         ...(waitingFor ? { waitingFor } : {}),
         ...(canResume ? { canResume, resumeLabel } : {}),
-        progress: waitingFor ? `等待处理：${waitingFor}` : result ? result.slice(0, 140) : state,
+        ...(choicePrompt ? {needsChoice:true, resumeLabel:'补充条件'} : {}),
+        progress: choicePrompt || (waitingFor ? `等待处理：${waitingFor}` : result ? result.slice(0, 140) : state),
         ...(result ? { result } : {}),
         ...(requestId ? { requestId } : {}),
         ...(taskSessionId ? { sessionId: taskSessionId } : {}),
@@ -1596,7 +1604,9 @@ export class LiveWorkbench {
     }
     const active = this.listTasksSnapshot(sessionId).filter((t) => ACTIVE_TASK_STATES.has(t.state));
     const activeSummary = active.map((t) => `${t.id}: ${t.goal} [${t.state}${t.waitingFor ? `/${t.waitingFor}` : ''}]`).join('；');
-    const waitingTaskItem = active.find((t) => t.state === 'waiting_user' && t.canResume);
+    const choices = active.filter(t=>t.needsChoice);
+    const waitingTaskItem = choices.length && isLookupReply(cleaned)
+      ? choices[0] : active.find(t => t.state === 'waiting_user' && t.canResume && !t.needsChoice);
     const routerModelName = this.app.config.router.model || 'qwen3.8-flash';
     const providerName = this.app.config.router.provider === 'auto' ? 'dashscope' : this.app.config.router.provider;
     const modelProvider = this.app.ctx.models.get(providerName) ?? this.app.ctx.models.get('dashscope');
@@ -1604,11 +1614,16 @@ export class LiveWorkbench {
     const decision = await sidecar.classify(cleaned, {
       hasActiveTask: active.length > 0,
       activeTaskSummary: activeSummary,
-      ...(waitingTaskItem ? { waitingTask: { id: waitingTaskItem.id, goal: waitingTaskItem.goal, waitingFor: waitingTaskItem.waitingFor } } : {}),
+      ...(waitingTaskItem ? { waitingTask: { id: waitingTaskItem.id, goal: waitingTaskItem.goal, waitingFor: waitingTaskItem.waitingFor, needsChoice:waitingTaskItem.needsChoice } } : {}),
       model: modelProvider,
       modelName: routerModelName,
     });
 
+    if (decision.action === 'resume' && choices.length > 1 && waitingTaskItem?.needsChoice) {
+      decision.action = 'none';
+      decision.reason = 'ambiguous_choice';
+      this.emitEvent({kind:'pa_message',sessionId,title:'请选择任务',detail:'有多项查询等待选择，请在对应任务卡补充条件。',announce:true});
+    }
     const draft = sidecar.getDraft() ?? null;
     this.broadcastDraft(sessionId, draft ?? undefined);
 
@@ -1692,6 +1707,7 @@ export class LiveWorkbench {
     let args: Record<string, unknown> = {};
     if (toolName === 'dispatch_task') args = { goal: decision.goal || cleaned, target: decision.target || 'auto' };
     else if (toolName === 'resume_task') args = { ...(decision.taskId ? { taskId: decision.taskId } : {}), text: decision.answerText || cleaned };
+    else if (toolName === 'get_task_status') args = {query: cleaned};
     else if (toolName === 'recall_context') args = { query: decision.query || cleaned, limit: 5 };
 
     const result = await this.executeTool(toolName, args, `sidecar_${randomUUID().slice(0, 6)}`, JSON.stringify(args), 'sidecar', sessionId, turnId);
@@ -1754,7 +1770,7 @@ export class LiveWorkbench {
     } else if (toolName === 'get_task_status' && result.ok && Array.isArray(result.tasks)) {
       const tasks = result.tasks as LiveTaskItem[];
       const top = tasks[0];
-      const summary = top
+      const summary = typeof result.note === 'string' ? result.note : top
         ? `最近任务「${top.goal}」当前状态：${top.state}（${top.progress}，已用 ${top.elapsedSec}s）`
         : '本事件当前没有后台任务。';
       if (sessionId) {
@@ -1840,9 +1856,24 @@ export class LiveWorkbench {
   ): Promise<Record<string, unknown>> {
     const started = Date.now();
     const turnId = normalizeTurnId(rawTurnId);
-    if (origin === 'model') this.recentModelToolAt.set(name, this.now().getTime());
     const ownerId = this.app.config.owner.id;
     const validSid = this.validSessionId(sessionId);
+    const query = String(args.goal || args.query || '').trim();
+    if (name === 'dispatch_task' || name === 'recall_context') {
+      if (isTaskStatusQuery(query)) {
+        name = 'get_task_status';
+        args = {query};
+      } else if (name === 'dispatch_task' && validSid && isLookupReply(query)) {
+        const waiting = this.listTasksSnapshot(validSid).filter(t => t.needsChoice);
+        if (waiting.length === 1) {
+          name = 'resume_task';
+          args = {taskId:waiting[0].id, text:query};
+        } else if (waiting.length > 1) {
+          return {ok:false, error:'有多项查询等待选择，请在对应任务卡补充条件。'};
+        }
+      }
+    }
+    if (origin === 'model') this.recentModelToolAt.set(name, this.now().getTime());
     const finalize = (result: Record<string, unknown>) => {
       const durationMs = Date.now() - started;
       this.recordToolAudit({
@@ -1891,6 +1922,9 @@ export class LiveWorkbench {
 
     if (name === 'dispatch_task') {
       const goal = typeof args.goal === 'string' ? args.goal.trim() : '';
+      if (/^(?:那|然后|你|你可以|可以)?帮我[，,。！!\s]*$/u.test(goal)) {
+        return finalize({ok:false, error:'还没听到具体要求，请继续说。'});
+      }
       if (!goal) return finalize({ ok: false, error: '缺少任务目标 goal' });
       if (looksLikePrivateIdentity(goal)) return finalize({ ok: false, error: privateInputNotice });
       if (isScreenshotOnlyGoal(goal)) {
@@ -2034,7 +2068,7 @@ export class LiveWorkbench {
       const taskId = typeof args.taskId === 'string' ? args.taskId.trim() : '';
       if (taskId) {
         const real = this.app.store.getTask(taskId);
-        if (real && real.ownerId === ownerId) {
+        if (real && real.ownerId === ownerId && (!validSid || this.resolveTaskSessionId(real.id, real.requestId ?? undefined) === validSid)) {
           return finalize({
             ok: true,
             task: {
@@ -2052,11 +2086,28 @@ export class LiveWorkbench {
         }
         return finalize({ ok: false, error: `未找到任务 ${taskId}` });
       }
-      return finalize({
-        ok: true,
-        tasks: this.listTasksSnapshot(validSid),
-        globalBusy: this.computeGlobalBusy(validSid),
-      });
+      const tasks = this.listTasksSnapshot(validSid);
+      if (query && !validSid) return finalize({ok:false,error:'请在对应会话中查询任务。'});
+      if (query && validSid) {
+        const mentions = [...query.matchAll(/美团|淘宝|高德|京东|携程|点评|task_[a-z0-9]+/giu)];
+        const mentioned = mentions.at(-1)?.[0];
+        const word = query.replace(/\s+/gu,'').slice(-240);
+        const failure = /失败|fail|超时/iu.test(word) && !/还在跑|还在查|还在执行/u.test(word);
+        const scored = tasks.map(t => {
+          const cp = this.app.store.getTask(t.id)?.checkpoint as {args?:{goal?:string}} | undefined;
+          const goal = (t.goal+' '+(cp?.args?.goal || '')).replace(/\s+/gu,'');
+          const shared = [...word].some((_,i) => i+4<=word.length && goal.includes(word.slice(i,i+4)));
+          const stateMatch = failure ? t.state==='failed' : ACTIVE_TASK_STATES.has(t.state);
+          const score = (mentioned && !(t.id === mentioned || goal.includes(mentioned))) ? -1 :
+            (shared ? 2 : 0) + Number(stateMatch) * (failure ? 3 : 1);
+          return {t,score};
+        }).filter(x=>x.score>=0).sort((a,b)=>b.score-a.score);
+        const top = scored[0]?.t;
+        const note = top ? '「'+top.goal+'」'+top.state+'，已用 '+top.elapsedSec+' 秒。'+(top.result || top.progress)
+          : '当前会话没有找到对应任务。';
+        return finalize({ok:true, statusOnly:true, note, taskId:top?.id, tasks:top?[top]:[]});
+      }
+      return finalize({ ok:true, tasks, globalBusy:this.computeGlobalBusy(validSid) });
     }
 
     if (name === 'cancel_task') {
@@ -2090,14 +2141,17 @@ export class LiveWorkbench {
     if (name === 'resume_task') {
       let requestedId = typeof args.taskId === 'string' ? args.taskId.trim() : '';
       let targetTask = requestedId ? this.app.store.getTask(requestedId) : undefined;
-      if (targetTask && targetTask.ownerId !== ownerId) targetTask = undefined;
+      if (requestedId && (!targetTask || targetTask.ownerId !== ownerId ||
+          (validSid && this.resolveTaskSessionId(requestedId, targetTask.requestId ?? undefined) !== validSid))) {
+        return finalize({ok:false,error:'当前会话没有这个任务。'});
+      }
       if (!targetTask) {
         const scopedWaiting = validSid
           ? this.listTasksSnapshot(validSid).find((t) => t.state === 'waiting_user' && t.waitingFor === 'question')
           : undefined;
         const fallback = scopedWaiting
           ? this.app.store.getTask(scopedWaiting.id)
-          : this.app.store.activeTasks(ownerId).find((t) => t.state === 'waiting_user' && t.waitingFor === 'question');
+          : validSid ? undefined : this.app.store.activeTasks(ownerId).find((t) => t.state === 'waiting_user' && t.waitingFor === 'question');
         if (fallback) {
           targetTask = fallback;
           requestedId = fallback.id;
@@ -2138,6 +2192,11 @@ export class LiveWorkbench {
       this.sidecarFor(validSid).markDispatched();
       this.broadcastDraft(validSid, undefined);
       const taskSid = validSid ?? this.resolveTaskSessionId(targetTask.id, targetTask.requestId ?? undefined);
+      if (cp?.waitReason === 'call_user') {
+        const ended = this.app.store.getTask(requestedId)?.state === 'done';
+        return finalize({ok:true, taskId:requestedId, lookupReply:true,
+          note:ended ? '已按要求保留当前结果并结束查询。' : '已将补充条件交给原任务继续查询。'});
+      }
       const detail = `已确认人工验证完成，原任务「${targetTask.title}」（${targetTask.id}）已重新进入执行队列继续处理。`;
       if (taskSid) {
         this.appendSessionMessage(taskSid, { role: 'system', label: '已恢复原任务继续执行', text: detail });

@@ -163,6 +163,15 @@ export function selectRunEvidence(
     ?? pool.find((c) => c.file === 'evidence.png')
     ?? pool[pool.length - 1];
   take(finalFrame);
+  // Preserve matched cross-page evidence even if adjacent frames are small.
+  // Only match files already validated for this particular public run.
+  const hints = readArtifactJson(join(dir, 'result.json'))?.evidenceFrames;
+  if (Array.isArray(hints)) {
+    for (const name of hints.slice(-6).reverse()) {
+      if (picked.length >= maxItems) break;
+      take(pool.find(c => c.file === name));
+    }
+  }
 
   // 2. 从剩余帧中按「语义优先级 + 文件信息密度」挑选，同时尽量避开与已选帧相邻重复的截图
   const remaining = pool
