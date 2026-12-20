@@ -110,7 +110,7 @@ function page(t: TestContext) {
   const getNode = () => ({
     children: [] as any[], style: {}, classList: { contains: () => false, remove() {}, toggle() {} },
     appendChild(n: any) { this.children.push(n); }, prepend() {}, addEventListener() {},
-    querySelector() { return null; }, querySelectorAll() { return []; },
+    querySelector(sel:string) { return sel === '.body' ? {textContent:''} : null; }, querySelectorAll() { return []; },
   });
   const dom = new Map<string, any>();
   const el = (id: string) => {
@@ -159,8 +159,10 @@ function page(t: TestContext) {
   const read = (name: string) => readFileSync(new URL('../src/web/' + name, import.meta.url), 'utf8');
   const script = read('live.js').replace(/^import .*$/m, read('live-voice.js').replace(/^export /gm, ''))
     .split("$('debug-toggle').addEventListener")[0];
-  const api = runInNewContext(script + '\nstate.activeSessionId="session"; connectSse(); ({ startCall, stopCall, state })', context);
-  return { ...api, sockets, result, tick, urls, el, context };
+  const api = runInNewContext(script + '\nstate.activeSessionId="session"; connectSse(); ({ startCall, stopCall, state, buildInstructions, showPrivateResult, refreshDeliveryTimes, updateTasksUI, geminiEvidence, latencyText })', context);
+  const live = (item: any) => callbacks.get('live')!({ data: JSON.stringify({ sessionId: 'session', announce: true,
+    kind: 'pa_message', taskId: 'task_1', title: '任务状态', ...item }) });
+  return { ...api, sockets, result, tick, urls, el, context, live };
 }
 
 test('502 during reconnect keeps transcript, restores unacknowledged results once and ignores the old socket', async (t) => {
@@ -288,4 +290,163 @@ test('stale offline results and disabled voice announcements stay text-only afte
   p.sockets[1].event({ type: 'session.started' });
   assert.equal(p.sockets[1].notices().length, 0);
   assert.equal(p.el('transcript').children.length, 2);
+});
+
+async function geminiPage(t: TestContext) {
+  const p = page(t);
+  p.el('provider-select').value = 'gemini-live';
+  const speech: any[] = [];
+  p.context.window.speechSynthesis = {
+    getVoices: () => [{lang:'zh-CN', localService:false}, {lang:'zh-CN', localService:true}],
+    speak: (line:any) => speech.push(line),
+    cancel() {},
+  };
+  p.context.window.SpeechSynthesisUtterance = class {
+    text: string;
+    constructor(text:string) { this.text = text; }
+  };
+  await p.startCall();
+  const ws = p.sockets[0];
+  ws.onopen();
+  ws.event({event_type:'interaction.created'});
+  const say = (source:string, text:string) => {
+    for (const phase of ['start', 'delta', 'stop']) {
+      ws.event({event_type: 'output.transcript.' + phase, transcript_id:source, source, text});
+    }
+  };
+  return { ...p, ws, speech, say };
+}
+
+test('Gemini Duplex forwards only task identifiers, distinguishes forwarding from speech and suppresses invented progress', async t => {
+  const p = await geminiPage(t);
+  const { ws, speech } = p;
+  const item = { id:'wait', kind:'task_wait', taskState:'waiting_user', detail:'请确认群名称。', localOnly:true,
+    images:[{url:'/api/live/evidence/hidden.png'}] };
+  p.live(item);
+  p.live(item);
+  assert.deepEqual(ws.messages.slice(1), [{type:'pa.sync_tasks', sessionId:'session', eventId:'wait',taskId:'task_1'}]);
+  assert.equal(speech.length,1);
+  assert.equal(speech[0].voice.localService,true);
+  assert.match(speech[0].text,/已暂停.*群名称/);
+  const row = p.state.deliveries.get('wait');
+  const forwarded = {event_type:'pa.tasks.forwarded',sessionId:'session',eventId:'wait',taskId:'task_1'};
+  ws.event({...forwarded,sessionId:'other'});
+  ws.event({...forwarded,taskId:'task_other'});
+  assert.equal(row.sync,'pending');
+  ws.event(forwarded);
+  assert.equal(row.sync,'forwarded');
+  assert.equal(row.ack,undefined);
+  assert.equal(row.spoken,undefined);
+  speech[0].onstart();
+  p.tick(6500);
+  p.refreshDeliveryTimes();
+  assert.match(p.latencyText(row,6500),/无模型回执.*本机起播/);
+  assert.equal(row.warning,undefined);
+  speech[0].onend();
+  p.say('model','已经查到，马上就好。');
+  ws.event({event_type:'output.audio.append',data:pcm100});
+  assert.equal(p.state.pcmPlayCtx,null);
+  assert.equal(p.el('transcript').children.length,1);
+  assert.equal(p.state.messages.length,1);
+  assert.ok(!p.urls.includes('/api/live/evidence/hidden.png'));
+  p.say('user','我们聊聊音乐吧');
+  p.say('model','你喜欢哪种音乐？');
+  assert.equal(p.state.messages.at(-1).text,'你喜欢哪种音乐？');
+  p.stopCall();
+});
+
+test('Gemini task transfer timeout, missing local voice, rejection and disabled announcements remain text-first', async t => {
+  const p = await geminiPage(t);
+  const {ws} = p;
+  p.context.window.speechSynthesis.getVoices = () => [{lang:'zh-CN', localService:false}];
+  p.live({id:'lost',taskState:'done',detail:'文本结果'});
+  assert.equal(p.speech.length,0);
+  assert.equal(p.el('voice-notice').children.at(-1).textContent,'文本结果');
+  p.tick(5001);
+  p.refreshDeliveryTimes();
+  assert.equal(p.state.deliveries.get('lost').sync,'failed');
+  p.el('auto-announce-toggle').checked = false;
+  p.live({id:'bad',detail:'等待回答',taskState:'waiting_user'});
+  ws.event({event_type:'pa.tasks.failed',sessionId:'session',eventId:'bad',taskId:'task_1'});
+  assert.equal(p.state.deliveries.get('bad').sync,'failed');
+  assert.equal(p.el('voice-notice').children.at(-1).textContent,'等待回答');
+  p.live({id:'later',detail:'已完成',taskState:'done'});
+  const old = p.state.deliveries.get('later');
+  p.stopCall();
+  ws.event({event_type:'pa.tasks.synced',eventId:'later',sessionId:'session',taskId:'task_1'});
+  assert.equal(old.ack,undefined);
+  assert.equal(p.speech.length,0);
+});
+
+test('Gemini user speech delays local notices and the latest state supersedes older states for the same task',async t => {
+  const p = await geminiPage(t);
+  p.ws.event({event_type:'output.transcript.start',transcript_id:'a',source:'user'});
+  p.live({id:'queued',taskState:'queued',detail:'正在排队'});
+  p.live({id:'waiting',taskState:'waiting_user',detail:'请打开群聊'});
+  assert.equal(p.speech.length,0);
+  p.ws.event({event_type:'output.transcript.stop',transcript_id:'a',source:'user'});
+  assert.equal(p.speech.length,1);
+  assert.match(p.speech[0].text,/请打开群聊/);
+  assert.equal(p.state.deliveries.get('queued').sync,'superseded');
+  p.stopCall();
+  p.tick(30000);
+  assert.equal(p.speech.length,1);
+});
+
+test('Gemini selects relevant public evidence and never sends WeChat or old task snapshots on initial connect', async t => {
+  const p = page(t);
+  p.el('provider-select').value = 'gemini-live';
+  const images = ['001-before-tap-point.png','002-before-button.png','003-before-tap-point.png','final.png']
+    .map(file=>({file,url:'/api/live/evidence/2026-12-20T16-01-57-089Z-e6f5e226/'+file}));
+  const item={taskId:'t',images,detail:'等待核对',taskState:'waiting_user'};
+  const task = {id:'t',kind:'mobile_task',goal:'美团：附近餐厅',images};
+  assert.equal(p.geminiEvidence(item,task).file,'002-before-button.png');
+  assert.equal(p.geminiEvidence({...item,taskState:'done'},task).file,'final.png');
+  assert.equal(p.geminiEvidence(item,{...task,goal:'微信：消息'}),undefined);
+  assert.equal(p.geminiEvidence(item,{...task,localOnly:true}),undefined);
+  assert.equal(p.geminiEvidence(item,{...task,id:'other'}),undefined);
+  p.state.tasks=[{...task,localOnly:true,result:'PRIVATE_RESULT',state:'done'}];
+  p.state.messages=[{localOnly:true,role:'system',text:'PRIVATE_DIALOG'}];
+  await p.startCall();
+  p.sockets[0].onopen();
+  p.sockets[0].event({event_type:'interaction.created'});
+  p.updateTasksUI();
+  assert.doesNotMatch(p.buildInstructions(),/PRIVATE/);
+  assert.match(p.el('tasks-list').innerHTML,/仅在本机查看消息/);
+  assert.ok(!p.urls.some((s:string)=>s.includes('evidence') || s.includes('private-result')));
+  p.stopCall();
+});
+
+test('local-only result requires a dedicated click and is erased on close, never fetched during screen sharing', async t => {
+  const p = page(t);
+  const task = {id:'task_1',kind:'mobile_task',goal:'微信：消息',localOnly:true,state:'done'};
+  p.state.tasks=[task];
+  p.state.localScreenStream={};
+  await p.showPrivateResult(task.id);
+  assert.ok(!p.urls.some((s:string)=>s.includes('private-result')));
+  p.state.localScreenStream=null;
+  let close: () => void;
+  const dialog:any = {
+    append(...children:unknown[]) { this.children = children; },
+    addEventListener(type:string,cb:()=>void) { if (type === 'close') close = cb; },
+    showModal() { this.open = true; },
+    close() { this.open = false; close(); },
+    remove() {},
+  };
+  const create = p.context.document.createElement;
+  p.context.document.createElement = (tag:string) => tag === 'dialog' ? dialog : create();
+  p.context.document.body.append = () => {};
+  p.context.fetch = async (url:string, opts:any) => {
+    assert.equal(url,'/api/live/tasks/task_1/private-result?sessionId=session');
+    assert.equal(opts.cache,'no-store');
+    return {ok:true, json:async()=>({text:'<img onerror=PRIVATE>'})};
+  };
+  await p.showPrivateResult(task.id);
+  const result = dialog.children[1];
+  assert.equal(result.textContent,'<img onerror=PRIVATE>');
+  assert.equal(result.innerHTML,undefined);
+  assert.doesNotMatch(p.buildInstructions(),/PRIVATE/);
+  dialog.close();
+  assert.equal(p.state.privateDialog,null);
+  assert.equal(result.textContent,'');
 });

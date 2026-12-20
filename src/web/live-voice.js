@@ -116,6 +116,7 @@ export function checkDelivery(row, now) {
 }
 
 export function latencyText(row, now) {
+  if (row.gemini) return geminiDeliveryText(row, now);
   const format = (ms) => ms < 1000 ? Math.round(ms) + ' ms' : (ms / 1000).toFixed(1) + ' s';
   const parts = [];
   if (row.transfer != null) parts.push('结果回传 ' + format(row.transfer));
@@ -127,4 +128,58 @@ export function latencyText(row, now) {
     else parts.push('等待语音 ' + format(now - row.received));
   }
   return parts.join(' · ');
+}
+
+// Gemini Duplex streams continuously. A proxy forward is neither an upstream
+// receipt nor proof of speech. Track the two channels independently.
+export function geminiDeliveryText(row, now) {
+  const ms = end => Math.max(0, Math.round((end ?? now) - row.received)) + ' ms';
+  const parts = [];
+  if (row.transfer != null) parts.push('结果回传 ' + Math.round(row.transfer) + ' ms');
+  if (row.sync === 'synced') parts.push('Gemini 回执 ' + ms(row.ack));
+  else if (row.sync === 'forwarded') parts.push('已转发 · 无模型回执');
+  else if (row.sync === 'failed') parts.push('状态未同步');
+  else if (row.sync === 'pending') parts.push('等待代理 ' + ms());
+  if (!row.enabled) parts.push('语音未启用');
+  else if (row.warning) parts.push(row.warning);
+  else if (row.spoken != null) parts.push('本机起播 ' + ms(row.spoken));
+  else if (row.ended) parts.push('已停止播报');
+  else parts.push('待本机播报');
+  return parts.join(' · ');
+}
+
+// Never infer privacy or relevance solely from a position in the image list.
+// Only known public lookups may send an automatically selected frame.
+export function geminiEvidence(item, task) {
+  if (!task || task.id !== item.taskId || task.localOnly || item.localOnly || task.kind !== 'mobile_task'
+      || !Array.isArray(item.images) || /微信|聊天|私密|密码|验证码|支付|登录/.test(task.goal + item.title + item.detail)
+      || !/^(美团|大众点评|淘宝|高德地图|高德|京东|携程)[：:]/.test(task.goal)) return;
+  const finished = item.taskState === 'done';
+  let best, score = -1;
+  for (const image of item.images) {
+    if (!image || image.localOnly || !/^\/api\/live\/evidence\/[\dTZ.\-]+[a-f0-9]{8}\/(?:\d{3}-[a-z-]+|final|evidence)\.png$/.test(image.url)) continue;
+    const label = image.label || '';
+    if (/私密|验证码|密码|支付|登录|微信|聊天/.test(label)) continue;
+    // Prefer the terminal result on completion. At a wait, prefer a
+    // content-bearing intermediate frame over a trip back to the list.
+    const weight = image.file === 'final.png' && finished ? 5
+      : image.file === 'evidence.png' ? 4
+      : /评价|菜单|详情|路线|证据/.test(label) ? 3
+      : /before-(button|read-text)/.test(image.file) ? 2 : 1;
+    if (weight >= score) { best = image; score = weight; }
+  }
+  return best;
+}
+
+export function geminiNoticeText(item) {
+  const state = item.taskState;
+  const detail = String(item.detail || '').trim();
+  if (item.kind === 'task_cancelled') return state === 'cancelled' ? '任务已取消。' : '已请求取消，结果请看任务卡。';
+  if (item.title === '旁路进度查询') return detail.slice(0, 240);
+  if (state === 'queued') return '任务已排队。';
+  if (state === 'running') return /阶段结果|已执行/.test(detail) ? detail.slice(0, 160) : '任务正在执行。';
+  if (state === 'waiting_approval') return '任务已暂停，需要你确认。请查看任务卡。';
+  if (item.kind === 'task_wait' || state === 'waiting_user') return '任务已暂停。' + (detail || '请查看任务卡。').slice(0, 200);
+  if (state === 'failed') return '任务没有完成。' + detail.slice(0, 140);
+  return detail.length > 280 ? detail.slice(0, 260) + '。完整结果请看任务卡。' : detail;
 }

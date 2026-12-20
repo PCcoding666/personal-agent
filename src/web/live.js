@@ -1,4 +1,4 @@
-import { LiveVoiceMonitor, checkDelivery, latencyText } from './live-voice.js';
+import { LiveVoiceMonitor, checkDelivery, latencyText, geminiEvidence, geminiNoticeText } from './live-voice.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -71,6 +71,12 @@ const state = {
   messages: [],
   globalBusy: null,
   geminiTranscripts: new Map(),
+  geminiTaskTurn: false,
+  geminiQueryTimer: 0,
+  geminiSpeech: null,
+  geminiSpeechQueue: new Map(),
+  geminiFrame: null,
+  privateDialog: null,
   openaiUserMsgEl: null,
   openaiUserText: '',
   openaiUserTimer: 0,
@@ -344,7 +350,7 @@ function renderSessionTranscript(messages) {
     const tLabel = m.at ? new Date(m.at).toLocaleTimeString('zh-CN', { hour12: false }) : nowLabel();
     const el = appendMessage(m.role || 'system', m.label || m.role || '消息', m.text || '', tLabel);
     if (m.nearbyCard) attachNearbyCard(el, m.nearbyCard);
-    if (Array.isArray(m.images) && m.images.length) attachEvidenceGallery(el, m.images);
+    if (!m.localOnly && Array.isArray(m.images) && m.images.length) attachEvidenceGallery(el, m.images);
   }
 }
 
@@ -361,6 +367,7 @@ async function refreshSessionsListOnly() {
 
 async function switchSession(sessionId, opts = {}) {
   if (!sessionId) return;
+  state.privateDialog?.close();
   if (state.active && !opts.keepCall) {
     stopCall(false);
     logEvent('pa', `切换至事件会话 ${sessionId}，已自动挂断上一会话语音连接避免上下文串台`);
@@ -436,8 +443,10 @@ async function deleteCurrentSession() {
   if (data.activeSessionId) await switchSession(data.activeSessionId);
 }
 
-async function sendEvidenceImageToGemini(imageUrl) {
-  if (!imageUrl || state.activeProvider !== 'gemini-live' || state.proxyWs?.readyState !== WebSocket.OPEN) return;
+async function sendEvidenceImageToGemini(imageUrl, eventId) {
+  const ws = state.proxyWs;
+  const sid = state.activeSessionId;
+  if (!imageUrl || state.localScreenStream || state.activeProvider !== 'gemini-live' || state.proxyWs?.readyState !== WebSocket.OPEN) return;
   try {
     const res = await fetch(imageUrl);
     if (!res.ok) return;
@@ -452,9 +461,10 @@ async function sendEvidenceImageToGemini(imageUrl) {
     ctx.drawImage(bmp, 0, 0, canvas.width, canvas.height);
     bmp.close?.();
     const b64 = canvas.toDataURL('image/jpeg', 0.72).split(',')[1];
-    if (b64 && state.proxyWs?.readyState === WebSocket.OPEN) {
-      state.proxyWs.send(JSON.stringify({ event_type: 'input.video.append', data: b64 }));
-      logEvent('model', `→ [Gemini WS] 已同步任务关键截图供模型视觉理解 (${imageUrl})`);
+    if (b64 && state.active && state.activeProvider === 'gemini-live' && state.geminiFrame === eventId
+        && ws === state.proxyWs && sid === state.activeSessionId && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ event_type: 'input.video.append', data: b64 }));
+      logEvent('model', `→ [Gemini WS] 已发送任务关键截图 (${imageUrl})`);
     }
   } catch { /* 静默降级，不阻塞语音 */ }
 }
@@ -554,6 +564,139 @@ function showVoiceNotice(text, detail = '') {
   }
 }
 
+// A Duplex tools update has no effect on voice playback. Speak the PA event
+// on this device and keep model audio off the task turn, even on sync failure.
+function claimGeminiTaskTurn() {
+  state.geminiTaskTurn = true;
+  clearPcmPlaybackQueue();
+  for (const slot of state.geminiTranscripts.values()) {
+    if (slot.source !== 'model') continue;
+    slot.suppressed = true;
+    slot.el?.remove?.();
+  }
+}
+
+function finishGeminiSync(id, sync) {
+  const row = state.deliveries.get(id);
+  if (!row?.gemini || row.socket !== state.proxyWs || row.sync !== 'pending') return;
+  row.socket = null;
+  row.sync = sync;
+  if (sync === 'synced') row.ack = performance.now();
+  const summary = sync === 'synced' ? 'Gemini 任务状态更新收到回执'
+    : sync === 'forwarded' ? '任务状态已转发，暂无模型回执' : '任务状态未同步至 Gemini，请以 PA 任务卡为准';
+  if (sync === 'failed') showVoiceNotice(summary, row.item.detail);
+  sendClientTrace({ kind: 'voice_delivery', status: sync, taskId: row.item.taskId, summary,
+    durationMs: Math.round(performance.now() - row.received) });
+}
+
+function cancelGeminiSpeech() {
+  const row = state.geminiSpeech;
+  if (!row) return;
+  state.geminiSpeech = null;
+  row.ended = true;
+  clearTimeout(row.speechTimer);
+  window.speechSynthesis?.cancel();
+}
+
+function speakNextPA() {
+  if (!state.active || state.activeProvider !== 'gemini-live' || state.userSpeaking || state.geminiSpeech) return;
+  for (const [key, row] of state.geminiSpeechQueue) {
+    state.geminiSpeechQueue.delete(key);
+    if (row.ended || !$('auto-announce-toggle').checked) { row.ended = true; continue; }
+    const synth = window.speechSynthesis;
+    const text = geminiNoticeText(row.item);
+    if (!text) { row.ended = true; continue; }
+    const fail = () => {
+      if (state.geminiSpeech !== row) return;
+      cancelGeminiSpeech();
+      row.warning = '本机播报不可用';
+      warnDelivery(row, 'local_unavailable');
+      speakNextPA();
+    };
+    state.geminiSpeech = row;
+    try {
+      const voice = synth?.getVoices().find(v => v.localService && /^(zh[-_]CN|zh[-_]Hans|cmn)/i.test(v.lang));
+      if (!voice || !window.SpeechSynthesisUtterance) { fail(); return; }
+      const utterance = new window.SpeechSynthesisUtterance(text);
+      utterance.lang = voice.lang;
+      utterance.voice = voice;
+      utterance.onstart = () => {
+        if (state.geminiSpeech !== row) return;
+        row.spoken = performance.now();
+        clearTimeout(row.speechTimer);
+        row.speechTimer = setTimeout(fail, 90000);
+        sendClientTrace({ kind: 'voice_delivery', status: 'local_start', taskId: row.item.taskId,
+          summary: '本机开始播报 PA 通知', durationMs: Math.round(row.spoken - row.received) });
+      };
+      utterance.onerror = fail;
+      utterance.onend = () => {
+        if (state.geminiSpeech !== row) return;
+        clearTimeout(row.speechTimer);
+        state.geminiSpeech = null;
+        row.ended = true;
+        speakNextPA();
+      };
+      row.speechTimer = setTimeout(fail, 4000);
+      synth.speak(utterance);
+    } catch { fail(); }
+    return;
+  }
+}
+
+function geminiNotification(item) {
+  if (!state.active) return;
+  if (item.kind === 'task_started') {
+    clearTimeout(state.geminiQueryTimer);
+    claimGeminiTaskTurn();
+    return;
+  }
+  if (!item.taskId && !item.announce) return;
+  clearTimeout(state.geminiQueryTimer);
+  const task = item.taskId && state.tasks.find(t => t.id === item.taskId);
+  const key = item.taskId || item.id;
+  claimGeminiTaskTurn();
+  if (state.geminiSpeech?.item.taskId === key) cancelGeminiSpeech();
+  // An older timeout must never overwrite a more recent task result.
+  if (item.taskId) {
+    for (const prev of state.deliveries.values()) {
+      if (prev.gemini && prev.item.taskId === item.taskId && prev.sync === 'pending') {
+        prev.sync = 'superseded';
+        prev.socket = null;
+      }
+    }
+  }
+  const prior = state.geminiSpeechQueue.get(key);
+  if (prior) prior.ended = true;
+  state.geminiSpeechQueue.delete(key);
+  const received = performance.now();
+  const transfer = Date.now() - Date.parse(item.at);
+  const row = { item, gemini: true, received, socket: state.proxyWs, transfer: transfer >= 0 ? transfer : null,
+    enabled: (item.announce || item.kind === 'task_cancelled') && $('auto-announce-toggle').checked };
+  state.deliveries.set(item.id, row);
+  if (state.deliveries.size > 40) state.deliveries.delete(state.deliveries.keys().next().value);
+  if (item.taskId) {
+    row.sync = 'pending';
+    if (state.modelReady) sendGeminiSync(row);
+  }
+  state.geminiFrame = item.id;
+  if (row.enabled) {
+    const frame = geminiEvidence(item, task);
+    if (state.modelReady && frame) void sendEvidenceImageToGemini(frame.url, item.id);
+    state.geminiSpeechQueue.set(key, row);
+    speakNextPA();
+  }
+}
+
+function sendGeminiSync(row) {
+  if (row.socket !== state.proxyWs || row.sync !== 'pending') return;
+  const { id, taskId } = row.item;
+  try {
+    sendModelEvent({ type: 'pa.sync_tasks', sessionId: state.activeSessionId, eventId: id, taskId });
+  } catch {
+    finishGeminiSync(id, 'failed');
+  }
+}
+
 function trackResult(item) {
   if (!item.announce || !['pa_message', 'task_wait'].includes(item.kind)
       || ['running', 'queued'].includes(item.taskState)) return;
@@ -586,6 +729,10 @@ function taskLatency(task) {
 function refreshDeliveryTimes() {
   const now = performance.now();
   for (const row of state.deliveries.values()) {
+    if (row.gemini) {
+      if (row.sync === 'pending' && now - row.received >= 5000) finishGeminiSync(row.item.id, 'failed');
+      continue;
+    }
     if (checkDelivery(row, now)) warnDelivery(row);
     if (row.enabled && !row.reported && row.subtitle != null) {
       row.reported = true;
@@ -619,8 +766,8 @@ function updateTasksUI() {
   }
   box.innerHTML = state.tasks.map((t) => {
     const canCancel = activeStates.has(t.state);
-    const resultBlock = t.result ? `<div class="task-result">${escapeHtml(t.result)}</div>` : '';
-    const galleryBlock = Array.isArray(t.images) && t.images.length
+    const resultBlock = t.result && !t.localOnly ? `<div class="task-result">${escapeHtml(t.result)}</div>` : '';
+    const galleryBlock = !t.localOnly && Array.isArray(t.images) && t.images.length
       ? `<div class="task-thumbs">${t.images.map((im) => `<a class="task-thumb" href="${escapeHtml(im.url)}" target="_blank" rel="noopener"><img src="${escapeHtml(im.url)}" alt="${escapeHtml(im.label || '截图')}" loading="lazy"><span>${escapeHtml(im.label || '截图')}</span></a>`).join('')}</div>`
       : '';
     const elapsed = t.kind === 'mobile_task' ? '' : ` · ${t.elapsedSec ?? 0}s`;
@@ -640,10 +787,14 @@ function updateTasksUI() {
         </div>
         ${taskLatency(t)}
         ${resultBlock}
+        ${t.localOnly && t.state === 'done' ? '<button class="mini-btn" data-local-result="' + escapeHtml(t.id) + '" type="button">仅在本机查看消息</button>' : ''}
         ${galleryBlock}
       </div>
     `;
   }).join('');
+  box.querySelectorAll('[data-local-result]').forEach((btn) => {
+    btn.addEventListener('click', () => void showPrivateResult(btn.dataset.localResult));
+  });
   box.querySelectorAll('[data-resume-task]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const task = state.tasks.find(t => t.id === btn.dataset.resumeTask);
@@ -656,6 +807,50 @@ function updateTasksUI() {
   box.querySelectorAll('[data-cancel-task]').forEach((btn) => {
     btn.addEventListener('click', () => cancelTaskManually(btn.dataset.cancelTask));
   });
+}
+
+// Private message bodies never enter transcript, tool, log or model state.
+// Keep them outside the SSE-repainted task list and drop them on close.
+async function showPrivateResult(taskId) {
+  const sid = state.activeSessionId;
+  if (!sid || !state.tasks.some(t => t.id === taskId && t.localOnly && t.state === 'done')) return;
+  if (state.localScreenStream || (state.active && $('screen-toggle').checked)) {
+    showVoiceNotice('请先停止屏幕共享，再查看本地消息。');
+    return;
+  }
+  state.privateDialog?.close();
+  const dialog = document.createElement('dialog');
+  state.privateDialog = dialog;
+  dialog.className = 'lookup-choice';
+  const body = document.createElement('div');
+  body.style.whiteSpace = 'pre-wrap';
+  body.style.overflowWrap = 'anywhere';
+  body.textContent = '正在读取本地消息…';
+  const close = document.createElement('button');
+  close.className = 'mini-btn';
+  close.textContent = '关闭本地消息';
+  close.addEventListener('click', () => dialog.close());
+  dialog.append(close, body);
+  const ctl = new AbortController();
+  dialog.addEventListener('close', () => {
+    ctl.abort();
+    body.textContent = '';
+    dialog.remove();
+    if (state.privateDialog === dialog) state.privateDialog = null;
+  }, { once: true });
+  document.body.append(dialog);
+  dialog.showModal();
+  try {
+    const res = await fetch('/api/live/tasks/' + encodeURIComponent(taskId) + '/private-result?sessionId=' + encodeURIComponent(sid),
+      { cache: 'no-store', signal: ctl.signal });
+    const data = res.ok && await res.json();
+    if (!data || typeof data.text !== 'string' || !data.text) throw new Error();
+    if (dialog.open && state.privateDialog === dialog && sid === state.activeSessionId && !state.localScreenStream) {
+      body.textContent = data.text;
+    }
+  } catch {
+    if (dialog.open) body.textContent = '无法读取本地消息，请检查任务状态后重试。';
+  }
 }
 
 function askLookupChoice(task) {
@@ -755,12 +950,13 @@ function updateUsageUI(usage) {
 function buildInstructions() {
   const hot = state.config?.hotContext?.summaryPrompt || '当前无活跃后台任务。';
   const taskLines = state.tasks.slice(0, 6).map((t) => {
+    if (t.localOnly) return '[' + t.id + '] 微信消息仅限本机查看，当前状态 ' + t.state;
     // 保留完整任务结果（最高 1200 字），避免切模型后菜名/餐厅后半段被截断
     const tail = t.result ? `完整结果：\n${t.result.slice(0, 1200)}` : t.progress;
     return `- [${t.id} / ${t.kind}] ${t.goal}：${t.state}\n  ${tail}`;
   }).join('\n');
   const recentDialogue = (state.messages || [])
-    .filter((m) => m.role === 'user' || m.role === 'assistant' || m.role === 'system')
+    .filter((m) => !m.localOnly && (m.role === 'user' || m.role === 'assistant' || m.role === 'system'))
     .slice(-16)
     .map((m) => {
       const who = m.role === 'user' ? '用户' : m.role === 'assistant' ? (m.label || '前脑') : (m.label || 'PA 后台');
@@ -768,7 +964,7 @@ function buildInstructions() {
     })
     .join('\n')
     .slice(-3600);
-  const announceLines = state.activeProvider === 'openai-live' ? '' : state.pendingAnnouncements.slice(-3).map((e) => `- [${e.kind}] ${e.title}：${e.detail}`).join('\n');
+  const announceLines = state.activeProvider !== 'bailian-webrtc' ? '' : state.pendingAnnouncements.slice(-3).map((e) => `- [${e.kind}] ${e.title}：${e.detail}`).join('\n');
   return [
     announceLines
       ? `【最高优先级：请现在先用 1-2 句话如实转述下面这条刚刚到达的真实 PA 后台通知，严禁偏题或编造相反结果】\n${announceLines}\n`
@@ -781,6 +977,10 @@ function buildInstructions() {
     '3. 若工具返回 ok=false，必须直接如实告诉用户失败原因（如缺少参数、手机未连接等），严禁隐瞒或编造已完成。',
     '4. 若用户提出的要求不在工具列表里（例如把虚拟屏切到手机主屏、直接付款），必须直接说明“目前没有这个工具，请在手机上操作”，严禁嘴上答应“好了”。',
     '',
+    ...(state.activeProvider === 'gemini-live' ? [
+      '任务通知由 PA 在本机直接播报。派单、排队、执行或暂停时不要反复安抚用户、假装看到屏幕、声称查到结果或已恢复。只在用户发问时调用 get_task_status 确认状态，工具返回前保持安静。',
+      'waiting_user 和 waiting_approval 都已暂停。用户问进度、失败原因时，原样传 query 给 get_task_status。微信聊天正文仅在本机展示，禁止索要、推测或播报。',
+    ] : []),
     '【工具协作规则】',
     '1. 问近期在做什么或历史记忆：调用 recall_context。',
     '2. 若后台任务板中有 waiting_user 任务（例如手机 App 触发安全验证/验证码等待人工解锁），用户说“好了 / 解锁好了 / 验证完了 / 继续”时，必须调用 resume_task 恢复原任务继续执行，严禁调用 dispatch_task 新建重复任务！',
@@ -788,7 +988,7 @@ function buildInstructions() {
     '等待补充条件时，向用户简短说明已有结果和缺项。用户明确选择条件或“仅看已有结果”时，用 resume_task 传原 taskId 和原话 text。问进度或失败原因只调用 get_task_status，勿新派任务。',
     '工作台不能给微信联系人代发消息。需要代发时保留收件人和原话交给 PA 生成草稿，明确告知未发送，提醒用户核对后手动发送。询问是否发出只查 get_task_status，保留用户原话放在 query。禁止把草稿、委派或只读结果说成已发送。',
     '4. 用户刚派完单后改条件：先 get_task_status 或传 replaceActive=true 替换旧任务，不要盲目连派两个重复任务。',
-    '5. 用户说“给我看一眼手机照片/画面/主屏幕/现在什么状态”：必须先真实调用 get_phone_screen（不要调 dispatch_task），等工具真正返回后再按返回字段如实回答，绝不许未调工具就猜测手机状态。',
+    '5. 用户说“给我看一眼手机照片/画面/主屏幕”：必须先真实调用 get_phone_screen（不要调 dispatch_task），等工具真正返回后再按返回字段如实回答，绝不许未调工具就猜测手机状态。',
     '6. 用户普通插话（“嗯嗯/等一下”）只打断说话，绝不要调用 cancel_task；只有明确说“取消/停止那个任务”才调用 cancel_task。',
     '',
     '【PA 热记忆】',
@@ -1327,8 +1527,11 @@ function flushPendingToolOutputs() {
 
 async function handleGeminiToolCalls(calls) {
   if (!Array.isArray(calls) || !calls.length) return;
+  const origin = state.proxyWs;
+  const sid = state.activeSessionId;
   const responses = [];
   for (const fc of calls) {
+    if (!state.active || origin !== state.proxyWs || sid !== state.activeSessionId) return;
     const callId = fc.id || fc.call_id || `gcall_${crypto.randomUUID().slice(0, 8)}`;
     const name = fc.name;
     const rawArgs = fc.args ?? fc.arguments ?? {};
@@ -1346,6 +1549,7 @@ async function handleGeminiToolCalls(calls) {
         body: JSON.stringify({ sessionId: state.activeSessionId, turnId, callId, name, arguments: rawArgs }),
       });
       const data = await res.json();
+      if (!state.active || origin !== state.proxyWs || sid !== state.activeSessionId) return;
       if ((name === 'dispatch_task' || name === 'resume_task') && data.result?.ok) {
         state.lastDispatchedMsgAt = Date.now();
       }
@@ -1374,7 +1578,7 @@ async function handleGeminiToolCalls(calls) {
       responses.push({ id: callId, name, response: { ok: false, error: err.message } });
     }
   }
-  if (responses.length && state.active) {
+  if (responses.length && state.active && origin === state.proxyWs && sid === state.activeSessionId) {
     if (state.proxyWs?.readyState === WebSocket.OPEN) {
       for (const r of responses) {
         const payload = { event_type: 'function_result', call_id: r.id, name: r.name, result: JSON.stringify(r.response) };
@@ -1409,6 +1613,14 @@ function extractGeminiAudioB64(event) {
 }
 
 async function handleGeminiEvent(event) {
+  const result = /^pa\.tasks\.(synced|failed|forwarded)$/.exec(event.event_type);
+  if (result) {
+    const row = state.deliveries.get(event.eventId);
+    if (event.sessionId === state.activeSessionId && row?.item.taskId === event.taskId) {
+      finishGeminiSync(event.eventId, result[1]);
+    }
+    return;
+  }
   const et = event.event_type || event.type || Object.keys(event).slice(0, 3).join(',');
   if (et === 'pa.ws.open') {
     logEvent('model', '← [Gemini WS] 后端代理通道已连上 Google');
@@ -1438,9 +1650,8 @@ async function handleGeminiEvent(event) {
     $('btn-mute').disabled = false;
     $('btn-cancel-reply').disabled = false;
     logEvent('model', `← [Gemini WS] interaction.created (${event.interaction_id || ''})`, event);
-    // 若当前事件已有最新任务截图，自动送 1 帧给 Gemini，让它也能看见页面画面
-    const latestImg = state.tasks.find((t) => Array.isArray(t.images) && t.images.length)?.images?.[0]?.url;
-    if (latestImg) void sendEvidenceImageToGemini(latestImg);
+    // Do not replay historical/private images when switching sessions.
+    for (const row of state.deliveries.values()) if (row.gemini) sendGeminiSync(row);
     return;
   }
 
@@ -1448,8 +1659,11 @@ async function handleGeminiEvent(event) {
   if (et === 'output.transcript.start') {
     const tid = String(event.transcript_id || `tr_${Date.now()}`);
     const source = event.source === 'user' ? 'user' : 'model';
-    state.geminiTranscripts.set(tid, { source, text: '', interim: '', el: null });
+    state.geminiTranscripts.set(tid, { source, text: '', interim: '', el: null, suppressed: source === 'model' && state.geminiTaskTurn });
     if (source === 'user') {
+      state.userSpeaking = true;
+      clearTimeout(state.geminiQueryTimer);
+      cancelGeminiSpeech();
       pausePendingSidecarForSpeech();
       setSpeaking('用户说话中', 'live');
     }
@@ -1462,6 +1676,10 @@ async function handleGeminiEvent(event) {
     if (!slot) {
       slot = { source: event.source === 'user' ? 'user' : 'model', text: '', interim: '', el: null };
       state.geminiTranscripts.set(tid, slot);
+    }
+    if (slot.source === 'model' && (state.geminiTaskTurn || slot.suppressed)) {
+      slot.suppressed = true;
+      return;
     }
     const piece = typeof event.text === 'string' ? event.text : (typeof event.delta === 'string' ? event.delta : '');
     if (piece) {
@@ -1491,7 +1709,26 @@ async function handleGeminiEvent(event) {
     if (slot) {
       const finalText = (slot.text || slot.interim || '').trim();
       state.geminiTranscripts.delete(tid);
-      if (finalText) {
+      if (slot.source === 'user') {
+        state.userSpeaking = false;
+        if (finalText) {
+          // Keep automatic filler off while the sidecar handles a status or
+          // resume turn. A fresh conversational turn can speak normally.
+          const followUp = /进度|到哪一步|怎么样了|什么状态|好了吗|卡住|执行完|还在查|查到了吗|(?:继续|恢复)(?:执行|原任务|任务|查询|吧|[。！!]*$)/u.test(finalText.replace(/\s/g, ''));
+          state.geminiTaskTurn = Boolean(followUp && (state.geminiTaskTurn || state.tasks.length) && $('sidecar-toggle').checked);
+          if (state.geminiTaskTurn) {
+            state.geminiQueryTimer = setTimeout(() => {
+              // If a follow-up did not produce a PA event, do not infer success.
+              const detail = '没有收到新的任务回执，请查看任务卡上的最新状态。';
+              showVoiceNotice(detail);
+              geminiNotification({id:newTurnId(), kind:'pa_message', announce:true, detail});
+            }, 5000);
+          }
+        }
+        speakNextPA();
+        if (state.geminiSpeech) claimGeminiTaskTurn();
+      }
+      if (finalText && !slot.suppressed && (slot.source === 'user' || !state.geminiTaskTurn)) {
         const role = slot.source === 'user' ? 'user' : 'assistant';
         const label = slot.source === 'user' ? '你' : 'Gemini 前脑';
         const msgEl = slot.el || appendMessage(role, label, finalText);
@@ -1510,6 +1747,7 @@ async function handleGeminiEvent(event) {
   }
 
   const audioB64 = extractGeminiAudioB64(event);
+  if (audioB64 && state.geminiTaskTurn) return;
   if (audioB64) {
     playPcmAudio(audioB64, 24000);
     logEvent('model', `← [Gemini] audio chunk (${audioB64.length} b64 chars)`, null, { isDelta: true, isAudioChunk: true });
@@ -1524,6 +1762,8 @@ async function handleGeminiEvent(event) {
     || (event.role === 'user' && typeof event.transcript === 'string' ? event.transcript : '');
   if (inText && inText.trim()) {
     const clean = inText.trim();
+    state.geminiTaskTurn = false;
+    cancelGeminiSpeech();
     const msgEl = appendMessage('user', '你', clean);
     persistSessionMessage('user', '你', clean, { provider: 'gemini-live' });
     void routeUtteranceToSidecar(clean, msgEl, newTurnId());
@@ -1532,7 +1772,10 @@ async function handleGeminiEvent(event) {
   const outDelta = (event.delta && typeof event.delta === 'object' && event.delta.type === 'text' && typeof event.delta.text === 'string')
     ? event.delta.text
     : (et.includes('output') && et.includes('transcript') && typeof event.delta === 'string' ? event.delta : '');
-  if (outDelta) {
+  if (state.geminiTaskTurn) {
+    state.assistantMsgEl = null;
+    state.assistantText = '';
+  } else if (outDelta) {
     state.assistantText += outDelta;
     if (!state.assistantMsgEl) state.assistantMsgEl = appendMessage('assistant', 'Gemini 前脑', state.assistantText);
     else state.assistantMsgEl.querySelector('.body').textContent = state.assistantText;
@@ -2052,20 +2295,6 @@ function flushPendingAnnouncement() {
   }
   state.pendingAnnounce = false;
   try {
-    if (state.activeProvider === 'gemini-live') {
-      const text = state.pendingAnnouncements.map((e) => `[PA后台通知] ${e.title}：${e.detail}`).join('\n');
-      if (text) {
-        if (state.proxyWs?.readyState === WebSocket.OPEN) {
-          sendModelEvent({ event_type: 'interaction.update', system_instruction: buildInstructions() });
-          logEvent('pa', '[Gemini WS] 已通过 interaction.update 同步最新 PA 后台状态', state.pendingAnnouncements);
-        } else {
-          sendModelEvent({ clientContent: { turns: [{ role: 'user', parts: [{ text: `${text}\n请用一句自然口语告诉用户这个进展。` }] }], turnComplete: true } });
-          logEvent('pa', '[Gemini] 已通过 clientContent 注入 PA 后台通知', state.pendingAnnouncements);
-        }
-      }
-      state.pendingAnnouncements = [];
-      return;
-    }
     if (state.activeProvider === 'openai-live') {
       if (state.proxyWs?.readyState !== WebSocket.OPEN) {
         state.pendingAnnounce = true;
@@ -2075,7 +2304,7 @@ function flushPendingAnnouncement() {
       while (state.pendingAnnouncements.length) {
         const item = state.pendingAnnouncements[0];
         const task = item.taskId && state.tasks.find(t => t.id === item.taskId);
-        const prefix = task ? '「' + task.goal + '」' : item.taskId ? '「' + item.taskId + '」' : '';
+        const prefix = task && !task.localOnly ? '「' + task.goal + '」' : item.taskId ? '「' + item.taskId + '」' : '';
         const text = `${prefix}${item.title}：${item.detail}`.slice(0, 1200);
         sendModelEvent({ type: 'session.commentary.append', delegation_id: null, content: text });
         const row = state.deliveries.get(item.id);
@@ -2286,7 +2515,7 @@ function restoreVoiceResults() {
     if (row.item.taskId) latest.set(row.item.taskId, row.item.id);
   }
   for (const row of state.deliveries.values()) {
-    if (!row.enabled || row.ended || row.ack != null || row.subtitle != null || row.attempts >= 2) continue;
+    if (row.gemini || !row.enabled || row.ended || row.ack != null || row.subtitle != null || row.attempts >= 2) continue;
     if (row.item.kind === 'task_wait' && row.item.taskId && latest.get(row.item.taskId) !== row.item.id) continue;
     if (now - row.received > 120000 || !$('auto-announce-toggle').checked) {
       row.ended = true;
@@ -2452,6 +2681,7 @@ async function startCall() {
 
     const shareScreen = $('screen-toggle').checked;
     if (shareScreen) {
+      state.privateDialog?.close();
       const screenStream = await navigator.mediaDevices.getDisplayMedia({
         video: { frameRate: { ideal: 1, max: 2 }, width: { ideal: 960 } },
         audio: false,
@@ -2460,11 +2690,17 @@ async function startCall() {
         screenStream.getTracks().forEach((t) => t.stop());
         return;
       }
+      state.privateDialog?.close();
       state.localScreenStream = screenStream;
     }
 
     if (isGemini || isOpenAi) {
       const options = { isOpenAi, model, voice };
+      if (isGemini) {
+        state.voiceTimer = setInterval(refreshDeliveryTimes, 250);
+        // Prime the browser's asynchronous on-device voice list.
+        window.speechSynthesis?.getVoices?.();
+      }
       if (isOpenAi) {
         state.reconnectOptions = options;
         state.retries = 0;
@@ -2565,6 +2801,12 @@ function stopCall(isError = false, allowRecovery = false) {
   flushOpenAiAssistantTranscript();
   clearPendingSidecar();
   state.active = false;
+  cancelGeminiSpeech();
+  state.geminiSpeechQueue.clear();
+  state.geminiTaskTurn = false;
+  clearTimeout(state.geminiQueryTimer);
+  state.geminiFrame = null;
+  state.geminiTranscripts.clear();
   state.abortCtl?.abort();
   state.abortCtl = null;
   stopMicMeter();
@@ -2578,6 +2820,11 @@ function stopCall(isError = false, allowRecovery = false) {
   state.pendingAnnouncements = [];
   for (const row of state.deliveries.values()) {
     if (!allowRecovery) row.ended = true;
+    if (row.gemini) {
+      if (row.sync === 'pending') row.sync = 'failed';
+      row.socket = null;
+      continue;
+    }
     if (row.enabled && row.subtitle == null && !row.warning) row.warning = '语音已结束';
   }
   refreshDeliveryTimes();
@@ -2623,6 +2870,8 @@ function manualCancelReply() {
   if (!state.active) return;
   if (state.activeProvider === 'gemini-live' && state.proxyWs?.readyState === WebSocket.OPEN) {
     clearPcmPlaybackQueue();
+    cancelGeminiSpeech();
+    state.geminiSpeechQueue.clear();
     try {
       sendModelEvent({ event_type: 'interaction.cancel' });
       logEvent('model', '→ [Gemini WS] 手动发送 interaction.cancel 并清空本地播音队列');
@@ -2672,6 +2921,7 @@ function connectSse() {
     } catch { /* ignore */ }
   });
   es.addEventListener('tasks', (ev) => {
+    if (es !== state.sse) return;
     try {
       state.tasks = JSON.parse(ev.data);
       updateTasksUI();
@@ -2695,9 +2945,10 @@ function connectSse() {
       return;
     }
     if (state.deliveries.has(item.id)) return;
+    if (item.localOnly) delete item.images;
     logEvent('pa', `PA 事件 [${item.kind}] ${item.title}`, item);
     if (item.kind === 'task_started') state.lastDispatchedMsgAt = Date.now();
-    trackResult(item);
+    if (state.activeProvider !== 'gemini-live') trackResult(item);
     const msgEl = appendMessage('system', item.title, item.detail);
     if (item.nearbyCard) attachNearbyCard(msgEl, item.nearbyCard);
     if (Array.isArray(item.images) && item.images.length) attachEvidenceGallery(msgEl, item.images);
@@ -2709,12 +2960,15 @@ function connectSse() {
       role: 'system',
       label: item.title,
       text: item.detail,
+      localOnly: item.localOnly,
       ...(Array.isArray(item.images) && item.images.length ? { images: item.images } : {}),
       ...(item.nearbyCard ? { nearbyCard: item.nearbyCard } : {}),
     });
     if (state.messages.length > 150) state.messages.shift();
-    if (Array.isArray(item.images) && item.images.length && state.activeProvider === 'gemini-live') {
-      void sendEvidenceImageToGemini(item.images[0].url);
+    if (state.activeProvider === 'gemini-live') {
+      geminiNotification(item);
+      void refreshDebugSnapshot();
+      return;
     }
     if (item.announce && (state.active || state.activeProvider !== 'openai-live')) {
       const imgHint = Array.isArray(item.images) && item.images.length
