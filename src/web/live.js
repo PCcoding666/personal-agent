@@ -786,6 +786,7 @@ function buildInstructions() {
     '2. 若后台任务板中有 waiting_user 任务（例如手机 App 触发安全验证/验证码等待人工解锁），用户说“好了 / 解锁好了 / 验证完了 / 继续”时，必须调用 resume_task 恢复原任务继续执行，严禁调用 dispatch_task 新建重复任务！',
     '3. 让你查天气/查路线/查餐厅/点餐加购/操作手机/查云电脑/派编码任务：注意用户手机上的高德地图和美团自带实时 GPS 默认定位，问“到某地最快路线”或“附近餐厅”时无需追问出发位置，直接触发工具/委派后台使用默认定位查询！如果用户中途插入了一个新的独立需求（例如查广州天气或查高德通勤），只把新需求写进 dispatch_task 的 goal，严禁把前面已经派发过的旧任务再粘连合并进来！如果用户正在分句报多个菜品或条件，先简短说“记下了，还有吗？”，等用户说完后再把完整内容拼进非空字符串参数 goal 调用一次 dispatch_task（必须带 goal！）。若是餐厅推荐、商品挑选等视觉决策类需求，主动在 goal 里加上“顺便查看招牌菜品与用户评价页面以便留存清晰截图给用户看”。收到 ok=true 或委派提交确认后只能说“已在后台提交执行，有结果会同步给你”，绝不能重复多次提交或声称已经查完。',
     '等待补充条件时，向用户简短说明已有结果和缺项。用户明确选择条件或“仅看已有结果”时，用 resume_task 传原 taskId 和原话 text。问进度或失败原因只调用 get_task_status，勿新派任务。',
+    '工作台不能给微信联系人代发消息。需要代发时保留收件人和原话交给 PA 生成草稿，明确告知未发送，提醒用户核对后手动发送。询问是否发出只查 get_task_status，保留用户原话放在 query。禁止把草稿、委派或只读结果说成已发送。',
     '4. 用户刚派完单后改条件：先 get_task_status 或传 replaceActive=true 替换旧任务，不要盲目连派两个重复任务。',
     '5. 用户说“给我看一眼手机照片/画面/主屏幕/现在什么状态”：必须先真实调用 get_phone_screen（不要调 dispatch_task），等工具真正返回后再按返回字段如实回答，绝不许未调工具就猜测手机状态。',
     '6. 用户普通插话（“嗯嗯/等一下”）只打断说话，绝不要调用 cancel_task；只有明确说“取消/停止那个任务”才调用 cancel_task。',
@@ -1100,7 +1101,12 @@ async function routeUtteranceToSidecar(text, msgEl = null, providedTurnId = null
           state.lastDispatchedMsgAt = Date.now();
         }
       }
-      if (data.executedTool === 'dispatch_task' && data.executedCount > 1) {
+      if (data.toolResult?.draftOnly || data.toolResult?.statusOnly) {
+        // 这轮已由本地答复，不能把用户原话再拼进下一轮委派。
+        state.lastDispatchedMsgAt = Date.now();
+        badgeStatus = data.toolResult.draftOnly ? '草稿 · 未发送' : '查询原任务';
+        badgeTone = data.toolResult.draftOnly ? 'muted' : 'ok';
+      } else if (data.executedTool === 'dispatch_task' && data.executedCount > 1) {
         badgeStatus = `拆单×${data.executedCount}`;
         badgeTone = 'ok';
       } else if (data.executedTool === 'resume_task' && data.toolResult?.ok) {
@@ -1640,10 +1646,15 @@ async function handleOpenAiDelegation(event) {
     let toolLabel = 'PA 委派处理';
     if (explicitTool && knownTools.has(explicitTool)) {
       toolLabel = explicitTool;
+      let toolArgs = delegation.arguments ?? {};
+      if (explicitTool === 'get_task_status' && promptText &&
+          (typeof toolArgs === 'string' ? /^\s*\{\s*\}\s*$/.test(toolArgs) : Object.keys(toolArgs).length === 0)) {
+        toolArgs = { query: promptText };
+      }
       const res = await fetch('/api/live/tool', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ sessionId: state.activeSessionId, turnId, callId: delegationId || dedupeKey, name: explicitTool, arguments: delegation.arguments ?? {} }),
+        body: JSON.stringify({ sessionId: state.activeSessionId, turnId, callId: delegationId || dedupeKey, name: explicitTool, arguments: toolArgs }),
       });
       const data = await res.json();
       toolResult = data.result ?? data;
@@ -1694,9 +1705,11 @@ async function handleOpenAiDelegation(event) {
       if ((toolLabel === 'dispatch_task' || toolLabel === 'resume_task') && toolResult.ok) {
         state.lastDispatchedMsgAt = Date.now();
       }
-      const msgEl = appendMessage('tool', `GPT-Live 委派结果 ← ${toolLabel}`, JSON.stringify(toolResult));
+      if (toolResult.statusOnly || toolResult.draftOnly) state.lastDispatchedMsgAt = Date.now();
       if (toolResult.statusOnly) toolLabel = 'get_task_status';
       if (toolResult.lookupReply) toolLabel = 'resume_task';
+      if (toolResult.draftOnly) toolLabel = '微信草稿';
+      const msgEl = appendMessage('tool', `GPT-Live 委派结果 ← ${toolLabel}`, toolResult.statusOnly ? toolResult.note : JSON.stringify(toolResult));
       const ok = toolResult.ok === true;
       const badgeStatus = ok
         ? (toolLabel === 'resume_task'
@@ -1706,9 +1719,10 @@ async function handleOpenAiDelegation(event) {
             : toolResult.fastPath && toolResult.fastKind === 'public_lookup'
               ? 'fast:公开检索'
               : toolLabel)
-        : (toolResult.deduped ? 'deduped' : 'err');
-      attachTurnBadge(delEl, turnId, badgeStatus, ok ? 'ok' : (toolResult.deduped ? 'muted' : 'err'));
-      attachTurnBadge(msgEl, turnId, badgeStatus, ok ? 'ok' : (toolResult.deduped ? 'muted' : 'err'));
+        : (toolResult.draftOnly ? '草稿 · 未发送' : toolResult.deduped ? 'deduped' : 'err');
+      const tone = ok ? 'ok' : (toolResult.deduped || toolResult.draftOnly ? 'muted' : 'err');
+      attachTurnBadge(delEl, turnId, badgeStatus, tone);
+      attachTurnBadge(msgEl, turnId, badgeStatus, tone);
       if (toolResult.ok && typeof toolResult.imageUrl === 'string') {
         attachEvidenceGallery(msgEl, [{ url: toolResult.imageUrl, label: toolResult.source === 'virtual_display' ? '后台虚拟屏实时画面' : '手机当前画面' }]);
       } else if (Array.isArray(toolResult.recentEvidence?.items)) {

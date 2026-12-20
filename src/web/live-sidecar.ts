@@ -4,7 +4,7 @@
 // 2. 轻量文本模型轨（qwen3.8-flash JSON）：汇总多句碎片口语为结构化意图草稿（draft）或在条件齐全时确定性派发（dispatch）。
 import type { ModelProvider } from '../core/plugin.ts';
 
-export type SidecarAction = 'none' | 'draft' | 'dispatch' | 'resume' | 'recall' | 'screenshot' | 'status' | 'cancel';
+export type SidecarAction = 'none' | 'draft' | 'dispatch' | 'resume' | 'recall' | 'screenshot' | 'status' | 'cancel' | 'message_draft';
 
 export interface SidecarUtterance {
   at: number;
@@ -50,13 +50,35 @@ const FAST_ACTION_RE = /(?:美团|点评|淘宝|京东|微信|抖音|小红书|�
 const FAST_NEW_QUERY_RE = /(?:搜一下|查一下|帮我查|帮我搜|查查|搜搜|找一家|找一个|对比一下|怎么走|路线|天气|价格|评分|点评一下)/u;
 const FAST_RESUME_RE = /(?:解锁好了|解好了|解完了|验证好了|验证完了|验证码好了|验证码过了|滑块过了|登录好了|登好了|操作好了|弄好了|搞定了|处理好了|已完成|完成了|已验证|ok了|继续原任务|可以继续|继续吧|继续查|接着查|好了)/iu;
 const FAST_CANCEL_RE = /(?:取消|停止|别查了|别跑了|别弄了|算了别).{0,8}(?:刚才|那个|这个)?(?:任务|排队|点餐|搜索|操作)?/u;
-const FAST_STATUS_RE = /(?:状态好了吗|跑完了吗|查完了吗|做好了吗|完成了吗|进度怎么样|现在到哪一步|好了没有)/u;
+const FAST_STATUS_RE = /(?:状态好了吗|跑完了吗|查完了吗|做好了吗|完成了吗|进度(?:怎么样|如何|到哪|怎样|呢)|现在到哪一步|好了没有)/u;
+// 先区分“发一条消息”和“消息发了吗”。前者不能交给只读手机任务，后者只看原任务。
+export function isSendStatusQuery(input: string): boolean {
+  const text = input.replace(/[\s，,。；;—]/gu, '');
+  return /发(?:送)?(?:出去|出来|出|完|好|成功|失败|过去|给.{1,16})?了?(?:没|吗|么|嘛)|(?:发出|发送)(?:的)?(?:结果|状态|进度)/u.test(text)
+    || /(?:有没有|是否|怎么还没|为什么没)(?:帮我)?发(?:送|出|给|微信|消息|[?？]|$)/u.test(text)
+    || /(?:微信|消息).{0,16}(?:发没发|发.{0,6}(?:怎么样了|如何了|成功[了没]?|失败了))/u.test(text)
+    || /发(?:送)?(?:的|过的|一条)?(?:微信|消息).{0,16}(?:怎么样了|失败|进度|结果|状态|了吗|了没|呢[?？]?$)/u.test(text);
+}
+
+export function isWeChatSendRequest(input: string, appName = ''): boolean {
+  const text = input.replace(/\s+/gu, '');
+  if (!/(?:微信|wechat|com\.tencent\.mm)/iu.test(appName + text)) return false;
+  // 已收到的消息、聊天记录查询仍允许走原路径。
+  const command = text.split(/(?:然后说|内容是|内容为|就说|[，,。；;]说|说[：:]|[“"])/u, 1)[0];
+  if (isSendStatusQuery(command)) return false;
+  const intent = command.replace(/(?:发|发送|转发)给我的|(?:给我发|我发给.{1,20})的/gu, '');
+  return /(?:发(?:送)?|转发|回(?:复)?)(?:一?[条个封份段句])?(?:微信|消息|信息|短信|语音|图片|照片|文本|文字|文件)/u.test(intent)
+    || /(?:发(?:送)?|转发)给|(?:给|向).{1,32}(?:发送|转发|发[一条个句：:]|说一声|留言)|(?:微信|wechat).{0,16}(?:发送|转发|回复|留言)/iu.test(intent);
+}
+
 // Applies to completed tasks as well as active ones, before app selection.
 export function isTaskStatusQuery(input: string): boolean {
   const text = input.replace(/[\s，,。；;—]/gu, '');
   if (/(?:重新|再帮我|再)(?:查|跑|试|搜|执行)|(?:取消|停止|别查了).{0,6}任务/u.test(text)) return false;
-  return FAST_STATUS_RE.test(text) ||
-    /(?:任务|前面那个|刚才那个|美团|高德|淘宝).{0,26}(?:失败|fail|超时|卡住|没反应|还在排队|跑到哪|还在跑|还在查|在执行|到哪一步|什么状态|怎么样了)/iu.test(text) ||
+  if (isWeChatSendRequest(input)) return false;
+  return FAST_STATUS_RE.test(text) || isSendStatusQuery(text) ||
+    /(?:卡(?:住)?了(?:吗|么|没|嘛)|是不是卡(?:住)?了|(?:能|可以)看到(?:任务的?)?状态吗|任务(?:是|现在)?卡在)/u.test(text) ||
+    /(?:任务|前面那个|刚才那个|美团|高德|淘宝|微信).{0,26}(?:失败|fail|超时|卡住|没反应|还在排队|跑到哪|还在跑|还在查|在执行|到哪一步|什么状态|怎么样了)/iu.test(text) ||
     /(?:失败|fail(?:掉了|了)?|超时)(?:的)?(?:原因|为什么|咋回事)|(?:为啥|为什么|怎么).{0,12}(?:失败|超时|fail|还没好|这么慢)|(?:那个任务|任务|查询)(?:的)?(?:状态|进度|结果)(?:呢|怎么样|如何|吗|是什么|$)|还在跑(?:吗|对吗|的嘛|$)|轮到.{0,8}了[没吗]/iu.test(text);
 }
 
@@ -143,6 +165,11 @@ export class LiveSidecarRouter {
       return { action: 'none', source: 'ignored', reason: 'empty', durationMs: Date.now() - started };
     }
 
+    if (isWeChatSendRequest(text)) {
+      // 不放进可通过“确认/发吧”继续派单的任务草稿。
+      this.reset();
+      return { action: 'message_draft', goal: text, source: 'fast_rule', reason: 'wechat_send_unsupported', durationMs: 0 };
+    }
     if (isTaskStatusQuery(text)) {
       return {action:'status', query:text, source:'fast_rule', reason:'task_followup', durationMs:0};
     }

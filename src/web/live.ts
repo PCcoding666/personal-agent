@@ -23,7 +23,7 @@ import {
   readSafeEvidencePng,
   type VisualEvidenceItem,
 } from './mobile-evidence.ts';
-import { isTaskStatusQuery, isLookupReply, LiveSidecarRouter, type SidecarDecision, type SidecarDraft } from './live-sidecar.ts';
+import { isTaskStatusQuery, isSendStatusQuery, isWeChatSendRequest, isLookupReply, LiveSidecarRouter, type SidecarDecision, type SidecarDraft } from './live-sidecar.ts';
 import { acceptLocalWebSocket, rejectUpgrade } from './live-ws.ts';
 
 const execFileAsync = promisify(execFile);
@@ -120,6 +120,7 @@ export const LIVE_TOOL_DEFINITIONS: LiveToolDefinition[] = [
         type: 'object',
         properties: {
           taskId: { type: 'string', description: '任务 ID；省略时返回最近真实任务列表' },
+          query: { type: 'string', description: '用户追问进度的原话，保留 App 名和任务线索' },
         },
       },
     },
@@ -415,14 +416,14 @@ const FAST_MOBILE_APPS: ReadonlyArray<readonly [RegExp, string, string]> = [
   [/去哪儿/u, '去哪儿', 'com.Qunar'],
 ];
 // 涉及写入、下单、订座、取号、私密填写、发消息、跨多 App 协作的任务不走直通，一律交完整 Router 处理
-const FAST_MOBILE_UNSAFE_RE = /(?:付款|支付|下单|结算|提交订单|买单|加购|购物车|订座|预订|预定|预约|取号|排号|报名|填表|登录|注册|发消息|发给|发送给|评论|点赞|收藏|转发|私密|身份证|手机号|银行卡|密码|验证码|云电脑|codex|claude|dsh|代码|仓库|git)/iu;
+const FAST_MOBILE_UNSAFE_RE = /(?:付款|支付|下单|结算|提交订单|买单|加购|购物车|订座|预订|预定|预约|取号|排号|报名|填表|登录|注册|发(?:送)?(?:一?[个条句])?(?:消息|信息|微信|短信)|发给|发送给|评论|点赞|收藏|转发|私密|身份证|手机号|银行卡|密码|验证码|云电脑|codex|claude|dsh|代码|仓库|git)/iu;
 const ROUTE_QUERY_HINT_RE = /(?:交通路线|最短的?路[线径]|最快的?路[线径]|怎么去|导航去|坐地铁|打车去|公交路线|地铁和打车|地铁.{0,8}打车|打车.{0,8}地铁|交通方式|通勤|从.{0,10}(?:当前|现在).{0,4}位置.{0,4}去)/u;
 const DINING_QUERY_HINT_RE = /(?:餐厅|粤菜|顺德菜|川菜|湘菜|火锅|潮汕|烧烤|日料|茶餐厅|招牌菜|菜单|附近美食|评分最高)/u;
 const IMPLICIT_DINING_MOBILE_RE = /(?:附近.{0,12}(?:餐厅|菜|美食|火锅|评分)|招牌菜|差评|人均\s*\d+)/u;
 const FAST_PUBLIC_LOOKUP_RE = /(?:天气|气温|降雨|台风|空气质量|pm2\.5|汇率|油价|股价|市值|金价|放假|节假日|限行|航班动态|几点日出|几点日落|什么时候上映|最新新闻|热搜|官网|票价|开放时间)/iu;
 
 export function resolveFastMobileApp(goal: string, target: string, explicitAppName?: string): { name: string; pkg: string } | undefined {
-  if (FAST_MOBILE_UNSAFE_RE.test(goal)) return undefined;
+  if (FAST_MOBILE_UNSAFE_RE.test(goal.replace(/\s+/gu, '')) || isWeChatSendRequest(goal, explicitAppName) || isTaskStatusQuery(goal)) return undefined;
   if (explicitAppName && explicitAppName.trim()) {
     const clean = explicitAppName.trim();
     const hit = FAST_MOBILE_APPS.find(([re, name]) => name === clean || re.test(clean));
@@ -441,7 +442,7 @@ export function resolveFastMobileApp(goal: string, target: string, explicitAppNa
 
 export function resolveFastPublicLookup(goal: string, target: string): { query: string; title: string } | undefined {
   if (target === 'mobile' || target === 'computer' || target === 'harness') return undefined;
-  if (FAST_MOBILE_UNSAFE_RE.test(goal) || looksLikePrivateIdentity(goal)) return undefined;
+  if (FAST_MOBILE_UNSAFE_RE.test(goal.replace(/\s+/gu, '')) || isTaskStatusQuery(goal) || looksLikePrivateIdentity(goal)) return undefined;
   if (FAST_MOBILE_APPS.some(([re]) => re.test(goal))) return undefined;
   if (ROUTE_QUERY_HINT_RE.test(goal) || DINING_QUERY_HINT_RE.test(goal)) return undefined;
   if (!FAST_PUBLIC_LOOKUP_RE.test(goal)) return undefined;
@@ -525,7 +526,7 @@ export class LiveWorkbench {
   private sdpHistory: LiveSdpAudit[] = [];
   private sidecarHistory: LiveSidecarAudit[] = [];
   private sidecars = new Map<string, LiveSidecarRouter>();
-  private recentModelToolAt = new Map<string, number>();
+  private recentModelTool = new Map<string, { at: number; sessionId?: string; query: string }>();
   private screenCache = new Map<string, { png: Buffer; at: string }>();
   private lastDispatchedBySession = new Map<string, { at: number; goal: string; requestId: string }>();
   private requestToSession = new Map<string, string>();
@@ -1645,6 +1646,7 @@ export class LiveWorkbench {
     const actionToTool: Partial<Record<SidecarDecision['action'], string>> = {
       screenshot: 'get_phone_screen',
       dispatch: 'dispatch_task',
+      message_draft: 'prepare_wechat_draft',
       resume: 'resume_task',
       recall: 'recall_context',
       status: 'get_task_status',
@@ -1668,8 +1670,9 @@ export class LiveWorkbench {
 
     // 若语音模型自身在最近 3.5 秒内刚调了同一个工具，旁路自动去重避免重复执行
     const nowMs = this.now().getTime();
-    const lastModelAt = this.recentModelToolAt.get(toolName) ?? 0;
-    if (nowMs - lastModelAt < 3500) {
+    const previous = this.recentModelTool.get(toolName);
+    const localReply = toolName === 'get_task_status' || toolName === 'prepare_wechat_draft';
+    if (previous && previous.sessionId === sessionId && nowMs - previous.at < 3500 && (!localReply || previous.query === cleaned)) {
       this.recordSidecarAudit({
         at: this.now().toISOString(),
         text: cleaned.slice(0, 120),
@@ -1721,6 +1724,7 @@ export class LiveWorkbench {
 
     let args: Record<string, unknown> = {};
     if (toolName === 'dispatch_task') args = { goal: decision.goal || cleaned, target: decision.target || 'auto' };
+    else if (toolName === 'prepare_wechat_draft') args = { goal: cleaned };
     else if (toolName === 'resume_task') args = { ...(decision.taskId ? { taskId: decision.taskId } : {}), text: decision.answerText || cleaned };
     else if (toolName === 'get_task_status') args = {query: cleaned};
     else if (toolName === 'recall_context') args = { query: decision.query || cleaned, limit: 5 };
@@ -1873,11 +1877,14 @@ export class LiveWorkbench {
     const turnId = normalizeTurnId(rawTurnId);
     const ownerId = this.app.config.owner.id;
     const validSid = this.validSessionId(sessionId);
-    const query = String(args.goal || args.query || '').trim();
-    if (name === 'dispatch_task' || name === 'recall_context') {
-      if (isTaskStatusQuery(query)) {
+    const query = String(args.goal || args.query || args.text || '').trim();
+    const explicitApp = typeof args.appName === 'string' ? args.appName.trim() : undefined;
+    if (name === 'dispatch_task' || name === 'recall_context' || name === 'resume_task') {
+      if (isWeChatSendRequest(query, explicitApp)) {
+        name = 'prepare_wechat_draft';
+      } else if (isTaskStatusQuery(query)) {
         name = 'get_task_status';
-        args = {query};
+        args = { query, appName: explicitApp };
       } else if (name === 'dispatch_task' && validSid && isLookupReply(query)) {
         const waiting = this.listTasksSnapshot(validSid).filter(t => t.needsChoice);
         if (waiting.length === 1) {
@@ -1888,7 +1895,7 @@ export class LiveWorkbench {
         }
       }
     }
-    if (origin === 'model') this.recentModelToolAt.set(name, this.now().getTime());
+    if (origin === 'model') this.recentModelTool.set(name, { at: this.now().getTime(), sessionId: validSid, query });
     const finalize = (result: Record<string, unknown>) => {
       const durationMs = Date.now() - started;
       this.recordToolAudit({
@@ -1915,6 +1922,22 @@ export class LiveWorkbench {
       });
       return { ...result, turnId };
     };
+
+    if (name === 'prepare_wechat_draft') {
+      // 手机写入白名单不含微信联系人发信。不要落任务、替换运行中任务或自动确认。
+      if (looksLikePrivateIdentity(query)) return finalize({ ok: false, error: privateInputNotice });
+      const body = query.match(/(?:然后说|就说|内容(?:是|为)|(?:消息|微信|信息)(?:给[^，,。；;：:]{1,32})?[，,。；;]?\s*说|[：:])[\s：:，,]*(.+)$/u)?.[1]?.trim();
+      const error = '当前工作台不能代发微信联系人消息，PA 未发送，也没有排队。';
+      const note = error + (body ? '\n请核对收件人和内容，复制下方草稿到微信手动发送。\n' + body : '请在微信中核对收件人和内容后手动发送。');
+      const title = '微信消息未发送';
+      if (validSid) {
+        this.sidecarFor(validSid).reset();
+        this.broadcastDraft(validSid, undefined);
+        this.appendSessionMessage(validSid, { role: 'system', label: title, text: note });
+      }
+      this.emitEvent({ kind: 'pa_message', sessionId: validSid, title, detail: note, announce: origin === 'sidecar' });
+      return finalize({ ok: false, draftOnly: true, submitted: false, error, note, ...(body ? { draft: body } : {}) });
+    }
 
     if (name === 'recall_context') {
       const query = typeof args.query === 'string' ? args.query.trim() : '';
@@ -1987,7 +2010,6 @@ export class LiveWorkbench {
         this.touchSession(validSid, goal);
       }
       // 方案 A：明确只读单 App 手机查询或纯公开网页查询（天气等）直接透传结构化参数，跳过 7–25s 慢 Router（仍保留完整审批、独立排队与私密护栏）
-      const explicitApp = typeof args.appName === 'string' ? args.appName.trim() : undefined;
       const fastApp = this.app.config.mobile.enabled && validSid
         ? resolveFastMobileApp(goal, target, explicitApp)
         : undefined;
@@ -2101,28 +2123,41 @@ export class LiveWorkbench {
         }
         return finalize({ ok: false, error: `未找到任务 ${taskId}` });
       }
-      const tasks = this.listTasksSnapshot(validSid);
-      if (query && !validSid) return finalize({ok:false,error:'请在对应会话中查询任务。'});
+      if (query && !validSid) return finalize({ ok: false, error: '请在对应会话中查询任务。' });
+      // 旧版本可能把“进度如何”派成了一个新任务。按原始请求识别它，避免标题截断、改写或
+      // 活跃状态使误派单抢占匹配。上方按具体 taskId 查询仍可用于追溯这些任务。
+      const candidates = this.listTasksSnapshot(validSid).flatMap(t => {
+        const original = t.requestId ? this.app.store.getEventByRequestId(t.requestId)?.text : undefined;
+        const cp = this.app.store.getTask(t.id)?.checkpoint as { args?: { goal?: string } } | undefined;
+        const request = original || cp?.args?.goal || t.goal;
+        if (isTaskStatusQuery(request)) return [];
+        return [{ t, request, goal: [t.goal, request, cp?.args?.goal].join(' ').replace(/\s+/gu, '') }];
+      });
       if (query && validSid) {
-        const mentions = [...query.matchAll(/美团|淘宝|高德|京东|携程|点评|task_[a-z0-9]+/giu)];
-        const mentioned = mentions.at(-1)?.[0];
-        const word = query.replace(/\s+/gu,'').slice(-240);
+        const mentions = [...query.matchAll(/美团|淘宝|高德|京东|携程|点评|微信|task_[a-z0-9]+/giu)];
+        const mentioned = mentions.at(-1)?.[0] || explicitApp;
+        const word = query.replace(/\s+/gu, '').slice(-240);
         const failure = /失败|fail|超时/iu.test(word) && !/还在跑|还在查|还在执行/u.test(word);
-        const scored = tasks.map(t => {
-          const cp = this.app.store.getTask(t.id)?.checkpoint as {args?:{goal?:string}} | undefined;
-          const goal = (t.goal+' '+(cp?.args?.goal || '')).replace(/\s+/gu,'');
-          const shared = [...word].some((_,i) => i+4<=word.length && goal.includes(word.slice(i,i+4)));
-          const stateMatch = failure ? t.state==='failed' : ACTIVE_TASK_STATES.has(t.state);
-          const score = (mentioned && !(t.id === mentioned || goal.includes(mentioned))) ? -1 :
-            (shared ? 2 : 0) + Number(stateMatch) * (failure ? 3 : 1);
-          return {t,score};
-        }).filter(x=>x.score>=0).sort((a,b)=>b.score-a.score);
+        const sendStatus = isSendStatusQuery(query);
+        const scored = candidates.flatMap(({ t, request, goal }) => {
+          if (mentioned && t.id !== mentioned && !goal.includes(mentioned)) return [];
+          const wechatSend = isWeChatSendRequest(request, t.goal);
+          if (sendStatus && !wechatSend) return [];
+          const shared = [...word].some((_, i) => i + 4 <= word.length && goal.includes(word.slice(i, i + 4)));
+          const stateMatch = failure ? t.state === 'failed' : ACTIVE_TASK_STATES.has(t.state);
+          return [{ t, wechatSend, score: (shared ? 2 : 0) + Number(stateMatch) * (failure ? 3 : 1) }];
+        }).sort((a, b) => b.score - a.score);
         const top = scored[0]?.t;
-        const note = top ? '「'+top.goal+'」'+top.state+'，已用 '+top.elapsedSec+' 秒。'+(top.result || top.progress)
+        let note = top ? '「' + top.goal + '」' + top.state + '，已用 ' + top.elapsedSec + ' 秒。' + (top.result || top.progress)
           : '当前会话没有找到对应任务。';
-        return finalize({ok:true, statusOnly:true, note, taskId:top?.id, tasks:top?[top]:[]});
+        if (scored[0]?.wechatSend || (sendStatus && mentioned === '微信')) {
+          note = (top ? '原任务状态为 ' + top.state + '。' : '') + '当前工作台不支持代发微信联系人消息，PA 没有发送回执。请在微信中核对。';
+        } else if (sendStatus) {
+          note = '当前会话没有找到对应的发送回执，无法确认已发送。';
+        }
+        return finalize({ ok: true, statusOnly: true, note, taskId: top?.id, tasks: top ? [top] : [] });
       }
-      return finalize({ ok:true, tasks, globalBusy:this.computeGlobalBusy(validSid) });
+      return finalize({ ok: true, tasks: candidates.map(c => c.t), globalBusy: this.computeGlobalBusy(validSid) });
     }
 
     if (name === 'cancel_task') {
