@@ -9,8 +9,8 @@ import { runMobile, formatMobileResult, normalizeQueueTarget, normalizeBookingTa
 
 const SCENARIO_PACKAGE:Record<string,string>={nearby_restaurants:'com.sankuai.meituan',meituan_booking:'com.sankuai.meituan',meituan_queue:'com.sankuai.meituan',meituan_waima:'com.sankuai.meituan',
   dianping_booking:'com.dianping.v1',taobao_water:'com.taobao.taobao',event_registration:'com.android.chrome'};
-// Time in the mobile queue is separate. A fresh user answer starts a new slice.
-export const LIVE_LOOKUP_SECONDS = 240;
+import {LIVE_LOOKUP_SECONDS, singleAppLookup} from '../../mobile/live-budget.ts';
+export {LIVE_LOOKUP_SECONDS};
 const GUEST_APP_DENIED='这个邀请码不能使用该应用。需要的话请联系邀请你的人开通。';
 
 export function resolveMobileGoal(task: Pick<Task, 'title'>, args?: Record<string, unknown>): string {
@@ -37,7 +37,7 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
   }
   if (!opts.enabled) return { status: 'failed', error: '手机工具未启用，请先配置 mobile.enabled 和 mobile.device' };
   const baseGoal = resolveMobileGoal(task, cp.args);
-  const goal = cp.lookupAnswer && cp.args?.scenario === 'generic_mobile' && !cp.args?.writeAction
+  const goal = cp.lookupAnswer && cp.lookupAnswer !== '重新查询' && cp.args?.scenario === 'generic_mobile' && !cp.args?.writeAction
     ? [baseGoal, cp.partialResult ? '上次仅供参考的部分结果：' + cp.partialResult : '',
         '用户补充的筛选条件：' + cp.lookupAnswer, '仅继续本次只读查询，不执行写入。'].filter(Boolean).join('\n')
     : baseGoal;
@@ -155,9 +155,7 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
     // Unlock waits only come from the main-screen path; after the person unlocks, stay on it.
     const screen = cp.screenResumeAttempt && scenario==='nearby_restaurants' ? {virtualDisplay:false} : {};
     const visionMode = cp.args?.visionMode === 'on_demand' ? { visionMode: 'on_demand' as const } : {};
-    const liveLookup = !!tools.observeLiveLookup && !tools.guestTask && scenario === 'generic_mobile' &&
-      !writeAction && !plan.currentApp && !plan.privateViewOnly && !plan.privateFormOnly &&
-      !plan.switchApps?.length && !plan.switchAppNames?.length;
+    const liveLookup = !!tools.observeLiveLookup && !tools.guestTask && !writeAction && singleAppLookup(plan);
     const result = await (opts.run ?? ((r) => runMobile(r, tools.log, tools.observeLiveLookup)))({
       ...opts, ...plan, ...privateRun, ...screen, ...visionMode,
       ...(liveLookup ? {liveLookup:true as const, timeoutSec:Math.min(LIVE_LOOKUP_SECONDS,opts.timeoutSec)} : {}),

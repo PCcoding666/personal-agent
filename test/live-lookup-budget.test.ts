@@ -52,7 +52,7 @@ test('Live phone checkpoint is visible during execution, scoped to the run, and 
     await tool('dispatch_task',{goal:'高德地图去广州南站地铁和打车分别多少钱',target:'auto',allowParallel:true});
     await eventually(()=>existsSync(mobile.artifactsDir)&&readdirSync(mobile.artifactsDir).length&&existsSync(join(dir(),'lookup-progress.json')));
     const request=JSON.parse(readFileSync(join(dir(),'request.json'),'utf8'));
-    assert.equal(request.timeoutSec,240);
+    assert.equal(request.timeoutSec,90);
     assert.equal(request.liveLookup,true);
     const first=(await tasks())[0];
     assert.equal(first.state,'running');
@@ -67,6 +67,12 @@ test('Live phone checkpoint is visible during execution, scoped to the run, and 
     rmSync(join(dir(),'private-evidence'));
     await tool('dispatch_task',{goal:'在美团查附近的招牌菜',target:'auto',allowParallel:true});
     await eventually(async()=> (await tasks()).some(t=>t.state==='queued'));
+    const queued=(await tasks()).find(t=>t.state==='queued');
+    assert.match(queued.progress,/队列第 1 位.*估算.*90 秒/);
+    app.advance(0.25);
+    const during=await tasks();
+    assert.equal(during.find(t=>t.state==='queued').timing.queueSec,15);
+    assert.equal(during.find(t=>t.state==='running').timing.runSec,15);
     writeFileSync(join(dir(),'release'),'');
     await app.control.idle();
     const end=await tasks();
@@ -98,4 +104,43 @@ test('hard timeout saves only a validated partial from the current read-only loo
     assert.equal(result.submitted,false);
     assert.match(result.partialResult!,/地铁36分钟/);
   }finally{t.mock.timers.reset();rmSync(root,{recursive:true,force:true});}
+});
+
+test('queue budget pauses only the unstarted lookup and requires an explicit requeue',async()=>{
+  const {root,mobile,dir}=fixture();
+  const app=await setup({web:{port:0,localAdmin:true},weixin:{enabled:false,tokenSource:'own'},
+    approval:{auto:['mobile_task']} as any,mobile:mobile as any});
+  const srv=await startWeb(app,0);
+  const base=srv.url+'/api/live/';
+  const get=async(path:string)=>await (await fetch(base+path)).json() as any;
+  const sid=(await get('config')).activeSessionId;
+  const tasks=async()=> (await get('sessions/'+sid)).tasks as any[];
+  const tool=async(name:string,args:unknown)=> (await (await fetch(base+'tool',{method:'POST',headers:{'content-type':'application/json'},
+    body:JSON.stringify({sessionId:sid,name,arguments:args})})).json() as any).result;
+  try{
+    await tool('dispatch_task',{goal:'高德地图去广州南站地铁和打车分别多少钱',target:'auto',allowParallel:true});
+    await eventually(()=>existsSync(mobile.artifactsDir)&&readdirSync(mobile.artifactsDir).length&&existsSync(join(dir(),'lookup-progress.json')));
+    await tool('dispatch_task',{goal:'在美团查附近的招牌菜',target:'auto',allowParallel:true});
+    await eventually(async()=> (await tasks()).some(t=>t.state==='queued'));
+    app.advance(1.5);
+    app.control.wakeDue();
+    const paused=(await tasks()).find(t=>t.resumeLabel==='重新排队');
+    assert.equal(paused.state,'waiting_user');
+    assert.match(paused.progress,/已满90秒/);
+    assert.equal(paused.timing.queueSec,90);
+    assert.equal(paused.timing.runSec,0);
+    writeFileSync(join(dir(),'release'),'');
+    await app.control.idle();
+    assert.equal(readdirSync(mobile.artifactsDir).length,1);
+    assert.equal((await tool('resume_task',{taskId:paused.id,text:'好了'})).ok,false);
+    assert.equal((await tool('resume_task',{taskId:paused.id,text:'重新排队'})).ok,true);
+    await app.control.idle();
+    const done=(await tasks()).find(t=>t.id===paused.id);
+    assert.equal(done.state,'done');
+    assert.match(done.result,/第二单/);
+    assert.equal(done.timing.queueSec,90);
+  }finally{
+    if(existsSync(mobile.artifactsDir))for(const entry of readdirSync(mobile.artifactsDir))writeFileSync(join(mobile.artifactsDir,entry,'release'),'');
+    await app.control.idle();srv.close();await app.close();rmSync(root,{recursive:true,force:true});
+  }
 });

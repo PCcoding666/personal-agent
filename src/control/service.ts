@@ -9,6 +9,7 @@ import { availableFrame, validWritePreview, type Preview, type WriteCheckpoint }
 import type { AppConfig } from '../core/config.ts';
 import { MESSAGE_DISCARDED, Store, type Clock, type PendingMessage } from './store.ts';
 import { mobileControlPaused, probeScreenUnlock, type UnlockProbe } from '../mobile/screen-unlock.ts';
+import { LIVE_LOOKUP_SECONDS, LIVE_QUEUE_SECONDS, LIVE_STATUS_SECONDS, singleAppLookup } from '../mobile/live-budget.ts';
 import { programFilter } from './filter.ts';
 import { Access } from './access.ts';
 import { ProfileInbox, looksLikePrivateIdentity, privateInputNotice } from '../private/inbox.ts';
@@ -119,6 +120,7 @@ export class ControlService {
   private checkingUnlock = false;
   private sendingUnlockNotice = new Set<number>();
   private running = new Set<string>(); // 运行中的 taskId
+  private queueDeadlines = new Map<string, {until:number; timer:NodeJS.Timeout}>();
   private lookupReaders = new Map<string, () => string>();
   private taskLogs = new Map<string, string[]>(); // 运行中任务的最近进度日志
   private taskCancellations = new Map<string,AbortController>();
@@ -266,13 +268,91 @@ export class ControlService {
     if (this.running.size>=this.config.worker.maxConcurrent) return 'worker_capacity';
   }
 
+  private timedLookup(task?: Task): task is Task {
+    const cp=task?.checkpoint as {args?:Partial<MobileRequest>;previewResult?:unknown;commitApprovalId?:string}|undefined;
+    return task?.kind==='mobile_task' && !cp?.previewResult && !cp?.commitApprovalId && singleAppLookup(cp?.args) &&
+      this.messageOrigin(task.id)?.liveLookup===1 && !this.access.guestOfTask(task.id);
+  }
+
+  private clearQueueDeadline(id:string): void {
+    clearTimeout(this.queueDeadlines.get(id)?.timer);
+    this.queueDeadlines.delete(id);
+  }
+
+  closeLiveTimers(): void {
+    for(const id of this.queueDeadlines.keys()) this.clearQueueDeadline(id);
+  }
+
+  private pauseExpiredLookup(task:Task): boolean {
+    const budget=this.queueDeadlines.get(task.id);
+    if (!budget || budget.until>this.now().getTime()) return false;
+    this.clearQueueDeadline(task.id);
+    if (task.state!=='queued' || !this.timedLookup(task)) return false;
+    const trace=this.trace.lookup('task:'+task.id);
+    const step=trace && this.trace.openStep(trace,'device_queue');
+    if (step) this.trace.end(step,'waiting_user','queue_budget');
+    const prompt='「'+task.title+'」排队已满'+LIVE_QUEUE_SECONDS+'秒，本轮尚未开始查询。已暂停，点“重新排队”继续，或取消。';
+    this.store.updateTask(task.id,{wakeAt:undefined});
+    const pending=this.applyOutcome(task,{status:'waiting_user',reason:'question',prompt,
+      checkpoint:{...task.checkpoint as object,waitReason:'queue_budget',waitPrompt:prompt,holdMobileQueue:false}})
+      .catch(err=>this.log('排队提醒失败 '+String(err))).finally(()=>this.inflight.delete(pending));
+    this.inflight.add(pending);
+    return true;
+  }
+
+  liveQueueProgress(id:string): string {
+    const budget=this.queueDeadlines.get(id);
+    if(!budget) return '';
+    const row=this.store.getTask(id);
+    if(row?.state!=='queued') return '';
+    const ahead=this.queuedMobileTasks();
+    const index=ahead.findIndex(t=>t.id===id);
+    const other=[...this.running].map(key=>this.store.getTask(key)).find(t=>t?.id!==id && usesMobileNow(t));
+    const remaining=Math.max(0,Math.ceil((budget.until-this.now().getTime())/1000));
+    let reason=row.waitingFor==='mobile_paused'?'手机已暂停':row.waitingFor==='mobile_user_wait'?'前一单等待人工处理':
+      row.waitingFor==='worker_capacity'?'执行槽位忙':'手机被占用';
+    if(this.timedLookup(other) && ahead.slice(0,index).every(t=>this.timedLookup(t))){
+      const elapsed=this.phoneTiming(other.id)?.currentRunSec ?? 0;
+      const eta=(index+1)*Math.min(LIVE_LOOKUP_SECONDS,this.config.mobile.timeoutSec)-elapsed;
+      reason=eta>remaining?'前面还有多项查询，可能超出排队时限':eta>0?'按前序查询时限估算还需约 '+Math.ceil(eta)+' 秒（可提前）':'前一单正在收尾';
+    }
+    return 'Redmi 队列第 '+(index+1)+' 位，'+reason+'。再等 '+remaining+' 秒仍未开始会暂停，期间可取消。';
+  }
+
+  phoneTiming(taskId:string) {
+    const traceId=this.trace.lookup('task:'+taskId);
+    if(!traceId) return;
+    const rows=this.store.db.prepare("SELECT name,started_at,duration_ms FROM execution_trace WHERE trace_id=? AND name IN ('worker','device_queue')").all(traceId);
+    if(!rows.length) return;
+    let queueMs=0,runMs=0,currentRunMs=0;
+    for(const row of rows){
+      const ms=row.duration_ms===null?Math.max(0,this.now().getTime()-Date.parse(String(row.started_at))):Number(row.duration_ms);
+      if(row.name==='device_queue') queueMs+=ms;
+      else { runMs+=ms; if(row.duration_ms===null)currentRunMs=ms; }
+    }
+    return {queueSec:Math.round(queueMs/100)/10,runSec:Math.round(runMs/100)/10,currentRunSec:Math.floor(currentRunMs/1000)};
+  }
+
   private markMobileQueued(task: Task, reason: MobileWait): void {
+    const current=this.store.getTask(task.id);
+    if(!this.queueDeadlines.has(task.id) && this.timedLookup(current)){
+      const until=(current.checkpoint as {queueUntil?:number})?.queueUntil ?? this.now().getTime()+LIVE_QUEUE_SECONDS*1000;
+      const delay=Math.max(0,until-this.now().getTime());
+      const timer=setTimeout(()=>{
+        const row=this.store.getTask(task.id);
+        if(row && this.pauseExpiredLookup(row)) this.dispatchQueued(row.ownerId);
+        else this.clearQueueDeadline(task.id);
+      }, delay).unref();
+      this.queueDeadlines.set(task.id,{until,timer});
+    }
     if (task.state!=='queued' || task.waitingFor!==reason) this.store.updateTask(task.id,{state:'queued',waitingFor:reason});
     const id=this.trace.lookup(`task:${task.id}`);
     if (id && !this.trace.openStep(id,'device_queue')) this.trace.start(id,'device_queue','queue_wait',reason,task.requestId);
   }
 
   private mobileQueueAck(task: Task): string {
+    const progress=this.liveQueueProgress(task.id);
+    if(progress) return '已收到「'+task.title+'」。'+progress;
     return `已收到「${task.title}」。Redmi 队列第 ${this.mobileQueuePositions().get(task.id)} 位，轮到后自动执行。`;
   }
 
@@ -714,6 +794,7 @@ export class ControlService {
         const t = this.store.getTask(cmd.taskId);
         if (!t||t.ownerId!==ownerId) throw new Error(`任务不存在：${cmd.taskId}`);
         if (['done','failed','cancelled'].includes(t.state)) throw new Error('任务已结束。');
+        this.clearQueueDeadline(t.id);
         const traceId=this.trace.lookup(`task:${t.id}`);
         if(traceId) {
           this.trace.finishWait(traceId,'cancelled','user_cancelled');
@@ -765,6 +846,12 @@ export class ControlService {
           return {outcome:'error',error:'任务正在等待手机解锁，检测到后会自动继续。'};
         }
         if (task.waitingFor!=='question') throw new Error('此任务不接受普通回复。');
+        if(cp?.waitReason==='queue_budget'){
+          if(!this.timedLookup(task) || !/^(重新排队|继续排队|继续)[。！!]*$/u.test(cmd.text.trim())) {
+            return {outcome:'error',error:'请明确选择重新排队或取消。'};
+          }
+          this.store.updateTask(task.id,{checkpoint:{...cp,waitReason:undefined,waitPrompt:undefined}});
+        }
         if (cp?.waitReason === 'call_user') {
           const answer = cmd.text.trim();
           if (task.kind !== 'mobile_task' || cp.args?.scenario !== 'generic_mobile' || cp.args.writeAction ||
@@ -852,6 +939,7 @@ export class ControlService {
     if (!task) return;
     if (!['queued', 'waiting_event', 'running'].includes(task.state)) return;
     const set = this.running;
+    if (this.pauseExpiredLookup(task)) return;
     if (set.has(task.id)) return; // 正在运行，新事件已进收件箱，结束后会再派发
     const mobileWait=this.mobileWaitReason(task);
     if (mobileWait) {
@@ -863,6 +951,11 @@ export class ControlService {
       this.log(`槽位已满，排队：${task.id}`);
       return;
     }
+    const deadline=this.queueDeadlines.get(task.id);
+    if(deadline && this.timedLookup(task)){
+      this.store.updateTask(task.id,{checkpoint:{...task.checkpoint as object,queueUntil:deadline.until}});
+    }
+    this.clearQueueDeadline(task.id);
     set.add(task.id);
     this.store.updateTask(task.id, usesMobileNow(task) ? {state:'running',waitingFor:undefined,wakeAt:undefined} : {state:'running'}, true);
     const traceId=this.trace.lookup(`task:${task.id}`);
@@ -937,12 +1030,21 @@ export class ControlService {
     this.log(`${reqTag}Worker 开始：${taskId}（收件 ${inbox.length} 条）`);
     const traceId=this.trace.lookup(`task:${task.id}`);
     const span=traceId ? this.trace.start(traceId,'worker','execution',undefined,requestId) : undefined;
+    const notice=this.timedLookup(execTask)?setTimeout(()=>{
+      if(this.store.getTask(taskId)?.state!=='running') return;
+      const partial=this.liveLookupProgress(taskId);
+      const text='「'+task.title+'」已执行 '+LIVE_STATUS_SECONDS+' 秒。'+(partial?'已核实部分信息，仍在核对。'+partial.slice(0,240):'还没拿到可核实的结果。')+
+        '本轮最多查询 '+Math.min(LIVE_LOOKUP_SECONDS,this.config.mobile.timeoutSec)+' 秒，可随时取消。';
+      const sent=this.send(task.ownerId,{type:'text',taskId,requestId,text,data:{quiet:true}})
+        .catch(err=>this.log('进度提醒失败 '+String(err))).finally(()=>this.inflight.delete(sent));
+      this.inflight.add(sent);
+    },LIVE_STATUS_SECONDS*1000).unref():undefined;
     let outcome: WorkerOutcome;
     try {
       outcome = await runtime.run(execTask, inbox, tools);
       if(span) this.trace.end(span,outcome.status==='failed'?(outcome.traceStatus ?? 'error'):outcome.status==='waiting_user'?'waiting_user':outcome.status==='waiting_device'?'queued':'success',outcome.status);
     } catch(e) {if(span) this.trace.end(span,'error','worker_exception'); throw e;}
-    finally{this.taskCancellations.delete(task.id);this.taskLogs.delete(task.id);this.lookupReaders.delete(task.id);}
+    finally{clearTimeout(notice);this.taskCancellations.delete(task.id);this.taskLogs.delete(task.id);this.lookupReaders.delete(task.id);}
     // A read-only mobile search may receive time/headcount while it is running.
     // Finish the current read safely, then consume the updated request once.
     const current=this.store.getTask(taskId);
@@ -1022,6 +1124,11 @@ export class ControlService {
         break;
       case 'waiting_user': {
         const current=this.store.getTask(task.id)?.checkpoint as any;
+        // A user answer starts a fresh queue window. Device-busy retries above
+        // carry the old deadline across attempts until the lock is acquired.
+        if ((o.checkpoint as {queueUntil?:number})?.queueUntil) {
+          o={...o,checkpoint:{...o.checkpoint as object,queueUntil:undefined}};
+        }
         const wait=o.checkpoint as Record<string, unknown> | undefined;
         if (task.kind==='mobile_task' && wait?.waitReason==='screen_unlock' && (wait.args as any)?.scenario==='nearby_restaurants') {
           const args=current?.args ?? wait.args;

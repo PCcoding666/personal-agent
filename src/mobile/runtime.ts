@@ -247,7 +247,6 @@ export async function runMobile(request: MobileRequest, progress?: (text: string
     };
     signal?.addEventListener('abort',cancel,{once:true});
     const startedAt = Date.now();
-    const timer = setTimeout(() => { timedOut = true; killRunner('SIGKILL'); }, (request.timeoutSec + 20) * 1000);
     child.stdout.on('data', (b) => { out = (out + b).slice(-1_000_000); });
     const privateMarker = join(artifactDir, PRIVATE_MOBILE_EVIDENCE);
     // Read only this attempt's atomic, structured checkpoint. Never recover text
@@ -255,6 +254,9 @@ export async function runMobile(request: MobileRequest, progress?: (text: string
     const canStage = request.liveLookup && request.scenario === 'generic_mobile' && request.mode === 'preview' &&
       !request.preparingWrite && !request.writeAction && !request.privateFormOnly && !publicPayload.privateViewOnly &&
       !request.currentApp && !request.allowedPackages && !request.switchApps?.length && !request.switchAppNames?.length;
+    // Allow cleanup after the runner's own deadline. Slow teardown must not
+    // occupy a second lookup's slot for the normal runner's full grace period.
+    const timer = setTimeout(() => { timedOut = true; killRunner('SIGKILL'); }, (request.timeoutSec + (canStage ? 8 : 20)) * 1000);
     const stage = () => {
       if (!canStage || evidenceHidden || holdActive || signal?.aborted || existsSync(holdFile) || existsSync(privateMarker)) return;
       const row = readArtifactJson(join(artifactDir, 'lookup-progress.json'));

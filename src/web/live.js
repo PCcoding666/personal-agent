@@ -579,7 +579,8 @@ function taskLatency(task) {
   const duration = Date.parse(task.updatedAt) - Date.parse(task.createdAt);
   const seconds = done && duration >= 0 ? (duration / 1000).toFixed(1) : task.elapsedSec;
   const text = row ? latencyText(row, performance.now()) : '结果回传 — · 语音首字幕 —';
-  return `<div class="task-latency" title="手机任务从创建计时（含排队）。回传从 PA 发出到页面收到。回执和首字幕均从页面收到结果计时，首字幕为回执附近的首个输出，非实际播放时间。">手机任务 ${escapeHtml(seconds)} s · <span data-latency="${escapeHtml(row?.item.id || '')}">${escapeHtml(text)}</span></div>`;
+  const phone = task.timing ? `排队 ${task.timing.queueSec} s · 手机执行 ${task.timing.runSec} s` : `手机任务 ${seconds} s`;
+  return `<div class="task-latency" title="手机执行按 Worker 计时，累计各轮，排队和等待人工处理另计。回传从 PA 发出到页面收到。回执和首字幕均从页面收到结果计时，首字幕为回执附近的首个输出，非实际播放时间。">${escapeHtml(phone)} · <span data-latency="${escapeHtml(row?.item.id || '')}">${escapeHtml(text)}</span></div>`;
 }
 
 function refreshDeliveryTimes() {
@@ -647,8 +648,9 @@ function updateTasksUI() {
     btn.addEventListener('click', () => {
       const task = state.tasks.find(t => t.id === btn.dataset.resumeTask);
       if (!task) return;
-      if (task.needsChoice) askLookupChoice(task);
-      else void resumeTaskManually(task.id, '好了');
+      if (task.needsChoice && task.resumeLabel==='重新查询') void resumeTaskManually(task.id, '重新查询');
+      else if (task.needsChoice) askLookupChoice(task);
+      else void resumeTaskManually(task.id, task.resumeLabel==='重新排队' ? '重新排队' : '好了');
     });
   });
   box.querySelectorAll('[data-cancel-task]').forEach((btn) => {

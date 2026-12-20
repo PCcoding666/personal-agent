@@ -182,6 +182,7 @@ export interface LiveTaskItem {
   createdAt: string;
   updatedAt: string;
   elapsedSec: number;
+  timing?: {queueSec:number; runSec:number; currentRunSec:number};
 }
 
 export interface LiveSessionSummary {
@@ -1466,16 +1467,20 @@ export class LiveWorkbench {
       const outcome = typeof row.outcome === 'string' && row.outcome.trim() ? row.outcome.trim() : undefined;
       let canResume = false;
       let choicePrompt = '';
+      let queuePrompt = '';
       let resumeLabel: string | undefined;
       if (state === 'waiting_user' && waitingFor === 'question') {
         const fullTask = this.app.store.getTask(id);
         const cp = fullTask?.checkpoint as Record<string, unknown> | undefined;
         canResume = true;
         if (cp?.waitReason === 'call_user') choicePrompt = String(cp.waitPrompt || '请补充查询条件。');
-        resumeLabel = (cp?.humanVerification || cp?.waitReason === 'human_verification' || cp?.waitReason === 'manual_takeover')
+        if(cp?.waitReason==='queue_budget') queuePrompt=String(cp.waitPrompt || '已暂停排队。');
+        resumeLabel = queuePrompt ? '重新排队' : (cp?.humanVerification || cp?.waitReason === 'human_verification' || cp?.waitReason === 'manual_takeover')
           ? '已完成验证，继续'
           : '继续任务';
       }
+      const timing=row.kind==='mobile_task' ? this.app.control.phoneTiming(id) : undefined;
+      const queueProgress=state==='queued' ? this.app.control.liveQueueProgress(id) : '';
       const partial = state === 'running' ? this.app.control.liveLookupProgress(id) : '';
       const images = this.resolveTaskImages(id, requestId);
       out.push({
@@ -1486,8 +1491,9 @@ export class LiveWorkbench {
         ...(outcome ? { outcome } : {}),
         ...(waitingFor ? { waitingFor } : {}),
         ...(canResume ? { canResume, resumeLabel } : {}),
-        ...(choicePrompt ? {needsChoice:true, resumeLabel:'补充条件'} : {}),
-        progress: choicePrompt || (partial ? '阶段结果（仍在核对） '+partial : '') || (waitingFor ? `等待处理：${waitingFor}` : result ? result.slice(0, 140) : state),
+        ...(choicePrompt ? {needsChoice:true, resumeLabel:choicePrompt.includes('重新查询')?'重新查询':'补充条件'} : {}),
+        ...(timing ? {timing} : {}),
+        progress: queuePrompt || queueProgress || choicePrompt || (partial ? '阶段结果（仍在核对） '+partial : '') || (waitingFor ? `等待处理：${waitingFor}` : result ? result.slice(0, 140) : state),
         ...(result ? { result } : {}),
         ...(requestId ? { requestId } : {}),
         ...(taskSessionId ? { sessionId: taskSessionId } : {}),
@@ -2205,6 +2211,9 @@ export class LiveWorkbench {
         const ended = this.app.store.getTask(requestedId)?.state === 'done';
         return finalize({ok:true, taskId:requestedId, lookupReply:true,
           note:ended ? '已按要求保留当前结果并结束查询。' : '已将补充条件交给原任务继续查询。'});
+      }
+      if (cp?.waitReason === 'queue_budget') {
+        return finalize({ok:true,taskId:requestedId,note:'原查询已重新排队。'});
       }
       const detail = `已确认人工验证完成，原任务「${targetTask.title}」（${targetTask.id}）已重新进入执行队列继续处理。`;
       if (taskSid) {
