@@ -43,9 +43,13 @@ def local_rows(*words):
 class WechatScreenTests(unittest.TestCase):
     def test_only_wechat_uses_the_large_display(self):
         with patch.dict(os.environ, {}, clear=True):
-            self.assertEqual(vd.VirtualDisplay('fixture', 'display.log', package=WX).size, '1600x2900/480')
+            wechat = vd.VirtualDisplay('fixture', 'display.log', package=WX)
+            self.assertEqual(wechat.size, '1600x2900/480')
+            self.assertEqual(wechat.video_max_size, 1920)
             for package in (None, WX+'.other', 'com.autonavi.minimap'):
-                self.assertEqual(vd.VirtualDisplay('fixture', 'display.log', package=package).size, '540x1200/195')
+                display = vd.VirtualDisplay('fixture', 'display.log', package=package)
+                self.assertEqual(display.size, '540x1200/195')
+                self.assertIsNone(display.video_max_size)
 
     def test_geometry_precedence_and_validation(self):
         env = dict(PA_MOBILE_VIRTUAL_DISPLAY_SIZE='720x1600/260', PA_MOBILE_WECHAT_DISPLAY_SIZE='1080x2400/420')

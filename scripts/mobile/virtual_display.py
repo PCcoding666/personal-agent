@@ -176,6 +176,9 @@ class VirtualDisplay:
     def __init__(self, serial, log_path, size=None, scrcpy='scrcpy', *, package=None):
         self.serial, self.log_path, self.scrcpy = serial, Path(log_path), scrcpy
         self.size = resolve_virtual_display_size(size, package=package)
+        # Portal captures the native display. Only the unused scrcpy video stream
+        # needs downscaling to avoid MediaCodec retries on a large WeChat display.
+        self.video_max_size = 1920 if package == 'com.tencent.mm' else None
         self.proc = None
         self.display_id = None
         self.port = None
@@ -219,6 +222,8 @@ class VirtualDisplay:
                    # Without this HyperOS shows the keyboard of a field focused on the hidden display on the main
                    # screen, in front of whoever is using the phone. Input still reaches the field (Android 12+).
                    'display_ime_policy=hide']
+        if self.video_max_size is not None:
+            options.append(f'max_size={self.video_max_size}')
         # The server deletes its own jar on start (cleanup), so each run gets a fresh local copy.
         command = (f'cp {shlex.quote(keep)} {shlex.quote(run)} && '
                    f'CLASSPATH={shlex.quote(run)} app_process / com.genymobile.scrcpy.Server {shlex.quote(version)} '
