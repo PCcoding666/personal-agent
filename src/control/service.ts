@@ -119,6 +119,7 @@ export class ControlService {
   private checkingUnlock = false;
   private sendingUnlockNotice = new Set<number>();
   private running = new Set<string>(); // 运行中的 taskId
+  private lookupReaders = new Map<string, () => string>();
   private taskLogs = new Map<string, string[]>(); // 运行中任务的最近进度日志
   private taskCancellations = new Map<string,AbortController>();
   readonly unavailableRunners = new Map<string, string>(); // 运行时发现不可用的执行器 → 原因
@@ -233,6 +234,7 @@ export class ControlService {
   }
 
   activeWorkerTaskIds(): string[] {return [...this.running];}
+  liveLookupProgress(taskId: string): string {return this.lookupReaders.get(taskId)?.() ?? '';}
   taskProgressLogs(taskId: string): readonly string[] {return this.taskLogs.get(taskId) ?? [];}
   private queuedMobileTasks(): Task[] {
     return this.store.activeTasks(this.config.owner.id).filter(task => usesMobileNow(task) && task.state==='queued');
@@ -940,7 +942,7 @@ export class ControlService {
       outcome = await runtime.run(execTask, inbox, tools);
       if(span) this.trace.end(span,outcome.status==='failed'?(outcome.traceStatus ?? 'error'):outcome.status==='waiting_user'?'waiting_user':outcome.status==='waiting_device'?'queued':'success',outcome.status);
     } catch(e) {if(span) this.trace.end(span,'error','worker_exception'); throw e;}
-    finally{this.taskCancellations.delete(task.id);this.taskLogs.delete(task.id);}
+    finally{this.taskCancellations.delete(task.id);this.taskLogs.delete(task.id);this.lookupReaders.delete(task.id);}
     // A read-only mobile search may receive time/headcount while it is running.
     // Finish the current read safely, then consume the updated request once.
     const current=this.store.getTask(taskId);
@@ -1080,6 +1082,9 @@ export class ControlService {
     const requestId = task.requestId ?? (task.checkpoint as { requestId?: string } | undefined)?.requestId;
     return {
       publicLookupTrace: publicTraceId ? this.trace.publicLookup(publicTraceId, requestId) : undefined,
+      observeLiveLookup:task.kind==='mobile_task' && task.ownerId===this.config.owner.id && !guest &&
+        this.messageOrigin(task.id)?.liveLookup === 1
+        ? read=>{ this.lookupReaders.set(task.id,read); } : undefined,
       mobilePrivateContext:(task.kind==='mobile_task'||task.kind==='orchestrate')&&task.ownerId===this.config.owner.id&&!guest?{owner:this.profiles.scopeForOwner(),taskId:task.id}:undefined,
       recordQueue:task.kind==='mobile_task'&&task.ownerId===this.config.owner.id&&!guest
         ? queue=>recordQueue(this.store.db,task.ownerId,task.id,this.now(),queue) : undefined,
@@ -1254,9 +1259,10 @@ export class ControlService {
   }
 
   private messageOrigin(taskId: string) {
-    return this.store.db.prepare(`SELECT e.source, json_extract(e.body,'$.payload.nearbyScope') AS binding
+    return this.store.db.prepare(`SELECT e.source, json_extract(e.body,'$.payload.nearbyScope') AS binding,
+      (e.source LIKE 'lab:%' AND json_extract(e.body,'$.payload.liveLookup')=1) AS liveLookup
       FROM task_inbox i JOIN events e ON e.id=i.event_id WHERE i.task_id=? ORDER BY i.event_id LIMIT 1`).get(taskId) as
-      {source:string; binding:string|null} | undefined;
+      {source:string; binding:string|null; liveLookup:number|null} | undefined;
   }
 
   private async finishNearbyTask(task: Task, summary: string, card: NearbyCard): Promise<boolean> {

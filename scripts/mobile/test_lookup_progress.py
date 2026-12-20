@@ -174,3 +174,29 @@ class TestProgress(unittest.TestCase):
             self.assertIn('49分钟',res['partialResult'])
             self.assertFalse(res['submitted'])
             self.assertEqual(res['evidenceFrames'],['011-before-tap-point.png'])
+
+    def test_separator_misread_as_one_needs_same_frame_arrival_time(self):
+        from lookup_progress import checked_route_rows
+        for now,eta,expected in [(22*60+29,'22:59',28),(22*60+29,'00:37',128),
+                                 (23*60+48,'00:18',28),(0,'00:44',None),(0,'',None)]:
+            rows=[row('时间快119.3公里128分钟',120,200),row('预计'+eta+'到达',80,500),*CAB_OCR[1:]]
+            cleaned=checked_route_rows(rows,now)
+            p=LookupProgress(GOAL,AMAP)
+            p.observe(cab(),cleaned,'taxi')
+            p.observe(rail(),[],'rail')
+            self.assertEqual(p.ready,expected is not None)
+            if expected:
+                self.assertIn(f'打车约{expected}分钟',p.evidence())
+            self.assertNotIn('119.3公里',run.screen_text_summary(cleaned))
+        p=LookupProgress(GOAL,AMAP)
+        p.observe(cab(),rows,'taxi')
+        self.assertNotIn('128分钟',p.evidence())
+
+    def test_station_dropoff_is_retained_and_never_substitutes_another_named_stop(self):
+        for goal,ready in [(GOAL,True),(GOAL+'从P2接送区进站',False)]:
+            p=LookupProgress(goal,AMAP)
+            p.observe(cab('测试站P1快速接送区'),CAB_OCR,'taxi')
+            p.observe(rail('测试站P1快速接送区'),[],'rail')
+            self.assertEqual(p.ready,ready)
+            if ready:
+                self.assertIn('测试站P1快速接送区',p.evidence())

@@ -9,7 +9,8 @@ const state = {
   voice: null,
   voiceTimer: 0,
   reconnectTimer: 0,
-  recoveries: [],
+  retries: 0,
+  voiceUnavailable: false,
   reconnectOptions: null,
   awaitingFreshInput: false,
   deliveries: new Map(),
@@ -368,6 +369,7 @@ async function switchSession(sessionId, opts = {}) {
   if (!res.ok) return;
   const data = await res.json();
   state.deliveries.clear();
+  state.voiceUnavailable = false;
   showVoiceNotice('');
   state.activeSessionId = data.session.id;
   state.lastTurnId = Array.isArray(data.traces) && data.traces.length ? data.traces[data.traces.length - 1].turnId : null;
@@ -559,10 +561,15 @@ function trackResult(item) {
   const row = {
     item, received: performance.now(),
     transfer: Number.isFinite(transfer) && transfer >= 0 ? transfer : null,
-    enabled: state.active && state.activeProvider === 'openai-live' && $('auto-announce-toggle').checked,
+    enabled: (state.active || state.voiceUnavailable) && state.activeProvider === 'openai-live' && $('auto-announce-toggle').checked,
+    attempts: 0,
   };
   state.deliveries.set(item.id, row);
   if (state.deliveries.size > 40) state.deliveries.delete(state.deliveries.keys().next().value);
+  if (row.enabled && !state.modelReady) {
+    row.warning = state.voiceUnavailable ? '语音暂不可用' : '正在连接语音';
+    warnDelivery(row, 'offline');
+  }
 }
 
 function taskLatency(task) {
@@ -593,10 +600,10 @@ function refreshDeliveryTimes() {
   }
 }
 
-function warnDelivery(row) {
+function warnDelivery(row, status = 'timeout') {
   showVoiceNotice(`${row.warning}，请先看文字结果`, row.item.detail);
   logEvent('err', row.warning, { id: row.item.id, taskId: row.item.taskId });
-  sendClientTrace({ kind: 'voice_delivery', status: 'timeout', taskId: row.item.taskId,
+  sendClientTrace({ kind: 'voice_delivery', status, taskId: row.item.taskId,
     requestId: row.item.requestId, summary: row.warning, durationMs: Math.round(performance.now() - row.received) });
 }
 
@@ -916,10 +923,25 @@ function startProxyPcmCapture(stream, opts) {
   const ws = state.proxyWs;
   const monitor = state.voice;
   let dropped = 0;
+  let previousMicEnabled;
+  let lastCallback = -Infinity;
   processor.onaudioprocess = (ev) => {
-    if (!state.active || !state.modelReady || ws !== state.proxyWs || ws?.readyState !== WebSocket.OPEN) return;
+    if (!state.active || !state.modelReady || ws !== state.proxyWs || ws?.readyState !== WebSocket.OPEN
+        || processor !== state.pcmCaptureNode) return;
     const input = ev.inputBuffer.getChannelData(0);
     const micEnabled = state.pttMode ? (state.pttHolding && !state.muted) : !state.muted;
+    const now = performance.now();
+    const age = ev.playbackTime > 0 ? (ctx.currentTime - ev.playbackTime) * 1000 : 0;
+    // Never carry a partial microphone frame through mute, a main-thread
+    // stall, or a rate-limit pause. Muted capture keeps real-time silence.
+    if (previousMicEnabled !== micEnabled || now - lastCallback > 350) pending = new Int16Array(0);
+    previousMicEnabled = micEnabled;
+    lastCallback = now;
+    if (monitor && !monitor.accepting(ws.bufferedAmount, age)) {
+      pending = new Int16Array(0);
+      if (++dropped % 10 === 1) logEvent('vad', '已丢弃过时的麦克风输入', { dropped, age, buffered: ws.bufferedAmount });
+      return;
+    }
     const pcm16 = micEnabled
       ? downsampleToPcm16(input, ctx.sampleRate, targetRate)
       : new Int16Array(Math.max(1, Math.floor((input.length * targetRate) / ctx.sampleRate)));
@@ -930,13 +952,17 @@ function startProxyPcmCapture(stream, opts) {
     while (offset + CHUNK_SAMPLES <= merged.length) {
       const slice = merged.subarray(offset, offset + CHUNK_SAMPLES);
       offset += CHUNK_SAMPLES;
-      const age = ev.playbackTime > 0 ? (ctx.currentTime - ev.playbackTime) * 1000 : 0;
       if (monitor && !monitor.capture(ws.bufferedAmount, age)) {
         if (++dropped % 10 === 1) logEvent('vad', '已跳过积压的麦克风音频', { dropped, age, buffered: ws.bufferedAmount });
         continue;
       }
       const b64 = bytesToBase64(new Uint8Array(slice.buffer, slice.byteOffset, slice.byteLength));
-      ws.send(JSON.stringify(buildEvent(b64)));
+      try { ws.send(JSON.stringify(buildEvent(b64))); }
+      catch (err) {
+        if (monitor) recoverVoice('麦克风音频提交失败');
+        else logEvent('err', err.message);
+        return;
+      }
     }
     pending = merged.subarray(offset);
   };
@@ -1761,6 +1787,12 @@ async function handleOpenAiEvent(event) {
   }
   if (t === 'pa.audio.drop') {
     logEvent('vad', '代理已跳过积压或无效音频', event);
+    if (event.reason === 'downstream_stall' && state.voice && !state.voice.stallReported) {
+      state.voice.stallReported = true;
+      const summary = '语音回流中断，已跳过积压音频，请在恢复后重复刚才的指令。';
+      showVoiceNotice(summary);
+      sendClientTrace({ kind: 'voice_stall', status: 'error', summary, payload: { drops: event.drops } });
+    }
     return;
   }
   if (t === 'pa.ws.open') {
@@ -1768,30 +1800,18 @@ async function handleOpenAiEvent(event) {
     return;
   }
   if (t === 'pa.ws.closed' || t === 'session.closed') {
-    if (event.code && event.code !== 1000 && state.modelReady) {
-      recoverVoice('语音连接异常关闭');
-      return;
-    }
-    flushOpenAiUserTranscript();
-    flushOpenAiAssistantTranscript();
     logEvent('model', `← [GPT-Live WS] 连接已关闭 (code=${event.code ?? 1000} ${event.reason || ''})`, event);
-    if (event.reason && event.code !== 1000) {
-      const tid = sendClientTrace({
-        kind: 'ws_close',
-        status: 'error',
-        summary: `GPT-Live WS 异常关闭 (${event.code}): ${String(event.reason).slice(0, 140)}`,
-        payload: event,
-      });
-      const el = appendMessage('system', 'GPT-Live 连接关闭', `${event.code}: ${event.reason}`);
-      attachTurnBadge(el, tid, 'ws-err', 'err');
-    }
-    if (state.active) stopCall(Boolean(event.code && event.code !== 1000));
+    // A failed upstream handshake also closes the LOCAL socket normally.
+    // Only stopCall (or switching sessions) is an intentional local hangup.
+    recoverVoice(state.modelReady ? '语音连接断开' : '上游语音建连失败');
     return;
   }
   if (t === 'session.started' || t === 'session.created') {
+    if (state.modelReady) return;
     state.modelReady = true;
     state.mediaStarted = true;
     state.voice.readyAt = performance.now();
+    if (state.awaitingFreshInput) restoreVoiceResults();
     setBadge('通话中（GPT-Live-1.2 WS 代理）', 'ready');
     flushPendingAnnouncement();
     setSpeaking(state.pttMode ? '按住空格说话' : '正在聆听', state.pttMode ? '' : 'live');
@@ -1804,6 +1824,7 @@ async function handleOpenAiEvent(event) {
   if (t === 'session.output_audio.delta' || t === 'response.audio.delta') {
     const audioB64 = typeof event.delta === 'string' ? event.delta : (typeof event.audio === 'string' ? event.audio : '');
     if (audioB64) {
+      if (state.voice) state.voice.stallReported = false;
       state.voice?.audio(audioB64.length * 0.75 / 48);
       playPcmAudio(audioB64, 24000);
       logEvent('model', `← [GPT-Live] audio delta (${audioB64.length} b64 chars)`, null, { isDelta: true, isAudioChunk: true });
@@ -1931,6 +1952,10 @@ async function handleOpenAiEvent(event) {
       else showVoiceNotice('语音上传受限，部分声音可能遗漏，请重复刚才的指令。');
       return;
     }
+    if (['upstream_ws_error', 'upstream_connect_failed'].includes(event.error?.code)) {
+      recoverVoice('上游语音连接异常');
+      return;
+    }
     const el = appendMessage('system', 'GPT-Live 错误', detail);
     attachTurnBadge(el, tid, 'err', 'err');
     return;
@@ -2001,6 +2026,10 @@ function flushPendingAnnouncement() {
   if (!state.active || !state.modelReady || !state.pendingAnnounce) return;
   if (state.responseInFlight || state.userSpeaking) return;
   if (!$('auto-announce-toggle').checked) {
+    for (const item of state.pendingAnnouncements) {
+      const row = state.deliveries.get(item.id);
+      if (row) row.ended = true;
+    }
     state.pendingAnnounce = false;
     state.pendingAnnouncements = [];
     return;
@@ -2034,6 +2063,7 @@ function flushPendingAnnouncement() {
         const text = `${prefix}${item.title}：${item.detail}`.slice(0, 1200);
         sendModelEvent({ type: 'session.commentary.append', delegation_id: null, content: text });
         const row = state.deliveries.get(item.id);
+        if (row) row.attempts++;
         state.voice?.sent(row?.enabled ? [row] : []);
         state.pendingAnnouncements.shift();
         logEvent('pa', '[GPT-Live WS] 已提交 PA 通知，等待回执', { id: item.id, taskId: item.taskId });
@@ -2230,41 +2260,74 @@ function endVoiceConnection(reason) {
   try { old?.close(1000, reason); } catch { /* ignore */ }
 }
 
-function recoverVoice(reason) {
-  if (!state.active || !state.voice || state.reconnectTimer) return;
+// Rebuild from the current session's bounded result history, not from the
+// model transcript or the user's requests. Only commentary may be retried.
+function restoreVoiceResults() {
+  const pending = [];
   const now = performance.now();
-  state.recoveries = state.recoveries.filter((at) => now - at < 60000);
-  if (state.recoveries.length >= 2) {
-    appendMessage('system', '语音暂不可用', '一分钟内已尝试恢复两次，请稍后手动开始通话。后台任务继续执行，结果可在任务板查看。');
-    stopCall(true);
-    return;
+  const latest = new Map();
+  for (const row of state.deliveries.values()) {
+    if (row.item.taskId) latest.set(row.item.taskId, row.item.id);
   }
-  state.recoveries.push(now);
-  logEvent('err', `[GPT-Live] ${reason}，重建语音连接`, { attempt: state.recoveries.length });
-  sendClientTrace({ kind: 'voice_reconnect', status: 'retry', summary: reason });
+  for (const row of state.deliveries.values()) {
+    if (!row.enabled || row.ended || row.ack != null || row.subtitle != null || row.attempts >= 2) continue;
+    if (row.item.kind === 'task_wait' && row.item.taskId && latest.get(row.item.taskId) !== row.item.id) continue;
+    if (now - row.received > 120000 || !$('auto-announce-toggle').checked) {
+      row.ended = true;
+      continue;
+    }
+    if (row.item.sessionId && row.item.sessionId !== state.activeSessionId) continue;
+    pending.push(row.item);
+  }
+  state.pendingAnnouncements = pending;
+  state.pendingAnnounce = pending.length > 0;
+}
+
+const VOICE_RETRY_DELAYS = [500, 2000, 5000, 10000, 20000];
+
+function recoverVoice(reason) {
+  if (!state.active || !state.reconnectOptions || state.reconnectTimer) return;
+  const now = performance.now();
+  // Do not reset on session.started alone: a flapping upstream can repeatedly
+  // handshake successfully and then deliver no media.
+  if (state.voice?.readyAt != null && now - state.voice.readyAt >= 60000
+      && state.voice.audioMs >= 30000) state.retries = 0;
+  const delay = VOICE_RETRY_DELAYS[state.retries];
   // Never turn half a sentence or an old delegation into a new task.
   clearPendingSidecar();
   flushOpenAiUserTranscript({ skipSidecar: true });
   flushOpenAiAssistantTranscript();
   state.awaitingFreshInput = true;
+  state.lastDispatchedMsgAt = Date.now();
   endVoiceConnection('voice_recovery');
   for (const row of state.deliveries.values()) {
-    if (row.enabled && row.subtitle == null && !row.warning) {
+    if (row.enabled && !row.ended && row.subtitle == null && !row.warning) {
       row.warning = '语音连接中断';
-      warnDelivery(row);
+      warnDelivery(row, 'offline');
     }
   }
-  setBadge('正在恢复语音…', 'connecting');
+  if (delay == null) {
+    sendClientTrace({ kind: 'voice_reconnect', status: 'failed', summary: reason });
+    appendMessage('system', '语音暂不可用', '自动重连已用尽，请稍后重新开始通话。后台任务继续执行，结果会显示在这里和任务板。');
+    stopCall(true, true);
+    return;
+  }
+  state.retries++;
+  logEvent('err', `[GPT-Live] ${reason}，重建语音连接`, { attempt: state.retries, delay });
+  sendClientTrace({ kind: 'voice_reconnect', status: 'retry', summary: reason,
+    payload: { attempt: state.retries, delay } });
+  setBadge(`正在恢复语音（${state.retries}/${VOICE_RETRY_DELAYS.length}）…`, 'connecting');
   setSpeaking('恢复中');
+  const options = state.reconnectOptions;
   state.reconnectTimer = setTimeout(() => {
+    if (!state.active || options !== state.reconnectOptions) return;
     state.reconnectTimer = 0;
-    if (!state.active || !state.reconnectOptions) return;
-    try { openProxySocket(state.reconnectOptions); }
+    try { openProxySocket(options); }
     catch (err) {
       logEvent('err', `恢复语音失败：${err.message}`);
-      stopCall(true);
+      recoverVoice('语音代理建连失败');
     }
-  }, state.recoveries.length === 1 ? 500 : 2000);
+  }, delay);
 }
 
 function openProxySocket({ isOpenAi, model, voice }) {
@@ -2310,11 +2373,12 @@ function openProxySocket({ isOpenAi, model, voice }) {
   ws.onerror = () => {
     if (ws !== state.proxyWs) return;
     logEvent('err', `[${tag}] 本地代理 WebSocket 异常`);
+    if (isOpenAi) recoverVoice('本地语音代理异常');
   };
   ws.onclose = (ev) => {
     if (state.active && ws === state.proxyWs) {
       logEvent('model', `[${tag}] 本地代理已断开 (code=${ev.code})`);
-      if (isOpenAi && ev.code !== 1000 && (state.modelReady || state.recoveries.length)) recoverVoice('本地语音代理断开');
+      if (isOpenAi) recoverVoice('本地语音代理断开');
       else stopCall(ev.code !== 1000);
     }
   };
@@ -2347,6 +2411,7 @@ async function startCall() {
   state.pttMode = $('ptt-toggle').checked;
   state.pttHolding = false;
   state.abortCtl = new AbortController();
+  const call = state.abortCtl;
 
   $('btn-start').disabled = true;
   $('btn-stop').disabled = false;
@@ -2357,27 +2422,38 @@ async function startCall() {
   try {
     const isGemini = provider === 'gemini-live';
     const isOpenAi = provider === 'openai-live';
-    state.localAudioStream = await navigator.mediaDevices.getUserMedia({
+    const audioStream = await navigator.mediaDevices.getUserMedia({
       audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
       video: false,
     });
+    if (call.signal.aborted) {
+      audioStream.getTracks().forEach((t) => t.stop());
+      return;
+    }
+    state.localAudioStream = audioStream;
     syncMicTrackEnabled();
     startMicMeter(state.localAudioStream);
 
     const shareScreen = $('screen-toggle').checked;
     if (shareScreen) {
-      state.localScreenStream = await navigator.mediaDevices.getDisplayMedia({
+      const screenStream = await navigator.mediaDevices.getDisplayMedia({
         video: { frameRate: { ideal: 1, max: 2 }, width: { ideal: 960 } },
         audio: false,
       });
+      if (call.signal.aborted) {
+        screenStream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      state.localScreenStream = screenStream;
     }
 
     if (isGemini || isOpenAi) {
       const options = { isOpenAi, model, voice };
       if (isOpenAi) {
         state.reconnectOptions = options;
-        state.recoveries = [];
-        state.awaitingFreshInput = false;
+        state.retries = 0;
+        state.awaitingFreshInput = state.voiceUnavailable;
+        state.voiceUnavailable = false;
         state.voiceTimer = setInterval(() => {
           refreshDeliveryTimes();
           const problem = state.voice?.problem();
@@ -2459,6 +2535,7 @@ async function startCall() {
     startWebRtcStats();
     void refreshDebugSnapshot();
   } catch (err) {
+    if (call.signal.aborted) return;
     const tid = sendClientTrace({ kind: 'connect_error', status: 'error', summary: `建连失败：${err.message}`, payload: { provider, model, error: err.message } });
     logEvent('err', `建连失败 (${tid})：${err.message}`);
     const el = appendMessage('system', '建连失败', err.message);
@@ -2467,8 +2544,8 @@ async function startCall() {
   }
 }
 
-function stopCall(isError = false) {
-  flushOpenAiUserTranscript();
+function stopCall(isError = false, allowRecovery = false) {
+  flushOpenAiUserTranscript({ skipSidecar: true });
   flushOpenAiAssistantTranscript();
   clearPendingSidecar();
   state.active = false;
@@ -2480,9 +2557,11 @@ function stopCall(isError = false) {
   clearTimeout(state.reconnectTimer);
   state.voiceTimer = state.reconnectTimer = 0;
   state.reconnectOptions = null;
+  state.voiceUnavailable = allowRecovery;
   state.pendingAnnounce = false;
   state.pendingAnnouncements = [];
   for (const row of state.deliveries.values()) {
+    if (!allowRecovery) row.ended = true;
     if (row.enabled && row.subtitle == null && !row.warning) row.warning = '语音已结束';
   }
   refreshDeliveryTimes();
@@ -2566,7 +2645,7 @@ function connectSse() {
       if (state.bootId && info.bootId && info.bootId !== state.bootId) {
         const banner = $('stale-banner');
         if (banner) banner.hidden = false;
-        logEvent('err', `检测到 8799 后端已重启 (${state.bootId} → ${info.bootId})，请刷新页面加载新版前端`);
+        logEvent('err', `检测到 ${location.host} 后端已重启 (${state.bootId} → ${info.bootId})，请刷新页面加载新版前端`);
       } else if (!state.bootId && info.bootId) {
         state.bootId = info.bootId;
       }
@@ -2599,6 +2678,7 @@ function connectSse() {
       void refreshSessionsListOnly();
       return;
     }
+    if (state.deliveries.has(item.id)) return;
     logEvent('pa', `PA 事件 [${item.kind}] ${item.title}`, item);
     if (item.kind === 'task_started') state.lastDispatchedMsgAt = Date.now();
     trackResult(item);
@@ -2625,7 +2705,7 @@ function connectSse() {
         ? `（同时已在页面贴出 ${item.images.length} 张关键截图：${item.images.map((i) => i.label).join('、')}，可顺口提醒用户看图）`
         : '';
       state.pendingAnnouncements.push({ ...item, detail: `${item.detail}${imgHint}` });
-      if (state.pendingAnnouncements.length > 5) state.pendingAnnouncements.shift();
+      if (state.pendingAnnouncements.length > (state.activeProvider === 'openai-live' ? 40 : 5)) state.pendingAnnouncements.shift();
       state.pendingAnnounce = true;
       flushPendingAnnouncement();
     }

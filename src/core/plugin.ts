@@ -126,6 +126,8 @@ export interface WorkerTools {
   /** Persist a step's identity before starting any external work, including the first submission. */
   checkpointStep?(checkpoint: unknown): boolean;
   mobileSignal?: AbortSignal;
+  /** Live owner-only readout. The reader rechecks privacy on each poll. */
+  observeLiveLookup?: (read: () => string) => void;
   /** 访客发起的任务：手机上只读，不取号，不操作“手机当前应用”，提示里不出现设备标识。 */
   guestTask?: boolean;
   /** 访客任务可以打开的应用包名；owner 的任务不设。 */

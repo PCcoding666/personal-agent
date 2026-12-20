@@ -52,6 +52,7 @@ export function writeActionLabel(action: MobileWriteAction): string {
 }
 
 export interface MobileRequest extends Omit<MobileOptions, 'run'> {
+  liveLookup?: true;
   traceId?: string;
   requestId?: string;
   goal: string;
@@ -186,7 +187,8 @@ export interface MobileResult {
   remainingApps?: string[];
 }
 
-export async function runMobile(request: MobileRequest, progress?: (text: string) => void): Promise<MobileResult> {
+export async function runMobile(request: MobileRequest, progress?: (text: string) => void,
+                                observeLiveLookup?: (read: () => string) => void): Promise<MobileResult> {
   if (!request.device) throw new Error('未选择手机，请配置 mobile.device 或使用 --device');
   if (!Number.isInteger(request.maxSteps) || request.maxSteps < 1 || request.maxSteps > 80) throw new Error('mobile.maxSteps 必须为 1–80');
   if (!Number.isFinite(request.timeoutSec) || request.timeoutSec < 10 || request.timeoutSec > 1800) throw new Error('mobile.timeoutSec 必须为 10–1800');
@@ -248,6 +250,19 @@ export async function runMobile(request: MobileRequest, progress?: (text: string
     const timer = setTimeout(() => { timedOut = true; killRunner('SIGKILL'); }, (request.timeoutSec + 20) * 1000);
     child.stdout.on('data', (b) => { out = (out + b).slice(-1_000_000); });
     const privateMarker = join(artifactDir, PRIVATE_MOBILE_EVIDENCE);
+    // Read only this attempt's atomic, structured checkpoint. Never recover text
+    // from arbitrary subprocess output, logs, a prior attempt or a protected run.
+    const canStage = request.liveLookup && request.scenario === 'generic_mobile' && request.mode === 'preview' &&
+      !request.preparingWrite && !request.writeAction && !request.privateFormOnly && !publicPayload.privateViewOnly &&
+      !request.currentApp && !request.allowedPackages && !request.switchApps?.length && !request.switchAppNames?.length;
+    const stage = () => {
+      if (!canStage || evidenceHidden || holdActive || signal?.aborted || existsSync(holdFile) || existsSync(privateMarker)) return;
+      const row = readArtifactJson(join(artifactDir, 'lookup-progress.json'));
+      if (row?.runId !== publicPayload.runId || !Number.isSafeInteger(row.steps) || row.steps < 0 ||
+          typeof row.partialResult !== 'string' || !row.partialResult.trim()) return;
+      return {partialResult:redact(row.partialResult).slice(0,640), steps:row.steps as number};
+    };
+    if (canStage) observeLiveLookup?.(()=>stage()?.partialResult ?? '');
     child.stderr.on('data', (b) => {
       if (holdActive || existsSync(holdFile)) {
         if (!holdActive) {
@@ -291,6 +306,14 @@ export async function runMobile(request: MobileRequest, progress?: (text: string
       const slowest=trajectory.slowest.find((s:any)=>!['run','orchestration'].includes(s.phase));
       if (slowest) progress?.(`轨迹最慢阶段：${slowest.phase}/${slowest.name} ${Math.round(slowest.durationMs)}毫秒；错误阶段${trajectory.failed.length}，规则拒绝${trajectory.policyBlocked.length}，未结束${trajectory.unfinished.length}`);
       // The timer counts awake time only, so a sleep usually shows up here as a late timeout.
+      if (timedOut) {
+        const partial = stage();
+        if (partial) return accept({
+          ...partial, status:'waiting_user', waitReason:'call_user', submitted:false, artifactDir,
+          device:request.device, model:request.model, scenario:request.scenario, requestId,
+          summary:partial.partialResult+'本轮超时。请补充还要核对的条件，或回复“仅看已有结果”。',
+        });
+      }
       if (timedOut) return reject(new Error(`${(lastMacWake() ?? 0) > startedAt ? MAC_SLEPT : ''}手机任务超时，执行结果不明，请先查看手机再决定下一步。证据：${artifactDir}`));
       const onPrivateScreen=holdActive||existsSync(holdFile);
       try {

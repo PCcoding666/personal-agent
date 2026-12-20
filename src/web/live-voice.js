@@ -11,6 +11,7 @@ export class LiveVoiceMonitor {
     this.firstAudio = null;
     this.lastAudio = null;
     this.audioMs = 0;
+    this.audioWindow = [];
     this.receipts = [];
     this.responses = [];
     this.pauseUntil = 0;
@@ -18,11 +19,15 @@ export class LiveVoiceMonitor {
     this.nextCapture = 0;
   }
 
+  accepting(buffered, ageMs) {
+    return this.now() >= this.pauseUntil && ageMs <= 350 && buffered < 3 * 6500;
+  }
+
   capture(buffered, ageMs) {
     const now = this.now();
     // ScriptProcessor callbacks can arrive back-to-back after a main thread stall.
     // Allow normal callback jitter, but no accumulating credit for time asleep.
-    if (now < this.pauseUntil || ageMs > 350 || buffered >= 3 * 6500 || now + 100 < this.nextCapture) return false;
+    if (!this.accepting(buffered, ageMs) || now + 100 < this.nextCapture) return false;
     this.nextCapture = Math.max(now, this.nextCapture) + 100;
     return true;
   }
@@ -30,6 +35,7 @@ export class LiveVoiceMonitor {
   rateLimited() {
     const now = this.now();
     this.pauseUntil = now + 500;
+    this.nextCapture = this.pauseUntil;
     const repeated = now - this.lastRateError < 5000;
     this.lastRateError = now;
     return repeated;
@@ -90,7 +96,15 @@ export class LiveVoiceMonitor {
     if (this.receipts.length && now - this.receipts[0].at >= 10000) return '语音回执超时';
     this.responses = this.responses.filter((entry) => now - entry.at < 10000);
     if (this.firstAudio == null) return now - this.readyAt >= 12000 ? '未收到语音流' : '';
-    if (now - this.lastAudio >= STALL_MS || now - this.firstAudio - this.audioMs >= STALL_MS) return '语音流滞后超过 8 秒';
+    // A whole-call deficit counts every deliberately discarded frame forever.
+    // Only compare media progress over a recent window. Keep a separate gap
+    // detector so a previously buffered burst cannot hide an actual outage.
+    const samples = this.audioWindow;
+    if (!samples.length) samples.push({ at: this.firstAudio, ms: 0 });
+    if (now - samples.at(-1).at >= 250) samples.push({ at: now, ms: this.audioMs });
+    while (samples.length > 1 && now - samples[1].at >= 20000) samples.shift();
+    const lag = now - samples[0].at - (this.audioMs - samples[0].ms);
+    if (now - this.lastAudio >= STALL_MS || lag >= STALL_MS) return '语音流滞后超过 8 秒';
     return '';
   }
 }

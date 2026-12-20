@@ -8,6 +8,8 @@ import re
 import unicodedata
 from collections import deque
 
+from dining_progress import CATEGORY, DiningProgress
+
 
 class LookupStop(RuntimeError):
     """Stop before a gesture when evidence is sufficient or input is needed."""
@@ -88,7 +90,7 @@ class DeadlockDetector:
             raise DeadlockDetected('页面持续没有新信息，已停止重复操作。')
 
 
-def restaurants(rows, ratings):
+def restaurants(rows, ratings, cuisine=''):
     """Join OCR only inside a single title + rating + distance band."""
     for text, x, y, h in rows:
         match = re.search(r'([1-5]\.\d)(?:\d+(?:\.\d+)?万?条)?人均[¥￥]?(\d+)', text)
@@ -98,13 +100,41 @@ def restaurants(rows, ratings):
                  and 3 <= len(s) <= 42 and re.search('[一-龥]', s) and not re.search(r'优惠|领券|¥|团购|人均', s)]
         distances = {m[0] for s, left, top, _ in rows if abs(top-y) < h*.65 and left >= x-h
                      if (m := re.search(r'\d+(?:\.\d+)?(?:km|m|米|公里)$', s))}
-        if len(names) == 1 and len(distances) == 1:
+        if len(names) == 1 and len(distances) == 1 and (cuisine in names[0] or cuisine in text):
             yield names[0], match[1], distances.pop(), match[2]
 
 
 def ocr_lines(rows):
     return [(compact(row['text']), row['box'][0], row['box'][1], max(1, row['box'][3]-row['box'][1]))
             for row in rows if row.get('confidence', 0) >= .3]
+
+
+def checked_route_rows(rows, captured_minute):
+    """Amap's thin separators sometimes OCR as digits: 公里|28分钟 → 公里128分钟.
+
+    Compare both possible readings with the arrival clock on the same frame.
+    Never trim a real leading 1 on the basis of journey length alone.
+    """
+    arrivals = set()
+    for row in rows:
+        eta = re.search(r'预计([01]?\d|2[0-3]):([0-5]\d)到达', compact(row['text']))
+        if eta and row.get('confidence', 0) >= .3:
+            arrivals.add((int(eta[1])*60 + int(eta[2]) - captured_minute) % 1440)
+    result = []
+    for row in rows:
+        raw = compact(row['text'])
+        ambiguous = re.search(r'(?:公里|km)(1\d{1,2})分钟', raw)
+        if not ambiguous:
+            result.append(row)
+            continue
+        minutes = ambiguous[1]
+        # Arrival estimates include a small pickup allowance. Do not infer a
+        # duration solely from an ETA, or feed a corrupted distance to the LLM.
+        valid = {int(n) for n in (minutes, minutes[1:]) if int(n) > 0 and
+                 len(arrivals) == 1 and abs(next(iter(arrivals))-int(n)) <= 4}
+        if len(valid) == 1:
+            result.append({**row, 'text': f'行程约{valid.pop()}分钟'})
+    return result
 
 
 class LookupProgress:
@@ -114,8 +144,7 @@ class LookupProgress:
         self.route = (package == 'com.autonavi.minimap' and '地铁' in goal and '打车' in goal)
         self.dining = package == 'com.sankuai.meituan' and bool(re.search('评分|人均|餐厅|招牌菜|差评', goal))
         self.ranking = package == 'com.taobao.taobao' and '榜' in goal
-        threshold = re.search(r'([1-5]\.\d)分?(?:以上|及以上|起)', self.goal)
-        self.min_rating = float(threshold[1]) if threshold else 0
+        self.menu = DiningProgress(self.goal) if self.dining else None
         self.stores = {}
         self.board = ''
         self.legs = {}
@@ -137,23 +166,35 @@ class LookupProgress:
     def observe(self, ui, rows, frame):
         self.page = None
         if self.disabled or (ui.phone_state or {}).get('packageName') != self.package:
+            if self.menu:
+                self.menu.active = None
             return
         items = labels(ui)
         before = self.facts.copy()
         lines = ocr_lines(rows)
         if self.route:
             self._route(items, lines)
-        elif self.dining and '离我最近' in items:
-            for name, rating, distance, price in restaurants(lines, items):
-                if (float(rating) < self.min_rating or re.search(r'[ァ-ヶ/\\]', name)
-                        or name.count('(') != name.count(')')):
-                    continue
-                self.stores[name] = f'{name} {rating}分、{distance}、人均{price}元'
-                self.facts.add(('store', name, rating, price))
-            # Even if a title is clipped, a new rated list is useful progress.
-            if any(re.fullmatch(r'[1-5]\.\d', s) for s in items):
-                identity = [s for s in items if re.search(r'^[1-5]\.\d$|人均|人气榜|好评榜|[馆店厅]$|\d+(?:m|米)$', s)]
-                self.facts.add(('list', digest('|'.join(identity))))
+        elif self.menu:
+            # Only the category node's own selection flag is relevant. Parent
+            # guard labels contain unrelated descendants; never parse as menu text.
+            selected = {t for e in (getattr(ui, 'elements', None) or []) if CATEGORY.fullmatch(t := compact(e.get('text')))
+                        and '已选中' in (e.get('guardLabel') or '')}
+            self.page = self.menu.observe(items, selected, self.facts, getattr(ui, 'elements', None) or [])
+            if self.menu.sufficient():
+                if self.menu.plural:
+                    self.question = '已核实一家店。请告诉我还想查哪家，或回复“仅看已有结果”。'
+                else:
+                    self.ready = True
+            if '离我最近' in items:
+                for name, rating, distance, price in restaurants(lines, items, self.menu.cuisine):
+                    if not self.menu.accepts(name, rating, distance):
+                        continue
+                    self.stores[name] = f'{name} {rating}分、{distance}、人均{price}元'
+                    self.facts.add(('store', name, rating, price))
+                # Even if a title is clipped, a new rated list is useful progress.
+                if any(re.fullmatch(r'[1-5]\.\d', s) for s in items):
+                    identity = [s for s in items if re.search(r'^[1-5]\.\d$|人均|人气榜|好评榜|[馆店厅]$|\d+(?:m|米)$', s)]
+                    self.facts.add(('list', digest('|'.join(identity))))
         elif self.ranking:
             if any('本榜单第' in s for s in items):
                 board = next((s for s, _, _, _ in lines if re.fullmatch(r'[\w·]{2,25}(?:好评|热销|人气)榜', s)), '')
@@ -182,6 +223,11 @@ class LookupProgress:
         else:
             return
         dest = re.sub(r'\([^()]{1,15}(?:口|站)\)$', '', end)
+        # The route selector can append a numbered drop-off to a station.
+        # Retain it in the quoted endpoint, only normalise the station for
+        # comparison when the caller did not specify a different entrance.
+        if not re.search(r'进站口|出站口|接送区|停车场|[Pp]\d+', self.goal):
+            dest = re.sub(r'(?<=站)P\d+(?:快速)?接送区$', '', dest)
         if not start or len(dest) < 2 or dest not in self.goal or len(start)>40 or len(end)>45:
             return
         if self.destination and self.destination != dest:
@@ -193,7 +239,7 @@ class LookupProgress:
         if mode in self.legs and self.legs[mode][:2] != (start, end):
             del self.legs[mode]
         if mode == 'taxi':
-            times = {m[1] for s,_,_,_ in lines if (m := re.search(r'(?:公里|km)[|丨/·]?(\d{1,3})分钟', s))}
+            times = {m[1] for s,_,_,_ in lines if (m := re.search(r'(?:行程约|(?:公里|km)(?:[|丨/·]|(?!1\d)))(\d{1,3})分钟', s))}
             fares = {m[0] for s,x,y,h in lines if (m := re.fullmatch(r'\d+(?:\.\d+)?[-~至]\d+(?:\.\d+)?元', s))
                      and any('特惠快车' in title and left < x and abs(top-y)<h for title,left,top,_ in lines)}
             if len(times)==len(fares)==1:
@@ -223,6 +269,15 @@ class LookupProgress:
             if len(parts)>1 and self.legs['metro'][:2] != self.legs['taxi'][:2]:
                 parts.append('两页标注的起终点有差异，时间和价格仅供参考')
             return '；'.join(parts)+'。'
+        if self.menu and self.menu.matches():
+            if self.ready:
+                return self.menu.summary(True) + '。'
+            names = {store.name for store in self.menu.matches()}
+            extra = [info for name, info in self.stores.items() if name not in names]
+            summary = self.menu.summary(False) + '。'
+            if extra:
+                summary += '其他列表候选有' + '；'.join(extra[:3]) + '。'
+            return '已核实的部分信息（未核齐全部条件）' + summary
         if self.stores:
             return '列表候选（未核齐全部条件）' + '；'.join(list(self.stores.values())[:6]) + '。'
         if self.board:
@@ -240,7 +295,9 @@ class LookupProgress:
         elif self.ranking:
             prompt = '请指定要查的榜单名称，或回复“仅看已有结果”。'
         elif self.dining:
-            missing = '还没核实招牌菜。' if '招牌菜' in self.goal else '还没核实差评。' if '差评' in self.goal else ''
+            missing = '还没核实差评。' if '差评' in self.goal else ''
+            if '招牌菜' in self.goal and not any(store.dishes or store.signatures for store in self.menu.matches()):
+                missing += '还没核实招牌菜。'
             prompt = missing + '请指定一家店继续查，或回复“仅看已有结果”。'
         elif self.route:
             missing = '、'.join(label for key,label in [('taxi','打车'),('metro','地铁')] if key not in self.legs)

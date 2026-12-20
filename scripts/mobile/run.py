@@ -13,11 +13,13 @@ import time
 import unicodedata
 from typing import ClassVar
 from contextlib import nullcontext
-from portal_availability import install_guarded_http_reader, read_ui, require_unlocked, screen_lock_state, validate_tree, ScreenUnlockWait
+from portal_availability import (install_guarded_http_reader, read_ui, require_unlocked, screen_lock_state,
+                                 validate_tree, validate_visible_tree, ScreenUnlockWait, TransitionalTree)
 from mobile_trace import Trajectory, reason_code, PolicyRejection, HumanVerification, ManualTakeover, DeviceConnectionError, DeviceLinkLost, is_connection_error, error_cause_chain
 from private_input import PrivateInput, PrivateHandoff
 from mobile_transport import choose_adb
-from lookup_progress import DeadlockDetected, DeadlockDetector, LookupProgress, LookupStop, labels as lookup_labels
+from lookup_budget import LookupBudget, check_lookup
+from lookup_progress import DeadlockDetected, DeadlockDetector, LookupProgress, LookupStop, checked_route_rows, labels as lookup_labels
 
 from policy import (APP_PRIVACY_CONSENT_INSTRUCTION, BUTTON_LABEL_MAX, GENERIC_PROTECTED,
                     HARD_PAYMENT_BLOCK, PRICE_OR_COUNT, PROTECTED, PROTECTED_REFUSAL,
@@ -412,6 +414,11 @@ async def ocr_screen(path):
     return ocr_pixels(await recognize(path), width, height)
 
 
+def route_rows(rows, png):
+    captured = time.localtime(png.stat().st_mtime)
+    return checked_route_rows(rows, captured.tm_hour * 60 + captured.tm_min)
+
+
 def screen_text_summary(rows, captured=True):
     """What read_screen_text tells the model: drawn text top to bottom with rough positions."""
     if not captured:
@@ -607,10 +614,42 @@ class ScreenshotCache:
         self._entry = None
         self._raw_screenshot = driver.screenshot
         self._active_span = False
+        self.model_package = None
+        self._pending_tree = None
 
     def invalidate(self):
         self.epoch += 1
         self._entry = None
+        self._pending_tree = None
+
+    def _offer_model_tree(self, tree, display):
+        # FastAgent asks for screenshot() and then get_state(). Its privacy
+        # guard has just read an unfiltered post-capture tree. Pass it once
+        # to that same model observation, never to a tool or final check.
+        if self.model_package and display and tree is not None:
+            self._pending_tree = (asyncio.current_task(), self.epoch, display, self.clock(), tree)
+
+    def take_model_tree(self, *, fresh=False):
+        pending, self._pending_tree = self._pending_tree, None
+        if fresh or not pending:
+            return None
+        self.latch.ensure()
+        task, epoch, display, observed_at, data = pending
+        private = self.private_input
+        if (task is not asyncio.current_task() or epoch != self.epoch
+                or display != getattr(self.driver, 'display_id', None)
+                or not 0 <= self.clock() - observed_at <= min(0.25, self.ttl_sec)
+                or private is None or private.protected or private.screenshot_changed
+                or data.get('degraded') is True or 'snapshotAgeMs' in data):
+            return None
+        try:
+            validate_tree(data)
+            validate_visible_tree(data)
+        except (ValueError, TransitionalTree):
+            return None
+        if data['phone_state']['packageName'] != self.model_package or private.fields(data):
+            return None
+        return data
 
     def _tree_matches_clean(self, data, expected_sig):
         sig = ui_tree_signature(data)
@@ -643,12 +682,14 @@ class ScreenshotCache:
         finally:
             INTERNAL_TREE_CHECK.reset(token)
 
-    async def capture(self, *args, known_tree=None, fresh=False, inside_span=False, **kwargs):
+    async def capture(self, *args, known_tree=None, fresh=False, inside_span=False, for_model=False, span=None, **kwargs):
+        self._pending_tree = None
         self.latch.ensure()
         if self.private_input is not None and self.private_input.protected:
             self.invalidate()
             return await self._call_raw(*args, inside_span=inside_span, **kwargs)
-        call_key = (args, tuple(sorted(kwargs.items())))
+        display = getattr(self.driver, 'display_id', None)
+        call_key = (display, args, tuple(sorted(kwargs.items())))
         entry = self._entry
         if not fresh and entry is not None:
             ep, expected_sig, entry_key, image, captured_at = entry
@@ -657,6 +698,10 @@ class ScreenshotCache:
                 self.latch.ensure()
                 if (ep == self.epoch and (self.clock() - captured_at) <= self.ttl_sec
                         and self._tree_matches_clean(tree, expected_sig)):
+                    if for_model and known_tree is None:
+                        self._offer_model_tree(tree, display)
+                    if span is not None:
+                        span.row['cacheHit'] = True
                     return image
         start_epoch = self.epoch
         try:
@@ -665,12 +710,15 @@ class ScreenshotCache:
             self.invalidate()
             raise
         capture_finished = self.clock()
-        if (self.epoch == start_epoch and image and not tiny_image(image)
+        if (self.epoch == start_epoch and display == getattr(self.driver, 'display_id', None)
+                and image and not tiny_image(image)
                 and (self.private_input is None or not self.private_input.protected)):
             clean_tree = getattr(self.private_input, 'last_clean_tree', None) if self.private_input is not None else None
             sig = ui_tree_signature(clean_tree)
             if sig is not None:
                 self._entry = (start_epoch, sig, call_key, image, capture_finished)
+                if for_model:
+                    self._offer_model_tree(clean_tree, display)
             else:
                 self._entry = None
         else:
@@ -679,7 +727,7 @@ class ScreenshotCache:
 
     def install(self):
         async def wrapped_screenshot(*args, **kwargs):
-            return await self.capture(*args, **kwargs)
+            return await self.capture(*args, for_model=True, **kwargs)
         self.driver.screenshot = wrapped_screenshot
         for method_name in self.MUTATING_METHODS:
             original = getattr(self.driver, method_name, None)
@@ -972,22 +1020,27 @@ class RestrictedProvider:
 
     def __getattr__(self, name): return getattr(self.provider, name)
 
-    async def get_state(self):
-        with self.latch.trace.span("observe","get_state") if self.latch.trace else nullcontext():
-            return await self._get_state()
+    async def get_state(self, *, fresh=False):
+        with self.latch.trace.span("observe","get_state") if self.latch.trace else nullcontext() as span:
+            data = self.screenshot_cache.take_model_tree(fresh=fresh) if self.screenshot_cache else None
+            if data is not None and span is not None:
+                span.row['source'] = 'screenshot_guard'
+            return await self._get_state(data)
 
-    async def _get_state(self):
+    async def _get_state(self, data=None):
         while True:
-            ui = await self._read_state()
+            ui = await self._read_state(data)
             if ui is not None: return ui
+            data = None
 
-    async def _read_state(self):
+    async def _read_state(self, data=None):
         self.latch.ensure()
         self.last_raw_tree = None
         try:
             print('PA_PROGRESS 正在读取目标应用界面', file=sys.stderr, flush=True)
             options = {'filter': False} if self.private_input else {}
-            data = await read_ui(self.driver, self.latch.trace, **options)
+            if data is None:
+                data = await read_ui(self.driver, self.latch.trace, **options)
             if self.allowed is not None and data['phone_state'].get('packageName') not in self.allowed:
                 # Mark the run private first: its remaining frames (the final screenshot too) show another app.
                 if self.latch.trace: (self.latch.trace.root / 'private-evidence').touch(mode=0o600, exist_ok=True)
@@ -1077,7 +1130,7 @@ class RestrictedProvider:
             return ui
         return await self.get_state()
 
-    async def get_final_state(self): return await self.get_state()
+    async def get_final_state(self): return await self.get_state(fresh=True)
 
 
 def save(path, value):
@@ -1458,6 +1511,8 @@ async def execute(req, trace=None):
                 and switch_apps == [package] and not isinstance(req.get('allowedPackages'), list)):
             lookup = LookupProgress(req['goal'], package)
             req['_lookup'] = lookup
+        budget = (LookupBudget(lookup, root, req.get('runId'))
+                  if lookup and req.get('liveLookup') else None)
         ocr_frame = None
         ocr_rows = []
 
@@ -1506,30 +1561,32 @@ async def execute(req, trace=None):
             nonlocal step, ocr_frame, ocr_rows
             latch.ensure()
             ui = (await provider.observation_for_read(ctx.ui)
-                  if lookup and name == 'before-read-text' else await ctx.state_provider.get_state())
+                  if lookup and name == 'before-read-text' else await ctx.state_provider.get_state(fresh=True))
             step += 1
             filename = f'{step:03d}-{name}'
             save(root / (filename + '.json'), {'text': ui.formatted_text, 'phone_state': ui.phone_state, 'elements': ui.elements})
             with trace.span("observe","screenshot") as shot_span:
-                shot = await screenshot_cache.capture(known_tree=provider.last_raw_tree, fresh=fresh_screenshot, inside_span=True)
+                shot = await screenshot_cache.capture(known_tree=provider.last_raw_tree, fresh=fresh_screenshot,
+                                                      inside_span=True, span=shot_span)
                 shot_span.finish(artifacts=[filename+".json",filename+".png"])
             (root / (filename + '.png')).write_bytes(shot)
             evidence.append(filename)
             if provider.private_input.screenshot_changed:
                 provider.private_input.screenshot_changed = False
-                ui = await ctx.state_provider.get_state()
+                ui = await ctx.state_provider.get_state(fresh=True)
             elif lookup:
                 if provider.private_input.protected or (root / 'private-evidence').exists():
                     lookup.disabled = True
                 elif lookup.wants_ocr(lookup_labels(ui)) and screenshot_captured(root / (filename + '.png')):
                     try:
                         ocr_rows = await asyncio.wait_for(ocr_screen(root / (filename + '.png')), 3)
+                        if lookup.route:
+                            ocr_rows = route_rows(ocr_rows, root / (filename + '.png'))
                         ocr_frame = filename
                     except (TimeoutError, OSError, ValueError):
                         pass  # An unavailable OCR engine leaves the field unverified.
                 lookup.observe(ui, ocr_rows if ocr_frame == filename else [], filename)
-                if lookup.ready:
-                    raise LookupStop('路线信息已核齐。')
+                check_lookup(lookup, budget, step, count=name.startswith('before-'))
             if queue:
                 # Captchas are handled by the state provider; only paid tickets stop here.
                 if queue_barrier_reason(ui.formatted_text,ui.elements)=='payment_required': reject_policy(trace,'payment_required')
@@ -1653,7 +1710,7 @@ async def execute(req, trace=None):
                 record_action(ui, 'swipe')
             print('PA_PROGRESS 滑动页面', file=sys.stderr, flush=True)
             outcome = await latch.action(lambda: actions.swipe(coordinate, coordinate2, duration=min(max(duration,.2),1), ctx=ctx), 'swipe')
-            if lookup and lookup.dining and lookup.stores and not lookup.disabled and hasattr(outcome, 'summary'):
+            if lookup and lookup.dining and lookup.stores and not lookup.page and not lookup.disabled and hasattr(outcome, 'summary'):
                 hint = '请按原条件去重核对，足够后点进详情找缺项，不要继续翻列表。'
                 outcome.summary = str(outcome.summary or '') + lookup.evidence() + hint
             return outcome
@@ -1747,12 +1804,16 @@ async def execute(req, trace=None):
             png = root / f'{step:03d}-before-read-text.png'
             captured = screenshot_captured(png)
             rows = ocr_rows if ocr_frame == png.stem else (await ocr_screen(png) if captured else [])
+            if lookup and lookup.route and captured and ocr_frame != png.stem:
+                rows = route_rows(rows, png)
             ctx.ui = ui
             return ActionResult(success=captured, summary=screen_text_summary(rows, captured))
 
         async def guarded_wait(duration=1.0, *, ctx):
             latch.ensure()
             if not isinstance(duration,(int,float)) or not 0<=duration<=10: reject_policy(trace,'只允许0-10秒页面加载等待')
+            if budget and not provider.private_input.protected:
+                budget.observe(step)
             return await latch.action(lambda: actions.wait(duration,ctx=ctx),'wait')
 
         ticket_presses = 0
@@ -1816,6 +1877,8 @@ async def execute(req, trace=None):
                                               prefer_message=generic and not (root / 'private-evidence').exists())
 
         ocr = generic and await real_screenshots(driver)
+        if lookup and virtual_screen is not None and package != 'com.tencent.mobileqq' and req.get('vision') is True:
+            screenshot_cache.model_package = package
         custom = {
             'wait': {'function':guarded_wait,'parameters':{'duration':{'type':'number','required':False}},'description':'Wait 0-10 seconds for the page to load; this is execution time, not approval waiting.'},
             'complete': {'function':guarded_complete, 'parameters':{'success':{'type':'boolean','required':True},'reason':{'type':'string','required':False},'message':{'type':'string','required':False}},
@@ -1935,6 +1998,14 @@ async def execute(req, trace=None):
                         summary=str(result.reason or '已完成受限写入操作，最终确认与付款由你本人操作')[:GENERIC_ANSWER_MAX],
                         steps=result.steps)
         if generic:
+            # A successful 'complete' may follow a tab switch without another
+            # pre-action snapshot. Harvest that last page without another read.
+            if (budget and not lookup.disabled and not provider.private_input.protected
+                    and not provider.private_input.screenshot_changed and not (root/'private-evidence').exists()):
+                lookup.observe(ui, [], 'final')
+                budget.observe(step, count=False)
+                if lookup.ready:
+                    return lookup_outcome(lookup, root, '', result.steps)
             if not result.success and lookup and (lookup.evidence() or result.steps >= req['maxSteps']):
                 reason = '达到步数上限。' if result.steps >= req['maxSteps'] else '暂未核齐要求。'
                 return lookup_outcome(lookup, root, reason, result.steps)
@@ -2139,7 +2210,8 @@ def main():
             # Never turn a policy refusal into a resumable request.
             result['summary'] = req['_lookup'].evidence() + result['summary']
         if isinstance(exc, TimeoutError) and req.get('_lookup') and not req.get('_handedOver'):
-            result = lookup_outcome(req['_lookup'], root, '查询超时，已暂停。', observed_steps)
+            reason = (f"已到本轮{req['timeoutSec']}秒查询上限，已暂停。" if req.get('liveLookup') else '查询超时，已暂停。')
+            result = lookup_outcome(req['_lookup'], root, reason, observed_steps)
             code = 0
     trace.summary()
     if result['status'] == 'waiting_user' and req.get('_handedOver'):

@@ -9,6 +9,8 @@ import { runMobile, formatMobileResult, normalizeQueueTarget, normalizeBookingTa
 
 const SCENARIO_PACKAGE:Record<string,string>={nearby_restaurants:'com.sankuai.meituan',meituan_booking:'com.sankuai.meituan',meituan_queue:'com.sankuai.meituan',meituan_waima:'com.sankuai.meituan',
   dianping_booking:'com.dianping.v1',taobao_water:'com.taobao.taobao',event_registration:'com.android.chrome'};
+// Time in the mobile queue is separate. A fresh user answer starts a new slice.
+export const LIVE_LOOKUP_SECONDS = 240;
 const GUEST_APP_DENIED='这个邀请码不能使用该应用。需要的话请联系邀请你的人开通。';
 
 export function resolveMobileGoal(task: Pick<Task, 'title'>, args?: Record<string, unknown>): string {
@@ -153,7 +155,14 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
     // Unlock waits only come from the main-screen path; after the person unlocks, stay on it.
     const screen = cp.screenResumeAttempt && scenario==='nearby_restaurants' ? {virtualDisplay:false} : {};
     const visionMode = cp.args?.visionMode === 'on_demand' ? { visionMode: 'on_demand' as const } : {};
-    const result = await (opts.run ?? ((r) => runMobile(r, tools.log)))({ ...opts, ...plan, ...privateRun, ...screen, ...visionMode, ...(writeAction ? {preparingWrite:true as const} : {}), traceId: cp.traceId, requestId });
+    const liveLookup = !!tools.observeLiveLookup && !tools.guestTask && scenario === 'generic_mobile' &&
+      !writeAction && !plan.currentApp && !plan.privateViewOnly && !plan.privateFormOnly &&
+      !plan.switchApps?.length && !plan.switchAppNames?.length;
+    const result = await (opts.run ?? ((r) => runMobile(r, tools.log, tools.observeLiveLookup)))({
+      ...opts, ...plan, ...privateRun, ...screen, ...visionMode,
+      ...(liveLookup ? {liveLookup:true as const, timeoutSec:Math.min(LIVE_LOOKUP_SECONDS,opts.timeoutSec)} : {}),
+      ...(writeAction ? {preparingWrite:true as const} : {}), traceId: cp.traceId, requestId,
+    });
     tools.reportHealth?.('phone', true);
     if (result.status==='device_busy') {
       tools.actions.retryUnstarted(action.id);

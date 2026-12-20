@@ -784,6 +784,7 @@ export class LiveWorkbench {
     }
 
     upstream.addEventListener('open', () => {
+      if (closed) return;
       upstreamOpen = true;
       this.recordSdpAudit({ at: this.now().toISOString(), provider: 'openai-live', model: 'ws-proxy', region: 'global', sessionId: sid, status: 101, durationMs: Date.now() - started, ok: true });
       client.sendText(JSON.stringify({ type: 'pa.ws.open' }));
@@ -806,7 +807,14 @@ export class LiveWorkbench {
         } else {
           text = String(ev.data ?? '');
         }
-        if (text) client.sendText(text);
+        if (!text || closed) return;
+        try {
+          const packet = JSON.parse(text);
+          if (packet?.error?.code === 'input_audio_rate_limit_exceeded') pacer.rateLimited();
+          if ((packet?.type === 'session.output_audio.delta' || packet?.type === 'response.audio.delta')
+              && (packet.delta || packet.audio)) pacer.outputReceived();
+        } catch { /* forward unknown upstream messages unchanged */ }
+        client.sendText(text);
       } catch { /* ignore */ }
     });
 
@@ -1468,6 +1476,7 @@ export class LiveWorkbench {
           ? '已完成验证，继续'
           : '继续任务';
       }
+      const partial = state === 'running' ? this.app.control.liveLookupProgress(id) : '';
       const images = this.resolveTaskImages(id, requestId);
       out.push({
         id,
@@ -1478,7 +1487,7 @@ export class LiveWorkbench {
         ...(waitingFor ? { waitingFor } : {}),
         ...(canResume ? { canResume, resumeLabel } : {}),
         ...(choicePrompt ? {needsChoice:true, resumeLabel:'补充条件'} : {}),
-        progress: choicePrompt || (waitingFor ? `等待处理：${waitingFor}` : result ? result.slice(0, 140) : state),
+        progress: choicePrompt || (partial ? '阶段结果（仍在核对） '+partial : '') || (waitingFor ? `等待处理：${waitingFor}` : result ? result.slice(0, 140) : state),
         ...(result ? { result } : {}),
         ...(requestId ? { requestId } : {}),
         ...(taskSessionId ? { sessionId: taskSessionId } : {}),
@@ -2017,7 +2026,7 @@ export class LiveWorkbench {
         senderId: ownerId,
         text: goal,
         requestId,
-        ...(fastPayload ? { payload: fastPayload } : {}),
+        payload: { liveLookup:true, ...fastPayload },
       }).then(() => {
         this.broadcastTasks();
         this.broadcastSessionsDirty();
