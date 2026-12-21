@@ -32,7 +32,12 @@ def node_action(node):
         return True
     rid = str(node.get('resourceId') or '').split('/')[-1]
     rid = re.sub(r'([a-z])([A-Z])', r'\1_\2', rid)
-    return bool(CONTROL_ID.search(rid) and not re.search('list|feed|detail|search|count|time|author|title', rid, re.I))
+    if not CONTROL_ID.search(rid) or re.search('list|feed|detail|search|count|time|author|title|entrance|container|layout|wrapper|banner|header', rid, re.I):
+        return False
+    # Jetpack Compose view hosts often end with `_compose` (e.g. `hot_entrance_compose`); do not confuse them with publish buttons.
+    if re.search(r'_compose$', rid, re.I) and not re.search(r'publish|send|post|repost|share|write|note|weibo|tweet|btn|button|fab', rid, re.I):
+        return False
+    return True
 
 
 def composer(ui):

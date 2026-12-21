@@ -1361,6 +1361,7 @@ def build_generic_goal(req, *, vision=False, ocr=False, switch_apps=(), commit_m
         + '没有编号的图标或画出来的内容，可以用 tap_point 按屏幕坐标（与界面元素的 bounds 相同）点击。'
         + '只有 editable=true 的输入框才能输入；出发地、目的地、日期等选择框要先点开，再在打开的页面里搜索或选择。'
         + '搜索入口随推荐内容轮播，连续两次失效或进入无关商品时，返回后换用分类、筛选等当前可见入口。'
+        + '查看榜单、热搜、排行榜或分类列表时，先核对顶部当前选中的标签页是否符合题目要求（例如总榜/热搜榜而非个性化“我的”标签），若不是请先切到正确标签再读。'
         + list_instruction
         + convergence_instruction
         + '工具返回“未点击”“禁止点击”之类的提示时，任务没有结束：换一步继续。'
@@ -1522,6 +1523,13 @@ async def execute(req, trace=None):
             with trace.span("device_connect", "connect"):
                 try:
                     await keyboard.capture()
+                    try:
+                        await asyncio.wait_for(
+                            keyboard.device.shell('content insert --uri content://com.mobilerun.portal/target_display --bind display_id:i:0'),
+                            timeout=5,
+                        )
+                    except Exception:
+                        pass
                     await driver.connect()
                 except Exception as exc:
                     raise await diagnose_usb_failure(device, PORTAL_PACKAGE_NAME) from exc
@@ -1660,10 +1668,29 @@ async def execute(req, trace=None):
         ocr_frame = None
         ocr_rows = []
 
+        deadlock_warnings = 0
+
         def record_action(ui, action, **kwargs):
+            nonlocal deadlock_warnings
             if lookup and not lookup.disabled:
                 kwargs.update(page=lookup.page, evidence=lookup.facts)
-            deadlock.record(ui, action, **kwargs)
+            try:
+                deadlock.record(ui, action, **kwargs)
+            except DeadlockDetected as exc:
+                # Live voice lookups need tight latency and keep immediate early-stop.
+                # Normal/benchmark tasks warn twice via RecoverableObservation so the model
+                # can either call complete() with already-observed facts or switch strategy.
+                if req.get('liveLookup') or deadlock_warnings >= 2:
+                    raise
+                deadlock_warnings += 1
+                deadlock.same_state_streak = 0
+                deadlock.swipe_streak = 0
+                deadlock.history.clear()
+                deadlock.query_counts.clear()
+                raise RecoverableObservation(
+                    f'{exc} 请立即停止重复这一操作：如果当前页面或之前步骤已经看到题目要求的全部信息，请立刻调用 complete 汇总汇报；'
+                    '如果仍未找到，请换用不同入口（例如点击底部评论/规格按钮、返回上一页、使用 tap_text/read_screen_text 或切换标签页）。'
+                ) from exc
 
         def track_stuck(ui_obj, action_sig):
             nonlocal last_action_state, repeat_action_count
@@ -2483,6 +2510,12 @@ def main():
     awake = hold_awake()
     wall_start = time.time()
     req = json.load(sys.stdin)
+    if any(h in str(req.get('apiBase') or '') for h in ('dashscope.aliyuncs.com', 'maas.aliyuncs.com')):
+        hosts = [h.strip() for h in (os.environ.get('NO_PROXY') or os.environ.get('no_proxy') or '').split(',') if h.strip()]
+        for h in ('.aliyuncs.com', 'aliyuncs.com'):
+            if h not in hosts:
+                hosts.append(h)
+        os.environ['no_proxy'] = os.environ['NO_PROXY'] = ','.join(hosts)
     root = Path(req['artifactDir'])
     started = time.monotonic()
     trace=Trajectory(root,req.get('runId'))

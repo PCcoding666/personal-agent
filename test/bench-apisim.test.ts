@@ -146,6 +146,7 @@ test('runApiSimCase reports cancellation when the engine was killed by abort', a
 test('api-sim cancellation classifies as interrupted, not provider', () => {
   assert.equal(infraCause({ status: 'error', summary: '已取消', steps: 0, submitted: false, device: 'api-sim' }, []), 'interrupted');
   assert.equal(infraCause({ status: 'error', summary: '被测模型未完成对话（接口/模型故障，无 transcript）', steps: 0, submitted: false, device: 'api-sim' }, []), 'provider');
+  assert.equal(infraCause({ status: 'incomplete', summary: 'Error: 模型接口连接异常（APIConnectionError -> SSLEOFError(ENOEXEC)），重试 5 次均未恢复', steps: 1, submitted: false }, []), 'provider');
 });
 
 // Regression (review round 3 finding 1): a normal loop end with zero world changes is an assistant failure, not infra.
