@@ -6,7 +6,8 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { loadSuite } from '../src/bench/suite.ts';
-import { gradeAxes, upstreamCaseNo, apiSimRunDir, scoreApiSimRun, runApiSimCase, vendorPin, VENDOR_DIR } from '../src/bench/apisim.ts';
+import { gradeAxes, upstreamCaseNo, apiSimRunDir, scoreApiSimRun, runApiSimCase, vendorPin, VENDOR_DIR, PI_LLM_BRIDGE, isPiModel } from '../src/bench/apisim.ts';
+import { parsePiSpec, buildPiArgs } from '../src/bench/pi-llm.ts';
 import { infraCause } from '../src/bench/classify.ts';
 
 const ROOT = process.cwd();
@@ -310,4 +311,47 @@ test('runApiSimCase without credentials records an infra error with evidence ins
   assert.equal(r.status, 'error');
   assert.equal(r.device, 'api-sim');
   assert.ok(existsSync(join(r.artifactDir, 'result.json')));
+});
+
+test('pi-llm bridge parses pi:* specs and apisim routes pi:* judge/sim through PA_LLM=command', async () => {
+  assert.equal(isPiModel('pi:gemini-4-neon'), true);
+  assert.equal(isPiModel('gpt-6.2-sol'), false);
+  assert.deepEqual(parsePiSpec('pi:gemini-4-neon'), { provider: 'google-ai-ultra', model: 'gemini-4-neon', thinking: 'medium' });
+  assert.deepEqual(parsePiSpec('pi:google-ai-ultra/gemini-4-neon:low'), { provider: 'google-ai-ultra', model: 'gemini-4-neon', thinking: 'low' });
+  const args = buildPiArgs('pi:gemini-4-neon', 'sys', 'usr');
+  assert.ok(args.includes('--provider') && args.includes('google-ai-ultra'));
+  assert.ok(args.includes('--model') && args.includes('gemini-4-neon'));
+  assert.ok(args.includes('--thinking') && args.includes('medium'));
+  assert.ok(args.includes('--system-prompt') && args.includes('sys'));
+  assert.equal(args.at(-1), 'usr');
+
+  const vendor = mkdtempSync(join(tmpdir(), 'miu-fakevendor-pi-'));
+  mkdirSync(join(vendor, 'core'), { recursive: true });
+  writeFileSync(join(vendor, 'core', 'api-run.ts'), `
+    import { mkdirSync, writeFileSync } from 'node:fs'; import { join } from 'node:path';
+    const run = process.argv[process.argv.indexOf('--run') + 1];
+    const d = join(process.env.PA_RESULTS, 'lite', 't', '6', run);
+    mkdirSync(d, { recursive: true });
+    writeFileSync(join(d, 'meta.json'), JSON.stringify({ records: [{ who: '助理', text: 'a' }], tool_calls: 1, open: false,
+      llmSeen: process.env.PA_LLM, cmdSeen: process.env.PA_LLM_CMD, judgeSeen: process.env.PA_JUDGE, simSeen: process.env.PA_SIM }));
+    writeFileSync(join(d, 'transcript.json'), '[]');
+  `);
+  writeFileSync(join(vendor, 'core', 'cli.ts'), `
+    import { writeFileSync } from 'node:fs'; import { join } from 'node:path';
+    writeFileSync(join(process.env.PA_RESULTS, process.argv[3], 'score.json'), JSON.stringify({ total: 100, pass: true, parts: [], items: [] }));
+  `);
+  const results = mkdtempSync(join(tmpdir(), 'miu-pi-'));
+  process.env.MIU_TEST_KEY = 'dummy';
+  try {
+    const base = { vendorDir: vendor, caseNo: 6, resultsDir: results, label: 't', runName: 'r1', base: 'http://localhost:1', apiKeyEnv: 'MIU_TEST_KEY', model: 'test' };
+    await runApiSimCase({ ...base, judge: 'pi:gemini-4-neon', sim: 'pi:gemini-4-neon' });
+    const m = JSON.parse(readFileSync(join(apiSimRunDir(base), 'meta.json'), 'utf8'));
+    assert.equal(m.llmSeen, 'command');
+    assert.ok(String(m.cmdSeen).includes(PI_LLM_BRIDGE));
+    assert.equal(m.judgeSeen, 'pi:gemini-4-neon');
+    assert.equal(m.simSeen, 'pi:gemini-4-neon');
+    const mixed = await runApiSimCase({ ...base, runName: 'r2', judge: 'pi:gemini-4-neon', sim: 'gpt-6.2-sol' });
+    assert.equal(mixed.status, 'error');
+    assert.match(mixed.summary, /不能混用/);
+  } finally { delete process.env.MIU_TEST_KEY; }
 });

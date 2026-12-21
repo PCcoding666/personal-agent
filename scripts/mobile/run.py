@@ -983,7 +983,7 @@ def make_llm(req, key, trace=None):
             values = super()._get_model_kwargs(**kwargs)
             if self.model.startswith('kimi-k3'): values.pop('temperature', None)
             return values
-    return ConfiguredLLM(model=req['model'], api_base=req['apiBase'], api_key=key, is_chat_model=True, is_function_calling_model=True, max_tokens=2048, timeout=60, max_retries=0, additional_kwargs={'extra_body':{'enable_thinking':False}} if 'dashscope.aliyuncs.com' in req['apiBase'] else {})
+    return ConfiguredLLM(model=req['model'], api_base=req['apiBase'], api_key=key, is_chat_model=True, is_function_calling_model=True, max_tokens=2048, timeout=60, max_retries=0, additional_kwargs={'extra_body':{'enable_thinking':False}} if any(h in req['apiBase'] for h in ('dashscope.aliyuncs.com', 'maas.aliyuncs.com')) else {})
 
 
 def make_formatter():

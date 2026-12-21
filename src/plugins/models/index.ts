@@ -136,7 +136,7 @@ export class OpenAICompatibleModel implements ModelProvider {
         model,
         messages,
         ...(opts?.json ? { response_format: { type: 'json_object' } } : {}),
-        ...(opts?.noThinking && this.baseUrl.includes('dashscope.aliyuncs.com') ? { enable_thinking: false } : {}),
+        ...(opts?.noThinking && (this.baseUrl.includes('dashscope.aliyuncs.com') || this.baseUrl.includes('maas.aliyuncs.com')) ? { enable_thinking: false } : {}),
       }),
     });
     if (!res.ok) throw new Error(`${this.name} ${res.status}: ${(await res.text()).slice(0, 300)}`);
