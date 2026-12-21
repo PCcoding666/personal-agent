@@ -2,6 +2,7 @@
 import asyncio
 import base64
 from contextlib import nullcontext
+import copy
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,9 @@ from policy import PROTECTED, same_ui_page
 
 class PrivateHandoff(HumanVerification):
     """A private page needs a person, without sending its contents to the agent."""
+    @property
+    def rule_code(self):
+        return 'private_input'
 
 
 SEARCH = re.compile(r'搜索|查找|搜尋|search|目的地|出发地|关键[词字]|入住日期|最低价|最高价|\bquery\b|url_?bar|address_?bar|location_?bar', re.I)
@@ -31,8 +35,34 @@ FIELD_PATTERNS = (
     ('name', r'姓名|联系人|收货人|收件人|full.?name|real.?name|recipient.?name|contact.?name'),
 )
 FIELD_PATTERNS = [(key, re.compile(pattern, re.I)) for key, pattern in FIELD_PATTERNS]
-UNSUPPORTED = re.compile(r'银行卡|信用卡|安全码|支付|交易密码|收款账号|助记词|私钥|图形验证码|图片验证码|门牌号|出生日期|社保号|cv[vcd]|captcha|credit.?card|bank.?card|card.?number|security.?code|secret.?key|\bpin\b', re.I)
-PRIVATE_GATE = re.compile(r'输入.{0,6}(?:支付密码|交易密码|银行卡号|安全码|锁屏密码|PIN码)|支付密码验证|银行卡验证|信用卡安全码|助记词|请输入私钥|(?:payment|transaction) (?:password|pin)|card security code', re.I)
+UNSUPPORTED = re.compile(
+    r'银行卡|信用卡|安全码|支付|付款密码|资金密码|交易密码|收款账号|助记词|私钥|图形验证码|图片验证码|门牌号|出生日期|社保号|'
+    r'cv[vcd]|captcha|credit.?card|bank.?card|card.?number|security.?code|secret.?key|private.?key|mnemonic|(?:seed|recovery).?phrase|\bpin\b',
+    re.I,
+)
+PAYMENT_SECRET = re.compile(
+    r'银行卡|信用卡|安全码|支付密码|付款密码|资金密码|交易密码|收款账号|助记词|私钥|锁屏密码|社保号|'
+    r'cv[vcd]|credit.?card|bank.?card|card.?number|security.?code|secret.?key|private.?key|mnemonic|(?:seed|recovery).?phrase|\bpin\b',
+    re.I,
+)
+PRIVATE_GATE = re.compile(
+    r'(?:输入|验证).{0,6}(?:支付密码|付款密码|资金密码|交易密码|银行卡号?|信用卡号?|安全码|锁屏密码|(?<![a-z])PIN(?:\b|码)|私钥|助记词)|'
+    r'支付密码验证|付款密码验证|资金密码验证|银行卡验证|信用卡安全码|助记词|'
+    r'(?:请?输入|验证|enter (?:your |the )?)\s*(?:pin\b|cv[vcd]\b|private key|secret key|mnemonic|seed phrase|recovery phrase|card number)|'
+    r'(?:payment|transaction) (?:password|pin)|card security code',
+    re.I,
+)
+RAW_PII_TEXT = re.compile(
+    r'^(?:(?:\+?86[ -]?)?1[3-9]\d[ -]?\d{4}[ -]?\d{4}|[^@\s]+@[^@\s]+\.[^@\s]+|'
+    r'\d{15,19}[\dxX]?|(?:\d{4}[ -]){3}\d{3,7}|'
+    r'(?:[\u4e00-\u9fff]{2,}(?:省|市|区|县|街道)){1,3}[\u4e00-\u9fff0-9]{1,20}(?:路|街|道|巷|弄|大厦|小区|花园|广场)\s*\d+\s*(?:号|室|栋|单元|楼).*|'
+    r'[\u4e00-\u9fff0-9]{2,20}(?:路|街|道|巷|弄)\s*\d+\s*号[\u4e00-\u9fff0-9A-Za-z\s-]{0,24}(?:\d+\s*(?:室|房|单元|号楼|栋|层)|[A-Za-z0-9]+(?:栋|座|单元).*))$',
+    re.I,
+)
+EMBEDDED_PII = re.compile(
+    r'(?<!\d)1[3-9]\d[ -]?\d{4}[ -]?\d{4}(?!\d)|[^@\s]+@[^@\s]+\.[A-Za-z]{2,}|(?<!\d)\d{15,19}[\dxX]?(?!\d)|(?:\d{4}[ -]){3}\d{3,7}',
+    re.I,
+)
 WEB = re.compile(r'WebView|CustomTab', re.I)
 BROWSER = re.compile(r'browser|chrome|firefox|chromium|\.webview|\.emmx', re.I)
 SYSTEM = re.compile(r'^(?:android$|com\.android\.|com\.google\.android\.(?:permissioncontroller|inputmethod|gms)|com\.mobilerun\.portal$|com\.miui\.(?:securitycenter|home|securityadd))', re.I)
@@ -71,14 +101,16 @@ def metadata_kind(label):
     return None
 
 
-def field_kind(node, nearby=''):
+def field_kind(node, nearby='', typed=()):
     if not editable(node):
         return None
     label = ' '.join(str(node.get(k) or '') for k in ('hint', 'contentDescription', 'labeledByText'))
     label += ' ' + str(node.get('resourceId') or '').rsplit('/', 1)[-1]
     text = str(node.get('text') or '')
-    if node.get('isShowingHintText') or re.match(r'^(请输入|请填写|Enter (your|the) )', text, re.I):
+    if node.get('isShowingHintText') or re.match(r'^(?:请输入|请填写|输入|填写|Enter (?:your|the) )', text, re.I):
         label += ' ' + text
+    if PAYMENT_SECRET.search(label) or PAYMENT_SECRET.search(nearby):
+        return 'payment_gate'
     if UNSUPPORTED.search(label) or UNSUPPORTED.search(nearby):
         return 'manual'
     input_type = node.get('inputType')
@@ -97,12 +129,36 @@ def field_kind(node, nearby=''):
     kind = {0x21: 'email', 0xd1: 'email', 0x61: 'name', 0x71: 'address'}.get(input_type & 0xfff) or metadata_kind(nearby)
     if kind:
         return kind
-    if re.fullmatch(r'(?:\+?86[ -]?)?1[3-9]\d{9}|[^@\s]+@[^@\s]+\.[^@\s]+|\d{15,19}[\dxX]?', text.strip()):
+    stripped = text.strip()
+    if stripped and stripped not in typed and RAW_PII_TEXT.match(stripped):
         return 'manual'
     return None
 
 
-def private_fields(root):
+def _short_label(node):
+    if not isinstance(node, dict) or node.get('isVisibleToUser') is False or editable(node):
+        return ''
+    parts = []
+
+    def collect(cur):
+        if not isinstance(cur, dict) or cur.get('isVisibleToUser') is False:
+            return True
+        if editable(cur):
+            return False
+        val = str(cur.get('text') or cur.get('contentDescription') or '').strip()
+        if val:
+            parts.append(val)
+        for ch in cur.get('children') or ():
+            if not collect(ch):
+                return False
+        return True
+
+    if not collect(node) or len(parts) != 1:
+        return ''
+    return parts[0] if len(parts[0]) <= 32 else ''
+
+
+def private_fields(root, typed=()):
     found = []
     web_prompts = []
     protected_gate = []
@@ -113,33 +169,27 @@ def private_fields(root):
         web = web or bool(WEB.search(str(node.get('className') or '')))
         prompt = str(node.get('text') or node.get('contentDescription') or '').strip()
         if not editable(node) and len(prompt) < 100 and PRIVATE_GATE.search(prompt):
-            protected_gate.append((node, 'manual', web))
-        key = field_kind(node, nearby)
-        label = ' '.join(str(node.get(k) or '') for k in ('hint', 'contentDescription', 'resourceId'))
-        if node.get('isShowingHintText'):
-            label += ' ' + str(node.get('text') or '')
-        if web and editable(node) and not key and not SEARCH.search(label + ' ' + nearby):
-            key = 'manual'
+            protected_gate.append((node, 'payment_gate', web))
+        key = field_kind(node, nearby, typed)
         if key:
             found.append((node, key, web))
-        elif web:
-            if len(prompt) < 80 and re.search(r'请(?:输入|填写)|enter (?:your|the)', prompt, re.I) and metadata_kind(prompt):
-                web_prompts.append((node, 'manual', True))
-        children = node.get('children') or ()
+        elif web and not editable(node):
+            if len(prompt) < 80 and re.search(r'请(?:输入|填写)|enter (?:your|the)', prompt, re.I) and (
+                    metadata_kind(prompt) or PAYMENT_SECRET.search(prompt)):
+                gate = 'payment_gate' if (PRIVATE_GATE.search(prompt) or PAYMENT_SECRET.search(prompt)) else 'web_prompt'
+                web_prompts.append((node, gate, True))
+        children = [c for c in (node.get('children') or ()) if isinstance(c, dict) and c.get('isVisibleToUser') is not False]
         previous = ''
-        for child in children:
-            if not isinstance(child, dict) or child.get('isVisibleToUser') is False:
-                continue
-            # A bare edit control may have its label in the immediately preceding sibling.
+        for idx, child in enumerate(children):
+            # A bare edit control (or a wrapper <div> around it) may have its label in the preceding sibling.
             # Android still verifies the semantics independently before allowing a bound write.
-            walk(child, web, previous)
-            previous = ''
-            if not editable(child) and not child.get('children'):
-                label = str(child.get('text') or child.get('contentDescription') or '').strip()
-                if len(label) <= 32:
-                    previous = label
+            inherited = previous if previous else (nearby if idx == 0 and not prompt else '')
+            walk(child, web, inherited)
+            previous = _short_label(child)
     walk(root)
-    return protected_gate or found or web_prompts
+    if protected_gate:
+        return protected_gate + found
+    return found or web_prompts
 
 
 def binding_item(node, key, package):
@@ -198,6 +248,75 @@ def scrub_screen(data, fields):
                 device_context={'screen_bounds': {k: bounds[k] for k in ('width', 'height') if k in bounds}})
 
 
+PLACEHOLDER_TEXT = re.compile(r'^(?:请输入|请填写|输入|填写|Enter (?:your|the) |\+\d{1,4}$)', re.I)
+MASKED_TEXT = re.compile(
+    r'^(?:(?:\+?\d{1,4}[ -]?)?\d{2,3}\*{3,6}\d{2,4}|'
+    r'[A-Za-z0-9._-]{1,8}\*{2,8}(?:@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|[A-Za-z0-9]{1,4}))$'
+)
+PASSWORD_MASK_CHARS = frozenset('•●*·')
+HINT_SCRUB = re.compile(r'[^@\s]+@[^@\s]+|(?:\d[ -]?){3,}')
+
+
+def _public_key(key):
+    return 'manual' if key in ('payment_gate', 'web_prompt') else key
+
+
+def password_field(node, key):
+    input_type = node.get('inputType')
+    input_type = input_type if type(input_type) is int else 0
+    return key == 'app_password' or bool(node.get('isPassword')) or input_type & 0xfff in (0x81, 0x91, 0xe1, 0x12)
+
+
+def hard_gate_field(node, key):
+    if key == 'payment_gate':
+        return True
+    meta = ' '.join(str(node.get(k) or '') for k in ('text', 'hint', 'contentDescription', 'labeledByText', 'resourceId'))
+    if key == 'web_prompt' or not editable(node):
+        return bool(PRIVATE_GATE.search(meta) or PAYMENT_SECRET.search(meta))
+    return bool(PRIVATE_GATE.search(meta) or PAYMENT_SECRET.search(meta))
+
+
+def sanitize_focused(phone):
+    focused = phone.get('focusedElement') if isinstance(phone, dict) else None
+    if isinstance(focused, dict) and (editable(focused) or phone.get('isEditable')):
+        focused.update(text='', hint='', contentDescription='')
+
+
+def lock_private_fields(fields, phone=None):
+    """Lock passive sign-in/verification/masked boxes in-place so multi-step browsing and search stay usable."""
+    for node, key, _ in fields:
+        if key != 'web_prompt':
+            label = _public_key(key)
+            node.update(text='', hint=f'[{label} 输入框：不自动填写]', contentDescription='', paPrivate=True,
+                        isEditable=False, editable=False, isClickable=False, isFocusable=False)
+    sanitize_focused(phone)
+
+
+def redact_private_fields(fields, phone=None):
+    """Redact filled personal values in-place during conservative/view-only runs without aborting the task."""
+    for node, key, _ in fields:
+        label = _public_key(key)
+        node.update(text='[私密资料已隐藏]', hint=f'[{label} 输入框：已隐藏]', contentDescription='', paPrivate=True,
+                    isEditable=False, editable=False, isClickable=False, isFocusable=False)
+    sanitize_focused(phone)
+
+
+def trigger_summary(fields):
+    """What made a page private, without any value: the field kind and its static metadata only."""
+    out = []
+    for node, key, web in fields[:8]:
+        resource = node.get('resourceId')
+        cls = node.get('className')
+        input_type = node.get('inputType')
+        raw_hint = HINT_SCRUB.sub('[REDACTED]', str(node.get('hint') or '').strip())[:30]
+        out.append(dict(key=_public_key(key), web=web, editable=(key != 'web_prompt' and (editable(node) or key == 'manual')),
+                        className=cls if isinstance(cls, str) and IDENTIFIER.fullmatch(cls) else '',
+                        resourceId=resource if isinstance(resource, str) and RESOURCE.fullmatch(resource) else '',
+                        inputType=input_type if type(input_type) is int else None,
+                        hint=raw_hint))
+    return out
+
+
 class PrivateInput:
     def __init__(self, req, driver, package, latch):
         self.context = req.get('privateContext') or {}
@@ -214,7 +333,11 @@ class PrivateInput:
         self.screenshot_changed = False
         self.last_clean_tree = None
         self.live_io = None
+        self.last_frame_clean = True
         self.on_state_change = None
+        self.last_trigger = None
+        # Text the agent typed came from the task, not from the phone: it never makes a page private.
+        self.typed = set()
 
     @property
     def display_id(self):
@@ -239,12 +362,24 @@ class PrivateInput:
             raise PrivateHandoff('已到报名表的私密输入页。')
         await self.handoff(phone['packageName'])
 
+    def record_trigger(self, phone):
+        trace = self.latch.trace
+        if trace and self.last_trigger is not None:
+            try:
+                path = trace.root / 'private-trigger.json'
+                path.write_text(json.dumps(
+                    dict(package=str((phone or {}).get('packageName') or ''), fields=self.last_trigger), ensure_ascii=False))
+                path.chmod(0o600)
+            except OSError:
+                pass
+
     def mark(self, phone, items=(), phase='possible_write'):
         self.protected = True
         self.last_clean_tree = None
         if self.on_state_change:
             self.on_state_change()
         self.hide_evidence()
+        self.record_trigger(phone)
         ctx = self.context
         if not ctx.get('holdFile') or not ctx.get('owner') or not ctx.get('taskId'):
             raise PrivateHandoff('检测到私密输入，请在手机上接管。')
@@ -281,20 +416,75 @@ class PrivateInput:
         finally:
             Path(tmp).unlink(missing_ok=True)
 
+    def has_hard_gate(self, fields):
+        return any(hard_gate_field(node, key) for node, key, _ in fields)
+
+    def passive_field(self, node, key):
+        if hard_gate_field(node, key):
+            return False
+        if key == 'web_prompt':
+            return not EMBEDDED_PII.search(str(node.get('text') or node.get('contentDescription') or ''))
+        text = str(node.get('text') or '').strip()
+        if not text:
+            return True
+        if EMBEDDED_PII.search(text) or RAW_PII_TEXT.match(text):
+            return self.agent_typed(node)
+        if self.agent_typed(node):
+            return True
+        is_pwd = password_field(node, key)
+        if is_pwd and set(text) <= PASSWORD_MASK_CHARS:
+            return False
+        hint = str(node.get('hint') or '').strip()
+        if node.get('isShowingHintText') is True or (hint and text == hint):
+            return not is_pwd or bool(PLACEHOLDER_TEXT.match(text) or node.get('isShowingHintText') is True)
+        if not is_pwd and MASKED_TEXT.fullmatch(text):
+            return True
+        if PLACEHOLDER_TEXT.match(text):
+            return True
+        return False
+
+    def passive_only(self, fields):
+        # In any non-form-fill task, empty/hint/masked sign-in or OTP boxes hold no unmasked user data:
+        # lock them in-place and keep browsing/searching instead of treating the page as a private handoff.
+        return (bool(fields) and not self.fill_only and not self.protected
+                and all(self.passive_field(node, key) for node, key, _ in fields))
+
+    def allow_screenshot(self, fields):
+        return not fields or self.passive_only(fields)
+
+    def agent_typed(self, node):
+        return str(node.get('text') or '').strip() in self.typed
+
     async def observe(self, data):
         self.latch.ensure()
+        data = copy.deepcopy(data)
         phone = data['phone_state']
         fields = self.fields(data)
+        if not fields and not self.protected:
+            self.last_frame_clean = True
+            return data
+        if self.passive_only(fields):
+            self.last_frame_clean = True
+            lock_private_fields(fields, phone)
+            return data
+        self.last_frame_clean = False
         if fields:
             current = phone['packageName']
+            if self.has_hard_gate(fields):
+                self.mark(phone)
+                await self.handoff(current)
+            if self.view_only and not self.protected:
+                self.record_trigger(phone)
+                redact_private_fields(fields, phone)
+                return data
             if self.view_only:
                 if not self.marker:
-                    known = [binding_item(node, key, current) for node, key, web in fields if key != 'manual' and not web]
+                    known = [binding_item(node, key, current) for node, key, web in fields if key not in ('manual', 'payment_gate', 'web_prompt') and not web]
                     unique = all(known) and len({item['key'] for item in known}) == len(known)
                     self.mark(phone, known if unique else [])
                 return scrub_screen(data, fields)
             if current != self.package or SYSTEM.search(current) or BROWSER.search(current) or any(
-                    web or key == 'manual' or node.get('packageName') not in (None, '', current)
+                    web or key in ('manual', 'payment_gate', 'web_prompt') or node.get('packageName') not in (None, '', current)
                     for node, key, web in fields):
                 self.mark(phone)
                 await self.handoff(current)
@@ -329,14 +519,22 @@ class PrivateInput:
     def fields(self, data):
         if data.get('degraded') is True:
             raise RuntimeError('手机返回了缓存画面，已停止读取和操作。')
+        self.last_trigger = None
         root = data['a11y_tree']
-        fields = private_fields(root)
+        fields = private_fields(root, self.typed)
         if fields:
+            self.last_trigger = trigger_summary(fields)
             return fields
         phone = data['phone_state']
         focused = phone.get('focusedElement') or {}
-        if isinstance(focused, dict) and field_kind({**focused, 'isEditable': phone.get('isEditable')}):
-            return [(focused, 'manual', False)]
+        focused_kind = isinstance(focused, dict) and field_kind(
+            {**focused, 'isEditable': editable(focused) or bool(phone.get('isEditable'))},
+            typed=self.typed,
+        )
+        if focused_kind:
+            key = 'payment_gate' if focused_kind == 'payment_gate' else 'manual'
+            self.last_trigger = [dict(trigger_summary([(focused, key, False)])[0], focused=True, editable=True)]
+            return [(focused, key, False)]
         if self.fill_only:
             def visible_edits(node):
                 if not isinstance(node, dict) or node.get('isVisibleToUser') is False:
@@ -345,7 +543,10 @@ class PrivateInput:
                     yield node
                 for child in node.get('children') or ():
                     yield from visible_edits(child)
-            return [(node, 'manual', False) for node in visible_edits(root)]
+            edits = [(node, 'manual', False) for node in visible_edits(root)]
+            if edits:
+                self.last_trigger = trigger_summary(edits)
+            return edits
         return []
 
     async def handoff(self, package):
@@ -462,11 +663,19 @@ class PrivateInput:
                     if not isinstance(data, dict) or data.get('degraded') is True or not isinstance(data.get('a11y_tree'), dict) or not (data.get('phone_state') or {}).get('packageName'):
                         self.last_clean_tree = None
                         return PRIVATE_IMAGE
-                    if self.fields(data):
-                        self.last_clean_tree = None
+                    fields = self.fields(data)
+                if fields and not self.allow_screenshot(fields):
+                    self.last_clean_tree = None
+                    if self.has_hard_gate(fields):
                         self.mark(data['phone_state'])
                         self.screenshot_changed = True
+                        await self.handoff(data['phone_state']['packageName'])
+                    if self.view_only and not self.protected:
+                        self.record_trigger(data['phone_state'])
                         return PRIVATE_IMAGE
+                    self.mark(data['phone_state'])
+                    self.screenshot_changed = True
+                    return PRIVATE_IMAGE
                 if before:
                     first_data = data
                     image = await original(*args, **kwargs)

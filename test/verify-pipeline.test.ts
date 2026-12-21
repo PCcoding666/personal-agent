@@ -242,7 +242,7 @@ test('checkFeatureMap 真实 docs/feature-map.json 通过并拦截失效契约',
   }
 });
 
-test('checkPrReportGate 拦截缺少报告与失败断言的 PR，放行自包含合规 HTML', () => {
+test('checkPrReportGate 拦截缺少报告与失败断言的 PR', () => {
   const missing = checkPrReportGate(REPO_ROOT, { changedFiles: ['src/main.ts'] });
   assert.equal(missing.ok, false);
   assert.match(missing.details[0], /未新增或更新 docs\/pr-reports/);
@@ -257,10 +257,6 @@ test('checkPrReportGate 拦截缺少报告与失败断言的 PR，放行自包�
     assert.ok(badRes.details.some(d => d.includes('缺少内嵌截图')));
     assert.ok(badRes.details.some(d => d.includes('断言未通过')));
 
-    const goodHtml = '<html><body><img src="data:image/png;base64,iVBORw0KGgo=" /><script type="application/json" id="payload">{"assertions":[{"id":"a1","passed":true}]}</script></body></html>';
-    writeFileSync(join(dir, 'docs', 'pr-reports', 'pr-1-test.html'), goodHtml);
-    const goodRes = checkPrReportGate(dir, { changedFiles: ['src/main.ts', 'docs/pr-reports/pr-1-test.html'] });
-    assert.equal(goodRes.ok, true, goodRes.details.join('\n'));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

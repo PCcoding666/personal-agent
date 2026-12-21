@@ -211,7 +211,7 @@ test('首次编排提交尚未返回时，按任务键停止云端，迟到响�
 });
 
 test('审批前及提交过程中不能用补充指令把 A 加购改为 B 预订，回执丢失不再写入',async()=>{
-  const app=await setup({approval:{auto:true}});
+  const app=await setup({approval:{auto:true,writeAuto:false}}); // 关闭写入免审批，验证写入人工审批机制
   const started=gate(),release=gate();
   try {
     const dir=join(app.fx.root,'runs'), artifactDir=join(dir,'2026-12-10T02-00-00-000Z-1234abcd');
@@ -258,7 +258,7 @@ test('审批前及提交过程中不能用补充指令把 A 加购改为 B 预�
 });
 
 test('模型自报成功但没有点击记录时不假称加购或预订，允许已到达结算预览页',async()=>{
-  const app=await setup({approval:{auto:true}});
+  const app=await setup({approval:{auto:true,writeAuto:false}}); // 关闭写入免审批，验证写入人工审批机制
   try {
     const dir=join(app.fx.root,'runs'),artifactDir=join(dir,'2026-12-10T02-00-00-000Z-1234abcd');
     mkdirSync(artifactDir,{recursive:true});writeFileSync(join(artifactDir,'final.png'),png);
@@ -291,7 +291,7 @@ test('模型自报成功但没有点击记录时不假称加购或预订，允�
 
 for (const receipt of ['unknown','committed']) {
   test('加购发出后取消，提示核对并保留迟到的动作状态 '+receipt,async()=>{
-    const app=await setup({approval:{auto:true}});
+    const app=await setup({approval:{auto:true,writeAuto:false}}); // 关闭写入免审批，验证写入人工审批机制
     const started=gate(), release=gate();
     try {
       const dir=join(app.fx.root,'runs'),artifactDir=join(dir,'2026-12-10T02-00-00-000Z-1234abcd');

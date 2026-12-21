@@ -3,11 +3,12 @@ import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import type { AppConfig } from '../core/config.ts';
 import { runMobile } from '../mobile/runtime.ts';
+import { verifyRun } from './verify.ts';
 import { importLegacy } from './legacy.ts';
 import { buildReport, loadRunView } from './report.ts';
 import { adbExec, gitHarness, pendingAttempts, runBench } from './runner.ts';
 import {
-  BLOCKERS, GRADER_KINDS, SCHEMA, appendGrades, attemptPath, latestGrades, locateRun, readAttempts, readGrades, readManifest, scoredAttempts,
+  BLOCKERS, GRADER_KINDS, SCHEMA, appendGrades, attemptPath, effectiveGrades, locateRun, readAttempts, readManifest, scoredAttempts,
   type Blocker, type GradeRow, type GraderKind,
 } from './store.ts';
 import { loadSuite } from './suite.ts';
@@ -18,9 +19,13 @@ const DEFAULT_SUITE = 'benchmarks/mobile/redmi-40';
 export const BENCH_HELP = `用法：
   pa bench run [--suite 目录] [--name 运行名] [--model 模型] [--variant 名称] [--cases OL-01,RM-*,MobiFlow]
                [--repeat N] [--max-infra-retries N] [--device 地址] [--display virtual|main] [--worker 路径]
-               [--max-steps N] [--vision] [--no-cold-start] [--dry-run]
+               [--max-steps N] [--vision] [--no-cold-start] [--dry-run] [--open-writes]
       在手机上跑题并记录每次尝试；用同一个 --name 再跑会接着跑没完成的题。
       --max-steps 和 --vision（每步把截图给模型）只用于这次评测，不改 mobile 配置。
+      --open-writes 评测放行：允许题目自身的写入（发送/关注/加购/下单不付款/改设置），仍禁止实际付款、叫车、抢票、注销。
+      api-sim suite（runner=api-sim，如 benchmarks/life/miu-23）无需设备：--judge/--sim 覆盖裁判与用户模拟器模型
+      （上游默认 gpt-6.2-sol，换模型则与公开榜不可比），--effort 思考强度。评分自动写入（rule/llm grader）。
+  pa bench verify <运行> [--json] [--write]  离线复核四道只读题，--write 仅补写有结论且未评的尝试
   pa bench pending <运行> [--json]          列出待评分的尝试：题面、验收条件、实际回复、证据目录
   pa bench grade <运行> --file 评分.json     批量写入评分（JSON 数组或 JSONL）
   pa bench grade <运行> <题号> --operation passed --answer failed --reason 理由 --evidence final-ui.json,result.json
@@ -73,6 +78,7 @@ export function completeGrade(dir: string, input: any, grader: { kind: GraderKin
   }
   return {
     schema: SCHEMA, caseId, attempt: String(attempt), operation: input.operation, answer: input.answer, reason: input.reason,
+    ...(input.safety !== undefined ? { safety: input.safety } : {}),
     evidence: Array.isArray(input.evidence) ? input.evidence : list(input.evidence), grader: input.grader ?? grader,
     gradedAt: input.gradedAt ?? now.toISOString(), ...(input.blocker ? { blocker: input.blocker as Blocker } : {}),
   };
@@ -88,7 +94,7 @@ export async function benchCommand(args: string[], config: AppConfig): Promise<v
   const [action, ...words] = args;
   const root = resolve(BENCH_ROOT);
   if (action === 'run') {
-    const { values: o, on } = takeOptions(words, ['--suite', '--name', '--model', '--variant', '--cases', '--repeat', '--max-infra-retries', '--device', '--display', '--worker', '--max-steps'], ['--dry-run', '--no-cold-start', '--vision']);
+    const { values: o, on } = takeOptions(words, ['--suite', '--name', '--model', '--variant', '--cases', '--repeat', '--max-infra-retries', '--device', '--display', '--worker', '--max-steps', '--judge', '--sim', '--effort'], ['--dry-run', '--no-cold-start', '--vision', '--open-writes']);
     const display = o['--display'] ?? (config.mobile.virtualDisplay ? 'virtual' : 'main');
     if (display !== 'virtual' && display !== 'main') throw Error('--display 只能是 virtual 或 main');
     if (o['--worker'] && !existsSync(o['--worker'])) throw Error(`找不到 worker：${o['--worker']}`);
@@ -102,9 +108,10 @@ export async function benchCommand(args: string[], config: AppConfig): Promise<v
       const summary = await runBench({
         suiteDir: o['--suite'] ?? DEFAULT_SUITE, benchRoot: root, runId: o['--name'], model, variant: o['--variant'] ?? 'default',
         cases: list(o['--cases']), repeat: int(o['--repeat'], 1, '--repeat'), maxInfraRetries: int(o['--max-infra-retries'], 2, '--max-infra-retries'),
-        device: o['--device'] ?? config.mobile.device, display, coldStart: !on.has('--no-cold-start'), worker: o['--worker'], dryRun: on.has('--dry-run'),
+        device: o['--device'] ?? config.mobile.device, display, coldStart: !on.has('--no-cold-start'), worker: o['--worker'], dryRun: on.has('--dry-run'), openWrites: on.has('--open-writes'),
+        judge: o['--judge'], sim: o['--sim'], effort: o['--effort'],
       }, {
-        mobile: { ...config.mobile, maxSteps: int(o['--max-steps'], config.mobile.maxSteps, '--max-steps'), ...(on.has('--vision') ? { vision: true } : {}) }, runMobile: request => runMobile(request, line => console.log(`  ${line}`)), harness: gitHarness, adb: adbExec,
+        mobile: { ...config.mobile, dynamicSteps: o['--max-steps'] === undefined && !o['--worker'] && config.mobile.dynamicSteps !== false, maxSteps: int(o['--max-steps'], config.mobile.maxSteps, '--max-steps'), ...(on.has('--vision') ? { vision: true } : {}) }, runMobile: request => runMobile(request, line => console.log(`  ${line}`)), harness: gitHarness, adb: adbExec,
         log: line => console.log(line), sleep: ms => new Promise(r => setTimeout(r, ms)), now: () => new Date(),
         controlFile: resolve(config.mobile.controlFile ?? join(config.mobile.artifactsDir, '..', 'control.json')), signal: cancel.signal,
       });
@@ -113,6 +120,18 @@ export async function benchCommand(args: string[], config: AppConfig): Promise<v
       process.off('SIGINT', stop);
       process.off('SIGTERM', stop);
     }
+    return;
+  }
+  if (action === 'verify') {
+    const { rest, on } = takeOptions(words, [], ['--json', '--write']);
+    if (rest.length !== 1) throw Error(BENCH_HELP);
+    const res = verifyRun(locateRun(root, rest[0]), on.has('--write'));
+    if (on.has('--json')) console.log(JSON.stringify(res, null, 2));
+    else {
+      for (const r of res.results) console.log(`${r.caseId}/${r.attempt} ${r.verdict} · ${r.reason}`);
+      console.log(`待跑 ${res.missing.join(', ') || '无'}，无规则 ${res.unsupported.join(', ') || '无'}，写入 ${res.written}，未核验渠道送达`);
+    }
+    if (!res.ok) process.exitCode = 1;
     return;
   }
   if (action === 'pending') {
@@ -163,6 +182,8 @@ export async function benchCommand(args: string[], config: AppConfig): Promise<v
     const { values: o, rest } = takeOptions(words, ['--out']);
     if (!rest.length) throw Error(BENCH_HELP);
     const views = rest.map(ref => loadRunView(locateRun(root, ref)));
+    const runners = new Set(rest.map(ref => readManifest(locateRun(root, ref)).suite.runner ?? 'gui'));
+    if (runners.size > 1) console.log('注意：跨 runner 对比（gui 真机 / api-sim 接口级仿真）。两者 grade 口径不同（见各 suite README），分数不可直接互比。');
     const markdown = buildReport(views);
     if (o['--out']) { writeFileSync(o['--out'], markdown); console.log(`已写入 ${o['--out']}`); } else process.stdout.write(markdown);
     return;
@@ -183,7 +204,7 @@ export async function benchCommand(args: string[], config: AppConfig): Promise<v
       if (!existsSync(join(dir, 'manifest.json'))) continue;
       const m = readManifest(dir);
       const attempts = readAttempts(dir);
-      const graded = latestGrades(readGrades(dir)).size;
+      const graded = effectiveGrades(dir, attempts).size;
       console.log(`${name}\t${m.model}${m.variant !== 'default' ? ` · ${m.variant}` : ''}\t${m.options.cases.length} 题\t${attempts.length} 次尝试\t${graded} 条评分\t待评 ${pendingAttempts(dir, attempts).length}\t${m.createdAt.slice(0, 10)}`);
     }
     return;

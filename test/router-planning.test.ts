@@ -271,7 +271,7 @@ test('append 切换目标方式或从非 generic_mobile 切入时，清理旧目
   }
 });
 
-test('端到端：规划层自主选美团直达手机端，审批卡显示目标 App，且访客仍受白名单兜底', async () => {
+test('端到端：主人只读直达免审批，访客预览审批卡显示目标 App 且白名单兜底', async () => {
   const calls: any[] = [];
   const prompts: string[] = [];
   const nextReply: unknown[] = [
@@ -281,6 +281,12 @@ test('端到端：规划层自主选美团直达手机端，审批卡显示目�
       title: '美团搜索一次性内裤',
       args: { scenario: 'generic_mobile', appName: '美团', goal: '搜索 5 条一次性内裤，列出商品规格、价格和配送' },
       ack: '我去美团帮你看看 5 条一次性内裤有哪些可选。',
+    },
+    {
+      action: 'new_task',
+      kind: 'mobile_task',
+      title: '美团搜索一次性内裤',
+      args: { scenario: 'generic_mobile', appName: '美团', goal: '搜索一次性内裤' },
     },
     {
       action: 'new_task',
@@ -323,38 +329,43 @@ test('端到端：规划层自主选美团直达手机端，审批卡显示目�
   ]);
   try {
     app.ctx.router = new LlmRouter(model, 'fixture-router');
+    // 主人只读预览：previewAuto 默认 true → 请求即授权，免审批直接执行（Issue #90）。
     await app.control.ingest(dm('可以帮我买5条一次性内裤吗？'));
     await app.control.idle();
-
-    // 审批卡必须清楚写出要打开的目标 App，即便 goal 里没出现应用名。
-    const card = app.last()!;
-    assert.equal(card.type, 'approval_card');
-    assert.match(card.text, /打开「美团」/);
-    assert.match(prompts[0], /"computerEnabled":true/);
-    assert.doesNotMatch(prompts[0], /allowedMobileApps/);
-
-    await app.control.command('me', { type: 'approval', approvalId: card.approvalId!, approve: true, cmdId: 'appr-1' });
-    await app.control.idle();
-    assert.equal(calls.length, 1);
+    assert.equal(calls.length, 1, '主人只读预览直接执行');
     assert.equal(calls[0].scenario, 'generic_mobile');
     assert.equal(calls[0].appName, '美团');
     assert.equal(calls[0].privateViewOnly, true);
     assert.match(app.last()!.text, /19\.9 元/);
+    assert.notEqual(app.last()!.type, 'approval_card', '主人只读预览不弹审批卡');
+    assert.match(prompts[0], /"computerEnabled":true/);
+    assert.doesNotMatch(prompts[0], /allowedMobileApps/);
 
-    // 访客走真实 LlmRouter：prompt 带 allowedMobileApps 且 computerEnabled=false；即便模型挑了白名单外的微信，手机端 allowedPackages 仍兜底拦住。
-    app.config.approval.auto = true;
+    // 访客预览仍审批：审批卡清楚写出目标 App，即便 goal 里没出现应用名。
     const invite = app.control.access.createInvite({ label: '测试访客', perms: { apps: ['com.sankuai.meituan'] } });
     const sessionId = 'guest-session-1';
     app.store.db.prepare('INSERT INTO lab_sessions(id,title,created_at,updated_at,principal) VALUES (?,?,?,?,?)')
       .run(sessionId, '新对话', app.now().toISOString(), app.now().toISOString(), invite.id);
-    await app.control.ingest({ ...dm('帮我看看最近聊天'), source: `lab:${sessionId}` });
+    await app.control.ingest({ ...dm('帮我搜一次性内裤'), source: `lab:${sessionId}` });
     await app.control.idle();
-
+    const cardMsg = app.store.db.prepare("SELECT body FROM messages WHERE json_extract(body,'$.type')='approval_card' ORDER BY rowid DESC LIMIT 1").get() as { body: string };
+    const card = JSON.parse(cardMsg.body);
+    assert.equal(card.type, 'approval_card', '访客预览仍弹审批卡');
+    assert.match(card.text, /打开「美团」/);
     assert.match(prompts[1], /"computerEnabled":false/);
     assert.match(prompts[1], /"allowedMobileApps":\["com\.sankuai\.meituan"\]/);
     assert.doesNotMatch(prompts[1], /fixture-router/);
+    const apprOwner = (app.store.db.prepare('SELECT owner_id FROM approvals WHERE id=?').get(card.approvalId) as { owner_id: string }).owner_id;
+    await app.control.command(apprOwner, { type: 'approval', approvalId: card.approvalId!, approve: true, cmdId: 'appr-guest' });
+    await app.control.idle();
     assert.equal(calls.length, 2);
     assert.deepEqual(calls[1].allowedPackages, ['com.sankuai.meituan']);
+
+    // 访客白名单外应用：即便模型挑了微信，手机端 allowedPackages 仍兜底拦住。
+    app.config.approval.auto = true;
+    await app.control.ingest({ ...dm('帮我看看最近聊天'), source: `lab:${sessionId}` });
+    await app.control.idle();
+    assert.equal(calls.length, 3);
     const guestTask = app.store.db.prepare('SELECT state,result FROM tasks ORDER BY rowid DESC LIMIT 1').get() as { state: string; result: string };
     assert.equal(guestTask.state, 'failed');
     assert.match(guestTask.result, /邀请码不能使用该应用/);

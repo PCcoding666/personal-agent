@@ -12,9 +12,10 @@ class TraceTests(unittest.IsolatedAsyncioTestCase):
             path=Path(root,'control.json');path.write_text('{"paused":true}')
             trace=self.trace(root);guard=run.SafetyLatch(trace,str(path));called=[]
             async def action():called.append(True)
-            with self.assertRaises(run.ManualTakeover):await guard.action(action)
+            with self.assertRaises(run.ManualTakeover):await guard.action(action, target='加入购物车')
             self.assertEqual(called,[])
             row=[r for r in trace.rows if r['event']=='end'][0]
+            self.assertNotIn('targetClass', row)
             self.assertEqual(row['status'],'waiting_user');self.assertEqual(row['ruleCode'],'manual_takeover')
             path.write_text('{"paused":false}')
             # This run stays stopped; a resumed task starts a fresh observation.
@@ -64,6 +65,25 @@ class TraceTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn('timestamp', rows[0]); self.assertIn('monotonicMs',rows[0])
             self.assertNotIn('13812345678',json.dumps(rows))
             self.assertNotIn('secret',json.dumps(summary))
+
+    async def test_actual_click_records_only_class_and_screenshot_digest(self):
+        from types import SimpleNamespace
+        import hashlib
+        with tempfile.TemporaryDirectory() as root:
+            trace = self.trace(root)
+            guard = run.SafetyLatch(trace)
+            async def operation(): return SimpleNamespace(success=True)
+            for label in ('加入购物车', '图文', '未知 13812345678'):
+                await guard.action(operation, 'click', target=label)
+            Path(root, 'final-ui.json').write_bytes(b'{}')
+            with trace.span('observe', 'screenshot') as span:
+                span.finish(artifacts=['final-ui.json', 'final.png'])
+            rows = Path(root, 'trajectory.jsonl').read_text()
+            ends = [r for r in map(json.loads, rows.splitlines()) if r['event'] == 'end']
+            self.assertEqual([r['targetClass'] for r in ends[:3]], ['write', 'read', 'unknown'])
+            self.assertEqual(ends[3]['uiSha256'], hashlib.sha256(b'{}').hexdigest())
+            self.assertNotIn('13812345678', rows)
+            self.assertEqual(run.trace_target_class('歌手李健发布新专辑'), 'unknown')
 
     async def test_action_false_is_not_policy_block_or_thrown_failure(self):
         from types import SimpleNamespace

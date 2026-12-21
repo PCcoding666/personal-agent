@@ -26,6 +26,7 @@
   "channel": "auto",
   "weixin": { "enabled": "auto", "tokenSource": "own" },
   "approvalTtlMinutes": 30,
+  "approval": { "auto": false, "previewAuto": true },
   "watchdog": { "intervalSec": 60, "stallMinutes": 30, "remindMinutes": 120 },
   "computer": { "enabled": false, "name": "云电脑", "ssh": { "target": "", "args": [] } },
   "mobile": { "enabled": false, "vision": true, "usbSerial": "" },

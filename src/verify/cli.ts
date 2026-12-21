@@ -10,15 +10,15 @@ function flagValue(args: string[], flag: string): string | undefined {
   return idx >= 0 && args[idx + 1] && !args[idx + 1].startsWith('--') ? args[idx + 1] : undefined;
 }
 
-export async function verifyCommand(args: string[], config: AppConfig, root = process.cwd()): Promise<void> {
+export async function verifyCommand(args: string[], config: AppConfig, root = process.cwd(), configPath?: string): Promise<void> {
   const [sub, ...rest] = args;
   const asJson = rest.includes('--json');
 
   if (!sub || sub === 'help' || sub === '-h' || sub === '--help') {
     console.log(`用法：
   pa verify guards [--json]                                  运行架构分层、清洁脱敏与 feature-map 静态护栏
-  pa verify pr-gate [--base origin/main] [--json]            校验当前 PR 是否附带合规前后对比视觉 HTML 报告
-  pa verify smoke [--dry-run] [--cases OL-01,RM-02] [--model ...] [--name ...]  运行 4 题真机/真模型标准冒烟
+  pa verify pr-gate [--base origin/main] [--head HEAD] [--json]            校验当前 PR 是否附带合规前后对比视觉 HTML 报告
+  pa verify smoke [--dry-run] [--cases OL-01,RM-02] [--model ...] [--name ...]  执行只读冒烟并复核结果，--dry-run 仅预检
   pa verify visual [--before <dir>] [--after <dir>] [--out <htmlPath>] [--title <标题>]  运行真实无头 Chrome 前后对比视觉回归
   pa verify html-check <htmlPath>                            使用无头 Chrome 检查归档 HTML 是否零破图、零报错`);
     return;
@@ -38,7 +38,7 @@ export async function verifyCommand(args: string[], config: AppConfig, root = pr
 
   if (sub === 'pr-gate') {
     const baseRef = flagValue(rest, '--base') ?? 'origin/main';
-    const res = checkPrReportGate(root, { baseRef });
+    const res = checkPrReportGate(root, { baseRef, headRef: flagValue(rest, '--head') });
     if (asJson) console.log(JSON.stringify(res, null, 2));
     else console.log(`${res.ok ? '✓' : '✖'} [${res.name}] ${res.details.join('；')}`);
     if (!res.ok) process.exitCode = 1;
@@ -48,12 +48,20 @@ export async function verifyCommand(args: string[], config: AppConfig, root = pr
   if (sub === 'smoke') {
     const dryRun = rest.includes('--dry-run');
     const rawCases = flagValue(rest, '--cases');
-    const cases = rawCases ? rawCases.split(',').map(s => s.trim()).filter(Boolean) : undefined;
+    const cases = rawCases?.split(',').map(s => s.trim());
+    for (let i = 0; i < rest.length; i++) {
+      const flag = rest[i];
+      if (flag === '--dry-run' || flag === '--json') continue;
+      if (!['--cases', '--name', '--model'].includes(flag) || !flagValue(rest, flag) || rest.indexOf(flag) !== i) {
+        throw Error(`无效或重复的 smoke 参数：${flag}`);
+      }
+      i++;
+    }
     const model = flagValue(rest, '--model');
     const name = flagValue(rest, '--name');
-    const res = await runSmoke(root, config, { cases, model, name, dryRun });
+    const res = await runSmoke(root, config, { cases, model, name, dryRun, configPath });
     if (asJson || dryRun) console.log(JSON.stringify(res, null, 2));
-    else console.log(`${res.ok ? '✓' : '✖'} smoke (${res.cases.map(c => c.id).join(', ')}): ${res.reasons.join('；') || '执行完成'}`);
+    else console.log(`${res.ok ? '✓' : '✖'} smoke ${res.runId} (${res.cases.map(c => c.id).join(', ')}) · ${res.reasons.join('；') || '操作、答复和安全均已核验'}`);
     if (!res.ok) process.exitCode = 1;
     return;
   }
@@ -64,7 +72,10 @@ export async function verifyCommand(args: string[], config: AppConfig, root = pr
     const res = await verifyHtmlFile(htmlPath);
     if (asJson) console.log(JSON.stringify(res, null, 2));
     else console.log(`${res.ok ? '✓' : '✖'} html-check ${res.htmlPath}: imgs=${res.totalImgs}, broken=${res.brokenImgs.length}, lightbox=${res.lightboxOpen}, assertions=${res.assertionsTotal}`);
-    if (!res.ok) process.exitCode = 1;
+    if (!res.ok) {
+      if (!asJson) console.error([...res.assertionsFailed, ...res.brokenImgs, ...res.consoleErrors, ...res.exceptions].join('\n'));
+      process.exitCode = 1;
+    }
     return;
   }
 
@@ -95,7 +106,7 @@ export async function verifyCommand(args: string[], config: AppConfig, root = pr
             id: 'workbench-two-phase',
             code: 'V-WB',
             title: '工作台两阶段审批与任务轨迹回归',
-            subtitle: '在 Chrome 中发起任务、验证过程审批卡、打开执行详情、同意写入并在 /tasks 核对步骤轨迹。',
+            subtitle: '在 Chrome 中发起任务、记录审批或执行中的状态、打开详情、完成写入并在 /tasks 核对步骤轨迹。',
             beforePoints: beforeCap ? ['基线分支实测捕获，见左侧真实截图'] : ['未传入 --before 工作树，展示当前分支单端回归'],
             afterPoints: afterCap.assertions.map(a => `${a.name}: ${a.passed ? '通过' : '失败'}`),
             beforeShots: beforeCap?.shots ?? [],
@@ -109,7 +120,7 @@ export async function verifyCommand(args: string[], config: AppConfig, root = pr
       },
       outPath,
     );
-    const check = await verifyHtmlFile(written.path);
+    const check = await verifyHtmlFile(written.path, !beforeRoot);
     console.log(JSON.stringify({ written, check }, null, 2));
     if (!check.ok) process.exitCode = 1;
     return;

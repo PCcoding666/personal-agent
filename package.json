@@ -16,7 +16,8 @@
     "typecheck": "tsc --noEmit",
     "verify:guards": "node --no-warnings src/main.ts verify guards",
     "verify:smoke": "node --no-warnings src/main.ts verify smoke --dry-run",
-    "verify": "npm run typecheck && npm run verify:guards && npm run verify:smoke && npm test"
+    "verify:mutations": "node scripts/verify-mutations.mjs",
+    "verify": "npm run typecheck && npm run verify:guards && npm run verify:smoke && npm run verify:mutations && npm test"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

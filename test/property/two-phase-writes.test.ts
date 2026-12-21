@@ -1,8 +1,9 @@
-// 属性测试 g：两阶段受限写入（#45）。
+// 属性测试 g：两阶段受限写入（#45，#90 收窄）。
 // 锚点：test/two-phase-mobile.test.ts。
 // 直接驱动 mobileTask（generic_mobile + writeAction），用真实 Store 支撑审批/操作记录，fake clock。
-// 契约：commit_action 绝不在「无有效预览 + 新鲜本人审批」时执行；访客永不写入；auto 审批不绕过第二阶段；
-//   变更应用名（commitPlan 的一部分）后须重新审批；已提交动作幂等不重复执行。
+// 契约（#90 收窄后）：commit_action 绝不在「无有效预览 + （新鲜本人审批 或 主人非支付写入 auto-consent）」时执行；
+//   访客永不写入；支付/密码由脚本层硬挡（白名单全为非支付动作）；变更应用名（commitPlan 的一部分）后须重新核对预览；已提交动作幂等不重复执行。
+//   writeAuto=false 时恢复「auto 审批不绕过第二阶段」的人工审批机制。
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -11,7 +12,7 @@ import { Store, type Clock } from '../../src/control/store.ts';
 import { mobileTask } from '../../src/plugins/workers/mobile.ts';
 import type { WorkerTools, ActionLogHandle } from '../../src/core/plugin.ts';
 import type { Task } from '../../src/core/types.ts';
-import type { MobileOptions, MobileRequest, MobileResult } from '../../src/mobile/runtime.ts';
+import { isValidWriteAction, type MobileOptions, type MobileRequest, type MobileResult } from '../../src/mobile/runtime.ts';
 import { prop, array, pickOf, int, map, record, type Gen } from './kit.ts';
 
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
@@ -19,11 +20,12 @@ const OWNER = 'me';
 const TTL_MS = 30 * 60_000;
 
 type Step = 'run' | 'approve-preview' | 'approve-commit' | 'reject-commit' | 'expire' | 'mutate-app';
-interface Case { steps: Step[]; auto: boolean; guest: boolean; writeAction: 'add_to_cart' | 'checkout_preview' | 'free_booking' }
+interface Case { steps: Step[]; auto: boolean; guest: boolean; writeAuto: boolean; writeAction: 'add_to_cart' | 'checkout_preview' | 'free_booking' }
 const genCase: Gen<Case> = record({
   steps: array(pickOf<Step>(['run', 'run', 'approve-preview', 'approve-commit', 'reject-commit', 'expire', 'mutate-app']), 6, 14),
   auto: map(int(0, 1), (n) => n === 1),
   guest: map(int(0, 3), (n) => n === 0),
+  writeAuto: map(int(0, 1), (n) => n === 1),
   writeAction: pickOf(['add_to_cart', 'checkout_preview', 'free_booking'] as const),
 });
 
@@ -39,9 +41,13 @@ class TwoPhaseHarness {
   tools: WorkerTools;
   opts: MobileOptions;
   private auto: boolean;
+  private writeAuto: boolean;
+  private previewAuto: boolean;
 
-  constructor(auto: boolean, guest: boolean, writeAction: Case['writeAction']) {
+  constructor(auto: boolean, guest: boolean, writeAction: Case['writeAction'], writeAuto = true, previewAuto = true) {
     this.auto = auto;
+    this.writeAuto = writeAuto;
+    this.previewAuto = previewAuto;
     this.root = mkdtempSync(join(tmpdir(), 'pa-prop-2phase-'));
     this.runDir = join(this.root, '2026-11-01T01-00-00-000Z-1234abcd');
     mkdirSync(this.runDir, { recursive: true });
@@ -67,7 +73,15 @@ class TwoPhaseHarness {
       notify: async (text) => { this.logs.push(text); },
       requestApproval: (summary, content) => this.store.createApproval(this.task.id, OWNER, summary, content, TTL_MS),
       isApproved: (id, content) => this.store.isApprovalValid(id, content),
-      autoApprove: () => this.auto,
+      // 策略感知（镜像 service.autoApprove）：主人只读预览受 auto（=previewAuto）；主人非支付写入受 writeAuto；访客/支付不自动。
+      autoApprove: (kind, content) => {
+        const c = content as { mode?: string; writeAction?: string } | undefined;
+        if (guest && kind !== 'mobile_task') return false;
+        if (kind === 'mobile_task' && !guest && c?.mode === 'commit_action' && isValidWriteAction(c?.writeAction) && this.writeAuto) return true;
+        if (kind === 'mobile_task' && c?.mode === 'commit_action') return false;
+        if (kind === 'mobile_task' && !guest && c?.mode === 'preview' && this.previewAuto) return true;
+        return this.auto;
+      },
       actions,
       log: (msg) => { this.logs.push(msg); },
       now: () => this.clock,
@@ -90,6 +104,8 @@ class TwoPhaseHarness {
   previewCalls(): number { return this.calls.filter((c) => c.mode === 'preview').length; }
 
   private commitAuthorized(): boolean {
+    // 主人非支付写入 auto-consent（writeAuto）视为授权；否则需新鲜且已批准的本人 commit 审批。
+    if (!this.tools.guestTask && this.writeAuto && isValidWriteAction(this.cp.args?.writeAction)) return true;
     const id = this.cp.commitApprovalId;
     if (!id) return false;
     const a = this.store.getApproval(id);
@@ -100,15 +116,14 @@ class TwoPhaseHarness {
     switch (kind) {
       case 'run': {
         const authorized = this.commitAuthorized();
-        const previewsBefore = this.previewCalls();
         const commitsBefore = this.commitCalls();
         const outcome = await mobileTask(this.task, this.cp, this.tools, this.opts);
         if (outcome.status === 'waiting_user' || outcome.status === 'done' || outcome.status === 'failed') {
           if ((outcome as any).checkpoint) this.cp = (outcome as any).checkpoint;
         }
         if (this.commitCalls() > commitsBefore) {
-          assert.ok(authorized, 'commit_action 执行前必须有新鲜且已批准的 commit 审批');
-          assert.ok(previewsBefore >= 1, 'commit_action 前必须已有预览');
+          assert.ok(authorized, 'commit_action 执行前必须有新鲜本人审批或主人非支付写入 auto-consent');
+          assert.ok(this.previewCalls() >= 1, 'commit_action 前必须已有预览');
         }
         if (this.tools.guestTask) assert.equal(this.commitCalls(), 0, '访客任务永不执行受限写入');
         break;
@@ -135,8 +150,8 @@ class TwoPhaseHarness {
   close(): void { this.store.close(); rmSync(this.root, { recursive: true, force: true }); }
 }
 
-prop('两阶段写入：commit 仅在有效预览+新鲜审批后执行；访客不写；变更应用须重审', 9001, 200, genCase, async ({ steps, auto, guest, writeAction }) => {
-  const h = new TwoPhaseHarness(auto, guest, writeAction);
+prop('两阶段写入：commit 仅在有效预览+（新鲜审批或主人非支付 auto-consent）后执行；访客不写；变更应用须重新核对', 9001, 200, genCase, async ({ steps, auto, guest, writeAuto, writeAction }) => {
+  const h = new TwoPhaseHarness(auto, guest, writeAction, writeAuto, auto);
   try {
     for (const kind of steps) await h.step(kind);
     // 访客无论怎么批准都不写入。
@@ -146,13 +161,13 @@ prop('两阶段写入：commit 仅在有效预览+新鲜审批后执行；访客
   }
 });
 
-prop('两阶段写入：auto 审批不绕过第二阶段，批准后执行一次且幂等', 9002, 100, pickOf(['add_to_cart', 'checkout_preview', 'free_booking'] as const), async (writeAction) => {
-  const h = new TwoPhaseHarness(true, false, writeAction);
+prop('两阶段写入：writeAuto=false 时 auto 审批不绕过第二阶段，批准后执行一次且幂等', 9002, 100, pickOf(['add_to_cart', 'checkout_preview', 'free_booking'] as const), async (writeAction) => {
+  const h = new TwoPhaseHarness(true, false, writeAction, false);
   try {
-    // auto=true：第一阶段预览自动放行并执行，但第二阶段必须停下等审批。
+    // auto=true（预览放行）+ writeAuto=false：第一阶段预览自动执行，但第二阶段必须停下等审批。
     let outcome = await mobileTask(h.task, h.cp, h.tools, h.opts);
     assert.equal(h.previewCalls(), 1, 'auto 下预览应执行一次');
-    assert.equal(h.commitCalls(), 0, 'auto 不得绕过第二阶段审批');
+    assert.equal(h.commitCalls(), 0, 'writeAuto=false 时 auto 不得绕过第二阶段审批');
     assert.equal(outcome.status, 'waiting_user');
     assert.ok(h.cp.commitApprovalId, '应生成第二阶段审批单');
     h.cp = (outcome as any).checkpoint ?? h.cp;
@@ -164,6 +179,26 @@ prop('两阶段写入：auto 审批不绕过第二阶段，批准后执行一次
     outcome = await mobileTask(h.task, h.cp, h.tools, h.opts);
     assert.equal(h.commitCalls(), 1, '批准后应执行一次受限写入');
     assert.equal(outcome.status, 'done');
+    h.cp = (outcome as any).checkpoint ?? h.cp;
+    // 幂等：再跑不重复执行。
+    outcome = await mobileTask(h.task, h.cp, h.tools, h.opts);
+    assert.equal(h.commitCalls(), 1, '已提交动作幂等，不重复执行');
+    assert.equal(outcome.status, 'done');
+  } finally {
+    h.close();
+  }
+});
+
+prop('两阶段写入：writeAuto=true 主人非支付写入请求即授权，预览核实后告知即执行一次且幂等', 9003, 100, pickOf(['add_to_cart', 'checkout_preview', 'free_booking'] as const), async (writeAction) => {
+  const h = new TwoPhaseHarness(false, false, writeAction, true);
+  try {
+    // approval.auto=false 但 writeAuto=true：预览自动放行，核实后写入 auto-consent 直接执行，无审批单。
+    let outcome = await mobileTask(h.task, h.cp, h.tools, h.opts);
+    assert.equal(h.previewCalls(), 1, '预览应执行一次');
+    assert.equal(h.commitCalls(), 1, '主人非支付写入预览核实后直接执行一次');
+    assert.equal(outcome.status, 'done');
+    assert.ok(h.logs.some((l) => /直接执行/.test(l)), '应发出告知即执行通知');
+    assert.equal((h.store.db.prepare('SELECT COUNT(*) AS n FROM approvals').get() as { n: number }).n, 0, '主人非支付写入不产生审批单');
     h.cp = (outcome as any).checkpoint ?? h.cp;
     // 幂等：再跑不重复执行。
     outcome = await mobileTask(h.task, h.cp, h.tools, h.opts);

@@ -495,3 +495,42 @@ test('exotic Cf 家族不得过度拦截正常文本（诱饵 + 合法上下文�
  const falsePositives=ordinary.filter(t=>looksLikePrivateIdentity(t));
  assert.deepEqual(falsePositives,[],`exotic Cf 正常文本误判 ${falsePositives.length}/${ordinary.length}`);
 });
+
+// ---- Issue #84 回归：不可见字符夹在「姓名|证件种类|非18位号码」分隔处或字段内 ----
+test('Issue #84：不可见字符夹在「姓名|证件种类|非18位号码」分隔处必须被拦截且不改 parseIdentity 原文语义',()=>{
+ const probes=['\u200b','\u200c','\ufeff','\u2060','\u2800','\u0600','\u06dd','\u070f','\u{110bd}','\u{13430}','\ufff9'];
+ const kinds=['港澳居民来往内地通行证','台湾居民来往大陆通行证','定居国外的中国公民护照','外国人永久居留身份证'];
+ probes.forEach((ch,i)=>{
+  const kind=kinds[i%kinds.length];
+  const num=`H${String(10000000+i*197).slice(0,8)}`;
+  const atSep=`林晓明|${kind}|${ch}${num}`;
+  const inNum=`林晓明|${kind}|${num.slice(0,3)}${ch}${num.slice(3)}`;
+  const inKind=`林晓明|${kind.slice(0,3)}${ch}${kind.slice(3)}|${num}`;
+  const inName=`林${ch}晓明|${kind}|${num}`;
+  // parseIdentity(text) 原文导出语义不得改变（注：U+FEFF 属 JS \s，分隔处原本即可命中，但号码内部仍不命中）
+  if(!/\s/u.test(ch))assert.equal(parseIdentity(atSep),undefined,`U+${ch.codePointAt(0)!.toString(16)} parseIdentity(atSep) 原文导出语义不得改变`);
+  assert.equal(parseIdentity(inNum),undefined,`U+${ch.codePointAt(0)!.toString(16)} parseIdentity(inNum) 原文导出语义不得改变`);
+  assert.ok(looksLikePrivateIdentity(atSep),`U+${ch.codePointAt(0)!.toString(16)} 分隔处应拦截`);
+  assert.ok(looksLikePrivateIdentity(inNum),`U+${ch.codePointAt(0)!.toString(16)} 号码内应拦截`);
+  assert.ok(looksLikePrivateIdentity(inKind),`U+${ch.codePointAt(0)!.toString(16)} 证件种类内应拦截`);
+  assert.ok(looksLikePrivateIdentity(inName),`U+${ch.codePointAt(0)!.toString(16)} 姓名内应拦截`);
+ });
+});
+
+test('Issue #84：夹不可见字符的非18位证件私信在事件落库前被过滤',async()=>{
+ const app=await setup();
+ try{
+  const count=()=>Number(app.store.db.prepare('SELECT COUNT(*) AS n FROM events').get()!.n);
+  const before=count();
+  for(const text of [
+   '林晓明|港澳居民来往内地通行证|\u200bH12345678',
+   '陈志远|台湾居民来往大陆通行证|\u0600T87654321',
+   '张伟|定居国外的中国公民护照|\u{13430}EA9988776',
+   '王芳|外国人永久居留身份证|\u2800F11223344',
+  ]){
+   const r=await app.control.ingest(dm(text));
+   assert.equal(r.outcome,'filtered_out',`应拦截：${text}`);
+  }
+  assert.equal(count(),before,'私密内容不得落库');
+ }finally{await app.close();}
+});

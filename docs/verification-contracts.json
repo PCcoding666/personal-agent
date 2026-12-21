@@ -1,0 +1,27 @@
+[
+  {
+    "paths": ["src/verify/smoke.ts"],
+    "scenario": "smoke",
+    "assertions": ["smoke-dispatch", "smoke-empty"]
+  },
+  {
+    "paths": ["src/verify/report-contract.ts"],
+    "scenario": "gate",
+    "assertions": ["gate-structural", "gate-empty"]
+  },
+  {
+    "paths": ["scripts/verify-mutations.mjs", "test/approval-matrix.test.ts"],
+    "scenario": "mutation",
+    "assertions": ["mutation-detect"]
+  },
+  {
+    "paths": ["src/bench/verifier.ts", "src/bench/verify.ts", "src/bench/evidence.ts"],
+    "scenario": "review",
+    "assertions": ["review-positive", "review-negative"]
+  },
+  {
+    "paths": ["src/bench/store.ts"],
+    "scenario": "grade",
+    "assertions": ["grade-reject"]
+  }
+]

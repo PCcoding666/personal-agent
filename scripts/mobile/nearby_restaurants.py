@@ -8,7 +8,7 @@ import sys
 
 from mobile_trace import DeviceLinkLost, HumanVerification, ScreenUnlockWait
 from portal_availability import PortalReadFailure, SystemCovered, TransitionalTree, WrongApp, read_ui, wireless_driver
-from scenarios import visible_nodes
+from scenarios import visible_nodes, frame_size
 
 LAUNCH_SETTLE_READS = 5
 # Seconds of waiting (excluding reads) after tapping 搜索. On a hidden display the list can take
@@ -96,7 +96,7 @@ def safe_target(root, node, nodes):
 
 
 def inspect(page, query, *, submitted=False):
-    size = page['device_context']['screen_bounds']
+    size = frame_size(page)
     width, height = size['width'], size['height']
     # A partly off-screen overlay can still intercept a tap even when its own center is off-screen.
     nodes = [n for n in visible_nodes([page['a11y_tree']]) if
@@ -282,12 +282,18 @@ def candidates_from_page(nodes, size, recognized=()):
 
 
 def save_frame(screenshot, path, stage, node, nodes, size):
-    """Retain result cards or the search control; hide notifications, keyboard and search history."""
+    """Retain result cards or the search control; hide notifications, keyboard and search history.
+
+    `size` is kept for call-site compatibility but unused: the capture frame is taken from the
+    screenshot itself (source.size), which on a virtual display differs from screen_bounds.
+    """
     import io
     from PIL import Image
     with Image.open(io.BytesIO(screenshot)) as source:
-        if source.size != (size['width'],size['height']):
-            raise ValueError('截图尺寸与手机界面尺寸不符，已停止核对。')
+        # The screenshot is the authoritative capture frame. On a virtual display it is
+        # downscaled (e.g. 540x1200) while screen_bounds reports the physical panel
+        # (e.g. 1220x2712); a size-equality guard would wrongly abort. The a11y node bounds
+        # used for the crop region share this same capture frame, so crop in source.size.
         width, height = source.size
         if stage == 'results':
             filters = [bounds(n)[3] for n in nodes if n.get('resourceId') == RESOURCE+'filter_container'
@@ -440,14 +446,14 @@ async def search_nearby(driver, req, trace, latch):
                 if card_signature(nodes) != card_signature(next_nodes):
                     continue
             filename = f'{turn+1:03d}-nearby-{stage}.png'
-            if needs_frame and save_frame(screenshot, trace.root/filename, stage, next_node, next_nodes, fresh['device_context']['screen_bounds']):
+            if needs_frame and save_frame(screenshot, trace.root/filename, stage, next_node, next_nodes, frame_size(fresh)):
                 frames.append(filename)
                 span.finish(artifacts=[filename])
         if stage == 'results':
             print('PA_PROGRESS 已核对搜索关键词，正在读取门店名称、距离、人均和评分',file=sys.stderr,flush=True)
             recognized = await recognize(trace.root/filename)
             latch.ensure()
-            size = fresh['device_context']['screen_bounds']
+            size = frame_size(fresh)
             candidates = candidates_from_page(next_nodes, size, recognized)
             if candidates:
                 rows = [f"{i}. {c['name']}｜距离 {c['distance'] or '未显示'}｜人均 {c['price'] or '未显示'}｜评分 {c['rating'] or '未显示'}"

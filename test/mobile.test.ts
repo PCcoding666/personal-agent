@@ -180,7 +180,7 @@ test('queue worker rejects a fabricated success with no matched shop snapshot', 
 
 test('手机任务轨迹关联接收、路由、审批等待、执行及回传，等待单独计时', async () => {
   const calls: any[]=[];
-  const app=await setup({approval:{auto:false}}, [builtinWorkerPlugin({defaultCwd:'/tmp',handoffDir:'/tmp',mobile:{enabled:true,device:'test',run:async (r:any)=>{calls.push(r);return {status:'preview_ready',summary:'fixture',artifactDir:'/tmp/fixture',steps:1,device:'test',model:'fixture',submitted:false};}}} as any)]);
+  const app=await setup({approval:{auto:false,previewAuto:false}}, [builtinWorkerPlugin({defaultCwd:'/tmp',handoffDir:'/tmp',mobile:{enabled:true,device:'test',run:async (r:any)=>{calls.push(r);return {status:'preview_ready',summary:'fixture',artifactDir:'/tmp/fixture',steps:1,device:'test',model:'fixture',submitted:false};}}} as any)]);
   try {
     const routed:any=await app.control.ingest(dm('在美团测试订位'));
     await app.control.idle();
@@ -195,6 +195,18 @@ test('手机任务轨迹关联接收、路由、审批等待、执行及回传�
     assert.equal(rows.find(r=>r.name==='approval_wait').category,'user_wait');
     assert.ok(rows.every(r=>r.attempt>=1 && r.ended_at && r.duration_ms>=0));
     assert.ok(!JSON.stringify(rows).includes('fixture'));
+  } finally {await app.close();}
+});
+
+test('主人只读预览免审批在轨迹留 read_preview_consent 成功标记', async () => {
+  const app=await setup({approval:{auto:false}}, [builtinWorkerPlugin({defaultCwd:'/tmp',handoffDir:'/tmp',mobile:{enabled:true,device:'test',run:async()=>({status:'preview_ready',summary:'fixture',artifactDir:'/tmp/fixture',steps:1,device:'test',model:'fixture',submitted:false})}} as any)]);
+  try {
+    await app.control.ingest(dm('在美团测试订位'));
+    await app.control.idle();
+    const row:any=app.store.db.prepare("SELECT * FROM execution_trace WHERE name='approval_policy'").get();
+    assert.ok(row,'有 approval_policy span');
+    assert.equal(row.status,'success');
+    assert.equal(row.reason_code,'read_preview_consent');
   } finally {await app.close();}
 });
 

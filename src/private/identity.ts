@@ -39,9 +39,11 @@ export function looksLikePrivateIdentity(text:string){
   //  显式例外保留：U+2800（braille blank，渲染为空白但非 Default_Ignorable、非 Cf）、
   //  U+FFF9-FFFB（interlinear annotation，可夹在数字间；虽属 Cf 仍单列以保持例外不变）。
   // 原文分支保留：NFKC 会改变个别边界字符（如全角逗号→半角），原文命中不能被归一化弄丢。
+  // Issue #84：parseIdentity(normalized) 补齐「姓名|证件种类|非18位号码」在分隔符或字段内夹入不可见字符的绕过，
+  // 同时保留 parseIdentity(text) 原文分支与 parseIdentity 本体导出语义不变。
   const normalized=text.normalize('NFKC').replace(/[\p{Default_Ignorable_Code_Point}\p{Cf}\u2800\ufff9-\ufffb]/gu,'');
   // 空格分隔的 18 位号码：去掉全部空白后再查裸号分支（只用于裸号，避免普通文本过度命中）。
   const compact=normalized.replace(/\s+/gu,'');
   const match=(s:string)=>BARE_ID.test(s)||LABELED_DOC.test(s)||LABELED_SECRET.test(s)||PRIVATE_CMD.test(s);
-  return match(text)||match(normalized)||BARE_ID.test(compact)||!!parseIdentity(text);
+  return match(text)||match(normalized)||BARE_ID.test(compact)||!!parseIdentity(text)||!!parseIdentity(normalized);
 }

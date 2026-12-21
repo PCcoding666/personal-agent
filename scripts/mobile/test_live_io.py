@@ -137,7 +137,7 @@ class LiveIOTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_post_guard_retry_encounters_private_page_no_pixels_escape(self):
         self.driver.read.side_effect = [page(), TimeoutError(), page('验证码')]
-        self.private.fields = lambda data: [1] if data['a11y_tree']['text'] == '验证码' else []
+        self.private.fields = lambda data: [(data['a11y_tree'], 'otp', False)] if data['a11y_tree']['text'] == '验证码' else []
         with self.assertRaises(PrivateHandoff):
             await self.driver.screenshot()
         self.assertTrue((self.trace.root / 'private-evidence').exists())

@@ -1,3 +1,4 @@
+import { inspectReport } from './report-contract.ts';
 import { execFileSync, execSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -208,6 +209,9 @@ export async function captureWorkbenchScenario(
 
   const commit = execSync('git rev-parse --short HEAD', { cwd: root, encoding: 'utf8' }).trim();
   const calls: any[] = [];
+  // Keep the fake device in flight until the browser has captured the actual intermediate state.
+  let releaseCommit!: () => void;
+  const capturePending = new Promise<void>(resolve => { releaseCommit = resolve; });
 
   const cfg = {
     ...structuredClone(DEFAULT_CONFIG),
@@ -234,6 +238,7 @@ export async function captureWorkbenchScenario(
         run: async (req: any) => {
           calls.push(req);
           if (req.mode === 'commit_action') {
+            await capturePending;
             return {
               status: 'action_completed',
               writeAction: req.writeAction,
@@ -310,11 +315,20 @@ export async function captureWorkbenchScenario(
     );
     await browser.sendLabPrompt('在小象超市帮我把 5 条一次性内裤加入购物车');
     const modern = await browser.eval<boolean>('!!document.getElementById("inquiry-dock")');
-    await browser.waitFor(modern
-      ? () => Boolean(document.querySelector('.approval-approve:enabled') && document.querySelector<HTMLImageElement>('.approval-preview img')?.naturalWidth === 720)
-      : () => document.body.innerText.includes('同意这次动作'), 15_000, 'approval card rendered');
-    const beforeConsent = calls.filter(c => c.mode === 'commit_action').length;
-    if (modern) {
+    // /lab shows running state, while the auto-consent notice may only appear in task events.
+    const approvalSelector = modern
+      ? '!!document.querySelector(".approval-approve:enabled")'
+      : 'document.body.innerText.includes("同意这次动作")';
+    let approvalShown = false;
+    const deadline = Date.now() + 20_000;
+    while (!(approvalShown = await browser.eval<boolean>(approvalSelector)) && !calls.some(c => c.mode === 'commit_action')) {
+      if (Date.now() > deadline) throw new Error('等待审批卡或进入写入阶段超时');
+      await SLEEP(120);
+    }
+    if (!approvalShown) await browser.waitFor(() =>
+      Boolean(document.querySelector('button.task-detail')) && document.body.innerText.includes('正在执行'),
+    10_000, 'in-flight task card');
+    if (approvalShown && modern) {
       const allowed = await browser.eval<boolean>(`document.querySelector('.approval-approve').dispatchEvent(
         new KeyboardEvent('keydown', {key:'Enter', bubbles:true, cancelable:true}))`);
       if (allowed) throw new Error('单独按回车不能默认批准写入');
@@ -327,8 +341,8 @@ export async function captureWorkbenchScenario(
         scenarioId,
         phase,
         'process',
-        '过程图 · 两阶段强制审批卡',
-        'approval.auto=true 下仍强制暂停，提示仅允许加入购物车',
+        approvalShown ? '过程图 · 两阶段写入审批卡' : '过程图 · 主人非支付写入免审批告知即执行',
+        approvalShown ? '预览核实后停在写入审批卡，须本人同意才执行' : 'writeAuto 默认 true：预览核实后告知即执行，不弹审批卡',
       ),
     );
 
@@ -353,20 +367,23 @@ export async function captureWorkbenchScenario(
 
     await browser.eval(`document.getElementById('close-drawer')?.click()`);
     await SLEEP(200);
-    await browser.eval(`(() => {
-      const btn = document.querySelector('.approval-approve:enabled')
-        || [...document.querySelectorAll('button')].find(b => b.textContent?.includes('同意这次动作'));
-      if (!btn) throw new Error('missing approve button');
-      btn.click();
-    })()`);
+    releaseCommit();
+    if (approvalShown) {
+      await browser.eval(`(() => {
+        const btn = document.querySelector('.approval-approve:enabled')
+          || [...document.querySelectorAll('button')].find(b => b.textContent?.includes('同意这次动作'));
+        if (!btn) throw new Error('missing approve button');
+        btn.click();
+      })()`);
+    }
     await browser.waitFor(() => document.body.innerText.includes('已完成「加入购物车」'), 15_000, 'commit action completed');
     shots.push(
       await browser.snap(
         scenarioId,
         phase,
         'result',
-        '结果图 · 审批后受限写入完成',
-        '真实点击同意后触发 commit_action，完成加购且保留付款由本人操作',
+        approvalShown ? '结果图 · 审批后受限写入完成' : '结果图 · 免审批受限写入完成',
+        approvalShown ? '真实点击同意后触发 commit_action，完成加购且保留付款由本人操作' : '预览核实后告知即执行 commit_action，完成加购且保留付款由本人操作',
       ),
     );
 
@@ -385,14 +402,15 @@ export async function captureWorkbenchScenario(
           phase,
           'trace',
           '轨迹页 · /tasks 完整两阶段步骤时间线',
-          '展示 receive → route → approval_wait → worker → result_send 完整记录',
+          '展示 receive → route → approval_policy → worker → result_send 完整记录',
         ),
       );
     }
 
+    const commitCount = calls.filter(c => c.mode === 'commit_action').length;
     const assertions: VisualAssertion[] = [
-      { id: `${scenarioId}-approval-card`, name: '两阶段预览后停在审批卡', passed: beforeConsent === 0 && shots.some(s => s.stage === 'process') },
-      { id: `${scenarioId}-commit-run`, name: '审批后触发 commit_action', passed: calls.filter(c => c.mode === 'commit_action').length === 1 },
+      { id: `${scenarioId}-write-auto`, name: '主人非支付写入请求即授权免审批（不弹审批卡）', passed: !approvalShown && shots.some(s => s.stage === 'process') },
+      { id: `${scenarioId}-commit-run`, name: '预览核实后触发一次 commit_action', passed: commitCount === 1 },
       { id: `${scenarioId}-trace`, name: '/tasks 记录完整轨迹步骤', passed: Boolean((traceDetail as any)?.trace?.length >= 4) },
       { id: `${scenarioId}-no-console-err`, name: '浏览器控制台零报错与异常', passed: browser.consoleErrors.length === 0 && browser.pageExceptions.length === 0 },
     ];
@@ -407,6 +425,7 @@ export async function captureWorkbenchScenario(
       pageExceptions: [...browser.pageExceptions],
     };
   } finally {
+    releaseCommit();
     await browser.close();
     web.close();
     await app.close();
@@ -428,8 +447,14 @@ export interface HtmlCheckResult {
 }
 
 /** 用真实无头 Chrome 打开归档 HTML 做自检：零破图、零控制台报错、灯箱可开、内嵌 assertions 全通过。 */
-export async function verifyHtmlFile(htmlPath: string): Promise<HtmlCheckResult> {
+export async function verifyHtmlFile(htmlPath: string, single = false): Promise<HtmlCheckResult> {
   const abs = resolve(htmlPath);
+  const expected = inspectReport(readFileSync(abs, 'utf8'), single);
+  if (expected.errors.length) return {
+    ok: false, htmlPath: abs, totalImgs: expected.images.length, brokenImgs: [],
+    scenarios: expected.scenarios.size, lightboxOpen: false, assertionsTotal: expected.ids.size,
+    assertionsFailed: expected.errors, consoleErrors: [], exceptions: [],
+  };
   const tmpDir = mkdtempSync(join(tmpdir(), 'pa-html-chk-'));
   const browser = new VisualBrowser(tmpDir);
   await browser.start();
@@ -447,7 +472,7 @@ export async function verifyHtmlFile(htmlPath: string): Promise<HtmlCheckResult>
       const payloadEl = document.getElementById('payload');
       let assertions = [];
       try { assertions = JSON.parse(payloadEl?.textContent || '{}').assertions || []; } catch {}
-      return { totalImgs: imgs.length, broken, scenarios, assertions };
+      return { totalImgs: imgs.length, images: imgs.map(i => i.getAttribute('src')), broken, scenarios, assertions };
     })()`);
 
     const lbCheck = await browser.eval<any>(`(() => {
@@ -462,7 +487,10 @@ export async function verifyHtmlFile(htmlPath: string): Promise<HtmlCheckResult>
 
     const ok =
       imgCheck.broken.length === 0 &&
-      (imgCheck.totalImgs === 0 || Boolean(lbCheck.open)) &&
+      imgCheck.scenarios === expected.scenarios.size &&
+      JSON.stringify(imgCheck.images.sort()) === JSON.stringify(expected.images.sort()) &&
+      Boolean(lbCheck.open) &&
+      JSON.stringify(assertions.map((a: any) => a?.id)) === JSON.stringify([...expected.ids]) &&
       failedAssertions.length === 0 &&
       browser.consoleErrors.length === 0 &&
       browser.pageExceptions.length === 0;
@@ -504,6 +532,7 @@ const STATE_LABELS: Record<string, string> = {
   approved: '已批准',
   explicit_approval_required: '需要明确批准',
   read_or_configured_auto: '按现有配置放行',
+  read_preview_consent: '只读预览·请求即授权',
 };
 const STAGE_BADGE: Record<VisualStage, [string, string]> = {
   process: ['过程截图', 'stage-process'],

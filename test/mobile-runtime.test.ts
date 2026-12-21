@@ -241,7 +241,8 @@ test('trace reconstruction preserves safe Portal timings, timeout correlation an
       reasonCode:'portal_unavailable', errorPhase:'read', attempt:2};
     const rows = [{...base, portalTimingMs:{queue:0, headers:2, handler:60_000, secret:'ignored'}},
       {...base, stepId:'2', event:'start', requestId:'ignored', errorPhase:'ignored', portalTimingMs:{queue:-1, headers:'4', handler:60_001}},
-      {...base, stepId:'3', status:'waiting_user', ruleCode:'screen_unlock', reasonCode:'screen_locked', portalPath:'/device_status?ignored'}];
+      {...base, stepId:'3', status:'waiting_user', ruleCode:'screen_unlock', reasonCode:'screen_locked', portalPath:'/device_status?ignored'},
+      {...base, stepId:'4', status:'waiting_user', ruleCode:'private_input', reasonCode:'policy_rejected'}];
     writeFileSync(join(dir,'trajectory.jsonl'), rows.map(row => JSON.stringify(row)).join('\n'));
     const result = summarizeMobileTrace(dir, 'timeout_killed');
     assert.deepEqual(result.failed[0].portalTimingMs, {queue:0, headers:2, handler:60_000});
@@ -254,6 +255,8 @@ test('trace reconstruction preserves safe Portal timings, timeout correlation an
     const wait = result.slowest.find(row => row.ruleCode === 'screen_unlock');
     assert.equal(wait.reasonCode, 'screen_locked');
     assert.equal(wait.portalPath, undefined);
+    const priv = result.slowest.find(row => row.ruleCode === 'private_input');
+    assert.equal(priv?.reasonCode, 'policy_rejected');
     assert.doesNotMatch(JSON.stringify(result), /ignored|secret/);
   } finally { rmSync(dir, {recursive:true, force:true}); }
 });

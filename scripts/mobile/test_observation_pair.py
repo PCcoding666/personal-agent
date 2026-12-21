@@ -178,8 +178,8 @@ class ObservationPairTests(unittest.IsolatedAsyncioTestCase):
             await self.provider.get_state()
         self.assertFalse(self.provider.recent)
         self.setup_device()
-        self.device.next_tree = page("请输入手机号")
-        self.device.next_tree["a11y_tree"]["isEditable"] = True
+        self.device.next_tree = page("13812345678")
+        self.device.next_tree["a11y_tree"].update(isEditable=True, hint="请输入手机号")
         with self.assertRaises(run.PrivateHandoff):
             await self.device.screenshot()
         self.assertTrue(self.private.protected)

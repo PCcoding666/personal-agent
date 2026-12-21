@@ -40,9 +40,17 @@ jobs:
       - name: Run static & feature-map guards
         run: npm run verify:guards
 
+      - name: Preflight smoke cases (offline)
+        run: npm run verify:smoke
+
+      - name: Check approval mutations
+        run: npm run verify:mutations
+
       - name: Check PR visual report gate
         if: github.event_name == 'pull_request'
-        run: node --no-warnings src/main.ts verify pr-gate --base "origin/${{ github.base_ref }}"
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: node --no-warnings src/main.ts verify pr-gate --base origin/main --head "$PR_HEAD"
 
       - name: Run Node tests
         run: npm test

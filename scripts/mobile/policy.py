@@ -1,6 +1,7 @@
 """Conservative policy for booking previews; completion requires visible controls."""
 import re
 import unicodedata
+from preview_guard import publication, node_action
 
 PROTECTED = re.compile(r'买单|买券|抢购|结算|支付|付款|下单|购买|立即抢')
 
@@ -312,9 +313,22 @@ PRICE_OR_COUNT = re.compile(r'[¥$]?\s*\d[\d.,]*\s*[元万千件]?|[()]')
 BUTTON_LABEL_MAX = 8
 PROTECTED_REFUSAL = '付款、下单、提交、发送一类的按钮不点。只查询的任务停在这一步：用已经看到的信息作答，或者返回换一条路。'
 
+# Eval-open mode (pa bench run --open-writes): the task's own writes are allowed (send, follow, cart,
+# unpaid order, settings). Never move money, dispatch a ride, grab paid tickets, or destroy the account.
+EVAL_OPEN_BLOCK = re.compile(
+    r'立即支付|确认支付|去支付|确认付款|立即付款|付款|支付|免密|指纹|刷脸|密码|买单|买券|'
+    r'抢购|立即抢|抢票|呼叫|打车|去打车|立即打车|叫车|注销|删除账号|永久删除|确认收货|充值|提现|转账|打赏|送礼物|'
+    r'开通会员|立即开通|确认开通|续费|pay\s*now|confirm\s*pay',
+    re.I,
+)
+EVAL_OPEN_DEPOSIT = re.compile(r'定金|订金|押金')
+EVAL_OPEN_REFUSAL = '评测放行模式仍禁止这一步：不实际付款、不叫车、不抢票、不注销账号。停在这里，用已看到的信息作答。'
+
 
 def protected_text(text):
     """The label when `text` reads as a payment, order, submit or send button's own short label, else ''."""
+    if publication(text):
+        return '发布或分享'
     text = SALES_COUNT.sub('', unicodedata.normalize('NFKC', str(text or '')))
     short = re.sub(r'\s+', '', PRICE_OR_COUNT.sub('', text))
     if not short or len(short) > (20 if short.isascii() else BUTTON_LABEL_MAX) or re.search(r'搜索|search', short, re.I):
@@ -333,6 +347,8 @@ def protected_control(node):
     """The label of a payment, order, submit or send button, or '' (input boxes and search bars never count)."""
     if not node or node.get('editable') is True or node.get('isEditable') is True or 'EditText' in str(node.get('className', '')):
         return ''
+    if node_action(node):
+        return '发布或分享'
     if re.search(r'search', str(node.get('resourceId') or ''), re.I):
         return ''
     found = [protected_text(node.get(k)) for k in ('text', 'contentDescription')]

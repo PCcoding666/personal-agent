@@ -5,6 +5,8 @@ import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from scenarios import frame_size
+
 BROWSERS = ('com.android.chrome', 'com.android.browser', 'com.mi.globalbrowser')
 TICKET = re.compile(r'^[\u4e00-\u9fffA-Za-z0-9· ]{1,10}票$')
 NAV = {'报名门票', '票种', '选择票种', '门票信息', '报名入口', '参会报名'}
@@ -149,7 +151,7 @@ async def inspect_registration(driver, target, trace, latch, artifact_dir, priva
                 await driver.tap(*center(nav))
             clicked_nav = True
         else:
-            screen = page.get('device_context',{}).get('screen_bounds',{})
+            screen = frame_size(page)
             width, height = screen.get('width',0), screen.get('height',0)
             if not width or not height or turn == 7:
                 break

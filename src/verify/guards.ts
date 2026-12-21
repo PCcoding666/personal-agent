@@ -1,5 +1,6 @@
+import { inspectReport } from './report-contract.ts';
 import { execFileSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, normalize, relative, resolve } from 'node:path';
 import { DEFAULT_CONFIG } from '../core/config.ts';
 import { VALID_WRITE_ACTIONS } from '../mobile/runtime.ts';
@@ -23,8 +24,8 @@ export interface FeatureSpec {
   acceptance: string;
 }
 
-const CODE_CHANGE_RE = /^(?:src|scripts|\.github)\/|^package\.json$/;
-const PR_REPORT_RE = /^docs\/pr-reports\/pr-.*\.html$/;
+const CODE_CHANGE_RE = /^(?:src|scripts|test|bin|benchmarks|\.github)\/|^(?:package(?:-lock)?|tsconfig|docs\/(?:feature-map|verification-contracts))\.json$/;
+const PR_REPORT_RE = /^docs\/pr-reports\/pr-\d+-[^/]+\.html$/;
 const MAX_PR_HTML_BYTES = 6 * 1024 * 1024;
 // Concatenate tokens so guards.ts does not trip its own hygiene scanner.
 const TS_ESCAPE_RE = new RegExp('@ts-(?:ignore|no' + 'check)\\b');
@@ -280,7 +281,7 @@ export function checkSafetyInvariants(root: string): GuardCheckResult {
       details.push(`VALID_WRITE_ACTIONS 含未经审计的高风险手机写动作：${action}`);
     }
   }
-  if (VALID_WRITE_ACTIONS.length !== allowedWrites.size) {
+  if (VALID_WRITE_ACTIONS.length !== allowedWrites.size || new Set(VALID_WRITE_ACTIONS).size !== allowedWrites.size) {
     details.push(`VALID_WRITE_ACTIONS 数量异常（期望 ${allowedWrites.size}，实际 ${VALID_WRITE_ACTIONS.length}）`);
   }
 
@@ -297,7 +298,7 @@ export function checkSafetyInvariants(root: string): GuardCheckResult {
     ok: details.length === 0,
     details: details.length
       ? details
-      : [`已校验 ${harnessFiles.length} 个外部 harness 只读连接器、手机两阶段受限写入白名单与强制审批护栏`],
+      : [`已校验 ${harnessFiles.length} 个外部 harness 只读连接器、手机两阶段受限写入白名单与真拨号审批入口`],
   };
 }
 
@@ -414,7 +415,7 @@ export function checkToolchainAndConfigContract(root: string): GuardCheckResult 
       if (minMajor < 24) {
         details.push(`package.json engines.node (${nodeEngine || '未设置'}) 必须要求 Node >=24.0.0（与 CI 及内置 SQLite FTS5 对齐）`);
       }
-      for (const reqScript of ['typecheck', 'test', 'verify:guards', 'verify:smoke']) {
+      for (const reqScript of ['typecheck', 'test', 'verify:guards', 'verify:smoke', 'verify:mutations']) {
         if (!pkg.scripts?.[reqScript]) details.push(`package.json scripts 缺少必选验证入口：${reqScript}`);
       }
     } catch (e) {
@@ -427,7 +428,7 @@ export function checkToolchainAndConfigContract(root: string): GuardCheckResult 
     const ci = readFileSync(ciPath, 'utf8');
     if (!/node-version:\s*['"]?24['"]?/.test(ci)) details.push('.github/workflows/ci.yml 必须固定 node-version: 24');
     if (!/python-version:\s*['"]?3\.13['"]?/.test(ci)) details.push('.github/workflows/ci.yml 必须固定 python-version: 3.13');
-    for (const cmd of ['npm run typecheck', 'npm run verify:guards', 'npm test', 'scripts/mobile']) {
+    for (const cmd of ['npm run typecheck', 'npm run verify:guards', 'npm run verify:smoke', 'npm run verify:mutations', 'npm test', 'scripts/mobile']) {
       if (!ci.includes(cmd)) details.push(`.github/workflows/ci.yml 缺少验证步骤：${cmd}`);
     }
   }
@@ -575,22 +576,25 @@ export function checkFeatureMap(root: string): GuardCheckResult {
 /** PR 门禁：若变更代码或 CI，必须随 PR 提交自包含前后对比 HTML 报告且其内嵌断言全部通过。 */
 export function checkPrReportGate(
   root: string,
-  opts: { baseRef?: string; changedFiles?: string[] } = {},
+  opts: { baseRef?: string; headRef?: string; changedFiles?: string[] } = {},
 ): GuardCheckResult {
+  const head = opts.headRef ?? 'HEAD';
+  let baseline: string | undefined;
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
   let changed = opts.changedFiles;
   if (!changed) {
     const baseRef = opts.baseRef ?? 'origin/main';
     try {
-      const out = execFileSync('git', ['diff', '--name-only', `${baseRef}...HEAD`], { cwd: root, encoding: 'utf8' });
-      changed = out.split('\n').map(s => s.trim()).filter(Boolean);
+      baseline = git('merge-base', baseRef, head).trim();
+      changed = git('diff', '--no-renames', '--name-only', '-z', baseline, head).split('\0').filter(Boolean);
     } catch (e) {
       return { name: 'pr-report-gate', ok: false, details: [`无法读取相对 ${baseRef} 的变更文件：${(e as Error).message}`] };
     }
   }
 
   const touchesCode = changed.some(f => CODE_CHANGE_RE.test(f));
-  if (!touchesCode) {
-    return { name: 'pr-report-gate', ok: true, details: ['本次变更未涉及 src/scripts/.github/package.json，无需强制附加 E2E HTML'] };
+  if (!touchesCode && !changed.some(f => PR_REPORT_RE.test(f))) {
+    return { name: 'pr-report-gate', ok: true, details: ['本次变更未涉及代码或评测，无需强制附加 E2E HTML'] };
   }
 
   const reports = changed.filter(f => PR_REPORT_RE.test(f));
@@ -603,36 +607,66 @@ export function checkPrReportGate(
   }
 
   const details: string[] = [];
+  const scenarios = new Set<string>(), ids = new Set<string>();
   for (const rel of reports) {
     const abs = join(root, rel);
     if (!existsSync(abs)) {
       details.push(`PR 报告文件不存在：${rel}`);
       continue;
     }
+    if (!lstatSync(abs).isFile()) { details.push(`${rel} 必须是普通文件`); continue; }
+    if (baseline) {
+      try { git('diff', '--quiet', head, '--', rel); }
+      catch { details.push(`${rel} 工作区与提交不一致`); continue; }
+    }
     const size = statSync(abs).size;
-    if (size > MAX_PR_HTML_BYTES) details.push(`${rel} 体积过大（${size} > ${MAX_PR_HTML_BYTES} 字节）`);
+    if (size > MAX_PR_HTML_BYTES) {
+      details.push(`${rel} 体积过大（${size} > ${MAX_PR_HTML_BYTES} 字节）`);
+      continue;
+    }
     const html = readFileSync(abs, 'utf8');
     if (!DATA_IMAGE_RE.test(html)) details.push(`${rel} 缺少内嵌截图（data:image/...），不符合自包含视觉回归要求`);
 
     const stripped = html.replace(DATA_IMAGE_RE, 'data:image/stripped');
     if (PERSONAL_PATH_RE.test(stripped)) details.push(`${rel} 含未脱敏的个人绝对路径`);
 
-    const payloadMatch = html.match(/<script[^>]*id=["']payload["'][^>]*>([\s\S]*?)<\/script>/i);
-    if (payloadMatch) {
+    const report = inspectReport(html);
+    details.push(...report.errors.map(e => `${rel} ${e}`));
+    for (const id of report.ids) ids.add(id);
+    for (const scenario of report.scenarios) scenarios.add(scenario);
+    if (baseline && !report.errors.length) {
       try {
-        const payload = JSON.parse(payloadMatch[1]);
-        if (Array.isArray(payload.assertions)) {
-          if (payload.assertions.length === 0) details.push(`${rel} 的 payload.assertions 不能为空`);
-          for (const a of payload.assertions) {
-            if (a?.passed !== true) details.push(`${rel} 断言未通过：${String(a?.name ?? a?.id ?? 'unknown')}`);
-          }
-        }
-      } catch (e) {
-        details.push(`${rel} 的 #payload JSON 无法解析：${(e as Error).message}`);
+        const before = git('rev-parse', '--verify', report.before + '^{commit}').trim();
+        const after = git('rev-parse', '--verify', report.after + '^{commit}').trim();
+        if (before !== baseline || before === after) details.push(`${rel} 报告基线与本次变更不符`);
+        git('merge-base', '--is-ancestor', after, head);
+        git('diff', '--quiet', after, head, '--', '.', ':(exclude)docs/pr-reports/**');
+      } catch {
+        details.push(`${rel} 未找到被测提交或归档后代码已有变更，请重新实测`);
       }
     }
   }
 
+  // Requirements from the merge base still apply when this PR edits or deletes its own checklist.
+  const policy = 'docs/verification-contracts.json';
+  if (baseline) {
+    try {
+      const sources: string[] = [];
+      if (git('ls-tree', '--name-only', baseline, '--', policy).trim()) sources.push(git('show', baseline + ':' + policy));
+      if (changed.includes(policy)) sources.push(git('show', head + ':' + policy));
+      for (const source of new Set(sources)) {
+        const contracts = JSON.parse(source);
+        if (!Array.isArray(contracts) || !contracts.length) throw Error();
+        for (const c of contracts) {
+          if (!Array.isArray(c.paths) || !c.paths.length || !Array.isArray(c.assertions) || !c.assertions.length ||
+              ![...c.paths, ...c.assertions, c.scenario].every(x => typeof x === 'string' && x.trim())) throw Error();
+          if (!c.paths.some((path: string) => changed!.includes(path))) continue;
+          if (!scenarios.has(c.scenario)) details.push(`缺少规定场景 ${c.scenario}`);
+          for (const id of c.assertions) if (!ids.has(id)) details.push(`缺少规定断言 ${id}`);
+        }
+      }
+    } catch { details.push(`无法读取有效的 ${policy}`); }
+  }
   return {
     name: 'pr-report-gate',
     ok: details.length === 0,

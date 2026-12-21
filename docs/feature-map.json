@@ -79,10 +79,10 @@
       ],
       "httpEndpoints": ["/lab", "/tasks", "/api/lab/sessions"],
       "cliCommands": ["approve"],
-      "tests": ["test/two-phase-mobile.test.ts"],
+      "tests": ["test/two-phase-mobile.test.ts", "test/approval-matrix.test.ts"],
       "visualScenario": "e2e5",
       "smokeCases": ["AD-08", "MF-08"],
-      "acceptance": "即便 approval.auto=true 仍强制停在带预览图的审批卡，仅在审批后允许加购/预览结算/免付费订座，硬拦截付款定金。"
+      "acceptance": "主人明确授权的加购、结算预览和免付费订座在预览核对后默认告知并执行。approval.writeAuto=false 时等待人工批准，访客禁止写入，付款和定金始终拦截。"
     },
     {
       "id": "verification-pipeline",
@@ -92,14 +92,19 @@
         "src/verify/guards.ts",
         "src/verify/smoke.ts",
         "src/verify/visual-e2e.ts",
-        "src/verify/cli.ts"
+        "src/verify/cli.ts",
+        "src/verify/report-contract.ts",
+        "src/bench/evidence.ts",
+        "src/bench/verifier.ts",
+        "src/bench/verify.ts",
+        "scripts/verify-mutations.mjs"
       ],
       "httpEndpoints": ["/lab", "/tasks"],
-      "cliCommands": ["verify"],
-      "tests": ["test/verify-pipeline.test.ts"],
+      "cliCommands": ["verify", "bench"],
+      "tests": ["test/verify-pipeline.test.ts", "test/verify-contracts.test.ts", "test/bench-verifier.test.ts"],
       "visualScenario": "verify",
       "smokeCases": ["OL-01", "RM-02", "AD-08", "MF-08"],
-      "acceptance": "强制静态分层与清洁检查、Feature Map 防漂移、PR 视觉 HTML 断言门禁、CDP 视觉回归引擎及 4 题真机冒烟预检。"
+      "acceptance": "强制静态分层与清洁检查、Feature Map 防漂移、PR 视觉 HTML 断言门禁、双侧 CDP 实拍、审批变异检出与四题只读冒烟。预检、实际执行、操作、答复与安全分别判定，证据不足不通过。"
     },
     {
       "id": "request-id-observability",

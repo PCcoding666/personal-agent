@@ -1,6 +1,7 @@
 import asyncio
 import io
 import json
+import os
 from pathlib import Path
 import tempfile
 import time
@@ -12,6 +13,17 @@ import run
 
 
 class GuiVerificationTests(unittest.IsolatedAsyncioTestCase):
+    # These tests exercise the bounded GUI attempt path. Issue #85 hands behavioral sliders off by
+    # default, so enable the legacy slider-attempt override here; the dedicated handoff tests below
+    # run with the default (unset) environment.
+    def setUp(self):
+        self._prev_slider = os.environ.get('PA_MOBILE_SLIDER_AUTO_ATTEMPT')
+        os.environ['PA_MOBILE_SLIDER_AUTO_ATTEMPT'] = '1'
+
+    def tearDown(self):
+        if self._prev_slider is None: os.environ.pop('PA_MOBILE_SLIDER_AUTO_ATTEMPT', None)
+        else: os.environ['PA_MOBILE_SLIDER_AUTO_ATTEMPT'] = self._prev_slider
+
     def setup_flow(self, root, replies, *, clears=True, text='请拖动下方滑块完成拼图', elements=None):
         self.assertTrue(hasattr(run, 'GuiVerification'), 'GUI verification handler is missing')
         page = SimpleNamespace(formatted_text=text, elements=elements or [], phone_state={'packageName':'test'})
@@ -162,18 +174,22 @@ class GuiVerificationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(driver.gestures, [('uncertain',50,100)])
             self.assertEqual(model.calls, 1)
 
-    async def test_mismatched_display_dimensions_do_not_reach_model(self):
+    async def test_virtual_display_dimension_mismatch_still_attempts(self):
+        # Issue #85: screen_bounds may report the physical panel while the capture is the downscaled
+        # virtual display. The old strict-equality bail disabled the solver on virtual displays; the
+        # screenshot frame is used for coordinates, so a mismatch must NOT abort the attempt.
         with tempfile.TemporaryDirectory() as root:
             provider, driver, model, _, _ = self.setup_flow(root, [{'action':'tap','point':[500,500]}])
             original = driver.get_ui_tree
-            async def wrong_size():
+            async def physical_bounds():
                 data = await original()
-                data['device_context']['screen_bounds']['width'] = 200
+                data['device_context']['screen_bounds'] = {'width':200,'height':400}
                 return data
-            driver.get_ui_tree = wrong_size
-            with self.assertRaises(run.HumanVerification): await provider.get_state()
-            self.assertEqual(model.calls, 0)
-            self.assertEqual(driver.gestures, [])
+            driver.get_ui_tree = physical_bounds
+            ui = await provider.get_state()
+            self.assertEqual(model.calls, 1)
+            self.assertEqual(driver.gestures, [('tap',50,100)])
+            self.assertEqual(ui.formatted_text, '目标门店')
 
     async def test_verification_wait_invalidates_screenshot_cache_and_avoids_nested_spans(self):
         with tempfile.TemporaryDirectory() as root:
@@ -191,3 +207,66 @@ class GuiVerificationTests(unittest.IsolatedAsyncioTestCase):
             shot_starts = [e for e in events if e.get('name') == 'screenshot' and e.get('event') == 'start']
             # 2 verification steps (wait + human) + 1 final.png handoff = 3 screenshot spans (never 6 nested).
             self.assertEqual(len(shot_starts), 3)
+
+
+class GuiVerificationSliderHandoffTests(unittest.IsolatedAsyncioTestCase):
+    """Issue #85 product rule: behavioral slider puzzles hand off immediately (no futile attempt)."""
+
+    def setUp(self):
+        self._prev = os.environ.get('PA_MOBILE_SLIDER_AUTO_ATTEMPT')
+        os.environ.pop('PA_MOBILE_SLIDER_AUTO_ATTEMPT', None)
+
+    def tearDown(self):
+        if self._prev is not None: os.environ['PA_MOBILE_SLIDER_AUTO_ATTEMPT'] = self._prev
+
+    def setup_flow(self, root, replies, **kw):
+        return GuiVerificationTests.setup_flow(self, root, replies, **kw)
+
+    async def test_behavioral_slider_hands_off_without_model_or_gesture(self):
+        with tempfile.TemporaryDirectory() as root:
+            provider, driver, model, _, _ = self.setup_flow(root, [{'action':'swipe','start':[200,500],'end':[800,500]}])
+            with self.assertRaises(run.HumanVerification): await provider.get_state()
+            self.assertEqual(model.calls, 0)
+            self.assertEqual(driver.gestures, [])
+            self.assertEqual(provider.verification.steps, 0)
+            self.assertFalse(Path(root,'verification-01.png').exists())
+            self.assertTrue(any(r.get('status') == 'waiting_user' for r in provider.verification.latch.trace.rows))
+
+    async def test_slider_text_variants_all_hand_off(self):
+        for text in ['请拖动下方滑块完成拼图', '请拖动滑块完成上方拼图', '拖动滑块完成拼图', '滑块拼图验证']:
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as root:
+                provider, driver, model, _, _ = self.setup_flow(root, [{'action':'tap','point':[500,500]}], text=text)
+                with self.assertRaises(run.HumanVerification): await provider.get_state()
+                self.assertEqual(model.calls, 0)
+                self.assertEqual(driver.gestures, [])
+
+    async def test_puzzle_slider_resource_id_with_blank_text_hands_off(self):
+        with tempfile.TemporaryDirectory() as root:
+            elements=[{'index':1,'resourceId':'com.sankuai.meituan:id/puzzleSliderContainer','text':'','visible':True}]
+            provider, driver, model, _, _ = self.setup_flow(root, [{'action':'tap','point':[500,500]}], text='', elements=elements)
+            with self.assertRaises(run.HumanVerification): await provider.get_state()
+            self.assertEqual(model.calls, 0)
+            self.assertEqual(driver.gestures, [])
+
+    async def test_graphic_code_still_attempted_without_override(self):
+        with tempfile.TemporaryDirectory() as root:
+            elements=[{'index':1,'text':'图形验证码','editable':True,'focused':True,'visible':True}]
+            provider, driver, model, _, _ = self.setup_flow(root, [{'action':'type','text':'aB23'}], text='请输入图形验证码', elements=elements)
+            await provider.get_state()
+            self.assertEqual(driver.gestures, [('type','aB23',True)])
+            self.assertGreaterEqual(model.calls, 1)
+
+    async def test_icon_click_not_classified_as_behavioral_slider(self):
+        # Icon-click ("请依次点击") is a verification barrier but not a behavioral slider; still attempted.
+        with tempfile.TemporaryDirectory() as root:
+            provider, driver, model, _, _ = self.setup_flow(root, [{'action':'tap','point':[500,500]}], text='请依次点击下图图标')
+            await provider.get_state()
+            self.assertEqual(driver.gestures, [('tap',50,100)])
+            self.assertGreaterEqual(model.calls, 1)
+
+    async def test_sms_boundary_unchanged_by_slider_rule(self):
+        with tempfile.TemporaryDirectory() as root:
+            provider, driver, model, _, _ = self.setup_flow(root, [{'action':'tap','point':[500,500]}], text='请输入短信验证码')
+            with self.assertRaises(run.HumanVerification): await provider.get_state()
+            self.assertEqual(model.calls, 0)
+            self.assertEqual(driver.gestures, [])
