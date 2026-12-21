@@ -55,6 +55,18 @@ class FrameSizeTests(unittest.TestCase):
         p = {'device_context': {'screen_bounds': PHYSICAL}, 'a11y_tree': {}}
         self.assertEqual(frame_size(p), PHYSICAL)
 
+    def test_moving_window_is_not_a_tap_target(self):
+        page = vpage(element(box=(40, 150, 460, 230), rid='search_layout_area'),
+                     element('已选位置', (45, 18, 255, 70), rid='address_twoLine_name'))
+        self.assertEqual(nb.inspect(page, '粤菜')[0], 'open')
+        page['a11y_tree']['boundsInScreen'].update(left=437, top=60, right=923, bottom=1140)
+        self.assertEqual(nb.inspect(page, '粤菜')[0], 'unknown')
+
+    def test_verification_in_offset_dialog_still_stops_automation(self):
+        page = vpage(element('安全验证', (120, 730, 340, 785)))
+        page['a11y_tree']['boundsInScreen'].update(left=37, top=333, right=502, bottom=846)
+        self.assertEqual(nb.inspect(page, '粤菜')[0], 'verification')
+
     def test_empty_page_returns_zero_frame(self):
         self.assertEqual(frame_size({}), {'width': 0, 'height': 0})
 

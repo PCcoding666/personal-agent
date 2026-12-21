@@ -114,6 +114,10 @@ def inspect(page, query, *, submitted=False):
         return 'location', None, nodes
     if blocked_page(nodes):
         return 'blocked', None, nodes
+    # During a display transition the whole content can still be sliding into view.
+    # Keep the verification and overlay checks above, but do not tap a moving window.
+    if bounds(page['a11y_tree'])[:2] != (0, 0):
+        return 'unknown', None, nodes
     edit = unique_id(nodes, 'search_edit_text')
     if edit and (edit.get('isEditable') or edit.get('className', '').endswith('EditText')):
         if target('focus',edit)[0] == 'blocked':
@@ -353,6 +357,10 @@ async def search_nearby(driver, req, trace, latch):
     for attempt in range(LAUNCH_SETTLE_READS):
         try:
             settled = await read()
+            if req.get('_hiddenDisplay') and attempt == 0 and inspect(settled, query)[0] not in ('blocked', 'verification', 'location'):
+                # Meituan can briefly report the old window when moved to a new display.
+                await asyncio.sleep(.55)
+                continue
             break
         except (WrongApp, PortalReadFailure, TransitionalTree) as exc:
             if attempt == LAUNCH_SETTLE_READS-1 or not getattr(exc, 'retryable', True):
