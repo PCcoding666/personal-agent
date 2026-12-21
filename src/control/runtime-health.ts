@@ -1,6 +1,7 @@
 // 运行态健康与设备能力缓存：把手机 Portal/无障碍/已安装应用 与 云电脑健康态注入 Router，消除盲飞。
 import { existsSync, readFileSync, statSync } from 'node:fs';
-import { KNOWN_APPS, type InstalledAppInfo, type PhoneHealthSnapshot } from '../mobile/phone-health.ts';
+import type { MobileOptions } from '../mobile/runtime.ts';
+import { KNOWN_APPS, probePhoneSnapshot, type InstalledAppInfo, type PhoneHealthSnapshot } from '../mobile/phone-health.ts';
 import type { Clock } from './store.ts';
 
 export interface RouterPhoneHealth {
@@ -70,6 +71,15 @@ export class RuntimeHealthCache {
       ...snapshot,
       ...(installedApps?.length ? { installedApps } : {}),
     };
+  }
+
+  /** 不复用十分钟缓存。只更新路由健康态，不触发巡检通知或修改手机设置。 */
+  async refreshForRetry(config: MobileOptions): Promise<string | undefined> {
+    const snapshot = await probePhoneSnapshot(config, { quick: true, now: this.now });
+    this.recordPhone(snapshot);
+    const reason = this.phoneOfflineReason();
+    if (reason) return reason;
+    if (config.virtualDisplay && snapshot.adb !== 'ok') return '后台虚拟屏所需的 ADB 未连接，请检查手机调试连接。';
   }
 
   reportPhoneOk(): void {

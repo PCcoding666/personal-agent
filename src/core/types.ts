@@ -68,11 +68,14 @@ export interface Task {
   requestId?: string;
 }
 
+/** 系统因手机离线自动改道前的任务。 */
+export interface MobileFallback { title: string; args: Record<string, unknown> }
+
 /** Router 对一条候选事件的判断。 */
 export type RouterDecision =
   | { action: 'ignore'; reason?: string }
   | { action: 'reply'; text: string }
-  | { action: 'new_task'; title: string; kind: string; subscribe?: string[]; ack?: string; args?: Record<string, unknown> }
+  | { action: 'new_task'; title: string; kind: string; subscribe?: string[]; ack?: string; args?: Record<string, unknown>; mobileFallback?: MobileFallback }
   | { action: 'append'; taskId: string; ack?: string; args?: Record<string, unknown> };
 
 /** Worker 一次执行（从被派发到释放）的结果。 */

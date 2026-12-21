@@ -139,6 +139,8 @@ function run(cmd: string, args: string[], timeoutMs: number, input?: string): Pr
 export interface ProbeDeps {
   run?: typeof run;
   reconnect?: (serial: string) => Promise<void>;
+  /** 工作台点重试时只读一次，不重拨正在使用的 adb 连接。 */
+  quick?: boolean;
 }
 
 export interface SnapshotProbeDeps extends ProbeDeps {
@@ -150,24 +152,26 @@ export async function probePhone(config: MobileOptions, deps: SnapshotProbeDeps 
 export async function probePhone(config: MobileOptions, deps?: ProbeDeps): Promise<PhoneHealth>;
 export async function probePhone(config: MobileOptions, deps: SnapshotProbeDeps & { snapshot?: boolean } = {}): Promise<PhoneHealth | PhoneHealthSnapshot> {
   const exec = deps.run ?? run;
-  const portalRun = exec(resolve(config.python), ['scripts/mobile/portal_connection.py'], 25_000,
-    JSON.stringify({ device: config.device, tokenFile: config.tokenFile }));
-  const serial = config.adbSerial;
+  const http = /^https?:\/\//.test(config.device);
+  const portalRun = http ? exec(resolve(config.python), ['scripts/mobile/portal_connection.py'], deps.quick ? 5_000 : 25_000,
+    JSON.stringify({ device: config.device, tokenFile: config.tokenFile })) : undefined;
+  const serial = http ? config.adbSerial : config.device;
   let rawOut = '';
   let phone: ReturnType<typeof parsePhoneState>;
   if (serial) {
     const read = async () => {
-      rawOut = (await exec('adb', ['-s', serial, 'shell', PHONE_SCRIPT], 15_000)).stdout;
+      rawOut = (await exec('adb', ['-s', serial, 'shell', PHONE_SCRIPT], deps.quick ? 5_000 : 15_000)).stdout;
       return parsePhoneState(rawOut);
     };
     phone = await read();
-    if (!phone) {
+    if (!phone && !deps.quick) {
       // A Mac sleep leaves a half-open link; redial once before calling adb down.
       await (deps.reconnect ?? reconnectAdb)(serial);
       phone = await read();
     }
   }
-  const portal = await portalRun;
+  // USB 模式没有 HTTP 地址，依据同一设备的 Portal 包和无障碍状态判断。
+  const portal: Run = portalRun ? await portalRun : { ok: !!phone, stdout: '', code: 'ADB' };
   const detail = portal.stdout.trim();
   const health: PhoneHealth = {
     portal: portal.ok ? 'ok' : 'unreachable',

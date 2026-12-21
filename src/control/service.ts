@@ -668,7 +668,10 @@ export class ControlService {
         try {
           task=this.store.createTask(ev.ownerId,decision.title,decision.kind,ev.kind,reqId);
           if(traceId)this.trace.link(`task:${task.id}`,traceId);
-          this.store.updateTask(task.id,{checkpoint:{args:decision.args,traceId,...(reqId?{requestId:reqId}:{}),...(followUp?{followUpOf:followUp.from}:{})}});
+          this.store.updateTask(task.id,{checkpoint:{
+            args:decision.args,traceId,...(reqId?{requestId:reqId}:{}),...(followUp?{followUpOf:followUp.from}:{}),
+            ...(decision.mobileFallback?{mobileFallback:decision.mobileFallback}:{}),
+          }});
           this.store.enqueueForTask(task.id,ev.id);
           this.store.setEventStatus(ev.id,'delivered',task.id);
           this.store.db.exec('COMMIT');

@@ -8,6 +8,9 @@ import { randomUUID } from 'node:crypto';
 import { isRequestId, newRequestId } from '../control/trace.ts';
 import { StringDecoder } from 'node:string_decoder';
 
+export const SCENARIO_PACKAGE:Record<string,string>={nearby_restaurants:'com.sankuai.meituan',meituan_booking:'com.sankuai.meituan',meituan_queue:'com.sankuai.meituan',meituan_waima:'com.sankuai.meituan',
+  dianping_booking:'com.dianping.v1',taobao_water:'com.taobao.taobao',event_registration:'com.android.chrome'};
+
 export interface MobileOptions {
   enabled: boolean;
   device: string;
@@ -57,6 +60,8 @@ export function writeActionLabel(action: MobileWriteAction): string {
 export interface MobileRequest extends Omit<MobileOptions, 'run'> {
   liveLookup?: true;
   mainScreenResume?: true;
+  /** 虚拟屏里的附近查询重试不能在连接中断后接管主屏。 */
+  requireVirtualDisplay?: boolean;
   traceId?: string;
   requestId?: string;
   goal: string;

@@ -3,6 +3,8 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {join} from 'node:path';
 import {setup} from './helpers.ts';
+import type {MobileRequest} from '../src/mobile/runtime.ts';
+import {canRestoreMobile} from '../src/web/lab-retry.ts';
 import {startWeb} from '../src/web/server.ts';
 import {builtinWorkerPlugin} from '../src/plugins/workers/builtin.ts';
 import {followUpDecision, followUpOptions, phoneAppFor, FOLLOW_UP_LIMIT, type FollowUpEnv} from '../src/control/follow-ups.ts';
@@ -45,8 +47,9 @@ test('规则：只认原指令里明确点名的一个 App，点名两个时不�
 });
 
 async function fixture() {
-  const app=await setup({approval:{auto:true}},[builtinWorkerPlugin({defaultCwd:'/tmp',handoffDir:'/tmp',mobile:{enabled:true,device:'fixture-serial',
-    run:async()=>({status:'incomplete',summary:'没查到。',artifactDir:'/fixture',steps:1,device:'fixture',model:'fixture',submitted:false})}} as any)]);
+  const mobileRuns:MobileRequest[]=[];
+  const app=await setup({approval:{auto:true}},[builtinWorkerPlugin({defaultCwd:'/tmp',handoffDir:'/tmp',mobile:{enabled:true,device:'fixture-serial',virtualDisplay:true,
+    run:async(request:MobileRequest)=>{mobileRuns.push(request);return {status:'incomplete',summary:'没查到。',artifactDir:'/fixture',steps:1,device:'fixture',model:'fixture',submitted:false};}}} as any)]);
   app.config.mobile.artifactsDir=join(app.fx.root,'mobile','runs');
   app.config.mobile.enabled=true;
   const server=await startWeb(app,0,{captureScreen:async()=>Buffer.from('screen'),deviceBusy:()=>false});
@@ -64,11 +67,13 @@ async function fixture() {
   const entry=async(session:string,taskId:string,cookie?:string)=>
     (await call(`/api/lab/sessions/${session}`,{cookie})).body.timeline.find((e:any)=>e.kind==='task'&&e.task.id===taskId);
   const tasksOf=async(session:string,cookie?:string)=>(await call(`/api/lab/sessions/${session}`,{cookie})).body.tasks.map((t:any)=>t.id);
-  return {app,call,login,entry,tasksOf,close:async()=>{await app.control.idle();server.close();await app.close();}};
+  return {app,call,login,entry,tasksOf,mobileRuns,close:async()=>{await app.control.idle();server.close();await app.close();}};
 }
 
-test('重试：新建同类型、同参数的任务，原任务和记录不变；同一个任务只能跟进一次',async()=>{
+test('重试：新建同类型、同参数的任务，原任务和记录不变；同一个任务只能跟进一次',async t=>{
   const f=await fixture();try{
+    f.app.config.mobile.device='fixture-serial';
+    t.mock.method(f.app.control.health,'refreshForRetry',async()=>undefined);
     f.app.config.computer.enabled=true;
     const s=(await f.call('/api/lab/sessions',{data:{}})).body.id;
     assert.equal((await f.call(`/api/lab/sessions/${s}/chat`,{data:{text:LOOKUP,clientId:'client-0001'}})).status,202);
@@ -185,4 +190,149 @@ test('重试历史缺少 goal 的复杂附近餐厅任务时自动补全 goal �
       privateViewOnly: true,
     });
   }
+});
+
+const NEARBY='查一下附近的粤菜';
+async function offlineNearby(f:Awaited<ReturnType<typeof fixture>>,cookie?:string){
+  const {app,call,tasksOf}=f;
+  app.config.mobile.device='http://fixture.invalid:8080';
+  app.control.health.recordPhone({portal:'unreachable',adb:'ok',checkedAt:app.now().toISOString()});
+  const s=(await call('/api/lab/sessions',{cookie,data:{}})).body.id;
+  const base='/api/lab/sessions/'+s;
+  const chat=await call(base+'/chat',{cookie,data:{text:NEARBY,clientId:'offline-nearby-01'}});
+  assert.equal(chat.status,202);
+  await app.control.idle();
+  const [first]=await tasksOf(s,cookie);
+  const retry=(taskId:string,path='retry')=>call(base+'/followup',{cookie,data:{taskId,path}});
+  return {s,base,first,retry};
+}
+
+test('手机自动降级后每次重试都实测，离线保留原卡，恢复后改回美团且不重复派单',async t=>{
+  const f=await fixture();try{
+    const {app}=f;
+    const {s,first,retry}=await offlineNearby(f);
+    const old=app.store.getTask(first)!;
+    assert.equal(old.kind,'public_lookup');
+    const args={scenario:'nearby_restaurants',goal:NEARBY,nearbyQuery:'粤菜'};
+    assert.deepEqual((old.checkpoint as any).mobileFallback?.args,args);
+    assert.deepEqual((old.checkpoint as any).args,{query:NEARBY});
+    let online=false;
+    const probe=t.mock.method(app.control.health,'refreshForRetry',async()=>online?undefined:'Portal 仍离线');
+    app.control.health.reportPhoneOk(); // 模拟过时的在线缓存
+    const unavailable=await retry(first);
+    assert.equal(unavailable.status,409);
+    assert.match(unavailable.body.error,/Portal/);
+    assert.deepEqual(await f.tasksOf(s),[first]);
+    assert.ok(paths((await f.entry(s,first)).followUps).includes('retry'));
+    online=true;
+    const response=await retry(first);
+    assert.equal(response.status,202);
+    await app.control.idle();
+    const [,second]=await f.tasksOf(s);
+    const next=app.store.getTask(second)!;
+    assert.equal(next.kind,'mobile_task');
+    assert.deepEqual((next.checkpoint as any).args,args);
+    assert.equal((next.checkpoint as any).followUpOf,first);
+    assert.equal(f.mobileRuns.length,1);
+    assert.equal(f.mobileRuns[0].requireVirtualDisplay,true);
+    assert.equal((await retry(first)).status,400);
+    assert.equal(probe.mock.callCount(),2);
+    online=false;
+    assert.equal((await retry(second)).status,409);
+    assert.equal(probe.mock.callCount(),3);
+    assert.deepEqual(await f.tasksOf(s),[first,second]);
+  }finally{await f.close();}
+});
+
+test('旧卡片沿连续重试追溯首条自动降级回执，不能凭查询文案猜测手机任务',async t=>{
+  const f=await fixture();try{
+    const {app}=f;
+    const {s,first,retry}=await offlineNearby(f);
+    const cp=app.store.getTask(first)!.checkpoint as any;
+    delete cp.mobileFallback;
+    app.store.updateTask(first,{checkpoint:cp});
+    const ack=app.store.db.prepare("SELECT id,body FROM messages WHERE json_extract(body,'$.taskId')=? ORDER BY id LIMIT 1").get(first) as any;
+    const setAck=(value:string)=>app.store.db.prepare('UPDATE messages SET body=? WHERE id=?').run(value,ack.id);
+    setAck(JSON.stringify({...JSON.parse(ack.body),text:'直接查公开资料。'}));
+    const probe=t.mock.method(app.control.health,'refreshForRetry',async()=>undefined);
+    assert.equal((await retry(first)).status,202);
+    await app.control.idle();
+    const [,second]=await f.tasksOf(s);
+    assert.equal(app.store.getTask(second)!.kind,'public_lookup');
+    assert.equal(probe.mock.callCount(),0);
+    setAck(ack.body); // 重建修复前已经连续失败两次的旧对话
+    assert.equal((await retry(second)).status,202);
+    await app.control.idle();
+    const [,,third]=await f.tasksOf(s);
+    assert.equal(app.store.getTask(third)!.kind,'mobile_task');
+    assert.equal((app.store.getTask(third)!.checkpoint as any).args.nearbyQuery,'粤菜');
+    assert.equal(probe.mock.callCount(),1);
+  }finally{await f.close();}
+});
+
+test('用户手选的网页路径不被重试覆盖，手机暂停时不探测也不新建任务',async t=>{
+  const f=await fixture();try{
+    const {app}=f;
+    app.config.computer.enabled=true;
+    const {s,base,first,retry}=await offlineNearby(f);
+    assert.equal(app.store.getTask(first)!.kind,'computer_task');
+    const probe=t.mock.method(app.control.health,'refreshForRetry',async()=>undefined);
+    assert.equal((await f.call(base+'/pause',{data:{}})).status,200);
+    assert.equal((await retry(first)).status,409);
+    assert.equal((await retry(first,'lookup')).status,202);
+    await app.control.idle();
+    const [,second]=await f.tasksOf(s);
+    assert.equal((await retry(second)).status,202);
+    await app.control.idle();
+    const [,,third]=await f.tasksOf(s);
+    assert.equal(app.store.getTask(third)!.kind,'public_lookup');
+    assert.equal(probe.mock.callCount(),0);
+  }finally{await f.close();}
+});
+
+test('重试不能绕过访客白名单，探测期间收回权限也不会派给手机',async t=>{
+  const f=await fixture();try{
+    const {app}=f;
+    const cookie=await f.login('访客',{apps:['com.sankuai.meituan']});
+    const {s,first,retry,base}=await offlineNearby(f,cookie);
+    const owner=app.control.access.guestOfSource('lab:'+s)!;
+    const probe=t.mock.method(app.control.health,'refreshForRetry',async()=>{
+      app.control.access.setApps(owner.id,['com.MobileTicket']);
+      return undefined;
+    });
+    assert.equal((await retry(first)).status,403);
+    assert.equal((await f.call(base+'/followup',{data:{taskId:first,path:'retry'}})).status,403);
+    assert.equal(probe.mock.callCount(),1);
+    assert.deepEqual(await f.tasksOf(s,cookie),[first]);
+  }finally{await f.close();}
+});
+
+test('探测期间另一个窗口重试了同一张卡，只生成一个手机任务',{timeout:5000},async t=>{
+  const f=await fixture();try{
+    const {app}=f;
+    const {s,first,retry}=await offlineNearby(f);
+    let notify!:()=>void, resume!:()=>void;
+    const started=new Promise<void>(resolve=>{notify=resolve;});
+    const paused=new Promise<void>(resolve=>{resume=resolve;});
+    let calls=0;
+    t.mock.method(app.control.health,'refreshForRetry',async()=>{
+      if(++calls===1){notify();await paused;}
+    });
+    const previous=retry(first);
+    await started;
+    try{assert.equal((await retry(first)).status,202);}finally{resume();}
+    assert.equal((await previous).status,409);
+    await app.control.idle();
+    assert.equal((await f.tasksOf(s)).length,2);
+  }finally{await f.close();}
+});
+
+test('自动恢复仅接受已知只读任务，拒绝取号、购物车、写入、表单与当前应用',()=>{
+  const allowed=(args:Record<string,unknown>)=>canRestoreMobile({args,title:'手机'});
+  for(const args of [{scenario:'meituan_queue',takeTicket:true},{scenario:'meituan_waima'},{scenario:'generic_mobile',writeAction:'add_to_cart'},
+    {scenario:'generic_mobile',privateFormOnly:true},{scenario:'generic_mobile',currentApp:true},{scenario:'event_registration'},{scenario:'unknown'}]){
+    assert.equal(allowed(args),false,JSON.stringify(args));
+  }
+  assert.ok(allowed({scenario:'nearby_restaurants',nearbyQuery:'粤菜'}));
+  assert.ok(allowed({scenario:'generic_mobile',appName:'美团',goal:'只查商品'}));
 });

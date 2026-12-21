@@ -1,3 +1,4 @@
+import { canRestoreMobile, labMobileFallback } from './lab-retry.ts';
 import { personalRequest, importWeixin } from './lab-personal.ts';
 import { initHome, markSeen, results } from './lab-home.ts';
 import { polishTranscript } from './lab-voice-polish.ts';
@@ -835,7 +836,29 @@ export class LocalLab {
         if(!option)throw new Error('这个任务现在不能这样处理，请刷新后再看');
         const text=followUpText(option,offer.instruction);
         if(guest)this.countChat(guest);
-        const decision=followUpDecision(option.path,offer.task,offer.instruction);
+        const fallback=option.path==='retry'&&offer.task.kind!=='mobile_task'
+          ?labMobileFallback(this.app,id,input.taskId,offer.instruction):undefined;
+        const sourceTask=fallback?{...offer.task,...fallback,kind:'mobile_task'}:offer.task;
+        if(option.path==='retry'&&sourceTask.kind==='mobile_task'){
+          const mobile=this.app.config.mobile;
+          const check=()=>{
+            const session=this.session(id);
+            if(guest&&session.principal!==guest.id)throw new Denied('会话不存在',404);
+            const owner=this.app.control.access.guestOfSource(`lab:${id}`);
+            if(owner)this.requireTaskPerm(owner);
+            if(fallback&&!canRestoreMobile(fallback,owner?.perms.apps))throw new Denied('这条指令不能自动改用手机，请重新选择查询方式。');
+            if(!mobile.enabled||!mobile.device)throw new Denied('手机工具尚未配置，请先连接手机再重试。',409);
+            if(this.screenPolicy())throw new Denied('手机任务已暂停，请在恢复后重试。',409);
+          };
+          check();
+          const reason=await this.app.control.health.refreshForRetry(mobile);
+          if(reason)throw new Denied(`${reason} 连接恢复后可以再次重试。`,409);
+          // 探测期间可能已经被暂停、撤权或从另一窗口跟进。未通过检查不消费重试次数。
+          check();
+          if(!this.followUps(id,input.taskId)?.options.some(o=>o.path==='retry'))throw new Denied('任务或权限已变化，请刷新后再看。',409);
+        }
+        const decision=followUpDecision(option.path,sourceTask,offer.instruction);
+        if(fallback&&decision.action==='new_task')decision.ack='已重新连上手机，改回手机查询。';
         // 外部 ID 固定为来源任务：同一个任务只能重试或换路径一次，重复点击会被去重。
         const extId=`followup-${input.taskId}`;
         const existing=this.app.store.getEventByExternalId(`lab:${id}`,extId);
