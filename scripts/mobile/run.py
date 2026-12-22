@@ -433,7 +433,9 @@ def check_ocr_tap(target, rows, elements, write_action=None, page_text='', eval_
         return cx, cy
     if label:
         if write_action:
-            allowed, reason = write_action_allowed({'text': label}, write_action, page_text)
+            actual_text = str(target.get('text') or '').strip()
+            candidate = actual_text if (actual_text and protected_text(actual_text)) else label
+            allowed, reason = write_action_allowed({'text': candidate}, write_action, page_text)
             if allowed:
                 return cx, cy
             raise PolicyRejection(reason)
@@ -1327,6 +1329,10 @@ def build_generic_goal(req, *, vision=False, ocr=False, switch_apps=(), commit_m
         if write_action == 'checkout_preview'
         else '【二阶段受限写入已审批】允许提交免付费预订/预约；遇到需要定金、押金或任何付费提示时立即停止并报告。'
         if write_action == 'free_booking'
+        else '【二阶段微信发信已授权】仅允许在微信中向已核对的唯一目标联系人发送本条文字消息。打开该联系人聊天页并核对顶部联系人名称无误后，点击底部消息输入框，输入用户指定的文字内容，点击「发送」（优先使用 tap_text("发送") 或点击发送按钮），看到发出气泡后立即调用 complete 汇报收件人与发送内容。严禁重复发送、严禁发给其他联系人、严禁转账/发红包/发朋友圈/删除记录。'
+        if commit_mode and write_action == 'send_wechat_message'
+        else '【微信发信一阶段核对（只读）】只读核对微信目标联系人，禁止输入正文或点击「发送」！在聊天列表或顶部搜索框查找目标联系人，确认是否存在唯一匹配的联系人（分清个人联系人与群聊，注意重名）。找到唯一联系人并点进该聊天页看到顶部完整名称后，立即调用 complete 汇报唯一联系人名称与待发内容；若搜到多个同名/相似联系人或群聊、或找不到该联系人，必须调用 request_human_takeover 暂停并列出候选项，绝不猜选！'
+        if (not commit_mode and req.get('preparingWrite') and write_action == 'send_wechat_message')
         else '不得提交申请或订单、付款、发消息或改变账户设置。只读预览禁止发布、分享、发送、加购、实际导航。'
              '即便仅自己可见，也不要进入编辑器。需要发帖或发消息时只在最终回答中拟稿，继续完成其他查询，如实说明未执行的操作。'
     )
@@ -1729,11 +1735,14 @@ async def execute(req, trace=None):
                 return
             if not commit_mode:
                 reject_policy(trace, f'禁止点击「{label[:20]}」：{PROTECTED_REFUSAL}')
+            if write_action == 'send_wechat_message' and ui_obj.phone_state.get('packageName') != 'com.tencent.mm':
+                reject_policy(trace, '微信发信模式仅允许在微信内执行发送操作。')
             allowed, reason = write_action_allowed(node, write_action, ui_obj.formatted_text)
             if not allowed:
                 reject_policy(trace, reason)
             if is_write_commit_control(node, write_action):
-                if write_presses >= 3:
+                max_presses = 1 if write_action == 'send_wechat_message' else 3
+                if write_presses >= max_presses:
                     reject_policy(trace, '本次受限写入操作已达上限，已停止以免重复提交。')
                 write_presses += 1
                 req['_writePressed'] = True
@@ -1888,14 +1897,21 @@ async def execute(req, trace=None):
                     node = ui.get_element(index)
             else:
                 focused = [n for n in flatten(ui.elements) if n.get('focused') is True and (n.get('editable') or n.get('isEditable') or 'EditText' in n.get('className',''))]
-                if len(focused) != 1:
+                wechat_opaque = (
+                    package == 'com.tencent.mm'
+                    and write_action == 'send_wechat_message'
+                    and (commit_mode or req.get('preparingWrite') is True)
+                    and not ui.elements
+                )
+                if len(focused) != 1 and not wechat_opaque:
                     with trace.span('verification','tool_policy') as span: span.finish('blocked','policy_rejected',rule_code='search_only')
                     raise RecoverableObservation('当前还没有唯一可编辑搜索框；先点击页面顶部搜索入口，再重新读取，禁止直接输入。')
-                node = focused[0]
-            if not editable_node(node):
+                node = focused[0] if focused else None
+            if node is not None and not editable_node(node):
                 with trace.span('verification','tool_policy') as span: span.finish('blocked','policy_rejected',rule_code='search_only')
                 raise RecoverableObservation('目标不是可编辑输入框；未输入。请先点击输入框或地址搜索栏，等它变成可编辑后再输入。')
-            check_preview(ui, 'type', text=text, node=node)
+            if node is not None:
+                check_preview(ui, 'type', text=text, node=node)
             ctx.ui = ui
             if deadlock is not None:
                 record_action(ui, 'type', typed_text=text)
@@ -1986,6 +2002,23 @@ async def execute(req, trace=None):
             node_under, label = protected_node_under(ui.elements, x, y)
             if label:
                 check_protected_write_or_reject(node_under, ui, label)
+            elif commit_mode and write_action == 'send_wechat_message' and package == 'com.tencent.mm' and not ui.elements:
+                # WeChat often hides accessibility nodes on MIUI; verify tapped OCR text so Send counts as a single write press and payment/transfer stays blocked.
+                png_path = root / f'{step:03d}-before-tap-point.png'
+                if screenshot_captured(png_path):
+                    try:
+                        tapped_rows = await asyncio.wait_for(ocr_screen(png_path), 4)
+                    except (TimeoutError, OSError, ValueError):
+                        tapped_rows = []
+                    hit_texts = [
+                        str(r.get('text') or '').strip()
+                        for r in tapped_rows
+                        if r.get('box') and r['box'][0] - 12 <= x <= r['box'][2] + 12 and r['box'][1] - 12 <= y <= r['box'][3] + 12
+                    ]
+                    for ht in hit_texts:
+                        hit_label = protected_text(ht)
+                        if hit_label:
+                            check_protected_write_or_reject({'text': ht}, ui, hit_label)
             ctx.ui = ui
             if deadlock is not None:
                 record_action(ui, 'tap_point', target=(x//20,y//20))
@@ -2015,7 +2048,10 @@ async def execute(req, trace=None):
                     raise
             check_preview(ui, 'ocr', node=target, point=(cx, cy))
             if commit_mode and is_write_commit_control({'text': target['text']}, write_action):
-                if write_presses >= 3:
+                if write_action == 'send_wechat_message' and ui.phone_state.get('packageName') != 'com.tencent.mm':
+                    reject_policy(trace, '微信发信模式仅允许在微信内执行发送操作。')
+                max_presses = 1 if write_action == 'send_wechat_message' else 3
+                if write_presses >= max_presses:
                     reject_policy(trace, '本次受限写入操作已达上限，已停止以免重复提交。')
                 write_presses += 1
                 req['_writePressed'] = True

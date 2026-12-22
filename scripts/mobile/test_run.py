@@ -1297,6 +1297,31 @@ class CrossAppAndTwoPhaseRunTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(run.PolicyRejection):
             run.check_ocr_tap({'text': '立即支付', 'confidence': 0.99, 'box': [100, 100, 300, 160]}, [], [], write_action='checkout_preview')
 
+        send_row = {'text': '发送', 'confidence': 0.99, 'box': [100, 100, 300, 160]}
+        self.assertEqual(run.check_ocr_tap(send_row, [send_row], [], write_action='send_wechat_message'), (200, 130))
+        self.assertTrue(run.is_write_commit_control({'text': '发送'}, 'send_wechat_message'))
+        self.assertFalse(run.is_write_commit_control({'text': '确认'}, 'send_wechat_message'))
+        with self.assertRaises(run.PolicyRejection):
+            run.check_ocr_tap(send_row, [send_row], [], write_action='add_to_cart')
+        for blocked in ('转账', '红包', '发朋友圈', '立即支付', '删除'):
+            allowed, _ = run.write_action_allowed({'text': blocked}, 'send_wechat_message')
+            self.assertFalse(allowed, blocked)
+
+        preview_goal = run.build_generic_goal(
+            {'goal': '在微信给PC发消息说七点回家吃饭', 'preparingWrite': True},
+            commit_mode=False,
+            write_action='send_wechat_message',
+        )
+        self.assertIn('微信发信一阶段核对', preview_goal)
+        self.assertIn('禁止输入正文或点击「发送」', preview_goal)
+        commit_goal = run.build_generic_goal(
+            {'goal': '在微信给PC发消息说七点回家吃饭'},
+            commit_mode=True,
+            write_action='send_wechat_message',
+        )
+        self.assertIn('二阶段微信发信已授权', commit_goal)
+        self.assertIn('严禁重复发送', commit_goal)
+
     def test_nearest_meituan_search_respects_count_budget_and_other_rankings(self):
         req = {'appName': '美团', 'goal': '离我最近的五家评分4.5分以上的粤菜，人均100块钱左右'}
         goal = run.build_generic_goal(req)

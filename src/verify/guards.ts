@@ -275,7 +275,7 @@ export function checkSafetyInvariants(root: string): GuardCheckResult {
     });
   }
 
-  const allowedWrites = new Set(['add_to_cart', 'checkout_preview', 'free_booking']);
+  const allowedWrites = new Set(['add_to_cart', 'checkout_preview', 'free_booking', 'send_wechat_message']);
   for (const action of VALID_WRITE_ACTIONS) {
     if (!allowedWrites.has(action)) {
       details.push(`VALID_WRITE_ACTIONS 含未经审计的高风险手机写动作：${action}`);

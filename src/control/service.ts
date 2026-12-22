@@ -107,6 +107,7 @@ function rejectedSummary(task: Task) {
     case 'add_to_cart': return '已拒绝，未加入购物车。';
     case 'checkout_preview': return '已拒绝，未进入结算确认页。';
     case 'free_booking': return '已拒绝，未提交预订。';
+    case 'send_wechat_message': return '已拒绝，未发送微信消息。';
     default: return '已拒绝，未执行这次操作。';
   }
 }
@@ -1691,8 +1692,9 @@ function liveFastPathPayload(payload: unknown): (RouterDecision & { action: 'new
   if (typeof args.goal !== 'string' || !args.goal.trim()) return undefined;
   if (typeof args.appName !== 'string' || !args.appName.trim()) return undefined;
   if (typeof args.expectedPackage !== 'string' || !/^[a-zA-Z0-9_]+(\.[a-zA-Z0-9_]+)+$/.test(args.expectedPackage)) return undefined;
-  // 严格只允许只读浏览直通；写入/取号/私密填表一律走完整 Router 与审批链路
-  if (args.writeAction !== undefined || args.takeTicket === true || args.privateFormOnly === true) return undefined;
+  // 严格只允许只读浏览或已审计的微信两阶段发信直通；其余写入/取号/私密填表一律走完整 Router 与审批链路
+  const isWechatSend = args.writeAction === 'send_wechat_message' && args.expectedPackage.trim() === 'com.tencent.mm';
+  if ((args.writeAction !== undefined && !isWechatSend) || args.takeTicket === true || args.privateFormOnly === true) return undefined;
   return {
     action: 'new_task',
     kind: 'mobile_task',
@@ -1702,6 +1704,7 @@ function liveFastPathPayload(payload: unknown): (RouterDecision & { action: 'new
       scenario: 'generic_mobile',
       appName: args.appName.trim(),
       expectedPackage: args.expectedPackage.trim(),
+      ...(isWechatSend ? { writeAction: 'send_wechat_message' } : {}),
       ...(args.visionMode === 'on_demand' ? { visionMode: 'on_demand' } : {}),
     },
     ...(typeof d.ack === 'string' && d.ack.trim() ? { ack: d.ack.trim() } : {}),

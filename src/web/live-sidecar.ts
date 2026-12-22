@@ -71,7 +71,12 @@ export function isWeChatSendRequest(input: string, appName = ''): boolean {
     || /(?:发(?:送)?|转发)给|(?:给|向).{1,32}(?:发送|转发|发[一条个句：:]|说一声|留言)|(?:微信|wechat).{0,16}(?:发送|转发|回复|留言)/iu.test(intent);
 }
 
-// Applies to completed tasks as well as active ones, before app selection.
+export function hasWeChatSendDetails(input: string): boolean {
+  const text = input.replace(/\s+/gu, '');
+  const hasRecipient = /(?:发(?:送)?|转发|回(?:复)?)(?:一?[条个封份段句])?(?:微信|消息|信息)?给[^，,。；;：:]{1,28}|(?:给|向)[^，,。；;：:]{1,28}(?:发(?:送)?|转发|说一声|留言)/u.test(text);
+  const hasBody = /(?:然后说|就说|说一声|内容(?:是|为)|[，,。；;]说|说[：:]|[“"]).{2,}/u.test(text);
+  return hasRecipient && hasBody && !TRAILING_CONTINUE_RE.test(input.trim());
+}
 export function isTaskStatusQuery(input: string): boolean {
   const text = input.replace(/[\s，,。；;—]/gu, '');
   if (/(?:重新|再帮我|再)(?:查|跑|试|搜|执行)|(?:取消|停止|别查了).{0,6}任务/u.test(text)) return false;
@@ -91,7 +96,7 @@ export function isLookupReply(text: string): boolean {
 
 const CONFIRM_DRAFT_RE = /^(?:好|好的|行|可以|对|没错|就这些|就这样|开始吧|派发吧|去吧|帮我弄吧|确认|发吧)[，。！？!.,\s]*$/u;
 const TRAILING_CONTINUE_RE = /(?:然后|并且|还有|另外|顺便|看看|再|呃|嗯|和|或者|就是|那个)[，。,.、\s]*$/u;
-const IMPLICIT_MOBILE_RE = /(?:美团|大众点评|点评|高德|百度地图|淘宝|京东|拼多多|小红书|哔哩哔哩|b站|bilibili|抖音|微博|今日头条|携程|12306|飞猪|饿了么|盒马|路线|导航|通勤|从.{0,12}(?:当前|现在).{0,6}位置|怎么去|交通方式|地铁.{0,8}打车|打车.{0,8}地铁|耗时.{0,6}费用|附近.{0,10}(?:餐厅|菜|美食|火锅|评分)|招牌菜|差评|人均\s*\d+|评分\s*\d)/iu;
+const IMPLICIT_MOBILE_RE = /(?:微信|美团|大众点评|点评|高德|百度地图|淘宝|京东|拼多多|小红书|哔哩哔哩|b站|bilibili|抖音|微博|今日头条|携程|12306|飞猪|饿了么|盒马|路线|导航|通勤|从.{0,12}(?:当前|现在).{0,6}位置|怎么去|交通方式|地铁.{0,8}打车|打车.{0,8}地铁|耗时.{0,6}费用|附近.{0,10}(?:餐厅|菜|美食|火锅|评分)|招牌菜|差评|人均\s*\d+|评分\s*\d)/iu;
 
 function inferImplicitTarget(goal: string | undefined, rawTarget: SidecarDraft['target']): SidecarDraft['target'] {
   if (rawTarget !== 'auto') return rawTarget;
@@ -167,10 +172,17 @@ export class LiveSidecarRouter {
       return { action: 'none', source: 'ignored', reason: 'empty', durationMs: Date.now() - started };
     }
 
-    if (isWeChatSendRequest(text)) {
-      // 不放进可通过“确认/发吧”继续派单的任务草稿。
-      this.reset();
-      return { action: 'message_draft', goal: text, source: 'fast_rule', reason: 'wechat_send_unsupported', durationMs: 0 };
+    if (isWeChatSendRequest(text) && hasWeChatSendDetails(text)) {
+      this.markDispatched();
+      return {
+        action: 'dispatch',
+        goal: text,
+        target: 'mobile',
+        tasks: [{ goal: text, target: 'mobile' }],
+        source: 'fast_rule',
+        reason: 'wechat_send_request',
+        durationMs: 0,
+      };
     }
     if (isTaskStatusQuery(text)) {
       return {action:'status', query:text, source:'fast_rule', reason:'task_followup', durationMs:0};
@@ -235,7 +247,7 @@ export class LiveSidecarRouter {
       '2. 仅当 waitingTask 非空且用户是在回复“好了/验证完了/解锁好了/继续处理原任务”时才允许输出 action="resume", taskId=waitingTask.id；当 waitingTask 为 null 时严禁输出 action="resume"！',
       '3. 【严禁粘连旧任务】activeTasks 中已经在运行或排队的旧任务已经派发过了，严禁把 activeTasks 的旧内容再次合并进新任务的 goal！只提炼用户新提出、尚未派发的需求。',
       '4. 【独立多任务必须拆单】如果用户新说了多个相互独立的任务（例如既要查明天广州天气，又要在高德查去中山三院的路线），必须输出 action="dispatch" 并填 tasks 数组拆成多条独立任务（最多 3 条），严禁把不相关的两件事揉进同一个 goal！（仅当任务 B 依赖任务 A 的结果时才合并为一条。）',
-      '5. 【隐式通道归属 target】凡涉及路线/通勤/从当前位置去某地/地铁与打车对比（哪怕用户没挑明“高德”二字）→ target 必须为 "mobile"，并在 goal 中明确使用高德地图；凡涉及附近餐厅/评分/人均/招牌菜/差评（哪怕没挑明“美团”）→ target 必须为 "mobile"；纯查天气/新闻/汇率/公开事实 → target="auto"。',
+      '5. 【隐式通道归属 target】凡涉及微信发消息（必须合并保留“微信”、收件人和消息正文；未说完收件人或正文时先 draft 暂存，严禁丢掉前面的“微信”）→ target 必须为 "mobile"；凡涉及路线/通勤/从当前位置去某地/地铁与打车对比（哪怕用户没挑明“高德”二字）→ target 必须为 "mobile"，并在 goal 中明确使用高德地图；凡涉及附近餐厅/评分/人均/招牌菜/差评（哪怕没挑明“美团”）→ target 必须为 "mobile"；纯查天气/新闻/汇率/公开事实 → target="auto"。',
       '6. 【防抢跑，保留深层条件】如果 latestUtterance 结尾明显没说完（例如“然后”“看看”“和”“还有”），或者用户正在陆续补充筛选/深层条件（如挑高分店、看招牌菜、看两条差评），先输出 action="draft" 暂存，不要抢跑派单；待条件说完整后，把所有深层条件（特别是“两条真实差评”“地铁与打车耗时及费用对比”等）一字不漏写进 goal 再 dispatch！',
       '7. 用户明确要查本机历史会话/记忆（“我刚才在改什么”“之前怎么讨论的”） → action="recall", query="关键词"。',
       '8. 用户明确要看手机当前画面/截屏/手机什么状态 → action="screenshot"。',

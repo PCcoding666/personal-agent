@@ -1969,9 +1969,7 @@ export class LiveWorkbench {
     const query = String(args.goal || args.query || args.text || '').trim();
     const explicitApp = typeof args.appName === 'string' ? args.appName.trim() : undefined;
     if (name === 'dispatch_task' || name === 'recall_context' || name === 'resume_task') {
-      if (isWeChatSendRequest(query, explicitApp)) {
-        name = 'prepare_wechat_draft';
-      } else if (isTaskStatusQuery(query)) {
+      if (isTaskStatusQuery(query)) {
         name = 'get_task_status';
         args = { query, appName: explicitApp };
       } else if (name === 'dispatch_task' && validSid && isLookupReply(query)) {
@@ -2102,12 +2100,31 @@ export class LiveWorkbench {
         this.requestToSession.set(requestId, validSid);
         this.touchSession(validSid, goal);
       }
-      // 方案 A：明确只读单 App 手机查询或纯公开网页查询（天气等）直接透传结构化参数，跳过 7–25s 慢 Router（仍保留完整审批、独立排队与私密护栏）
-      const fastApp = this.app.config.mobile.enabled && validSid
+      // 方案 A：明确只读单 App 手机查询、已授权微信两阶段发信或纯公开网页查询（天气等）直接透传结构化参数，跳过慢 Router（保留完整两阶段核对、审批与私密护栏）
+      const wechatSend = this.app.config.mobile.enabled && validSid && isWeChatSendRequest(goal, explicitApp);
+      const fastApp = !wechatSend && this.app.config.mobile.enabled && validSid
         ? resolveFastMobileApp(goal, target, explicitApp)
         : undefined;
-      const fastLookup = !fastApp && validSid ? resolveFastPublicLookup(goal, target) : undefined;
-      const fastPayload = fastApp
+      const fastLookup = !wechatSend && !fastApp && validSid ? resolveFastPublicLookup(goal, target) : undefined;
+      const fastPayload = wechatSend
+        ? {
+            liveFastPath: {
+              decision: {
+                action: 'new_task',
+                kind: 'mobile_task',
+                title: `微信发信：${goal.replace(/\s+/g, ' ').slice(0, 24)}`,
+                args: {
+                  goal,
+                  scenario: 'generic_mobile',
+                  appName: '微信',
+                  expectedPackage: 'com.tencent.mm',
+                  writeAction: 'send_wechat_message',
+                },
+                ack: '正在微信中核对唯一联系人，确认无重名后直接发送文字消息。',
+              },
+            },
+          }
+        : fastApp
         ? {
             liveFastPath: {
               decision: {
@@ -2147,7 +2164,7 @@ export class LiveWorkbench {
         senderId: ownerId,
         text: goal,
         requestId,
-        payload: { liveLookup:true, ...fastPayload },
+        payload: { ...(wechatSend ? {} : { liveLookup:true }), ...fastPayload },
       }).then(() => {
         this.broadcastTasks();
         this.broadcastSessionsDirty();
@@ -2162,11 +2179,13 @@ export class LiveWorkbench {
         });
         this.broadcastTasks();
       });
-      const channelDesc = fastApp
-        ? `mobile直通:${fastApp.name}`
-        : fastLookup
-          ? 'public_lookup并发直通'
-          : target;
+      const channelDesc = wechatSend
+        ? 'mobile两阶段发信:微信'
+        : fastApp
+          ? `mobile直通:${fastApp.name}`
+          : fastLookup
+            ? 'public_lookup并发直通'
+            : target;
       const detail = `目标：${goal}（建议通道：${channelDesc}，请求：${requestId}）`;
       if (validSid) {
         this.appendSessionMessage(validSid, { role: 'system', label: '已异步派发真实 PA 任务', text: detail });
@@ -2185,12 +2204,14 @@ export class LiveWorkbench {
         ok: true,
         requestId,
         ...(validSid ? { sessionId: validSid } : {}),
-        target: fastApp ? 'mobile' : fastLookup ? 'public_lookup' : target,
-        fastPath: Boolean(fastApp || fastLookup),
-        ...(fastApp ? { appName: fastApp.name } : {}),
-        ...(fastLookup ? { fastKind: 'public_lookup' } : fastApp ? { fastKind: 'mobile_task' } : {}),
+        target: wechatSend || fastApp ? 'mobile' : fastLookup ? 'public_lookup' : target,
+        fastPath: Boolean(wechatSend || fastApp || fastLookup),
+        ...(wechatSend ? { appName: '微信', writeAction: 'send_wechat_message' } : fastApp ? { appName: fastApp.name } : {}),
+        ...(fastLookup ? { fastKind: 'public_lookup' } : (wechatSend || fastApp) ? { fastKind: 'mobile_task' } : {}),
         status: 'dispatched',
-        note: '已提交给 Personal Agent 真实后台执行（审批与私密护栏保持开启）。请简短告诉用户已开始后台处理，并继续对话；结果或需人工确认时系统会主动推送。',
+        note: wechatSend
+          ? '已提交给 Personal Agent 后台执行微信两阶段发信：先在微信核对唯一联系人，确认无重名后直接发送文字消息（重名或群聊会暂停请你确认）。请简短告诉用户正在核对联系人准备发送，未收到后台发送成功回执前不要声称已发出。'
+          : '已提交给 Personal Agent 真实后台执行（审批与私密护栏保持开启）。请简短告诉用户已开始后台处理，并继续对话；结果或需人工确认时系统会主动推送。',
       });
     }
 
@@ -2244,10 +2265,8 @@ export class LiveWorkbench {
         const top = scored[0]?.t;
         let note = top ? describeLiveTask(top)
           : '当前会话没有找到对应任务。';
-        if (scored[0]?.wechatSend || (sendStatus && mentioned === '微信')) {
-          note = (top ? '原任务状态为 ' + top.state + '。' : '') + '当前工作台不支持代发微信联系人消息，PA 没有发送回执。请在微信中核对。';
-        } else if (sendStatus) {
-          note = '当前会话没有找到对应的发送回执，无法确认已发送。';
+        if (sendStatus && (!top || top.state !== 'done')) {
+          note = (top ? describeLiveTask(top) + ' ' : '') + '当前还没有发送完成回执，无法确认已发出。';
         }
         return finalize({ ok: true, statusOnly: true, note, taskId: top?.id, tasks: top ? [top] : [] });
       }

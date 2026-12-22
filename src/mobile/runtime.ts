@@ -38,8 +38,8 @@ export interface MobileOptions {
   controlFile?: string;
   run?: (request: MobileRequest) => Promise<MobileResult>;
 }
-export type MobileWriteAction = 'add_to_cart' | 'checkout_preview' | 'free_booking';
-export const VALID_WRITE_ACTIONS: readonly MobileWriteAction[] = ['add_to_cart', 'checkout_preview', 'free_booking'];
+export type MobileWriteAction = 'add_to_cart' | 'checkout_preview' | 'free_booking' | 'send_wechat_message';
+export const VALID_WRITE_ACTIONS: readonly MobileWriteAction[] = ['add_to_cart', 'checkout_preview', 'free_booking', 'send_wechat_message'];
 
 export function isValidWriteAction(value: unknown): value is MobileWriteAction {
   return typeof value === 'string' && (VALID_WRITE_ACTIONS as readonly string[]).includes(value);
@@ -50,6 +50,7 @@ export function writeActionLabel(action: MobileWriteAction): string {
     case 'add_to_cart': return '加入购物车';
     case 'checkout_preview': return '停在结算确认页';
     case 'free_booking': return '提交免付费预订';
+    case 'send_wechat_message': return '发送微信消息';
   }
 }
 
@@ -417,7 +418,11 @@ export function formatMobileResult(result: MobileResult, detailed = true): strin
   const diagnostics=detailed ? `\n模型轮次：${result.steps}｜模型：${result.model}\n证据：${result.artifactDir}` : '';
   if (result.status === 'action_completed' && result.writeAction) {
     const label = writeActionLabel(result.writeAction);
-    const tail = result.writeAction === 'free_booking' ? '如涉及费用仍需你亲自核对。' : '最终提交订单与付款密码留给你本人亲自操作。';
+    const tail = result.writeAction === 'send_wechat_message'
+      ? '已完成微信文字消息发送，未涉及转账、红包或朋友圈。'
+      : result.writeAction === 'free_booking'
+        ? '如涉及费用仍需你亲自核对。'
+        : '最终提交订单与付款密码留给你本人亲自操作。';
     return `已完成「${label}」：${result.summary}\n${tail}${diagnostics}`;
   }
   if(result.scenario==='generic_mobile'||result.privateOutcome==='filled')return `${result.summary}${diagnostics}`;

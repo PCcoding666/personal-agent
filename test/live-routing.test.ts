@@ -19,11 +19,17 @@ test('spoken progress and send follow-ups beat resume, direct mobile and the sid
     assert.equal((await router.classify(q, opts)).action, 'status', q);
     assert.equal(resolveFastMobileApp(q, 'auto', '美团'), undefined, q);
   }
-  for (const q of ['在微信给PCC发个消息', message, '帮我发一条微信给PCC，说任务进度如何',
-    '帮我在微信里面给 PCC 发 一 条 信 息', '微信里发送给PCC，内容是明天见']) {
-    assert.equal((await router.classify(q, opts)).action, 'message_draft', q);
+  for (const q of [message, '帮我发一条微信给PCC，说任务进度如何',
+    '微信里发送给PCC，内容是明天见']) {
+    const d = await router.classify(q, opts);
+    assert.equal(d.action, 'dispatch', q);
+    assert.equal(d.target, 'mobile', q);
     assert.equal(resolveFastMobileApp(q, 'mobile'), undefined, q);
     assert.equal(router.getDraft(), undefined);
+  }
+  for (const q of ['在微信给PCC发个消息', '帮我在微信里面给 PCC 发 一 条 信 息']) {
+    assert.equal((await router.classify(q, opts)).action, 'none', q);
+    assert.equal(resolveFastMobileApp(q, 'mobile'), undefined, q);
   }
   assert.equal(resolveFastMobileApp('帮我给PCC发个消息', 'mobile', '微信'), undefined);
   assert.equal(isTaskStatusQuery('美团刚才卡住了，重新查附近餐厅'), false);
@@ -32,8 +38,9 @@ test('spoken progress and send follow-ups beat resume, direct mobile and the sid
   assert.equal(resolveFastMobileApp('微信的省电策略是什么', 'auto')?.name, '微信');
 });
 
-test('model and sidecar use original requests, skip old status jobs, and prepare unsent drafts locally', async () => {
+test('model and sidecar use original requests, skip old status jobs, and dispatch two-phase WeChat send', async () => {
   const app = await setup({ web: { port: 0, localAdmin: true }, weixin: { enabled: false, tokenSource: 'own' } });
+  app.config.mobile.enabled = true;
   const server = await startWeb(app, 0);
   try {
     const base = server.url + '/api/live/';
@@ -71,26 +78,22 @@ test('model and sidecar use original requests, skip old status jobs, and prepare
     assert.equal((await tool('get_task_status', { taskId: bogus })).task.id, bogus);
     const b = await utter('刚才微信消息发出去了没？');
     assert.equal(b.toolResult.taskId, prior);
-    assert.match(b.toolResult.note, /没有发送回执/);
+    assert.match(b.toolResult.note, /没有发送完成回执/);
     assert.equal((await tool('dispatch_task', { goal: '微信发出去了吗' })).taskId, prior);
     const c = await utter(message);
-    assert.equal(c.executedTool, 'prepare_wechat_draft');
-    assert.equal(c.toolResult.draft, '明天早上请你帮我做一杯咖啡');
+    assert.equal(c.executedTool, 'dispatch_task');
+    assert.equal(c.toolResult.ok, true);
+    assert.equal(c.toolResult.writeAction, 'send_wechat_message');
+    assert.equal(c.toolResult.appName, '微信');
     assert.equal(c.draft, null);
-    for (const r of [c.toolResult, await tool('dispatch_task', { goal: message, replaceActive: true }),
-      await tool('dispatch_task', { goal: '发一条消息给PCC，内容是谢谢', appName: '微信' }),
-      await tool('resume_task', { taskId: bogus, text: message })]) {
-      assert.equal(r.ok, false);
-      assert.equal(r.draftOnly, true);
-      assert.equal(r.submitted, false);
-      assert.equal(r.requestId, undefined);
-      assert.match(r.note, /未发送.*\n.*手动发送/);
-    }
+    assert.ok(c.toolResult.requestId);
+    const directSend = await tool('dispatch_task', { goal: '发一条消息给PCC，内容是谢谢', appName: '微信', allowParallel: true });
+    assert.equal(directSend.ok, true);
+    assert.equal(directSend.writeAction, 'send_wechat_message');
+    assert.equal(directSend.appName, '微信');
     await app.control.idle();
-    assert.equal(await sent(), count);
+    assert.ok((await sent()) >= count + 1);
     assert.equal(app.store.getTask(bogus)?.state, 'running');
-    assert.ok((await config()).messages.some((m: any) => m.label === '微信消息未发送' && m.text.includes('一杯咖啡')));
-    assert.equal(app.store.db.prepare('SELECT COUNT(*) AS n FROM events').get()?.n, count);
   } finally {
     server.close();
     await app.close();
