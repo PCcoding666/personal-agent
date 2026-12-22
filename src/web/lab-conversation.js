@@ -74,6 +74,24 @@ function syncRows(container, items, keyFor, build, update) {
   }
 }
 
+function evidenceGalleryNode(items) {
+  const wrap = element('div', 'task-evidence-gallery');
+  for (const item of items) {
+    const link = element('a', 'task-evidence-item');
+    link.href = item.url;
+    link.target = '_blank';
+    link.rel = 'noopener';
+    const img = element('img', 'task-evidence-img');
+    img.src = item.url;
+    img.alt = item.label || '页面截图';
+    img.loading = 'lazy';
+    const cap = element('span', 'task-evidence-cap', item.label || '页面截图');
+    link.append(img, cap);
+    wrap.append(link);
+  }
+  return wrap;
+}
+
 function showEmpty(container, className, text) {
   if (container.childElementCount === 1 && container.firstElementChild.classList.contains(className)) return;
   container.replaceChildren(element('p', className, text));
@@ -401,12 +419,14 @@ export function createConversation({messages, inbox, inquiryDock, onOpenTask, on
       : expired ? '本次授权已失效，请重新核对。'
       : delegated ? '这一步需要由管理员处理。'
       : pending ? prompt : '';
-    updateSlot(parts.body, JSON.stringify([rich, local, text, pending, task.pausedApp, task.pausedBarrier, task.visitedApps, task.remainingApps, followUp]), () => {
+    const gallery = Array.isArray(task.evidenceGallery) ? task.evidenceGallery : [];
+    updateSlot(parts.body, JSON.stringify([rich, local, text, pending, task.pausedApp, task.pausedBarrier, task.visitedApps, task.remainingApps, followUp, gallery]), () => {
       const nodes = [];
       if (followUp) nodes.push(element('p', 'task-followup', '已收到补充，是否采纳请核对结果。'));
       if (pending) nodes.push(contextChips(task));
       if (rich) nodes.push(nearbyResult(rich, local && !rich.imported, send));
       else if (text) nodes.push(prose('task-result', text));
+      if (gallery.length) nodes.push(evidenceGalleryNode(gallery));
       return nodes;
     });
     updateSlot(parts.input, JSON.stringify([waiting, task.id]), () => waiting

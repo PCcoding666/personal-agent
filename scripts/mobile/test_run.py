@@ -498,10 +498,19 @@ class AppFrozenTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_freeze_is_read_from_the_system_log_for_this_app_only(self):
         reason, calls = await self.frozen('package:com.sankuai.meituan uid:10290\n', self.LOG)
-        self.assertEqual(reason, 'tobg')
+        self.assertEqual(reason, 'from system')
         self.assertIn(('-s', '100.86.1.119:5555', 'logcat', '-d', '-b', 'system', '-t', '1795410630.000', '-s', 'GreezeManager'), calls)
         self.assertIsNone((await self.frozen('package:com.sankuai.meituan uid:10385\n', self.LOG))[0])
         self.assertIsNone((await self.frozen('', self.LOG))[0])
+
+
+    async def test_thaw_clears_only_same_uid_and_freeze_must_succeed(self):
+        listing = 'package:com.sankuai.meituan uid:10290,99910290\n'
+        events = 'FZ uid = 10290 reason =PACKET success !\nTHAW uid = 99910290 pid = [1]\n'
+        self.assertEqual((await self.frozen(listing, events))[0], 'PACKET')
+        events += 'THAW uid = 10290 pid = [1]\nFZ uid = 10290 reason =tobg failed\n'
+        self.assertIsNone((await self.frozen(listing, events))[0])
+        self.assertEqual((await self.frozen(listing, events+'FZ uid = 10290 reason =sensitive log success !'))[0], 'other')
 
 
 class QueueFallbackTests(unittest.IsolatedAsyncioTestCase):
@@ -549,8 +558,8 @@ class QueueFallbackTests(unittest.IsolatedAsyncioTestCase):
             result = json.loads(output.getvalue().strip().splitlines()[-1].removeprefix('PA_RESULT '))
         self.assertEqual(len(calls), 1)
         self.assertEqual(frozen.await_args.args[1], 'ctrip.android.view')
-        self.assertIn('携程在锁屏时被小米省电冻结了', result['summary'])
-        self.assertIn('把手机里携程的省电策略设为「无限制」', result['summary'])
+        self.assertIn('携程进程冻结，未见后续解冻', result['summary'])
+        self.assertNotIn('设为「无限制」', result['summary'])
 
     def test_failed_reply_tells_how_to_stop_the_freeze(self):
         import io, json
@@ -570,7 +579,7 @@ class QueueFallbackTests(unittest.IsolatedAsyncioTestCase):
             result = json.loads(output.getvalue().strip().splitlines()[-1].removeprefix('PA_RESULT '))
         self.assertEqual(result['status'], 'error')
         self.assertTrue(result['summary'].startswith('手机已熄屏或锁屏'))
-        self.assertIn('省电策略设为「无限制」', result['summary'])
+        self.assertIn('即使省电策略为「无限制」也可能发生', result['summary'])
         self.assertEqual(result['appFrozen'], 'tobg')
 
 
@@ -1288,6 +1297,62 @@ class CrossAppAndTwoPhaseRunTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(run.PolicyRejection):
             run.check_ocr_tap({'text': '立即支付', 'confidence': 0.99, 'box': [100, 100, 300, 160]}, [], [], write_action='checkout_preview')
 
+        send_row = {'text': '发送', 'confidence': 0.99, 'box': [100, 100, 300, 160]}
+        self.assertEqual(run.check_ocr_tap(send_row, [send_row], [], write_action='send_wechat_message'), (200, 130))
+        self.assertTrue(run.is_write_commit_control({'text': '发送'}, 'send_wechat_message'))
+        self.assertFalse(run.is_write_commit_control({'text': '确认'}, 'send_wechat_message'))
+        with self.assertRaises(run.PolicyRejection):
+            run.check_ocr_tap(send_row, [send_row], [], write_action='add_to_cart')
+        for blocked in ('转账', '红包', '发朋友圈', '立即支付', '删除'):
+            allowed, _ = run.write_action_allowed({'text': blocked}, 'send_wechat_message')
+            self.assertFalse(allowed, blocked)
+
+        preview_goal = run.build_generic_goal(
+            {'goal': '在微信给PC发消息说七点回家吃饭', 'preparingWrite': True},
+            commit_mode=False,
+            write_action='send_wechat_message',
+        )
+        self.assertIn('微信发信一阶段核对', preview_goal)
+        self.assertIn('禁止输入正文或点击「发送」', preview_goal)
+        commit_goal = run.build_generic_goal(
+            {'goal': '在微信给PC发消息说七点回家吃饭'},
+            commit_mode=True,
+            write_action='send_wechat_message',
+        )
+        self.assertIn('二阶段微信发信已授权', commit_goal)
+        self.assertIn('严禁重复发送', commit_goal)
+
+    def test_nearest_meituan_search_respects_count_budget_and_other_rankings(self):
+        req = {'appName': '美团', 'goal': '离我最近的五家评分4.5分以上的粤菜，人均100块钱左右'}
+        goal = run.build_generic_goal(req)
+        self.assertIn('先点「综合排序」→「离我最近」', goal)
+        self.assertIn('100左右不要选100–300', goal)
+        self.assertIn('用户指定候选数量时以指定数量为准', goal)
+        self.assertNotIn('这是美团距离排序', run.build_generic_goal(req, commit_mode=True))
+        self.assertFalse(run.nearest_meituan_search({**req, 'appName': '大众点评'}))
+        self.assertFalse(run.nearest_meituan_search({**req, 'goal': '美团附近评分最高的粤菜馆'}))
+        self.assertFalse(run.nearest_meituan_search({**req, 'goal': '餐厅最近一周的差评'}))
+
+    def test_meituan_unsorted_list_prevents_wasted_scroll_without_clicking(self):
+        from types import SimpleNamespace
+        prefix = 'com.sankuai.meituan:id/'
+        sort = dict(index=10, resourceId=prefix+'filter_name', text='综合排序')
+        ui = SimpleNamespace(phone_state={'packageName': 'com.sankuai.meituan'}, elements=[sort])
+        self.assertIn('第 10 项', run.meituan_sort_hint(ui))
+        self.assertFalse(run.meituan_sort_hint(ui, sort))
+        self.assertFalse(run.meituan_sort_hint(ui, dict(index=9, resourceId=prefix+'filter_container')))
+        self.assertTrue(run.meituan_sort_hint(ui, dict(index=11, resourceId=prefix+'filter_container')))
+        self.assertTrue(run.meituan_sort_hint(ui, dict(index=16, resourceId=prefix+'jyw')))
+        ui.elements.append(dict(index=7, resourceId=prefix+'text', text='离我最近'))
+        self.assertIn('第 7 项', run.meituan_sort_hint(ui))
+        sort['text'] = '离我最近'
+        self.assertFalse(run.meituan_sort_hint(ui))
+        sort.update(text='综合排序', visible=False)
+        self.assertFalse(run.meituan_sort_hint(ui))
+        sort['visible'] = True
+        ui.phone_state['packageName'] = 'other'
+        self.assertFalse(run.meituan_sort_hint(ui))
+
     def test_build_generic_goal_adds_early_convergence_only_for_readonly_mode(self):
         readonly_goal = run.build_generic_goal({'goal': '搜索一次性内裤5条装'})
         self.assertIn('一旦找到 2–3 个满足条件', readonly_goal)
@@ -1344,3 +1409,62 @@ class CrossAppAndTwoPhaseRunTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(login_ctx['pausedBarrier'], '短信验证码登录')
         self.assertIn('「淘宝」需要登录账号后才能继续', login_ctx['summary'])
         self.assertIn('待查：京东', login_ctx['summary'])
+
+    def test_deadlock_detector_triggers_on_repeat_query_swipe_streak_and_stagnant_state(self):
+        from types import SimpleNamespace
+        ui_a = SimpleNamespace(phone_state={'packageName': 'com.autonavi.minimap', 'activityName': 'Search'}, formatted_text='搜索结果 暂无匹配')
+        ui_b = SimpleNamespace(phone_state={'packageName': 'com.autonavi.minimap', 'activityName': 'Search'}, formatted_text='搜索结果 下一页')
+
+        # 1. Repeated identical search query >= 3 triggers DeadlockDetected
+        d1 = run.DeadlockDetector()
+        d1.record(ui_a, 'type', typed_text='珠港三马路')
+        d1.record(ui_b, 'type', typed_text='珠港三马路')
+        with self.assertRaises(run.DeadlockDetected) as cm:
+            d1.record(ui_a, 'type', typed_text='珠港三马路')
+        self.assertIn('珠港三马路', str(cm.exception))
+
+        # 2. Blind swipe streak >= 6 triggers DeadlockDetected
+        d2 = run.DeadlockDetector()
+        for i in range(5):
+            d2.record(SimpleNamespace(phone_state={'packageName': 'p', 'activityName': 'a'}, formatted_text=f'page {i}'), 'swipe')
+        with self.assertRaises(run.DeadlockDetected):
+            d2.record(SimpleNamespace(phone_state={'packageName': 'p', 'activityName': 'a'}, formatted_text='page 5'), 'swipe')
+
+        # 3. Stagnant identical UI across >= 5 actions triggers DeadlockDetected,
+        #    while differing body after a shared >400-char header must NOT false-trigger.
+        d3 = run.DeadlockDetector()
+        header = 'A' * 500
+        for i in range(6):
+            d3.record(SimpleNamespace(phone_state={'packageName': 'p', 'activityName': 'a'}, formatted_text=f'{header} 方案{i}'), 'click')
+        d4 = run.DeadlockDetector()
+        for _ in range(4):
+            d4.record(ui_a, 'click')
+        with self.assertRaises(run.DeadlockDetected):
+            d4.record(ui_a, 'click')
+
+    def test_on_demand_vision_skips_initial_text_rich_steps_and_enables_later_or_sparse_pages(self):
+        from types import SimpleNamespace
+        rich_ui = SimpleNamespace(
+            phone_state={'packageName': 'com.sankuai.meituan'},
+            formatted_text='搜索 美食 外卖',
+            elements=[{'text': f'控件{i}', 'contentDescription': ''} for i in range(15)],
+        )
+        sparse_ui = SimpleNamespace(
+            phone_state={'packageName': 'com.sankuai.meituan'},
+            formatted_text='图片页',
+            elements=[{'text': '返回', 'contentDescription': ''}],
+        )
+        self.assertFalse(run.should_attach_on_demand_vision(rich_ui, step=1, repeat_action_count=0))
+        self.assertTrue(run.should_attach_on_demand_vision(rich_ui, step=3, repeat_action_count=0))
+        self.assertTrue(run.should_attach_on_demand_vision(rich_ui, step=1, repeat_action_count=2))
+        self.assertTrue(run.should_attach_on_demand_vision(sparse_ui, step=1, repeat_action_count=0))
+
+        calls = []
+        block = run.model_image_block(
+            lambda *a, **kw: ('img', kw),
+            lambda text='': ('txt', text),
+            should_send_image=lambda: False,
+        )
+        out = block(image=b'fake-png')
+        self.assertEqual(out[0], 'txt')
+        self.assertIn('省略本步截图', out[1])

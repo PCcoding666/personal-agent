@@ -261,6 +261,24 @@ test('trace reconstruction preserves safe Portal timings, timeout correlation an
   } finally { rmSync(dir, {recursive:true, force:true}); }
 });
 
+test('Live read timings survive trace sanitization without image or tree payloads', async () => {
+  const { summarizeMobileTrace } = await import('../src/mobile/runtime.ts');
+  const dir = mkdtempSync(join(tmpdir(), 'pa-live-read-'));
+  try {
+    const names = ['screenshot_io','privacy_before','capture_transfer','privacy_after','ui_tree'];
+    const rows = names.map((name, i) => JSON.stringify({
+      runId:'10dc6f81-83a5-4904-9e25-1d64895c74a9', phase:'observe', name,
+      timestamp:'2026-11-22T00:00:00Z', monotonicMs:2, stepId:String(i+1), event:'end',
+      durationMs:20-i, status:'success', reasonCode:'ok', tree:'secret', pixels:'secret',
+    }));
+    writeFileSync(join(dir,'trajectory.jsonl'), rows.join('\n'));
+    const result = summarizeMobileTrace(dir, 'completed');
+    assert.equal(result.invalidRows, 0);
+    assert.deepEqual(result.slowest.map(row => row.name), names);
+    assert.doesNotMatch(JSON.stringify(result), /secret/);
+  } finally { rmSync(dir, {recursive:true, force:true}); }
+});
+
 test('只有核对过的“现在不用排队”页面才算查完', () => {
   const target={restaurant:'黑山牛肉汤火锅（维家思西门店）',partySize:4};
   const closed={ready:false,status:'closed',reasonCode:'shop_closed',businessStatus:'休息中',hours:'11:30-23:30',restaurant:target.restaurant,partySize:4,submitted:false};

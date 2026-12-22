@@ -10,12 +10,14 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { App } from '../app.ts';
 import type { OutboundMessage } from '../core/plugin.ts';
 import { NEARBY_SELECTION_TTL_MS } from '../control/nearby-selection.ts';
+import { activeAdbTarget } from '../mobile/transport.ts';
 import { validNearbyCard } from '../mobile/nearby.ts';
 import { looksLikePrivateIdentity, privateInputNotice } from '../private/inbox.ts';
 import { holdPath } from '../private/broker.ts';
 import { PRIVATE_MOBILE_EVIDENCE, PRIVATE_MOBILE_FILLED, PRIVATE_MOBILE_WAIT } from '../mobile/runtime.ts';
 import { parseJsonlRows, readArtifactJson, readArtifactText } from '../mobile/artifacts.ts';
 import { labEndState, labStatus, labTaskOrigin, labTaskWait, latestRunnerProgress, safeLabText } from './lab-status.ts';
+import { selectRunEvidence } from './mobile-evidence.ts';
 import { FOLLOW_UP_LIMIT, followUpDecision, followUpOptions, followUpText, type FollowUpOption, type FollowUpTask } from '../control/follow-ups.ts';
 import type { Guest, Principal } from '../control/access.ts';
 import { isRequestId, newRequestId } from '../control/trace.ts';
@@ -56,11 +58,7 @@ with (root/"mobile-device.lock").open("a") as lock:
         sys.exit(1)
     subprocess.run(["adb","-s",device,"exec-out","screencap","-p"], check=True, timeout=7)
 `;
-/** 本机用 adb 直接操作手机（截屏、点亮）时的设备名。无线模式下 mobile.device 是 Portal 的地址，要用网络调试地址。 */
-export function adbTarget(mobile:{device:string;adbSerial?:string}):string {
-  // 和手机执行端同一条规则：adbSerial 只在 device 是 Portal 地址时才用；device 本身是 USB 序列号就用它。
-  return /^https?:\/\//i.test(mobile.device)?(mobile.adbSerial??''):mobile.device;
-}
+export { adbTarget } from '../mobile/transport.ts';
 export async function phoneScreen(device:string,guard?:{python:string;holdFile:string;controlFile:string}):Promise<Buffer> {
   if(!device || !/^[a-zA-Z0-9._:-]+$/.test(device) || device.startsWith('-'))throw new Error('当前设备不支持本地画面读取');
   const [command,args]=guard
@@ -91,7 +89,7 @@ export class LocalLab {
     });
     this.artifactRoot=resolve(app.config.mobile.artifactsDir);
     this.controlFile=resolve(app.config.mobile.controlFile??join(this.artifactRoot,'..','control.json'));
-    this.capture=capture??(()=>phoneScreen(adbTarget(app.config.mobile),{python:app.config.mobile.python,
+    this.capture=capture??(async()=>phoneScreen(await activeAdbTarget(app.config.mobile),{python:app.config.mobile.python,
       holdFile:holdPath(app.config.mobile),controlFile:this.controlFile}));
   }
   private session(id:string):any {
@@ -293,7 +291,8 @@ export class LocalLab {
         const summary=protectedAfter?(result?.privateOutcome==='filled'?PRIVATE_MOBILE_FILLED:PRIVATE_MOBILE_WAIT):protectedText(result?.summary);
         const stepCount=protectedAfter?0:rawStepCount;
         if(protectedAfter)progress=undefined;
-        out.push({id:name,traceId:req.traceId??req.runId,startedAt:rows[0]?.startedAt??rows[0]?.timestamp,status:result?.status??'running',elapsedSec:result?.elapsedSec,summary,steps:stepList,protected:protectedAfter,progress,stepCount,evidence:frames.length?`/api/lab/evidence/${name}/${frames.includes('final.png')?'final.png':frames.at(-1)}`:undefined});
+        const evidenceGallery=protectedAfter?[]:selectRunEvidence(this.artifactRoot,name,{maxItems:3,urlPrefix:'/api/lab/evidence',isProtected:protectedAfter});
+        out.push({id:name,traceId:req.traceId??req.runId,startedAt:rows[0]?.startedAt??rows[0]?.timestamp,status:result?.status??'running',elapsedSec:result?.elapsedSec,summary,steps:stepList,protected:protectedAfter,progress,stepCount,evidence:frames.length?`/api/lab/evidence/${name}/${frames.includes('final.png')?'final.png':frames.at(-1)}`:undefined,evidenceGallery});
       }catch{/* Partial writes become visible next refresh. */}
     }
     return out;
@@ -332,11 +331,23 @@ export class LocalLab {
     if(guest)for(const m of messages)delete m.previewImage;
     const view:any={session:{id:session.id,title:protectedText(session.title),created_at:session.created_at,updated_at:session.updated_at},messages,cases:this.app.control.cases.list(),tasks:tasks.map(t=>({id:t!.id,requestId:t!.requestId,title:protectedText(t!.title),state:t!.state,waitingFor:t!.waitingFor,result:protectedText(t!.result),waitReason:(t!.checkpoint as any)?.waitReason,canCancel:this.ownsTask(id,t!.id)&&!['done','failed','cancelled'].includes(t!.state)})),trace,runs:runs.filter(r=>traceIds.has(r.traceId)),approvals,phone,
       ...labStatus(this.app,id,new Set(tasks.map(t=>t!.id)),phone,runs,messages,guest),capabilities:{mobile:!!this.app.config.mobile.enabled,computer:!!this.app.config.computer?.enabled&&!guest,query:true,privateForm:true,submitBooking:false,queueTicket:false,cancelTicket:false},localOnly:true};
-    // 失败或未完成的任务卡片上的「重试」「换一种方式」「改一下再发」。
+    // 失败或未完成的任务卡片上的「重试」「换一种方式」「改一下再发」；管理员视图同时附带智能挑选的关键截图画廊。
+    const galleryByTrace=new Map<string,any[]>();
+    if(!guest){
+      for(const r of runs){
+        if(r.traceId && Array.isArray(r.evidenceGallery) && r.evidenceGallery.length) galleryByTrace.set(r.traceId, r.evidenceGallery);
+      }
+    }
     view.timeline=view.timeline.map((entry:any)=>{
-      if(entry.kind!=='task'||entry.imported||entry.task.sessionId!==id||!['failed','incomplete','blocked'].includes(entry.task.state))return entry;
-      const offer=this.followUps(id,entry.task.id,guest);
-      return offer?{...entry,followUps:offer.options,instruction:protectedText(offer.instruction)}:entry;
+      let next=entry;
+      if(!guest && entry.kind==='task' && entry.task?.id){
+        const tid=this.app.control.trace.lookup(`task:${entry.task.id}`);
+        const gallery=tid?galleryByTrace.get(tid):undefined;
+        if(gallery?.length) next={...next,task:{...next.task,evidenceGallery:gallery}};
+      }
+      if(next.kind!=='task'||next.imported||next.task.sessionId!==id||!['failed','incomplete','blocked'].includes(next.task.state))return next;
+      const offer=this.followUps(id,next.task.id,guest);
+      return offer?{...next,followUps:offer.options,instruction:protectedText(offer.instruction)}:next;
     });
     if(!guest)return {...view,viewer:{role:'admin'}};
     // 访客视图：去掉 owner 的跟踪事项、设备标识、模型与渠道信息，别人的任务只留“有人在用”。
@@ -507,7 +518,7 @@ export class LocalLab {
         json(res,200,{deleted:true});return true;
       }
       if(action==='wake') {
-        const device=adbTarget(this.app.config.mobile);
+        const device=await activeAdbTarget(this.app.config.mobile);
         if(!/^[a-zA-Z0-9._:-]+$/.test(device)||device.startsWith('-'))throw new Error('当前设备不支持点亮');
         await exec('adb',['-s',device,'shell','input','keyevent','KEYCODE_WAKEUP'],{timeout:5000});this.invalidateScreen();
         json(res,200,{awakeRequested:true});return true;

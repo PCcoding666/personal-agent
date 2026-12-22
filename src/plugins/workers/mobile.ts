@@ -9,6 +9,8 @@ import { runMobile, formatMobileResult, normalizeQueueTarget, normalizeBookingTa
 
 const SCENARIO_PACKAGE:Record<string,string>={nearby_restaurants:'com.sankuai.meituan',meituan_booking:'com.sankuai.meituan',meituan_queue:'com.sankuai.meituan',meituan_waima:'com.sankuai.meituan',
   dianping_booking:'com.dianping.v1',taobao_water:'com.taobao.taobao',event_registration:'com.android.chrome'};
+import {LIVE_LOOKUP_SECONDS, singleAppLookup} from '../../mobile/live-budget.ts';
+export {LIVE_LOOKUP_SECONDS};
 const GUEST_APP_DENIED='这个邀请码不能使用该应用。需要的话请联系邀请你的人开通。';
 
 export function resolveMobileGoal(task: Pick<Task, 'title'>, args?: Record<string, unknown>): string {
@@ -34,7 +36,15 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
     return { status: 'failed', error: '访客手机任务仅支持只读查询，不能填写私密表单或执行写入操作。' };
   }
   if (!opts.enabled) return { status: 'failed', error: '手机工具未启用，请先配置 mobile.enabled 和 mobile.device' };
-  const goal = resolveMobileGoal(task, cp.args);
+  const baseGoal = resolveMobileGoal(task, cp.args);
+  const goal = cp.lookupAnswer && cp.lookupAnswer !== '重新查询' && cp.args?.scenario === 'generic_mobile'
+    && (!cp.args?.writeAction || cp.args?.writeAction === 'send_wechat_message')
+    ? [baseGoal, cp.partialResult ? '上次仅供参考的部分结果：' + cp.partialResult : '',
+        cp.args?.writeAction === 'send_wechat_message'
+          ? '用户补充确认的唯一收件人/条件：' + cp.lookupAnswer
+          : '用户补充的筛选条件：' + cp.lookupAnswer,
+        cp.args?.writeAction === 'send_wechat_message' ? '请仅核对该唯一联系人，确认无误后再进入发送。' : '仅继续本次只读查询，不执行写入。'].filter(Boolean).join('\n')
+    : baseGoal;
   if (!goal) return { status: 'failed', error: '缺少手机任务目标' };
   const scenario = cp.args?.scenario ?? 'meituan_booking';
   // 访客任务只能碰邀请码白名单里的应用。固定场景和写明包名的在这里拦，只给了应用名称的由手机端解析出包名后再拦。
@@ -148,7 +158,13 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
   try {
     // Unlock waits only come from the main-screen path; after the person unlocks, stay on it.
     const screen = cp.screenResumeAttempt && scenario==='nearby_restaurants' ? {virtualDisplay:false} : {};
-    const result = await (opts.run ?? ((r) => runMobile(r, tools.log)))({ ...opts, ...plan, ...privateRun, ...screen, traceId: cp.traceId, requestId });
+    const visionMode = cp.args?.visionMode === 'on_demand' ? { visionMode: 'on_demand' as const } : {};
+    const liveLookup = !!tools.observeLiveLookup && !tools.guestTask && !writeAction && singleAppLookup(plan);
+    const result = await (opts.run ?? ((r) => runMobile(r, tools.log, tools.observeLiveLookup)))({
+      ...opts, ...plan, ...privateRun, ...screen, ...visionMode,
+      ...(liveLookup ? {liveLookup:true as const, timeoutSec:Math.min(LIVE_LOOKUP_SECONDS,opts.timeoutSec)} : {}),
+      ...(writeAction === 'send_wechat_message' ? {preparingWrite:true as const, writeAction} : writeAction ? {preparingWrite:true as const} : {}), traceId: cp.traceId, requestId,
+    });
     tools.reportHealth?.('phone', true);
     if (result.status==='device_busy') {
       tools.actions.retryUnstarted(action.id);
@@ -163,6 +179,17 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
     }
     result.scenario=scenario;
     if(result.status==='waiting_user') {
+      if (result.waitReason === 'call_user') {
+        tools.actions.fail(action.id, 'call_user');
+        if (scenario !== 'generic_mobile' || (writeAction && writeAction !== 'send_wechat_message') || tools.guestTask || result.submitted) {
+          return { status: 'failed', error: '该任务不支持普通查询追问。' };
+        }
+        const partialResult = result.partialResult || cp.partialResult || '';
+        const prompt = (partialResult && !result.summary.includes(partialResult) ? partialResult + '\n' : '') + result.summary;
+        return { status:'waiting_user', reason:'question', prompt, checkpoint:{
+          ...cp, humanVerification:false, holdMobileQueue:false, waitReason:'call_user', waitPrompt:prompt, partialResult,
+        }};
+      }
       if (scenario==='nearby_restaurants' && result.waitReason==='screen_unlock' && !result.submitted) {
         tools.actions.fail(action.id, 'screen_unlock');
         return {status:'waiting_user', reason:'question', prompt:result.summary, checkpoint:{
@@ -337,7 +364,9 @@ async function commitPhase(
       ? '仅允许加入购物车，不结算、不提交订单、不付款'
       : writeAction === 'checkout_preview'
         ? '允许进入结算确认页，绝不提交订单、不付款'
-        : '允许提交免付费预订，遇到定金或付费立即停止';
+        : writeAction === 'send_wechat_message'
+          ? '仅允许向已核对的唯一微信联系人发送本条文字消息，不转账、不发红包、不发朋友圈'
+          : '允许提交免付费预订，遇到定金或付费立即停止';
   // 主人非支付写入：明确请求即授权（对齐取号），预览核实后告知即执行；支付/密码仍由脚本层硬挡，访客或 writeAuto=false 仍人工审批。
   const auto = tools.autoApprove('mobile_task', commitPlan);
   if (!auto && (!cp.commitApprovalId || !tools.isApproved(cp.commitApprovalId, approvalPlan))) {
@@ -367,7 +396,8 @@ async function commitPhase(
   // 主人非支付写入 auto-consent：预览复查通过、越过人工验证与幂等早退、确将执行时才告知（避免失效/验证场景先说“直接执行”再撤回）。
   if (auto && !cp.commitApprovalId) {
     cp.commitApprovalId = `auto_${createHash('sha1').update(JSON.stringify(approvalPlan)).digest('hex').slice(0, 12)}`;
-    await tools.notify(`已核对预览，直接执行「${actionLabel}」：${boundary}。${preview.screenshotFile ? '工作台已附本次预览截图。' : ''}最终付款密码仍留给你本人。`);
+    const tail = writeAction === 'send_wechat_message' ? '' : '最终付款密码仍留给你本人。';
+    await tools.notify(`已核对预览，直接执行「${actionLabel}」：${boundary}。${preview.screenshotFile ? '工作台已附本次预览截图。' : ''}${tail}`);
   }
   tools.actions.markUnknown(action.id);
   try {

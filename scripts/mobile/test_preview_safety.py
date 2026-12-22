@@ -47,6 +47,14 @@ class PreviewTests(unittest.TestCase):
                 self.assertFalse(protected_control(dict(text=text)))
                 self.assertFalse(preview_refusal(ui, 'click', node=dict(text=text)))
         self.assertFalse(preview_refusal(ui, 'type', text='新品发布会'))
+        # Jetpack Compose host containers ending in `_compose` (e.g. Bilibili hot entrance) must not block clicks,
+        # while actual publish/compose action buttons stay protected.
+        host = dict(resourceId='tv.danmaku.bili:id/hot_entrance_compose', bounds='0,228,540,333',
+                    children=[dict(text='每周必看', bounds='126,299,230,318')])
+        self.assertFalse(protected_control(host))
+        self.assertFalse(preview_refusal(page(host), 'point', point=(170, 305)))
+        self.assertTrue(protected_control(dict(resourceId='tv.danmaku.bili:id/home_publish_icon')))
+        self.assertTrue(protected_control(dict(resourceId='app:id/compose_btn')))
 
     def test_prompt_and_receipt(self):
         goal = build_generic_goal(dict(goal='请完成用户要求的操作本身，不要只停在预览。用户原话：发一条仅自己可见的笔记'))

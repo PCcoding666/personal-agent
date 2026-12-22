@@ -11,6 +11,8 @@ never switched. When the person has to take over, the app's task moves to the ma
 """
 import asyncio
 import hashlib
+import json
+import zlib
 import os
 import random
 import re
@@ -133,6 +135,9 @@ def scrcpy_server(scrcpy='scrcpy'):
 
 
 DEFAULT_VIRTUAL_DISPLAY_SIZE = '540x1200/195'
+# On the Redmi, WeChat clipped conversation names even at a 1220px width.
+# Keep the low-bandwidth default for other apps.
+WECHAT_DISPLAY_SIZE = '1600x2900/480'
 VIRTUAL_DISPLAY_SIZE_RE = re.compile(r'^([1-9]\d{2,3})x([1-9]\d{2,3})/([1-9]\d{1,2})$', re.ASCII)
 
 
@@ -145,25 +150,35 @@ def valid_virtual_display_size(value):
             and width % 2 == 0 and height % 2 == 0)
 
 
-def resolve_virtual_display_size(size=None, env=None):
-    """Virtual display geometry: keeps ~443x985dp layout while cutting wireless screencap PNG bytes ~2x."""
+def resolve_virtual_display_size(size=None, env=None, *, package=None):
+    """Explicit size, app override, global override, then app default."""
     if size is not None:
         cleaned = str(size).strip()
         if not valid_virtual_display_size(cleaned):
             raise ValueError(f'无效的后台虚拟屏尺寸：{size}')
         return cleaned
-    configured = str((os.environ if env is None else env).get('PA_MOBILE_VIRTUAL_DISPLAY_SIZE') or '').strip()
+    env = os.environ if env is None else env
+    wechat = package == 'com.tencent.mm'
+    if wechat:
+        specific = str(env.get('PA_MOBILE_WECHAT_DISPLAY_SIZE') or '').strip()
+        if valid_virtual_display_size(specific):
+            return specific
+    configured = str(env.get('PA_MOBILE_VIRTUAL_DISPLAY_SIZE') or '').strip()
     if valid_virtual_display_size(configured):
         return configured
-    return DEFAULT_VIRTUAL_DISPLAY_SIZE
+    return WECHAT_DISPLAY_SIZE if wechat else DEFAULT_VIRTUAL_DISPLAY_SIZE
 
 
 class VirtualDisplay:
     max_fps = 1
     bit_rate = 50_000
 
-    def __init__(self, serial, log_path, size=None, scrcpy='scrcpy'):
-        self.serial, self.log_path, self.size, self.scrcpy = serial, Path(log_path), resolve_virtual_display_size(size), scrcpy
+    def __init__(self, serial, log_path, size=None, scrcpy='scrcpy', *, package=None):
+        self.serial, self.log_path, self.scrcpy = serial, Path(log_path), scrcpy
+        self.size = resolve_virtual_display_size(size, package=package)
+        # Portal captures the native display. Only the unused scrcpy video stream
+        # needs downscaling to avoid MediaCodec retries on a large WeChat display.
+        self.video_max_size = 1920 if package == 'com.tencent.mm' else None
         self.proc = None
         self.display_id = None
         self.port = None
@@ -207,6 +222,8 @@ class VirtualDisplay:
                    # Without this HyperOS shows the keyboard of a field focused on the hidden display on the main
                    # screen, in front of whoever is using the phone. Input still reaches the field (Android 12+).
                    'display_ime_policy=hide']
+        if self.video_max_size is not None:
+            options.append(f'max_size={self.video_max_size}')
         # The server deletes its own jar on start (cleanup), so each run gets a fresh local copy.
         command = (f'cp {shlex.quote(keep)} {shlex.quote(run)} && '
                    f'CLASSPATH={shlex.quote(run)} app_process / com.genymobile.scrcpy.Server {shlex.quote(version)} '
@@ -283,11 +300,86 @@ class VirtualDisplay:
             self.port = None
 
 
+def decode_portal_tree(packet):
+    """Decode the same state_full content-provider row used by the Android SDK."""
+    from portal_availability import _require_fresh, validate_tree
+    # Cap the inflated row and reject incomplete streams. Never log the row.
+    stream = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    raw = stream.decompress(packet, 16 * 1024 * 1024)
+    if not stream.eof or stream.unused_data:
+        raise ValueError('invalid compressed Portal response')
+    row = raw.decode('utf-8').strip()
+    if not row.startswith('Row: 0 result='):
+        raise ValueError('unsupported Portal response')
+    value = json.loads(row.partition('result=')[2])
+    _require_fresh(value)
+    if isinstance(value, dict) and ('result' in value or 'data' in value):
+        value = value.get('result', value.get('data'))
+        if isinstance(value, str):
+            value = json.loads(value)
+    _require_fresh(value)
+    validate_tree(value)
+    return value
+
+
+async def read_live_display(portal, display, timing):
+    """One authenticated request on the SDK's own loopback ADB forward.
+    Screen identity, authorization and freshness failures never downgrade.
+    """
+    import httpx
+    from portal_availability import _require_fresh, validate_tree, PortalReadFailure, StaleSnapshot
+    port = getattr(portal, 'local_tcp_port', None)
+    if type(port) is not int or not 0 < port <= 65535 or type(display) is not int or display <= 0:
+        raise PortalReadFailure('/state_full', 'display')
+    path = f'http://127.0.0.1:{port}/pa/live-state?display={display}'
+    try:
+        async with httpx.AsyncClient(trust_env=False, follow_redirects=False) as client:
+            response = await portal._tcp_request(client, 'GET', path, timeout=4.6)
+    except (httpx.TimeoutException, httpx.TransportError):
+        raise TimeoutError('Portal transport') from None
+    if response.status_code != 200:
+        raise PortalReadFailure('/state_full', 'auth' if response.status_code in (401,403) else 'display')
+    for key in ('read','json','gzip'):
+        value = response.headers.get('x-pa-' + key + '-ms','')
+        if value.isdigit() and len(value) <= 6:
+            timing[key] = int(value)
+    timing['bytes'] = response.num_bytes_downloaded
+    try:
+        envelope = response.json()
+        _require_fresh(envelope)
+        if not isinstance(envelope, dict):
+            raise ValueError()
+        if envelope.get('status') != 'success':
+            error = envelope.get('error')
+            if error in ('live_timeout','live_busy','live_unavailable'):
+                timing['failure'] = error
+                raise TimeoutError(error)
+            raise PortalReadFailure('/state_full', 'display')
+        tree = envelope['result']
+        _require_fresh(tree)
+        validate_tree(tree)
+        if type(tree.get('pa_display')) is not int or tree.pop('pa_display') != display:
+            raise PortalReadFailure('/state_full', 'display')
+        stats = tree.pop('pa_timing', {})
+        if isinstance(stats, dict):
+            for key in ('roots','focus','tree'):
+                if type(stats.get(key)) is int and 0 <= stats[key] <= 60_000:
+                    timing[key] = stats[key]
+        return tree
+    except StaleSnapshot:
+        raise
+    except (KeyError, TypeError, ValueError):
+        raise PortalReadFailure('/state_full', 'invalid') from None
+
+
 def display_driver_class(base):
     """Subclass the Mobilerun Android driver so every gesture targets one display."""
     class DisplayDriver(base):
         display_id = None
         surface_id = None
+        compress_live_tree = False
+        supports_live_state = False
+        live_timing = None
 
         async def _bounded(self, coro, seconds):
             deadline = asyncio.timeout(seconds)
@@ -349,6 +441,9 @@ def display_driver_class(base):
                 info = await self.device.shell('dumpsys package com.mobilerun.portal | grep versionName')
                 if not portal_supports_target_display(info):
                     raise DeviceConnectionError('virtual_display_unavailable', '手机上的 Portal 不是支持后台虚拟屏的改版（版本名需以 -pa 结尾），不能在后台运行。手机未执行任何操作。')
+                self.supports_live_state = 'versionName=0.7.28-pa4' in info.split()
+            else:
+                self.supports_live_state = False
             value = int(display_id) if display_id is not None else 0
             await self.device.shell(f'content insert --uri content://com.mobilerun.portal/target_display --bind display_id:i:{value}')
 
@@ -407,8 +502,25 @@ def display_driver_class(base):
         async def _get_ui_tree(self, filter):
             # Patched Portal reads only the target display; the package check upstream still applies.
             await self.ensure_connected()
+            self.live_timing = None
+            if (self.compress_live_tree and self.supports_live_state and not filter and self.display_id
+                    and getattr(getattr(self, 'portal', None), 'tcp_available', False)):
+                self.live_timing = {}
+                return await read_live_display(self.portal, self.display_id, self.live_timing)
             # Between activities (or right after launch) the hidden display briefly has no app window.
             for attempt in range(8):
+                # Keep the original target display, Portal and filter. Only change
+                # transport encoding for interactive wireless ADB. No disk cache.
+                if self.compress_live_tree and self.display_id is not None:
+                    from portal_availability import StaleSnapshot
+                    uri = 'content://com.mobilerun.portal/state_full' + ('' if filter else '?filter=false')
+                    packet = await self.device.shell(f'content query --uri {shlex.quote(uri)} | gzip -1', encoding=None)
+                    try:
+                        return decode_portal_tree(packet)
+                    except StaleSnapshot:
+                        raise
+                    except (ValueError, zlib.error, TypeError):
+                        self.compress_live_tree = False  # SDK fallback remains within this read's budget.
                 tree = await super().get_ui_tree(filter=filter)
                 if isinstance(tree, dict) and isinstance(tree.get('a11y_tree'), dict) and (tree.get('phone_state') or {}).get('packageName'): break
                 await asyncio.sleep(0.6)

@@ -192,6 +192,7 @@ export async function createApp(config: AppConfig, opts: { plugins?: Plugin[]; n
     async close() {
       await control.idle();
       await control.cases.idle();
+      control.closeLiveTimers();
       computer?.close();
       await ctx.dispose();
       store.close();

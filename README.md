@@ -12,3 +12,9 @@ npm run verify    # 运行类型检查、架构/安全/契约护栏、冒烟预�
 主人发起的纯只读手机预览默认免审批。主人明确要求的加购、结算预览和免付费预订会先核对预览，再告知并执行。设 `approval.previewAuto=false` 可恢复只读预览审批，设 `approval.writeAuto=false` 可恢复这三项写入的人工审批。取号和访客任务保留原有审批限制，访客不能执行上述三项写入，付款和定金仍由本人处理。
 
 [验证与复评指南](docs/verification.md) 说明如何在本地检验审批逻辑、离线复核四道手机任务、排查待评结果，以及归档 PR 前后对比报告。
+
+## 同一台手机自动切换连接
+
+把 `mobile.device` 设为手机的 Portal 地址，配置对应的 `mobile.tokenFile`，把 `mobile.usbSerial` 设为这台手机的 USB 序列号。使用后台虚拟屏时，再设置 `mobile.virtualDisplay` 为 `true`、`mobile.adbSerial` 为同一手机的网络 ADB 地址。只配置 USB 序列号作为 `device` 的旧配置仍然固定走 USB。
+
+每次任务开始时，PA 优先使用指定 USB 手机。拔线后尝试网络 ADB，核对序列号再创建虚拟屏。网络调试不可用时，PA 改用经过鉴权的 Portal 主屏，操作前需要解锁。序列号不匹配会停止操作。涉及写入的任务中途断线不会自动重做。

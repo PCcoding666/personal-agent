@@ -9,7 +9,7 @@
         displayName: DashScope（千问）
         apiKeyEnv: DASHSCOPE_API_KEY
         api: openai-completions
-        baseURL: https://dashscope.aliyuncs.com/compatible-mode/v1
+        baseURL: !!js process.env.DASHSCOPE_BASE_URL ?? 'https://dashscope.aliyuncs.com/compatible-mode/v1'
         defaultContextWindow: 131072
         defaultMaxTokens: 8192
         models:

@@ -23,19 +23,23 @@ export interface MobileOptions {
   tokenFile?: string;
   /** Generic phone tasks: send the model a screenshot with every step. The model must accept images (e.g. qwen4-max). */
   vision?: boolean;
+  /** Optional vision throttling: 'on_demand' skips uploading screenshots on text-rich initial navigation steps. */
+  visionMode?: 'always' | 'on_demand';
   /** Run the app on a hidden display so the main screen stays free and a locked phone still works.
    * Needs adb: a USB serial as `device`, or `adbSerial` (adb over the network, `adb tcpip`) next to an HTTP Portal. */
   virtualDisplay?: boolean;
   /** adb address of the same phone over the network, e.g. 100.86.1.119:5555. Falls back to the Portal when unreachable. */
   adbSerial?: string;
+  /** With a Portal URL, prefer this exact USB phone and verify the network ADB peer against it. */
+  usbSerial?: string;
   /** Every 3 minutes the service checks the phone (Portal, network adb, accessibility, battery whitelist) and messages
    * the owner when something breaks or recovers. On by default for a wireless Portal; false turns it off. */
   healthCheck?: boolean;
   controlFile?: string;
   run?: (request: MobileRequest) => Promise<MobileResult>;
 }
-export type MobileWriteAction = 'add_to_cart' | 'checkout_preview' | 'free_booking';
-export const VALID_WRITE_ACTIONS: readonly MobileWriteAction[] = ['add_to_cart', 'checkout_preview', 'free_booking'];
+export type MobileWriteAction = 'add_to_cart' | 'checkout_preview' | 'free_booking' | 'send_wechat_message';
+export const VALID_WRITE_ACTIONS: readonly MobileWriteAction[] = ['add_to_cart', 'checkout_preview', 'free_booking', 'send_wechat_message'];
 
 export function isValidWriteAction(value: unknown): value is MobileWriteAction {
   return typeof value === 'string' && (VALID_WRITE_ACTIONS as readonly string[]).includes(value);
@@ -46,13 +50,16 @@ export function writeActionLabel(action: MobileWriteAction): string {
     case 'add_to_cart': return '加入购物车';
     case 'checkout_preview': return '停在结算确认页';
     case 'free_booking': return '提交免付费预订';
+    case 'send_wechat_message': return '发送微信消息';
   }
 }
 
 export interface MobileRequest extends Omit<MobileOptions, 'run'> {
+  liveLookup?: true;
   traceId?: string;
   requestId?: string;
   goal: string;
+  preparingWrite?: true;
   mode: 'preview' | 'doctor' | 'take_ticket' | 'commit_action';
   writeAction?: MobileWriteAction;
   nearbyQuery?: string;
@@ -157,6 +164,7 @@ export interface MobileWaitContext {
 }
 
 export interface MobileResult {
+  transport?: 'usb' | 'network_adb' | 'portal';
   status: 'preview_ready' | 'action_completed' | 'incomplete' | 'blocked' | 'error' | 'ready' | 'waiting_user' | 'ticket_taken' | 'device_busy';
   summary: string;
   artifactDir: string;
@@ -175,7 +183,8 @@ export interface MobileResult {
   registrationChoices?: string[];
   registrationTab?: { id: string; key: string };
   unlockBeforeLaunch?: boolean;
-  waitReason?: 'screen_unlock' | 'human_verification' | 'manual_takeover' | 'registration_choice' | 'registration_form' | 'private_input' | 'private_review';
+  partialResult?: string;
+  waitReason?: 'call_user' | 'screen_unlock' | 'human_verification' | 'manual_takeover' | 'registration_choice' | 'registration_form' | 'private_input' | 'private_review';
   privateOutcome?: 'filled';
   pausedApp?: string;
   pausedBarrier?: string;
@@ -202,7 +211,8 @@ export function adaptivePreview(request: MobileRequest): boolean {
     && (!!request.switchApps?.length || !!request.switchAppNames?.length);
 }
 
-export async function runMobile(request: MobileRequest, progress?: (text: string) => void): Promise<MobileResult> {
+export async function runMobile(request: MobileRequest, progress?: (text: string) => void,
+                                observeLiveLookup?: (read: () => string) => void): Promise<MobileResult> {
   if (!request.device) throw new Error('未选择手机，请配置 mobile.device 或使用 --device');
   if (!Number.isInteger(request.maxSteps) || request.maxSteps < 1 || request.maxSteps > 80) throw new Error('mobile.maxSteps 必须为 1–80');
   if (!Number.isFinite(request.timeoutSec) || request.timeoutSec < 10 || request.timeoutSec > 1800) throw new Error('mobile.timeoutSec 必须为 10–1800');
@@ -262,9 +272,25 @@ export async function runMobile(request: MobileRequest, progress?: (text: string
     };
     signal?.addEventListener('abort',cancel,{once:true});
     const startedAt = Date.now();
-    const timer = setTimeout(() => { timedOut = true; killRunner('SIGKILL'); }, ((dynamicSteps && request.timeoutSec === 600 ? 1200 : request.timeoutSec) + 20) * 1000);
     child.stdout.on('data', (b) => { out = (out + b).slice(-1_000_000); });
     const privateMarker = join(artifactDir, PRIVATE_MOBILE_EVIDENCE);
+    // Read only this attempt's atomic, structured checkpoint. Never recover text
+    // from arbitrary subprocess output, logs, a prior attempt or a protected run.
+    const canStage = request.liveLookup && request.scenario === 'generic_mobile' && request.mode === 'preview' &&
+      !request.preparingWrite && !request.writeAction && !request.privateFormOnly && !publicPayload.privateViewOnly &&
+      !request.currentApp && !request.allowedPackages && !request.switchApps?.length && !request.switchAppNames?.length;
+    // Allow cleanup after the runner's own deadline. Slow teardown must not
+    // occupy a second lookup's slot for the normal runner's full grace period.
+    const baseTimeoutSec = dynamicSteps && request.timeoutSec === 600 ? 1200 : request.timeoutSec;
+    const timer = setTimeout(() => { timedOut = true; killRunner('SIGKILL'); }, (baseTimeoutSec + (canStage ? 8 : 20)) * 1000);
+    const stage = () => {
+      if (!canStage || evidenceHidden || holdActive || signal?.aborted || existsSync(holdFile) || existsSync(privateMarker)) return;
+      const row = readArtifactJson(join(artifactDir, 'lookup-progress.json'));
+      if (row?.runId !== publicPayload.runId || !Number.isSafeInteger(row.steps) || row.steps < 0 ||
+          typeof row.partialResult !== 'string' || !row.partialResult.trim()) return;
+      return {partialResult:redact(row.partialResult).slice(0,640), steps:row.steps as number};
+    };
+    if (canStage) observeLiveLookup?.(()=>stage()?.partialResult ?? '');
     child.stderr.on('data', (b) => {
       if (holdActive || existsSync(holdFile)) {
         if (!holdActive) {
@@ -308,6 +334,14 @@ export async function runMobile(request: MobileRequest, progress?: (text: string
       const slowest=trajectory.slowest.find((s:any)=>!['run','orchestration'].includes(s.phase));
       if (slowest) progress?.(`轨迹最慢阶段：${slowest.phase}/${slowest.name} ${Math.round(slowest.durationMs)}毫秒；错误阶段${trajectory.failed.length}，规则拒绝${trajectory.policyBlocked.length}，未结束${trajectory.unfinished.length}`);
       // The timer counts awake time only, so a sleep usually shows up here as a late timeout.
+      if (timedOut) {
+        const partial = stage();
+        if (partial) return accept({
+          ...partial, status:'waiting_user', waitReason:'call_user', submitted:false, artifactDir,
+          device:request.device, model:request.model, scenario:request.scenario, requestId,
+          summary:partial.partialResult+'本轮超时。请补充还要核对的条件，或回复“仅看已有结果”。',
+        });
+      }
       if (timedOut) return reject(new Error(`${(lastMacWake() ?? 0) > startedAt ? MAC_SLEPT : ''}手机任务超时，执行结果不明，请先查看手机再决定下一步。证据：${artifactDir}`));
       const onPrivateScreen=holdActive||existsSync(holdFile);
       try {
@@ -325,6 +359,7 @@ export async function runMobile(request: MobileRequest, progress?: (text: string
         const privateFilled=raw.privateOutcome==='filled'&&raw.status==='preview_ready'&&!raw.submitted;
         const summary=privateFilled?PRIVATE_MOBILE_FILLED:privateWait||onPrivateScreen?PRIVATE_MOBILE_WAIT:redact(raw.summary);
         const result: MobileResult = {status:raw.status, summary, steps:raw.steps, submitted:raw.submitted, artifactDir, requestId, device:request.device, model:request.model, scenario:request.scenario ?? 'meituan_booking',...(commitRun&&request.writeAction?{writeAction:request.writeAction}:{}),trajectorySummary:join(artifactDir,'trajectory-summary.json')};
+        if (['usb', 'network_adb', 'portal'].includes(raw.transport)) result.transport = raw.transport;
         if(privateFilled)result.privateOutcome='filled';
         if (raw.deviceBusy===true && raw.status==='error' && !raw.submitted && raw.steps===0) {
           return accept({...result,status:'device_busy'});
@@ -332,6 +367,13 @@ export async function runMobile(request: MobileRequest, progress?: (text: string
         if (request.scenario === 'event_registration' && Array.isArray(raw.registrationChoices)) result.registrationChoices = raw.registrationChoices.filter((v: unknown) => typeof v === 'string');
         if (request.scenario === 'event_registration' && /^[a-zA-Z0-9-]{1,96}$/.test(raw.registrationTab?.id ?? '') && /^[a-f0-9]{64}$/.test(raw.registrationTab?.key ?? '')) {
           result.registrationTab = { id: raw.registrationTab.id, key: raw.registrationTab.key };
+        }
+        if (raw.waitReason === 'call_user' && raw.status === 'waiting_user') {
+          if (request.scenario !== 'generic_mobile' || request.mode !== 'preview' || request.preparingWrite || request.writeAction ||
+              request.allowedPackages || request.privateFormOnly || request.privateViewOnly || raw.submitted ||
+              onPrivateScreen || existsSync(privateMarker)) throw new Error('当前任务不能通过查询追问继续。');
+          result.waitReason = 'call_user';
+          if (typeof raw.partialResult === 'string') result.partialResult = redact(raw.partialResult).slice(0, 640);
         }
         if(raw.waitReason==='screen_unlock' && raw.status==='waiting_user') {
           result.waitReason='screen_unlock';
@@ -376,7 +418,11 @@ export function formatMobileResult(result: MobileResult, detailed = true): strin
   const diagnostics=detailed ? `\n模型轮次：${result.steps}｜模型：${result.model}\n证据：${result.artifactDir}` : '';
   if (result.status === 'action_completed' && result.writeAction) {
     const label = writeActionLabel(result.writeAction);
-    const tail = result.writeAction === 'free_booking' ? '如涉及费用仍需你亲自核对。' : '最终提交订单与付款密码留给你本人亲自操作。';
+    const tail = result.writeAction === 'send_wechat_message'
+      ? '已完成微信文字消息发送，未涉及转账、红包或朋友圈。'
+      : result.writeAction === 'free_booking'
+        ? '如涉及费用仍需你亲自核对。'
+        : '最终提交订单与付款密码留给你本人亲自操作。';
     return `已完成「${label}」：${result.summary}\n${tail}${diagnostics}`;
   }
   if(result.scenario==='generic_mobile'||result.privateOutcome==='filled')return `${result.summary}${diagnostics}`;
@@ -450,7 +496,7 @@ export function validQueueSnapshot(q: any, target: QueueTarget): q is QueueSnaps
 /** Reconstruct starts after process death; this never invents end times. */
 export function summarizeMobileTrace(artifactDir: string, processOutcome: 'completed' | 'timeout_killed' | 'exited_without_result' | 'spawn_error') {
   const phases=new Set(['run','model','retry','retry_wait','device_connect','observe','action','verification','orchestration','cleanup']);
-  const names=new Set(['wait','inference_attempt','backoff','execute','achat','chat','connect','virtual_display','check_lock','launch_app','get_state','screenshot','click','type','system_button','swipe','tap_text','complete','take_ticket','queue_policy','tool_policy','completion_gate','evidence','agent_run','restore_keyboard','tool_report']);
+  const names=new Set(['wait','inference_attempt','backoff','execute','achat','chat','connect','virtual_display','check_lock','launch_app','get_state','screenshot','screenshot_io','capture_transfer','ui_tree','privacy_before','privacy_after','click','type','system_button','swipe','tap_text','complete','take_ticket','queue_policy','tool_policy','completion_gate','evidence','agent_run','restore_keyboard','tool_report']);
   const reasons=new Set(['ok','policy_rejected','timeout','cancelled','execution_error','action_unsuccessful','evidence_incomplete','verification_blocked','tool_reported_false','provider_rate_limit','provider_bad_request','provider_connection_error','device_offline','portal_unavailable','screen_locked','screen_unlock','virtual_display_unavailable']);
   const rows:any[]=[];
   const source=readArtifactText(join(artifactDir,'trajectory.jsonl')) ?? '';

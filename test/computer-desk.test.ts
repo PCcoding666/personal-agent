@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { LocalDesk, SocketDesk, clip, scrubEnv, startDeskHelper } from '../src/computer/desk.ts';
 import { OpenAIToolModel, ModelError, stripImages, type ChatMsg } from '../src/computer/model.ts';
 import { loadDaemonConfig } from '../src/computer/config.ts';
@@ -255,6 +256,6 @@ test('云电脑配置：默认值叠加文件，密钥不在配置里', () => {
   assert.equal(loadDaemonConfig().listen.host, '127.0.0.1', '默认只监听本机');
   const example = JSON.parse(readFileSync(new URL('../deploy/computer/config.example.json', import.meta.url), 'utf8'));
   assert.equal(example.listen.socket, '/run/pa-computer-ctl/api.sock', '云端的服务接口是只有服务用户能进的目录里的套接字');
-  assert.equal(loadDaemonConfig(new URL('../deploy/computer/config.example.json', import.meta.url).pathname).listen.host, '127.0.0.1');
+  assert.equal(loadDaemonConfig(fileURLToPath(new URL('../deploy/computer/config.example.json', import.meta.url))).listen.host, '127.0.0.1');
   assert.ok(!JSON.stringify(example).match(/sk-|token/i), '样例配置里没有密钥');
 });

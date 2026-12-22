@@ -335,7 +335,7 @@ test('工作台任务卡片进度清洗与拼接逻辑过滤噪声、脱敏并�
   assert.equal(formatTaskProgress('PA_PROGRESS 开始目标应用真机预览；模型：kimi-k3.1-pro'), undefined);
   assert.equal(formatTaskProgress('PA_PROGRESS 已在手机后台虚拟屏 5 运行，锁屏也能继续'), '正在手机后台虚拟屏运行');
   assert.equal(formatTaskProgress('PA_PROGRESS 网络调试（adb）未连上，改用主屏模式：需要手机保持解锁'), '改用手机主屏模式继续');
-  assert.equal(formatTaskProgress('PA_PROGRESS 美团在锁屏时被小米省电冻结了，改用手机主屏继续'), '目标应用被系统省电冻结，改用手机主屏继续');
+  assert.equal(formatTaskProgress('PA_PROGRESS 美团在锁屏时被小米省电冻结了，改用手机主屏继续'), '目标应用进程被冻结，改用手机主屏继续');
   assert.equal(formatTaskProgress('PA_PROGRESS 接续说明已写入 /Users/alice/task.md'), undefined);
   assert.equal(formatTaskProgress('PA_PROGRESS 点击：手机号 13900001234'), undefined);
   assert.equal(formatTaskProgress('PA_PROGRESS 点击：13900001234'), undefined);

@@ -11,6 +11,11 @@ import type { MobileResult } from '../mobile/runtime.ts';
 import type { BenchCase } from './suite.ts';
 
 export const VENDOR_DIR = resolve(import.meta.dirname, '../../vendor/miu-life-bench-lite');
+export const PI_LLM_BRIDGE = resolve(import.meta.dirname, 'pi-llm.ts');
+
+export function isPiModel(model?: string): boolean {
+  return Boolean(model && /^pi:.+/.test(model.trim()));
+}
 
 export interface ApiSimCaseRun {
   vendorDir?: string;
@@ -56,6 +61,13 @@ export function apiSimRunDir(o: ApiSimCaseRun): string {
 function childEnv(o: ApiSimCaseRun): NodeJS.ProcessEnv {
   const key = process.env[o.apiKeyEnv];
   if (!key) throw Error(`没有加载模型凭据 ${o.apiKeyEnv}`);
+  const judge = o.judge || 'gpt-6.2-sol';
+  const sim = o.sim || 'gpt-6.2-sol';
+  const judgePi = isPiModel(judge);
+  const simPi = isPiModel(sim);
+  if (judgePi !== simPi) {
+    throw Error(`api-sim 的 judge（${judge}）与 sim（${sim}）必须同为 pi:* 或同为 OpenAI 接口模型，不能混用`);
+  }
   // Evaluator configuration is always explicit: ambient PA_JUDGE/PA_SIM/PA_NO_JUDGE must not leak
   // into a run, or the manifest freeze and grader attribution would describe a different evaluation.
   const env: NodeJS.ProcessEnv = {
@@ -63,14 +75,21 @@ function childEnv(o: ApiSimCaseRun): NodeJS.ProcessEnv {
     PA_RESULTS: o.resultsDir,
     PA_LLM_BASE_URL: o.base,
     PA_LLM_API_KEY: key,
-    PA_JUDGE: o.judge || 'gpt-6.2-sol',
-    PA_CONFIRM_JUDGE: o.judge || 'gpt-6.2-sol',
-    PA_SIM: o.sim || 'gpt-6.2-sol',
+    PA_JUDGE: judge,
+    PA_CONFIRM_JUDGE: judge,
+    PA_SIM: sim,
   };
-  // Force the OpenAI-compatible HTTP channel: the vendored evaluator falls back to pa.config.json
+  // Force an explicit evaluator channel: the vendored evaluator falls back to pa.config.json
   // (llm/command/codex/effort) when env is absent, which would bypass the frozen manifest config.
-  env.PA_LLM = 'openai';
-  delete env.PA_LLM_CMD; delete env.PA_CODEX;
+  if (judgePi) {
+    env.PA_LLM = 'command';
+    env.PA_LLM_CMD = `${JSON.stringify(process.execPath)} ${JSON.stringify(PI_LLM_BRIDGE)}`;
+    delete env.PA_CODEX;
+    env.PA_LLM_PARALLEL = env.PA_LLM_PARALLEL || '6';
+  } else {
+    env.PA_LLM = 'openai';
+    delete env.PA_LLM_CMD; delete env.PA_CODEX;
+  }
   // Upstream uses ?? for effort: an explicit empty string means "send no effort param", overriding file.effort.
   env.PA_LLM_EFFORT = o.effort ?? '';
   if (o.noJudge) env.PA_NO_JUDGE = '1'; else delete env.PA_NO_JUDGE;

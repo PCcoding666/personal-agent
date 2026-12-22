@@ -440,10 +440,14 @@ def classify_interrupt_overlay(ui):
     return None
 
 
-VALID_WRITE_ACTIONS = ('add_to_cart', 'checkout_preview', 'free_booking')
+VALID_WRITE_ACTIONS = ('add_to_cart', 'checkout_preview', 'free_booking', 'send_wechat_message')
 
 HARD_PAYMENT_BLOCK = re.compile(
     r'立即支付|确认支付|去支付|确认付款|立即付款|付款|支付|免密|指纹支付|刷脸支付|微信支付|支付宝|银行卡|输入密码|注销|删除|发送|publish|pay\s*now|confirm\s*pay',
+    re.I,
+)
+WECHAT_SEND_HARD_BLOCK = re.compile(
+    r'立即支付|确认支付|去支付|确认付款|立即付款|付款|支付|免密|指纹支付|刷脸支付|微信支付|支付宝|银行卡|输入密码|注销|删除|转账|红包|发朋友圈|朋友圈|发表|publish|pay\s*now|confirm\s*pay',
     re.I,
 )
 DEPOSIT_OR_FEE_BLOCK = re.compile(
@@ -453,6 +457,8 @@ DEPOSIT_OR_FEE_BLOCK = re.compile(
 _CART_ALLOW = re.compile(r'^(?:加入购物车|加购物车|加购|选规格|确定|确认)$')
 _CHECKOUT_ALLOW = re.compile(r'^(?:加入购物车|加购物车|加购|立即购买|去结算|结算|选规格|确定|确认)$')
 _FREE_BOOKING_ALLOW = re.compile(r'^(?:立即订座|确认订座|提交预订|立即预订|确认预订|立即预约|确认预约|提交预约|提交报名|确认报名|下一步|确定|确认)$')
+_WECHAT_SEND_ALLOW = re.compile(r'^(?:发送|Send|确定|确认)$', re.I)
+_WECHAT_SEND_COMMIT = re.compile(r'^(?:发送|Send)$', re.I)
 _COMMIT_STEP_BTN = re.compile(r'^(?:加入购物车|加购物车|加购|立即购买|去结算|结算|立即订座|确认订座|提交预订|立即预订|确认预订|立即预约|确认预约|提交预约|提交报名|确认报名)$')
 
 
@@ -482,6 +488,12 @@ def write_action_allowed(node, write_action, page_text=''):
     short = _node_action_short_label(node)
     if not short:
         return False, '目标控件没有可核对的按钮文字，禁止执行写入'
+    if write_action == 'send_wechat_message':
+        if WECHAT_SEND_HARD_BLOCK.search(short):
+            return False, f'微信发信模式禁止付款、转账、红包、朋友圈或删除（{short}）'
+        if _WECHAT_SEND_ALLOW.fullmatch(short):
+            return True, ''
+        return False, f'微信发信模式仅允许点击「发送」或「确认」，禁止点击「{short}」'
     if HARD_PAYMENT_BLOCK.search(short):
         return False, f'涉及最终付款、密码或高危操作（{short}），永远由用户亲自完成'
     if write_action == 'add_to_cart':
@@ -505,6 +517,8 @@ def is_write_commit_control(node, write_action):
     short = _node_action_short_label(node)
     if not short:
         return False
+    if write_action == 'send_wechat_message':
+        return bool(_WECHAT_SEND_COMMIT.fullmatch(short))
     return bool(_COMMIT_STEP_BTN.fullmatch(short)) and write_action_allowed(node, write_action, '')[0]
 
 

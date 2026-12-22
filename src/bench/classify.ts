@@ -37,7 +37,7 @@ export function trajectoryCodes(artifactDir: string): { reasonCodes: string[]; r
   return { reasonCodes: [...reasons].sort(), ruleCodes: [...rules].sort(), startedAt, endedAt };
 }
 
-const PROVIDER_TEXT = /Error code: (?:429|500|502|503|504)\b|Throttling\.ResourceExhausted|Too many requests|Request timed out/i;
+const PROVIDER_TEXT = /Error code: (?:429|500|502|503|504)\b|Throttling\.ResourceExhausted|Too many requests|Request timed out|模型接口连接异常|APIConnectionError|SSLEOFError/i;
 const DEVICE_REASONS = ['device_offline', 'portal_unavailable', 'virtual_display_unavailable'];
 
 /**

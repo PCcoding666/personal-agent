@@ -37,6 +37,57 @@ class DriverTests(unittest.IsolatedAsyncioTestCase):
     def driver(self, portal='0.7.28-pa1', activity=None):
         d=vd.display_driver_class(Base)(); d.display_id=3; d.device=Device(portal); d.activity=activity; return d
 
+    async def test_compressed_tree_preserves_full_filter_and_freshness(self):
+        import gzip, json
+        from portal_availability import StaleSnapshot
+        from unittest.mock import AsyncMock
+        tree = dict(phone_state=dict(packageName='com.example'), a11y_tree=dict(text='测试'),
+                    device_context=dict(screen_bounds=dict(width=540,height=1200)))
+        def packet(value):
+            return gzip.compress(('Row: 0 result=' + json.dumps(value)).encode())
+        d = self.driver()
+        d.compress_live_tree = True
+        d.device.shell = AsyncMock(return_value=packet({'result':json.dumps(tree)}))
+        self.assertEqual(await d.get_ui_tree(filter=False), tree)
+        self.assertIn('state_full?filter=false', d.device.shell.await_args.args[0])
+        self.assertIn('gzip -1', d.device.shell.await_args.args[0])
+        for stale in [dict(result=tree,degraded=True),dict(result=dict(tree,snapshotAgeMs=1))]:
+            d.device.shell.return_value=packet(stale)
+            with self.assertRaises(StaleSnapshot):
+                await d.get_ui_tree()
+        d.device.shell.return_value=packet(tree)[:-4]
+        self.assertEqual((await d.get_ui_tree())['phone_state']['packageName'],'com.sankuai.meituan')
+        self.assertFalse(d.compress_live_tree)
+
+    async def test_pa4_authenticated_forward_pins_display_and_records_only_timing(self):
+        import httpx
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from portal_availability import PortalReadFailure, StaleSnapshot
+        d = self.driver(portal='0.7.28-pa4')
+        await d.set_target_display(3)
+        d.compress_live_tree = True
+        tree = dict(phone_state=dict(packageName='com.example'), a11y_tree=dict(text='private'),
+                    device_context=dict(screen_bounds=dict(width=540,height=1200)))
+        def response(**changes):
+            data = dict(tree, pa_display=3, pa_timing=dict(tree=12,roots=1,focus=2,never='private'))
+            data.update(changes)
+            return httpx.Response(200,json=dict(status='success',result=data),headers={'X-PA-Read-Ms':'16'})
+        request = AsyncMock(return_value=response())
+        d.portal = SimpleNamespace(tcp_available=True, local_tcp_port=8888, _tcp_request=request)
+        self.assertEqual(await d.get_ui_tree(filter=False), tree)
+        self.assertEqual(request.await_args.args[2], 'http://127.0.0.1:8888/pa/live-state?display=3')
+        self.assertEqual(d.live_timing,dict(roots=1,focus=2,tree=12,read=16,bytes=0))
+        for bad, exc in [(response(pa_display=4),PortalReadFailure),(response(degraded=True),StaleSnapshot),
+                         (response(snapshotAgeMs=2),StaleSnapshot),(httpx.Response(401),PortalReadFailure),
+                         (httpx.Response(200,json={'status':'error','error':'live_busy'}),TimeoutError)]:
+            request.return_value = bad
+            with self.assertRaises(exc):
+                await d.get_ui_tree(filter=False)
+        self.assertFalse(any('content query' in c for c in d.device.cmds))
+        await d.set_target_display(None)
+        self.assertFalse(d.supports_live_state)
+
     async def test_every_gesture_names_the_display(self):
         d=self.driver()
         await d.tap(10,20); await d.swipe(1,2,3,4,0); await d.press_key_code(4); await d.start_app('com.sankuai.meituan')
