@@ -72,6 +72,23 @@ export class LiveVoiceMonitor {
     }
   }
 
+  // An invalid_request_error (e.g. >500 tokens) rejects one append without
+  // breaking the WebSocket. Consume its pending receipt so we do not falsely
+  // time out and tear down a healthy connection.
+  reject(reason = '语音通知被模型拒绝') {
+    const entry = this.receipts.shift();
+    if (!entry) return [];
+    const affected = [];
+    for (const row of entry.results) {
+      row.ended = true;
+      if (!row.warning) {
+        row.warning = reason;
+        affected.push(row);
+      }
+    }
+    return affected;
+  }
+
   subtitle(event) {
     const now = this.now();
     const entry = this.responses[0];
@@ -169,6 +186,28 @@ export function geminiEvidence(item, task) {
     if (weight >= score) { best = image; score = weight; }
   }
   return best;
+}
+
+export function clipOpenAiCommentary(raw, maxTokens = 440) {
+  const text = String(raw || '').replace(/\r\n/g, '\n').trim();
+  if (!text) return '';
+  const cost = (ch) => (ch.codePointAt(0) <= 0x7f ? 0.5 : 2);
+  let total = 0;
+  for (const ch of text) total += cost(ch);
+  if (total <= maxTokens) return text;
+  const suffix = '……完整结果请看任务卡。';
+  let suffixCost = 0;
+  for (const ch of suffix) suffixCost += cost(ch);
+  const budget = Math.max(0, maxTokens - suffixCost);
+  let used = 0;
+  let out = '';
+  for (const ch of text) {
+    const c = cost(ch);
+    if (used + c > budget) break;
+    out += ch;
+    used += c;
+  }
+  return out.trimEnd() + suffix;
 }
 
 export function geminiNoticeText(item) {

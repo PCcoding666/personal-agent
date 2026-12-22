@@ -1,4 +1,4 @@
-import { LiveVoiceMonitor, checkDelivery, latencyText, geminiEvidence, geminiNoticeText } from './live-voice.js';
+import { LiveVoiceMonitor, checkDelivery, latencyText, geminiEvidence, geminiNoticeText, clipOpenAiCommentary } from './live-voice.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -2021,7 +2021,7 @@ async function handleOpenAiDelegation(event) {
   }
 
   if (commentary && state.active && state.proxyWs?.readyState === WebSocket.OPEN) {
-    const payload = { type: 'session.commentary.append', delegation_id: delegationId, content: commentary };
+    const payload = { type: 'session.commentary.append', delegation_id: delegationId, content: clipOpenAiCommentary(commentary) };
     sendModelEvent(payload);
     state.voice?.sent();
     logEvent('tool', `← [GPT-Live] 已回传 session.commentary.append (${delegationId || 'null'})`, payload);
@@ -2239,6 +2239,10 @@ async function handleOpenAiEvent(event) {
       recoverVoice('上游语音连接异常');
       return;
     }
+    if (event.error?.code === 'invalid_value' || event.error?.type === 'invalid_request_error') {
+      const rejected = state.voice?.reject('语音通知超限或参数被拒绝') || [];
+      for (const row of rejected) warnDelivery(row, 'rejected');
+    }
     const el = appendMessage('system', 'GPT-Live 错误', detail);
     attachTurnBadge(el, tid, 'err', 'err');
     return;
@@ -2329,7 +2333,7 @@ function flushPendingAnnouncement() {
         const item = state.pendingAnnouncements[0];
         const task = item.taskId && state.tasks.find(t => t.id === item.taskId);
         const prefix = task && !task.localOnly ? '「' + task.goal + '」' : item.taskId ? '「' + item.taskId + '」' : '';
-        const text = `${prefix}${item.title}：${item.detail}`.slice(0, 1200);
+        const text = clipOpenAiCommentary(`${prefix}${item.title}：${item.detail}`);
         sendModelEvent({ type: 'session.commentary.append', delegation_id: null, content: text });
         const row = state.deliveries.get(item.id);
         if (row) row.attempts++;

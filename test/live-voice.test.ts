@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { LiveInputPacer } from '../src/web/live-input.ts';
 
 const browserModule = '../src/web/live-voice.js';
-const { LiveVoiceMonitor, checkDelivery, latencyText } = await import(browserModule);
+const { LiveVoiceMonitor, checkDelivery, latencyText, clipOpenAiCommentary } = await import(browserModule);
 const pcm100 = Buffer.alloc(4800).toString('base64');
 
 test('GPT audio pacer holds only fresh PCM and never flushes after a timer stall', (t) => {
@@ -134,4 +134,37 @@ test('continuous stream stall, never ready and silent connection have bounded ti
   m.audio(100);
   now += 8010;
   assert.match(m.problem(), /滞后/);
+});
+
+test('clipOpenAiCommentary keeps text within 500-token ceiling and preserves short messages', () => {
+  const shortText = '已在京东查到追觅洗地机 T60 Ultra 国补价 ¥2221。';
+  assert.equal(clipOpenAiCommentary(shortText), shortText);
+
+  const longZh = '追觅洗地机型号与价格明细：' + '追觅洗地机国补到手价两千二百元支持自动清洗除臭泡沫'.repeat(30);
+  assert.ok(longZh.length > 600);
+  const clipped = clipOpenAiCommentary(longZh);
+  assert.ok(clipped.endsWith('……完整结果请看任务卡。'));
+  let estTokens = 0;
+  for (const ch of clipped) estTokens += ch.codePointAt(0)! <= 0x7f ? 0.5 : 2;
+  assert.ok(estTokens <= 440, `estimated tokens ${estTokens} should stay below 440`);
+});
+
+test('rejected commentary error clears pending receipt instead of tearing down healthy connection', () => {
+  let now = 0;
+  const m = new LiveVoiceMonitor(() => now);
+  m.readyAt = 0;
+  m.audio(100);
+  const row: any = { received: 0, enabled: true };
+  m.sent([row]);
+  now = 1000;
+  const affected = m.reject('语音通知超限或参数被拒绝');
+  assert.equal(affected.length, 1);
+  assert.equal(row.ended, true);
+  assert.equal(row.warning, '语音通知超限或参数被拒绝');
+  assert.equal(checkDelivery(row, 6000), false);
+  for (let t = 1100; t <= 15000; t += 100) {
+    now = t;
+    m.audio(100);
+    assert.equal(m.problem(), '');
+  }
 });
