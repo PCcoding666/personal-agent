@@ -258,10 +258,50 @@ class TestProgress(unittest.TestCase):
         self.assertNotIn('128分钟',p.evidence())
 
     def test_station_dropoff_is_retained_and_never_substitutes_another_named_stop(self):
-        for goal,ready in [(GOAL,True),(GOAL+'从P2接送区进站',False)]:
+        for goal,ready in [(GOAL,True),(GOAL+'从P2接送区进站',False),(GOAL+'走东广场出入口',False)]:
             p=LookupProgress(goal,AMAP)
             p.observe(cab('测试站P1快速接送区'),CAB_OCR,'taxi')
             p.observe(rail('测试站P1快速接送区'),[],'rail')
             self.assertEqual(p.ready,ready)
             if ready:
                 self.assertIn('测试站P1快速接送区',p.evidence())
+
+    def test_intercity_rail_and_economy_taxi_hours_minutes_converge_in_either_order(self):
+        from lookup_progress import checked_route_rows
+        intercity_goal = '用高德地图查从当前位置去测试站怎么走，优先看最快方案；补充要求：既要看打车的，也要看公共交通，还要看分别的耗时和费用'
+        transit_ui = screen('时间短，已选中，按钮', '起点，我的位置', '终点，测试站', '切换起终点，按钮', '公共交通，2小时35分，已选中，按钮')
+        transit_ocr = [row('高铁动车', 60, 494), row('约1小时24分 ¥132.5起', 324, 498)]
+        taxi_ui = screen('车型:经济型 未选', '打车', '公共交通', '三只自由鸡', '测试站西广场-负一层进站口', '切换起终点')
+        raw_taxi_ocr = [
+            row('夜间宽敞大路1117.1公里11小时31分', 28, 420),
+            row('预计03:08到达', 278, 519),
+            row('预估 257-280.2元，打表计价', 30, 1074),
+        ]
+        cleaned_taxi_ocr = checked_route_rows(raw_taxi_ocr, 1 * 60 + 35)
+        self.assertTrue(any('行程约1小时31分' in r['text'] for r in cleaned_taxi_ocr))
+        self.assertFalse(checked_route_rows([raw_taxi_ocr[0]], 1 * 60 + 35))
+        for order in ([(transit_ui, transit_ocr), (taxi_ui, cleaned_taxi_ocr)],
+                      [(taxi_ui, cleaned_taxi_ocr), (transit_ui, transit_ocr)]):
+            p = LookupProgress(intercity_goal, AMAP)
+            self.assertTrue(p.wants_ocr(labels(transit_ui)))
+            self.assertTrue(p.wants_ocr(labels(taxi_ui)))
+            for ui_obj, rows in order:
+                p.observe(ui_obj, rows, 'frame')
+            self.assertTrue(p.ready)
+            ev = p.evidence()
+            for expected in ('公共交通（高铁动车）约1小时24分，132.5元起', '打车约1小时31分，预估257-280.2元，打表计价', '公共交通用时较短', '测试站西广场-负一层进站口'):
+                self.assertIn(expected, ev)
+        transit_unselected = screen('高德推荐，按钮', '时间短，按钮', '起点，我的位置', '终点，测试站', '切换起终点，按钮', '公共交通，2小时35分，已选中，按钮')
+        transit_rec = screen('高德推荐，已选中，按钮', '起点，我的位置', '终点，测试站', '切换起终点，按钮', '公共交通，2小时35分，已选中，按钮')
+        p_rec = LookupProgress(intercity_goal, AMAP)
+        self.assertFalse(p_rec.wants_ocr(labels(transit_unselected)))
+        p_rec.observe(transit_unselected, transit_ocr, 't0')
+        p_rec.observe(taxi_ui, cleaned_taxi_ocr, 't1')
+        self.assertFalse(p_rec.ready)
+        p_rec.observe(transit_rec, transit_ocr, 't2')
+        self.assertTrue(p_rec.ready)
+        self.assertIn('仅比较这两条方案的预计时长，公共交通用时较短', p_rec.evidence())
+        p_strict = LookupProgress(intercity_goal + '，走东广场出入口', AMAP)
+        p_strict.observe(transit_ui, transit_ocr, 't1')
+        p_strict.observe(taxi_ui, cleaned_taxi_ocr, 't2')
+        self.assertFalse(p_strict.ready)

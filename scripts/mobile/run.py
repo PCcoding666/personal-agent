@@ -2095,8 +2095,12 @@ async def execute(req, trace=None):
             png = root / f'{step:03d}-before-read-text.png'
             captured = screenshot_captured(png)
             rows = ocr_rows if ocr_frame == png.stem else (await ocr_screen(png) if captured else [])
-            if lookup and lookup.route and captured and ocr_frame != png.stem:
-                rows = route_rows(rows, png)
+            if lookup and captured and ocr_frame != png.stem:
+                if lookup.route:
+                    rows = route_rows(rows, png)
+                if not lookup.disabled and not provider.private_input.protected and not (root / 'private-evidence').exists():
+                    lookup.observe(ui, rows, png.stem)
+                    check_lookup(lookup, lookup_budget, step, count=False)
             ctx.ui = ui
             return ActionResult(success=captured, summary=screen_text_summary(rows, captured))
 
@@ -2236,6 +2240,60 @@ async def execute(req, trace=None):
 
         async def inference(*args, **kwargs):
             latch.ensure()
+            if (lookup and lookup_budget and not lookup.disabled and provider.recent
+                    and not provider.private_input.protected and not provider.private_input.screenshot_changed
+                    and not (root / 'private-evidence').exists()):
+                latest_ui = provider.recent[-1]
+                pre_rows = []
+                pre_shot = None
+                if lookup.wants_ocr(lookup_labels(latest_ui)) and provider.last_raw_tree is not None:
+                    with trace.span('observe', 'screenshot') as shot_span:
+                        pre_shot = await screenshot_cache.capture(
+                            known_tree=provider.last_raw_tree, inside_span=True, span=shot_span
+                        )
+                    if provider.private_input.protected or (root / 'private-evidence').exists():
+                        lookup.disabled = True
+                    elif not provider.private_input.screenshot_changed and pre_shot and not tiny_image(pre_shot):
+                        probe_png = root / 'lookup-probe.png'
+                        probe_png.write_bytes(pre_shot)
+                        try:
+                            pre_rows = await asyncio.wait_for(ocr_screen(probe_png), 3)
+                            if lookup.route:
+                                pre_rows = route_rows(pre_rows, probe_png)
+                        except (TimeoutError, OSError, ValueError):
+                            pre_rows = []
+                        finally:
+                            probe_png.unlink(missing_ok=True)
+                if not lookup.disabled and not provider.private_input.screenshot_changed:
+                    lookup.observe(latest_ui, pre_rows, None, screenshot=pre_shot)
+                    if lookup.ready or lookup.question:
+                        if not (root / 'final.png').exists() and provider.last_raw_tree is not None:
+                            save(root / 'final-ui.json', {
+                                'text': latest_ui.formatted_text,
+                                'phone_state': latest_ui.phone_state,
+                                'elements': latest_ui.elements,
+                            })
+                            if pre_shot is not None:
+                                (root / 'final.png').write_bytes(pre_shot)
+                                if 'final' not in lookup.frames:
+                                    lookup.frames.append('final')
+                            else:
+                                with trace.span('observe', 'screenshot') as shot_span:
+                                    final_shot = await screenshot_cache.capture(
+                                        known_tree=provider.last_raw_tree, inside_span=True, span=shot_span
+                                    )
+                                    if provider.private_input.protected or (root / 'private-evidence').exists():
+                                        lookup.disabled = True
+                                    elif not provider.private_input.screenshot_changed:
+                                        (root / 'final.png').write_bytes(final_shot)
+                                        shot_span.finish(artifacts=['final-ui.json', 'final.png'])
+                                        if 'final' not in lookup.frames:
+                                            lookup.frames.append('final')
+                        if not lookup.disabled and not provider.private_input.screenshot_changed:
+                            check_lookup(lookup, lookup_budget, step, count=False)
+                    else:
+                        lookup_budget.observe(step, count=False)
+                provider.private_input.screenshot_changed = False
             if preview_budget:
                 prior = preview_budget.limit
                 ui = provider.recent[-1] if provider.recent and not provider.private_input.protected else None
