@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { setup } from './helpers.ts';
 import { startWeb } from '../src/web/server.ts';
 import { resolveFastMobileApp } from '../src/web/live.ts';
-import { isTaskStatusQuery, isWeChatSendRequest, LiveSidecarRouter } from '../src/web/live-sidecar.ts';
+import { isTaskStatusQuery, isWeChatSendRequest, isResumeConfirmation, looksLikeTaskRefinement, LiveSidecarRouter } from '../src/web/live-sidecar.ts';
 
 const progress = '嗯,现在进度如何呢';
 const stuck = '美团的那个任务是卡了吗?你能看到状态吗';
@@ -94,6 +94,62 @@ test('model and sidecar use original requests, skip old status jobs, and dispatc
     await app.control.idle();
     assert.ok((await sent()) >= count + 1);
     assert.equal(app.store.getTask(bogus)?.state, 'running');
+  } finally {
+    server.close();
+    await app.close();
+  }
+});
+
+test('spoken confirmation resumes waiting task and task refinement revises active task instead of duplicating', async () => {
+  assert.equal(isResumeConfirmation('正确的'), true);
+  assert.equal(isResumeConfirmation('对的'), true);
+  assert.equal(isResumeConfirmation('可以发了'), true);
+  assert.equal(isResumeConfirmation('帮我查广州天气'), false);
+  assert.equal(looksLikeTaskRefinement('既要看打车的，也要看公共交通，还要看分别的耗时和经费', '高德地图查去广州南站路线'), true);
+  assert.equal(looksLikeTaskRefinement('顺便帮我查一下广州天气', '高德地图查去广州南站路线'), false);
+
+  const app = await setup({ web: { port: 0, localAdmin: true }, weixin: { enabled: false, tokenSource: 'own' } });
+  app.config.mobile.enabled = true;
+  const server = await startWeb(app, 0);
+  try {
+    const base = server.url + '/api/live/';
+    const config = async () => await (await fetch(base + 'config')).json() as any;
+    const sessionId = (await config()).activeSessionId;
+    const post = async (path: string, payload: object) => await (await fetch(base + path, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId, ...payload }),
+    })).json() as any;
+    const tool = async (name: string, args: object) => (await post('tool', { name, arguments: args })).result;
+    const ownerId = app.config.owner.id;
+
+    // 1. Waiting task resumed by spoken "正确的" via sidecar (and model dispatch_task("正确的") never spawns a junk task)
+    const waitEv = app.store.insertEvent({ source: 'lab:' + sessionId, externalId: 'w1', ownerId, senderId: ownerId, kind: 'dm', text: '微信发消息给PC' })!;
+    const waitTask = app.store.createTask(ownerId, '微信发信：PC', 'mobile_task', undefined, waitEv.requestId);
+    app.store.setEventStatus(waitEv.id, 'routed', waitTask.id);
+    app.store.updateTask(waitTask.id, { state: 'waiting_user', waitingFor: 'question', checkpoint: { humanVerification: true, args: { goal: '微信发消息给PC' } } });
+    const beforeTasks = (await config()).tasks.length;
+    const modelJunk = (await post('tool', { name: 'dispatch_task', callId: 'item_model_1', arguments: { goal: '正确的' } })).result;
+    assert.equal(modelJunk.ok, false);
+    assert.equal((await config()).tasks.length, beforeTasks, 'model dispatch_task("正确的") must not create a new task');
+    const resumedUtter = await post('utterance', { text: '正确的', enableSidecar: true });
+    assert.equal(resumedUtter.executedTool, 'resume_task');
+    assert.equal(resumedUtter.toolResult.ok, true);
+    assert.equal(resumedUtter.toolResult.taskId, waitTask.id);
+    assert.notEqual(app.store.getTask(waitTask.id)?.state, 'waiting_user');
+    await app.control.command(ownerId, { type: 'cancel', taskId: waitTask.id, cmdId: 'cleanup-wait' });
+
+    // 2. Active Amap route task revised (cancelled & replaced) when user adds taxi + transit + cost/time
+    const routeEv = app.store.insertEvent({ source: 'lab:' + sessionId, externalId: 'r1', ownerId, senderId: ownerId, kind: 'dm', text: '高德地图查去广州南站路线' })!;
+    const routeTask = app.store.createTask(ownerId, '高德地图：查去广州南站路线', 'mobile_task', undefined, routeEv.requestId);
+    app.store.setEventStatus(routeEv.id, 'routed', routeTask.id);
+    app.store.updateTask(routeTask.id, { state: 'running', checkpoint: { args: { goal: '高德地图查去广州南站路线' } } });
+    const revised = await tool('dispatch_task', { goal: '既要看打车的，也要看公共交通，还要看分别的耗时和费用' });
+    assert.equal(revised.ok, true);
+    assert.equal(revised.revised, true);
+    assert.equal(revised.replacedTaskId, routeTask.id);
+    assert.equal(revised.status, 'revised');
+    assert.equal(app.store.getTask(routeTask.id)?.state, 'cancelled');
+    await app.control.idle();
   } finally {
     server.close();
     await app.close();

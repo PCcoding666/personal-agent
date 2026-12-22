@@ -25,7 +25,7 @@ import {
   readSafeEvidencePng,
   type VisualEvidenceItem,
 } from './mobile-evidence.ts';
-import { isTaskStatusQuery, isSendStatusQuery, isWeChatSendRequest, isLookupReply, LiveSidecarRouter, type SidecarDecision, type SidecarDraft } from './live-sidecar.ts';
+import { isTaskStatusQuery, isSendStatusQuery, isWeChatSendRequest, isLookupReply, isResumeConfirmation, looksLikeTaskRefinement, LiveSidecarRouter, type SidecarDecision, type SidecarDraft } from './live-sidecar.ts';
 import { acceptLocalWebSocket, rejectUpgrade } from './live-ws.ts';
 
 const execFileAsync = promisify(execFile);
@@ -1761,6 +1761,7 @@ export class LiveWorkbench {
     const actionToTool: Partial<Record<SidecarDecision['action'], string>> = {
       screenshot: 'get_phone_screen',
       dispatch: 'dispatch_task',
+      revise: 'dispatch_task',
       message_draft: 'prepare_wechat_draft',
       resume: 'resume_task',
       recall: 'recall_context',
@@ -1838,8 +1839,13 @@ export class LiveWorkbench {
     }
 
     let args: Record<string, unknown> = {};
-    if (toolName === 'dispatch_task') args = { goal: decision.goal || cleaned, target: decision.target || 'auto' };
-    else if (toolName === 'prepare_wechat_draft') args = { goal: cleaned };
+    if (toolName === 'dispatch_task') {
+      args = {
+        goal: decision.goal || cleaned,
+        target: decision.target || 'auto',
+        ...(decision.action === 'revise' ? { replaceActive: true, ...(decision.taskId ? { reviseTaskId: decision.taskId } : {}) } : {}),
+      };
+    } else if (toolName === 'prepare_wechat_draft') args = { goal: cleaned };
     else if (toolName === 'resume_task') args = { ...(decision.taskId ? { taskId: decision.taskId } : {}), text: decision.answerText || cleaned };
     else if (toolName === 'get_task_status') args = {query: cleaned};
     else if (toolName === 'recall_context') args = { query: decision.query || cleaned, limit: 5 };
@@ -2007,6 +2013,12 @@ export class LiveWorkbench {
         } else if (waiting.length > 1) {
           return {ok:false, error:'有多项查询等待选择，请在对应任务卡补充条件。'};
         }
+      } else if (name === 'dispatch_task' && validSid && isResumeConfirmation(query)) {
+        const resumable = this.listTasksSnapshot(validSid).filter(t => t.state === 'waiting_user' && t.canResume && !t.needsChoice);
+        if (resumable.length === 1) {
+          name = 'resume_task';
+          args = { taskId: resumable[0].id, text: query };
+        }
       }
     }
     // A refused resume must not suppress the user's subsequent genuine confirmation.
@@ -2077,7 +2089,7 @@ export class LiveWorkbench {
     }
 
     if (name === 'dispatch_task') {
-      const goal = typeof args.goal === 'string' ? args.goal.trim() : '';
+      let goal = typeof args.goal === 'string' ? args.goal.trim() : '';
       if (/^(?:那|然后|你|你可以|可以)?帮我[，,。！!\s]*$/u.test(goal)) {
         return finalize({ok:false, error:'还没听到具体要求，请继续说。'});
       }
@@ -2089,13 +2101,23 @@ export class LiveWorkbench {
       const target = typeof args.target === 'string' && ['auto', 'mobile', 'computer', 'harness'].includes(args.target)
         ? args.target
         : 'auto';
-      const replaceActive = args.replaceActive === true;
+      let replaceActive = args.replaceActive === true;
       const allowParallel = args.allowParallel === true;
+      let reviseTaskId = typeof args.reviseTaskId === 'string' ? args.reviseTaskId.trim() : '';
 
       // 防同会话短时间重复派单：
       // - 模型侧连续 8s 重复调 dispatch_task 默认拦截（除非传 replaceActive 或 allowParallel）
       // - 旁路侧仅拦截高度相似的重复目标，允许用户中途快速插入或拆单派发独立新任务（如美团+天气+高德）
       const active = this.listTasksSnapshot(validSid).filter((t) => ACTIVE_TASK_STATES.has(t.state));
+      const runningOrQueued = active.filter((t) => t.state === 'running' || t.state === 'queued');
+      if (!replaceActive && runningOrQueued.length === 1 && looksLikeTaskRefinement(goal, runningOrQueued[0].goal)) {
+        replaceActive = true;
+        reviseTaskId = runningOrQueued[0].id;
+        const base = runningOrQueued[0].goal.trim();
+        if (base && !goal.includes(base.slice(0, Math.min(8, base.length)))) {
+          goal = `${base}；补充要求：${goal}`;
+        }
+      }
       const nowMs = this.now().getTime();
       const dedupeKey = validSid ?? '__global__';
       const lastDispatched = this.lastDispatchedBySession.get(dedupeKey);
@@ -2112,9 +2134,11 @@ export class LiveWorkbench {
         });
       }
 
+      let replacedTaskId: string | undefined;
       if (replaceActive && active.length > 0) {
-        const latest = active[0];
-        await this.app.control.command(ownerId, { type: 'cancel', taskId: latest.id, cmdId: randomUUID() });
+        const targetTask = (reviseTaskId ? active.find((t) => t.id === reviseTaskId) : undefined) ?? active[0];
+        replacedTaskId = targetTask.id;
+        await this.app.control.command(ownerId, { type: 'cancel', taskId: targetTask.id, cmdId: randomUUID() });
       }
 
       const requestId = newRequestId();
@@ -2213,15 +2237,15 @@ export class LiveWorkbench {
           : fastLookup
             ? 'public_lookup并发直通'
             : target;
-      const detail = `目标：${goal}（建议通道：${channelDesc}，请求：${requestId}）`;
+      const detail = `${replacedTaskId ? `已修正原任务（取消 ${replacedTaskId} 并按补充条件重派）· ` : ''}目标：${goal}（建议通道：${channelDesc}，请求：${requestId}）`;
       if (validSid) {
-        this.appendSessionMessage(validSid, { role: 'system', label: '已异步派发真实 PA 任务', text: detail });
+        this.appendSessionMessage(validSid, { role: 'system', label: replacedTaskId ? '已修正原任务并重新派发' : '已异步派发真实 PA 任务', text: detail });
       }
       this.emitEvent({
         kind: 'task_started',
         ...(validSid ? { sessionId: validSid } : {}),
         requestId,
-        title: '已异步派发真实 PA 任务',
+        title: replacedTaskId ? '已修正原任务并重新派发' : '已异步派发真实 PA 任务',
         detail,
         announce: false,
       });
@@ -2231,14 +2255,17 @@ export class LiveWorkbench {
         ok: true,
         requestId,
         ...(validSid ? { sessionId: validSid } : {}),
+        ...(replacedTaskId ? { revised: true, replacedTaskId } : {}),
         target: wechatSend || fastApp ? 'mobile' : fastLookup ? 'public_lookup' : target,
         fastPath: Boolean(wechatSend || fastApp || fastLookup),
         ...(wechatSend ? { appName: '微信', writeAction: 'send_wechat_message' } : fastApp ? { appName: fastApp.name } : {}),
         ...(fastLookup ? { fastKind: 'public_lookup' } : (wechatSend || fastApp) ? { fastKind: 'mobile_task' } : {}),
-        status: 'dispatched',
-        note: wechatSend
-          ? '已提交给 Personal Agent 后台执行微信两阶段发信：先在微信核对唯一联系人，确认无重名后直接发送文字消息（重名或群聊会暂停请你确认）。请简短告诉用户正在核对联系人准备发送，未收到后台发送成功回执前不要声称已发出。'
-          : '已提交给 Personal Agent 真实后台执行（审批与私密护栏保持开启）。请简短告诉用户已开始后台处理，并继续对话；结果或需人工确认时系统会主动推送。',
+        status: replacedTaskId ? 'revised' : 'dispatched',
+        note: replacedTaskId
+          ? '已取消旧任务并按补充后的完整条件重新提交后台执行（不会重复排两个任务）。请简短告诉用户已修正原任务继续查询。'
+          : wechatSend
+            ? '已提交给 Personal Agent 后台执行微信两阶段发信：先在微信核对唯一联系人，确认无重名后直接发送文字消息（重名或群聊会暂停请你确认）。请简短告诉用户正在核对联系人准备发送，未收到后台发送成功回执前不要声称已发出。'
+            : '已提交给 Personal Agent 真实后台执行（审批与私密护栏保持开启）。请简短告诉用户已开始后台处理，并继续对话；结果或需人工确认时系统会主动推送。',
       });
     }
 
@@ -2375,8 +2402,8 @@ export class LiveWorkbench {
       if (!rawText) return finalize({ok:false,error:'没有收到明确的用户回复，任务仍在等待。'});
       if (isHumanWait) {
         const actual = rawText.replace(/[\s。！!，,]/gu,'');
-        const confirmed = !/没|未|不|吗|[?？]/u.test(actual)
-          && /(?:好了|已完成|完成了|已验证|验证完了|解完了|验证码过了|滑块过了|搞定了|ok了)$/iu.test(actual);
+        const confirmed = !/没(?!错|问题)|未|不|吗|[?？]/u.test(actual)
+          && /(?:好了|已完成|完成了|已验证|验证完了|解完了|验证码过了|滑块过了|搞定了|ok了|正确的|正确|对的|是的|没错|确认|确认了|没问题|可以发了|继续发|继续发送|发吧)$/iu.test(actual);
         if (!confirmed || (origin === 'model' && callId)) {
           return finalize({ok:false,error:'请本人处理后通过语音旁路或任务卡确认完成，任务仍在等待。'});
         }

@@ -1331,7 +1331,7 @@ def build_generic_goal(req, *, vision=False, ocr=False, switch_apps=(), commit_m
         if write_action == 'free_booking'
         else '【二阶段微信发信已授权】仅允许在微信中向已核对的唯一目标联系人发送本条文字消息。打开该联系人聊天页并核对顶部联系人名称无误后，点击底部消息输入框，输入用户指定的文字内容，点击「发送」（优先使用 tap_text("发送") 或点击发送按钮），看到发出气泡后立即调用 complete 汇报收件人与发送内容。严禁重复发送、严禁发给其他联系人、严禁转账/发红包/发朋友圈/删除记录。'
         if commit_mode and write_action == 'send_wechat_message'
-        else '【微信发信一阶段核对（只读）】只读核对微信目标联系人，禁止输入正文或点击「发送」！在聊天列表或顶部搜索框查找目标联系人，确认是否存在唯一匹配的联系人（分清个人联系人与群聊，注意重名）。找到唯一联系人并点进该聊天页看到顶部完整名称后，立即调用 complete 汇报唯一联系人名称与待发内容；若搜到多个同名/相似联系人或群聊、或找不到该联系人，必须调用 request_human_takeover 暂停并列出候选项，绝不猜选！'
+        else '【微信发信一阶段核对（只读）】只读核对微信目标联系人，禁止输入正文或点击「发送」！注意微信无障碍控件树常为空，严禁反复调用 tap_point（无标签坐标会被拦截），请优先用 read_screen_text 读屏幕文字，再用 tap_text("联系人名") 打开唯一匹配的联系人（首屏找不到再用顶部搜索）。核实存在唯一匹配联系人（分清个人联系人与群聊，注意重名）并进聊天页核对顶部名称后，立即调用 complete 汇报唯一联系人名称与待发内容；若搜到多个同名/相似联系人或群聊、或找不到该联系人，必须调用 request_human_takeover 暂停并列出候选项，绝不猜选！'
         if (not commit_mode and req.get('preparingWrite') and write_action == 'send_wechat_message')
         else '不得提交申请或订单、付款、发消息或改变账户设置。只读预览禁止发布、分享、发送、加购、实际导航。'
              '即便仅自己可见，也不要进入编辑器。需要发帖或发消息时只在最终回答中拟稿，继续完成其他查询，如实说明未执行的操作。'
@@ -1462,7 +1462,8 @@ async def execute(req, trace=None):
     if isinstance(req.get('allowedPackages'), list) and isinstance(req.get('registrationTarget'), dict):
         req['registrationTarget'] = {**req['registrationTarget'], 'allowedPackages': req['allowedPackages']}
     latch.ensure()
-    virtual = req.get('virtualDisplay') is True and not (current_app or fill_only)
+    # WeChat chat pages frequently render pure-black on HyperOS/Android 16 virtual displays; run WeChat send on main display.
+    virtual = req.get('virtualDisplay') is True and not (current_app or fill_only or write_action == 'send_wechat_message')
     auto = device.startswith(('http://', 'https://')) and bool(req.get('usbSerial'))
     if auto:
         try:
