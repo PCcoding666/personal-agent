@@ -3062,6 +3062,7 @@ async function loadConfig() {
   const prevProvider = pSel.value;
   pSel.innerHTML = cfg.providers.map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.label)}</option>`).join('');
   if (prevProvider && cfg.providers.some((p) => p.id === prevProvider)) pSel.value = prevProvider;
+  else if (cfg.defaultProvider && cfg.providers.some((p) => p.id === cfg.defaultProvider)) pSel.value = cfg.defaultProvider;
   const syncProvider = () => {
     const cur = cfg.providers.find((p) => p.id === pSel.value) || cfg.providers[0];
     $('model-select').innerHTML = (cur.models || []).map((m) => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`).join('');

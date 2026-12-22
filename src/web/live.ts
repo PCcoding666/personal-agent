@@ -2667,20 +2667,23 @@ export class LiveWorkbench {
       const activeSession = this.ensureSession(url.searchParams.get('sessionId') ?? undefined);
       const sessions = this.listSessions();
       json(res, 200, {
+        defaultProvider: 'openai-live',
         providers: [
           {
-            id: 'bailian-webrtc',
-            label: '阿里云百炼 Qwen-Omni-Realtime (WebRTC)',
-            ready: Boolean(bailian),
-            region: bailian?.region ?? 'cn-beijing',
-            workspaceMasked: bailian ? maskWorkspace(bailian.workspaceId) : null,
-            keySource: bailian?.keySource ?? null,
-            workspaceSource: bailian?.workspaceSource ?? null,
-            models: BAILIAN_REALTIME_MODELS,
-            defaultModel: 'qwen3.8-omni-flash-realtime',
-            vadModes: LIVE_VAD_MODES,
-            voices: LIVE_VOICES,
-            missingHint: bailian ? null : bailianCredsMissingHint(this.env).hint,
+            id: 'openai-live',
+            label: 'OpenAI GPT-Live-1.2 (后端 WS 代理 + Client Delegation)',
+            ready: Boolean(openai),
+            region: 'global',
+            transport: 'ws-proxy',
+            workspaceMasked: openai ? openai.apiBase.replace(/^https:\/\//, '') : null,
+            keySource: openai?.keySource ?? null,
+            models: OPENAI_LIVE_MODELS,
+            defaultModel: 'gpt-live-1.2',
+            vadModes: ['duplex_native'],
+            voices: OPENAI_VOICES,
+            missingHint: openai
+              ? null
+              : '缺少 OPENAI_API_KEY（或 PA_OPENAI_API_KEY）。在 .env 填入后重启即可接入 GPT-Live-1.2 同台对比。',
           },
           {
             id: 'gemini-live',
@@ -2699,20 +2702,18 @@ export class LiveWorkbench {
               : '缺少 GEMINI_API_KEY（或 GOOGLE_API_KEY / PA_GEMINI_API_KEY）。在 .env 填入后刷新即可与百炼同台对比。',
           },
           {
-            id: 'openai-live',
-            label: 'OpenAI GPT-Live-1.2 (后端 WS 代理 + Client Delegation)',
-            ready: Boolean(openai),
-            region: 'global',
-            transport: 'ws-proxy',
-            workspaceMasked: openai ? openai.apiBase.replace(/^https:\/\//, '') : null,
-            keySource: openai?.keySource ?? null,
-            models: OPENAI_LIVE_MODELS,
-            defaultModel: 'gpt-live-1.2',
-            vadModes: ['duplex_native'],
-            voices: OPENAI_VOICES,
-            missingHint: openai
-              ? null
-              : '缺少 OPENAI_API_KEY（或 PA_OPENAI_API_KEY）。在 .env 填入后重启即可接入 GPT-Live-1.2 同台对比。',
+            id: 'bailian-webrtc',
+            label: '阿里云百炼 Qwen-Omni-Realtime (WebRTC)',
+            ready: Boolean(bailian),
+            region: bailian?.region ?? 'cn-beijing',
+            workspaceMasked: bailian ? maskWorkspace(bailian.workspaceId) : null,
+            keySource: bailian?.keySource ?? null,
+            workspaceSource: bailian?.workspaceSource ?? null,
+            models: BAILIAN_REALTIME_MODELS,
+            defaultModel: 'qwen3.8-omni-flash-realtime',
+            vadModes: LIVE_VAD_MODES,
+            voices: LIVE_VOICES,
+            missingHint: bailian ? null : bailianCredsMissingHint(this.env).hint,
           },
         ],
         tools: LIVE_TOOL_DEFINITIONS,
