@@ -1354,6 +1354,15 @@ class CrossAppAndTwoPhaseRunTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(run.meituan_sort_hint(ui))
 
     def test_build_generic_goal_adds_early_convergence_only_for_readonly_mode(self):
+        from PIL import Image
+        import io
+        black_buf = io.BytesIO()
+        Image.new('RGB', (16, 16), (0, 0, 0)).save(black_buf, format='PNG')
+        self.assertTrue(run.is_black_screenshot(black_buf.getvalue()))
+        lit_buf = io.BytesIO()
+        Image.new('RGB', (16, 16), (12, 34, 56)).save(lit_buf, format='PNG')
+        self.assertFalse(run.is_black_screenshot(lit_buf.getvalue()))
+
         readonly_goal = run.build_generic_goal({'goal': '搜索一次性内裤5条装'})
         self.assertIn('一旦找到 2–3 个满足条件', readonly_goal)
         self.assertIn('不得提交申请或订单', readonly_goal)

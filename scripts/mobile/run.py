@@ -3,6 +3,7 @@ import asyncio
 import fcntl
 from functools import wraps
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -75,6 +76,19 @@ class RecoverableObservation(PolicyRejection):
 
 class DeviceBusy(RuntimeError):
     """An incompatible process holds the lock. This attempt has not touched the device."""
+
+
+def is_black_screenshot(png_bytes):
+    """Return True when a valid PNG screenshot is completely black (RGB max == 0)."""
+    if not png_bytes or not png_bytes.startswith(b'\x89PNG'):
+        return False
+    try:
+        from PIL import Image
+        im = Image.open(io.BytesIO(png_bytes)).convert('RGB')
+        ext = im.getextrema()
+        return all(hi == 0 for _, hi in ext)
+    except Exception:
+        return False
 
 
 def should_attach_on_demand_vision(ui_obj, *, step=0, repeat_action_count=0):
@@ -1462,8 +1476,7 @@ async def execute(req, trace=None):
     if isinstance(req.get('allowedPackages'), list) and isinstance(req.get('registrationTarget'), dict):
         req['registrationTarget'] = {**req['registrationTarget'], 'allowedPackages': req['allowedPackages']}
     latch.ensure()
-    # WeChat chat pages frequently render pure-black on HyperOS/Android 16 virtual displays; run WeChat send on main display.
-    virtual = req.get('virtualDisplay') is True and not (current_app or fill_only or write_action == 'send_wechat_message')
+    virtual = req.get('virtualDisplay') is True and not (current_app or fill_only)
     auto = device.startswith(('http://', 'https://')) and bool(req.get('usbSerial'))
     if auto:
         try:
@@ -1674,6 +1687,7 @@ async def execute(req, trace=None):
         repeat_action_count = 0
         ocr_frame = None
         ocr_rows = []
+        consecutive_black_frames = 0
 
         deadlock_warnings = 0
 
@@ -1782,9 +1796,29 @@ async def execute(req, trace=None):
             with trace.span("observe","screenshot") as shot_span:
                 shot = await screenshot_cache.capture(known_tree=provider.last_raw_tree, fresh=fresh_screenshot,
                                                       inside_span=True, span=shot_span)
+                if (virtual_screen is not None and package == 'com.tencent.mm'
+                        and not provider.private_input.protected and not (root / 'private-evidence').exists()
+                        and is_black_screenshot(shot)):
+                    # Try once to bring WeChat back onto the virtual display (singleTask can bounce back to main display).
+                    try:
+                        await driver.start_app(package)
+                        await asyncio.sleep(1.0)
+                        screenshot_cache.invalidate()
+                        shot = await screenshot_cache.capture(known_tree=provider.last_raw_tree, fresh=True,
+                                                              inside_span=True, span=shot_span)
+                    except Exception:
+                        pass
                 shot_span.finish(artifacts=[filename+".json",filename+".png"])
             (root / (filename + '.png')).write_bytes(shot)
             evidence.append(filename)
+            if (virtual_screen is not None and package == 'com.tencent.mm'
+                    and not provider.private_input.protected and not (root / 'private-evidence').exists()):
+                if is_black_screenshot(shot):
+                    consecutive_black_frames += 1
+                    if consecutive_black_frames >= 2:
+                        raise ManualTakeover('微信后台虚拟屏连续返回黑屏（可能被主屏微信抢占），已停止盲操作。请先检查或关闭主屏微信后重试。')
+                else:
+                    consecutive_black_frames = 0
             if provider.private_input.screenshot_changed:
                 provider.private_input.screenshot_changed = False
                 ui = await ctx.state_provider.get_state(fresh=True)

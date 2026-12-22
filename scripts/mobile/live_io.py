@@ -136,7 +136,9 @@ class LiveIO:
                     cause = '超时' if isinstance(exc, TimeoutError) else '失败'
                     self.latch.fail(LiveReadStop(f'手机{label}{cause}。'))
                 print('PA_PROGRESS 手机读取未成功，重新核对一次界面', file=sys.stderr, flush=True)
-                await asyncio.sleep(self.RETRY_DELAY)
+                # Portal caps a11y reads at 2s and keeps refreshing in the background; wait longer on StaleSnapshot so heavy transitions (e.g. Amap route page) finish loading.
+                delay = self.RETRY_DELAY * 6 if isinstance(exc, StaleSnapshot) else self.RETRY_DELAY
+                await asyncio.sleep(delay)
             except (DeviceConnectionError, PolicyRejection) as exc:
                 # FastAgent swallows screenshot exceptions. A lock, takeover
                 # or policy refusal must survive that boundary.
