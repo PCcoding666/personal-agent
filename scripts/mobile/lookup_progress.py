@@ -174,7 +174,7 @@ class LookupProgress:
     def __init__(self, goal, package):
         self.goal = compact(goal)
         self.package = package
-        self.route = (package == 'com.autonavi.minimap' and '地铁' in goal and '打车' in goal)
+        self.route = (package == 'com.autonavi.minimap' and bool(re.search(r'地铁|公共交通|公交', goal)) and '打车' in goal)
         self.dining = package == 'com.sankuai.meituan' and bool(re.search('评分|人均|餐厅|招牌菜|差评', goal))
         self.ranking = package == 'com.taobao.taobao' and '榜' in goal
         self.menu = DiningProgress(self.goal) if self.dining else None
@@ -186,6 +186,7 @@ class LookupProgress:
         self.minutes = {}
         self.metro_first = False
         self.driving = None
+        self.taxi_fare = None
         self.destination = ''
         self.page = None
         self.facts = set()
@@ -324,6 +325,7 @@ class LookupProgress:
             self.minutes.clear()
             self.metro_first = False
             self.driving = None
+            self.taxi_fare = None
         self.destination = dest
         self.page = (mode, start, end)
         self.facts.add(self.page)
@@ -354,6 +356,10 @@ class LookupProgress:
                 duration = times.pop()
                 self.minutes[mode] = int(duration)
                 self.legs[mode] = (start, end, f'打车约{duration}分钟，特惠快车{fares.pop()}')
+                self.taxi_fare = None
+            elif len(fares) == 1 and not times and mode not in self.legs:
+                self.taxi_fare = (start, end, f'打车特惠快车{fares.pop()}（未核实预计时长）')
+                self.facts.add(('leg_partial', 'taxi_fare'))
         else:
             for i, item in enumerate(items):
                 match = re.match(r'方案\d+,((?:\d+小时)?\d+分(?:钟)?),.*?站,(\d+(?:\.\d+)?元),', item)
@@ -384,13 +390,17 @@ class LookupProgress:
     def evidence(self):
         if self.disabled:
             return ''
-        if self.legs:
+        if self.legs or self.taxi_fare:
             parts = [f'{a}到{b}，{info}' for a,b,info in self.legs.values()]
+            if 'taxi' not in self.legs and self.taxi_fare:
+                tf_a, tf_b, tf_info = self.taxi_fare
+                parts.append(f'{tf_a}到{tf_b}，{tf_info}')
             if self.ready and '最快' in self.goal and len(self.minutes) == 2:
                 taxi, metro = self.minutes['taxi'], self.minutes['metro']
                 faster = '打车用时较短' if taxi < metro else '地铁用时较短' if metro < taxi else '预计用时相同'
                 parts.append('仅比较这两条方案的预计时长，' + faster)
-            if len(parts)>1 and self.legs['metro'][:2] != self.legs['taxi'][:2]:
+            endpoints = [leg[:2] for leg in self.legs.values()] + ([self.taxi_fare[:2]] if 'taxi' not in self.legs and self.taxi_fare else [])
+            if len(endpoints) > 1 and endpoints[0] != endpoints[1]:
                 parts.append('两页标注的起终点有差异，时间和价格仅供参考')
             return '；'.join(parts)+'。'
         if self.driving:

@@ -153,6 +153,16 @@ class TestProgress(unittest.TestCase):
             self.assertFalse(p.ready)
             self.assertNotIn('打车约', p.evidence())
 
+        p_transit = LookupProgress('用高德地图查从当前位置去测试站怎么走，既要看打车也要看公共交通，还要看耗时和费用', AMAP)
+        self.assertTrue(p_transit.route)
+        p_transit.observe(rail(), [], 'rail')
+        p_transit.observe(cab(), CAB_OCR[1:], 'cab_fare_only')
+        self.assertFalse(p_transit.ready)
+        self.assertIn('特惠快车25.9-41.8元（未核实预计时长）', p_transit.evidence())
+        p_transit.observe(cab(), CAB_OCR, 'cab_full')
+        self.assertTrue(p_transit.ready)
+        self.assertIn('打车约36分钟，特惠快车25.9-41.8元', p_transit.evidence())
+
     def test_do_not_complete_extra_requirement_or_unrelated_origin(self):
         for goal in [GOAL+'还要截图', GOAL.replace('当前位置','图书馆')]:
             p = LookupProgress(goal, AMAP)

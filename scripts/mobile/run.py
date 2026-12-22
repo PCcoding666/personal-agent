@@ -1637,7 +1637,7 @@ async def execute(req, trace=None):
         install_guarded_http_reader(driver, trace)
         provider.private_input = PrivateInput(private_req, driver, package, latch)
         if lookup_budget and not provider.private_input.view_only and not req.get('switchApps') and not req.get('switchAppNames'):
-            if virtual_screen is not None and ':' in device:
+            if virtual_screen is not None:
                 driver.compress_live_tree = True
             LiveIO(provider.private_input).install()
         if generic and package == 'com.tencent.mobileqq' and os.environ.get('PA_MOBILE_PUBLIC_RESULT_OCR') == '1':

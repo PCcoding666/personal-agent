@@ -47,6 +47,8 @@ def portal_supports_target_display(dumpsys_package):
 
 
 A11Y_MARK = '@@PA_A11Y@@'
+PORTAL_TCP_NO_LISTEN = '@@PA_NO_TCP@@'
+PORTAL_TCP_PROBE_CMD = f"grep -iE ':1F90 [0-9A-F]+:0000 0A' /proc/net/tcp /proc/net/tcp6 2>/dev/null || echo {PORTAL_TCP_NO_LISTEN}"
 A11Y_PROBE_CMD = (
     'settings get secure accessibility_enabled'
     f'; echo {A11Y_MARK}; '
@@ -449,6 +451,14 @@ def display_driver_class(base):
             # The upstream probe reads the main screen, which may be locked or mid-transition.
             # This mode reads only the hidden display, so verify Portal version plus accessibility state
             # (the version provider answers even when the accessibility service is off).
+            dev = getattr(self, 'device', None) or getattr(portal, 'device', None)
+            if dev is not None and getattr(portal, 'prefer_tcp', False):
+                try:
+                    tcp_probe = await asyncio.wait_for(dev.shell(PORTAL_TCP_PROBE_CMD), 3)
+                    if PORTAL_TCP_NO_LISTEN in str(tcp_probe or ''):
+                        portal.prefer_tcp = False
+                except Exception:
+                    pass
             try:
                 await portal.connect()
                 version = await asyncio.wait_for(portal.get_version(), 10)
@@ -456,7 +466,6 @@ def display_driver_class(base):
                     return False
             except Exception:
                 return False
-            dev = getattr(self, 'device', None) or getattr(portal, 'device', None)
             if dev is not None:
                 try:
                     probe = await asyncio.wait_for(dev.shell(A11Y_PROBE_CMD), 10)

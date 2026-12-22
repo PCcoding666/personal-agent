@@ -313,11 +313,20 @@ class HiddenDisplayTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_probe_only_needs_a_portal_version(self):
         class Portal:
-            def __init__(self, version): self.version = version
+            def __init__(self, version, prefer_tcp=False, device=None):
+                self.version, self.prefer_tcp, self.device = version, prefer_tcp, device
             async def connect(self): pass
             async def get_version(self): return self.version
         d = vd.display_driver_class(Base)()
         self.assertTrue(await d._probe_portal(Portal('0.7.28-pa3')))
+        no_tcp_dev = type('D', (), {'shell': lambda self, cmd: asyncio.sleep(0, result=vd.PORTAL_TCP_NO_LISTEN if '1F90' in cmd else 'ok')})()
+        p_skip = Portal('0.7.28-pa4', prefer_tcp=True, device=no_tcp_dev)
+        self.assertTrue(await d._probe_portal(p_skip))
+        self.assertFalse(p_skip.prefer_tcp)
+        yes_tcp_dev = type('D', (), {'shell': lambda self, cmd: asyncio.sleep(0, result='0: 0100007F:1F90 00000000:0000 0A' if '1F90' in cmd else 'ok')})()
+        p_keep = Portal('0.7.28-pa4', prefer_tcp=True, device=yes_tcp_dev)
+        self.assertTrue(await d._probe_portal(p_keep))
+        self.assertTrue(p_keep.prefer_tcp)
         self.assertFalse(await d._probe_portal(Portal('unknown')))
 
 if __name__=='__main__': unittest.main()
