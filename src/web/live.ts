@@ -357,12 +357,39 @@ function readOpenAiCreds(env: NodeJS.ProcessEnv): OpenAiCreds | undefined {
   return { apiKey, apiBase, keySource };
 }
 
+const TOKEN_PLAN_KEY_RE = /^sk-sp-/i;
+
+function isTokenPlanKey(apiKey: string): boolean {
+  return TOKEN_PLAN_KEY_RE.test(apiKey.trim());
+}
+
+function bailianCredsMissingHint(env: NodeJS.ProcessEnv): { errorCode: string; hint: string } {
+  const explicitKey = (env.PA_REALTIME_API_KEY || '').trim();
+  const fallbackKey = (env.DASHSCOPE_API_KEY || '').trim();
+  if (explicitKey && isTokenPlanKey(explicitKey)) {
+    return {
+      errorCode: 'token_plan_key_unsupported',
+      hint: 'PA_REALTIME_API_KEY 为百炼 Token Plan 密钥（sk-sp-），不支持 WebRTC 实时语音；请改填标准百炼密钥（如 sk-ws-...）。',
+    };
+  }
+  if (!explicitKey && fallbackKey && isTokenPlanKey(fallbackKey)) {
+    return {
+      errorCode: 'token_plan_key_unsupported',
+      hint: '当前 DASHSCOPE_API_KEY 为百炼 Token Plan 密钥（sk-sp-），不支持 WebRTC 实时语音；请在 .env 中单独配置标准百炼密钥 PA_REALTIME_API_KEY（如 sk-ws-...）。',
+    };
+  }
+  return {
+    errorCode: 'missing_creds',
+    hint: '缺少 DASHSCOPE_API_KEY 或 DASHSCOPE_WORKSPACE_ID（请加载 .env / voice-bot/.env 或配置 PA_REALTIME_*）。',
+  };
+}
+
 function readBailianCreds(env: NodeJS.ProcessEnv): BailianCreds | undefined {
   const apiKey = (env.PA_REALTIME_API_KEY || env.DASHSCOPE_API_KEY || '').trim();
   const workspaceId = (env.PA_REALTIME_WORKSPACE_ID || env.DASHSCOPE_WORKSPACE_ID || '').trim();
   const rawRegion = (env.PA_REALTIME_REGION || env.DASHSCOPE_REGION || 'cn-beijing').trim();
   const region: LiveRegion = REGION_SET.has(rawRegion) ? (rawRegion as LiveRegion) : 'cn-beijing';
-  if (!apiKey || !workspaceId || !WORKSPACE_RE.test(workspaceId)) return undefined;
+  if (!apiKey || isTokenPlanKey(apiKey) || !workspaceId || !WORKSPACE_RE.test(workspaceId)) return undefined;
   return {
     apiKey,
     workspaceId,
@@ -2653,9 +2680,7 @@ export class LiveWorkbench {
             defaultModel: 'qwen3.8-omni-flash-realtime',
             vadModes: LIVE_VAD_MODES,
             voices: LIVE_VOICES,
-            missingHint: bailian
-              ? null
-              : '缺少 DASHSCOPE_API_KEY 或 DASHSCOPE_WORKSPACE_ID（请加载 .env / voice-bot/.env 或配置 PA_REALTIME_*）。',
+            missingHint: bailian ? null : bailianCredsMissingHint(this.env).hint,
           },
           {
             id: 'gemini-live',
@@ -2863,8 +2888,9 @@ export class LiveWorkbench {
 
       const creds = readBailianCreds(this.env);
       if (!creds) {
-        this.recordSdpAudit({ at: this.now().toISOString(), provider, model, sessionId: sdpSid, status: 503, durationMs: Date.now() - started, ok: false, error: 'missing_creds' });
-        json(res, 503, { error: '未配置有效的百炼实时凭证（DASHSCOPE_API_KEY / DASHSCOPE_WORKSPACE_ID）' });
+        const diag = bailianCredsMissingHint(this.env);
+        this.recordSdpAudit({ at: this.now().toISOString(), provider, model, sessionId: sdpSid, status: 503, durationMs: Date.now() - started, ok: false, error: diag.errorCode });
+        json(res, 503, { error: diag.hint });
         return true;
       }
 
