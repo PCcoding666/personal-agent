@@ -492,8 +492,19 @@ const FAST_MOBILE_APPS: ReadonlyArray<readonly [RegExp, string, string]> = [
   [/去哪儿/u, '去哪儿', 'com.Qunar'],
 ];
 // 涉及写入、下单、订座、取号、私密填写、发消息、跨多 App 协作的任务不走直通，一律交完整 Router 处理
-const FAST_MOBILE_UNSAFE_RE = /(?:付款|支付|下单|结算|提交订单|买单|加购|购物车|订座|预订|预定|预约|取号|排号|报名|填表|登录|注册|发(?:送)?(?:一?[个条句])?(?:消息|信息|微信|短信)|发给|发送给|评论|点赞|收藏|转发|私密|身份证|手机号|银行卡|密码|验证码|云电脑|codex|claude|dsh|代码|仓库|git)/iu;
-const ROUTE_QUERY_HINT_RE = /(?:交通路线|最短的?路[线径]|最快的?路[线径]|怎么去|导航去|坐地铁|打车去|公交路线|地铁和打车|地铁.{0,8}打车|打车.{0,8}地铁|交通方式|通勤|从.{0,10}(?:当前|现在).{0,4}位置.{0,4}去)/u;
+const FAST_MOBILE_UNSAFE_RE = /(?:付款|支付|下(?:一?个)?单|结算|提交订单|买单|加购|购物车|订(?:一?[个张桌间])?(?:座|位|桌|房|单)|预订|预定|预约|取号|排号|(?:取|排|拿)(?:一?[个张]|(?:\d+|[一二两三四五六七八九十]+)人?){1,2}(?:排队)?号|报名|填表|登录|注册|发(?:送)?(?:一?[个条句])?(?:消息|信息|微信|短信)|发给|发送给|评论|点赞|收藏|转发|私密|身份证|手机号|银行卡|密码|验证码|云电脑|codex|claude|dsh|代码|仓库|git)/iu;
+const FAST_READONLY_SUFFIX_RE = /（只读查询，不预订、不下单、不付款）\s*$/u;
+
+function stripAppTitlePrefix(text: string, appName?: string): string {
+  let out = text.trim();
+  if (appName) {
+    const escaped = appName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(`^(?:${escaped}：\\s*)+`, 'u');
+    out = out.replace(re, '');
+  }
+  return out.replace(/^(?:微信发信：|\S{2,6}地图：)\s*(?=\S{2,6}地图：)/u, '').trim();
+}
+const ROUTE_QUERY_HINT_RE = /(?:交通路线|最短的?路[线径]|最快的?路[线径]|怎么去|怎么走|导航去|坐地铁|打车去|公交路线|地铁和打车|地铁.{0,8}打车|打车.{0,8}地铁|交通方式|通勤|从.{0,10}(?:当前|现在).{0,4}位置.{0,4}去|去[^，,。]{1,18}(?:比较方便|方便吗|怎么最方便))/u;
 const DINING_QUERY_HINT_RE = /(?:餐厅|粤菜|顺德菜|川菜|湘菜|火锅|潮汕|烧烤|日料|茶餐厅|招牌菜|菜单|附近美食|评分最高)/u;
 const IMPLICIT_DINING_MOBILE_RE = /(?:附近.{0,12}(?:餐厅|菜|美食|火锅|评分)|招牌菜|差评|人均\s*\d+)/u;
 const FAST_PUBLIC_LOOKUP_RE = /(?:天气|气温|降雨|台风|空气质量|pm2\.5|汇率|油价|股价|市值|金价|放假|节假日|限行|航班动态|几点日出|几点日落|什么时候上映|最新新闻|热搜|官网|票价|开放时间)/iu;
@@ -1553,6 +1564,17 @@ export class LiveWorkbench {
     return { activeCount: active.length, activeOtherTasks: other };
   }
 
+  private resolveTaskRawGoal(taskId: string, fallbackTitle: string): string {
+    const real = this.app.store.getTask(taskId);
+    const cpArgs = (real?.checkpoint as { args?: { goal?: unknown; query?: unknown } } | undefined)?.args;
+    const raw = typeof cpArgs?.goal === 'string' && cpArgs.goal.trim()
+      ? cpArgs.goal.trim()
+      : typeof cpArgs?.query === 'string' && cpArgs.query.trim()
+        ? cpArgs.query.trim()
+        : fallbackTitle.trim();
+    return raw.replace(FAST_READONLY_SUFFIX_RE, '').trim() || fallbackTitle.trim();
+  }
+
   private listTasksSnapshot(sessionId?: string): LiveTaskItem[] {
     const nowMs = this.now().getTime();
     const rows = this.app.store.db
@@ -1580,16 +1602,23 @@ export class LiveWorkbench {
       let canResume = false;
       let choicePrompt = '';
       let queuePrompt = '';
+      let waitPrompt = '';
+      let approvalPrompt = '';
       let resumeLabel: string | undefined;
       if (state === 'waiting_user' && waitingFor === 'question') {
         const fullTask = this.app.store.getTask(id);
         const cp = fullTask?.checkpoint as Record<string, unknown> | undefined;
         canResume = true;
         if (cp?.waitReason === 'call_user') choicePrompt = String(cp.waitPrompt || '请补充查询条件。');
-        if(cp?.waitReason==='queue_budget') queuePrompt=String(cp.waitPrompt || '已暂停排队。');
+        else if (cp?.waitReason === 'queue_budget') queuePrompt = String(cp.waitPrompt || '已暂停排队。');
+        else if (typeof cp?.waitPrompt === 'string' && cp.waitPrompt.trim()) waitPrompt = cp.waitPrompt.trim();
+        else if (fullTask) waitPrompt = this.app.store.latestWaitQuestion(fullTask)?.trim() || '';
         resumeLabel = queuePrompt ? '重新排队' : (cp?.humanVerification || cp?.waitReason === 'human_verification' || cp?.waitReason === 'manual_takeover')
           ? '已完成验证，继续'
           : '继续任务';
+      } else if (state === 'waiting_user' && waitingFor?.startsWith('approval:')) {
+        const apr = this.app.store.getApproval(waitingFor.slice('approval:'.length));
+        if (apr?.summary) approvalPrompt = `待审批：${apr.summary}`;
       }
       const timing=row.kind==='mobile_task' ? this.app.control.phoneTiming(id) : undefined;
       const phase=state==='running' && row.kind==='mobile_task' ? phoneStage(this.app.control.taskProgressLogs(id)) : '';
@@ -1608,7 +1637,7 @@ export class LiveWorkbench {
         ...(canResume ? { canResume, resumeLabel } : {}),
         ...(choicePrompt ? {needsChoice:true, resumeLabel:choicePrompt.includes('重新查询')?'重新查询':'补充条件'} : {}),
         ...(timing ? {timing} : {}),
-        progress: queuePrompt || queueProgress || choicePrompt || (partial ? '阶段结果（仍在核对） '+partial : '') || phase || (waitingFor ? `等待处理：${waitingFor}` : result ? result.slice(0, 140) : state),
+        progress: queuePrompt || queueProgress || choicePrompt || waitPrompt || approvalPrompt || (partial ? '阶段结果（仍在核对） '+partial : '') || phase || (waitingFor ? `等待处理：${waitingFor}` : result ? result.slice(0, 140) : state),
         ...(result ? { result } : {}),
         ...(requestId ? { requestId } : {}),
         ...(taskSessionId ? { sessionId: taskSessionId } : {}),
@@ -1733,11 +1762,17 @@ export class LiveWorkbench {
       return { ok: true, turnId, decision: { action: 'none', source: 'ignored', durationMs: 0 }, draft: sidecar.getDraft() ?? null };
     }
     const active = this.listTasksSnapshot(sessionId).filter((t) => ACTIVE_TASK_STATES.has(t.state));
-    const activeSummary = active.map((t) => `${t.id}: ${t.goal} [${t.state}${t.waitingFor ? `/${t.waitingFor}` : ''}]`).join('；');
+    const activeSummary = active.map((t) => `${t.id}: ${this.resolveTaskRawGoal(t.id, t.goal)} [${t.state}${t.waitingFor ? `/${t.waitingFor}` : ''}]`).join('；');
     const choices = active.filter(t=>t.needsChoice);
     const resumable = active.filter(t => t.state === 'waiting_user' && t.canResume && !t.needsChoice);
     const waitingTaskItem = choices.length && isLookupReply(cleaned)
       ? choices[0] : resumable.length === 1 ? resumable[0] : undefined;
+    const runningOrQueued = active.filter((t) => t.state === 'running' || t.state === 'queued');
+    const soleRunning = runningOrQueued.length === 1 ? runningOrQueued[0] : undefined;
+    const soleRunningGoal = soleRunning ? this.resolveTaskRawGoal(soleRunning.id, soleRunning.goal) : '';
+    const soleRunningTarget: SidecarDraft['target'] | undefined = soleRunning
+      ? (soleRunning.kind === 'mobile_task' ? 'mobile' : soleRunning.kind === 'computer_task' ? 'computer' : 'auto')
+      : undefined;
     const routerModelName = this.app.config.router.model || 'qwen3.8-flash';
     const providerName = this.app.config.router.provider === 'auto' ? 'dashscope' : this.app.config.router.provider;
     const modelProvider = this.app.ctx.models.get(providerName) ?? this.app.ctx.models.get('dashscope');
@@ -1746,6 +1781,7 @@ export class LiveWorkbench {
       hasActiveTask: active.length > 0,
       activeTaskSummary: activeSummary,
       ...(waitingTaskItem ? { waitingTask: { id: waitingTaskItem.id, goal: waitingTaskItem.goal, waitingFor: waitingTaskItem.waitingFor, needsChoice:waitingTaskItem.needsChoice } } : {}),
+      ...(soleRunning && soleRunningGoal ? { soleRunningTask: { id: soleRunning.id, goal: soleRunningGoal, target: soleRunningTarget } } : {}),
       model: modelProvider,
       modelName: routerModelName,
     });
@@ -2013,12 +2049,12 @@ export class LiveWorkbench {
         } else if (waiting.length > 1) {
           return {ok:false, error:'有多项查询等待选择，请在对应任务卡补充条件。'};
         }
-      } else if (name === 'dispatch_task' && validSid && isResumeConfirmation(query)) {
-        const resumable = this.listTasksSnapshot(validSid).filter(t => t.state === 'waiting_user' && t.canResume && !t.needsChoice);
-        if (resumable.length === 1) {
-          name = 'resume_task';
-          args = { taskId: resumable[0].id, text: query };
-        }
+      } else if (name === 'dispatch_task' && isResumeConfirmation(query) && !explicitApp && !ACTION_INTENT_RE.test(query)) {
+        const resumable = validSid
+          ? this.listTasksSnapshot(validSid).filter(t => t.state === 'waiting_user' && t.canResume && !t.needsChoice)
+          : [];
+        name = 'resume_task';
+        args = resumable.length === 1 ? { taskId: resumable[0].id, text: query } : { text: query };
       }
     }
     // A refused resume must not suppress the user's subsequent genuine confirmation.
@@ -2090,7 +2126,7 @@ export class LiveWorkbench {
 
     if (name === 'dispatch_task') {
       let goal = typeof args.goal === 'string' ? args.goal.trim() : '';
-      if (/^(?:那|然后|你|你可以|可以)?帮我[，,。！!\s]*$/u.test(goal)) {
+      if (/^(?:那|然后|你|你可以|可以)?帮我[，,。！!\s]*$/u.test(goal) || /^[嗯哦啊呃唉哈呵好的行行吧对是的嗯嗯哦哦啊哈哈\s，。！？,.!?~～]+$/u.test(goal)) {
         return finalize({ok:false, error:'还没听到具体要求，请继续说。'});
       }
       if (!goal) return finalize({ ok: false, error: '缺少任务目标 goal' });
@@ -2110,12 +2146,14 @@ export class LiveWorkbench {
       // - 旁路侧仅拦截高度相似的重复目标，允许用户中途快速插入或拆单派发独立新任务（如美团+天气+高德）
       const active = this.listTasksSnapshot(validSid).filter((t) => ACTIVE_TASK_STATES.has(t.state));
       const runningOrQueued = active.filter((t) => t.state === 'running' || t.state === 'queued');
-      if (!replaceActive && runningOrQueued.length === 1 && looksLikeTaskRefinement(goal, runningOrQueued[0].goal)) {
+      const soleActiveBase = runningOrQueued.length === 1
+        ? this.resolveTaskRawGoal(runningOrQueued[0].id, runningOrQueued[0].goal)
+        : '';
+      if (!replaceActive && runningOrQueued.length === 1 && looksLikeTaskRefinement(goal, soleActiveBase)) {
         replaceActive = true;
         reviseTaskId = runningOrQueued[0].id;
-        const base = runningOrQueued[0].goal.trim();
-        if (base && !goal.includes(base.slice(0, Math.min(8, base.length)))) {
-          goal = `${base}；补充要求：${goal}`;
+        if (soleActiveBase && !goal.includes(soleActiveBase.slice(0, Math.min(8, soleActiveBase.length)))) {
+          goal = `${soleActiveBase}；补充要求：${goal}`;
         }
       }
       const nowMs = this.now().getTime();
@@ -2157,15 +2195,17 @@ export class LiveWorkbench {
         ? resolveFastMobileApp(goal, target, explicitApp)
         : undefined;
       const fastLookup = !wechatSend && !fastApp && validSid ? resolveFastPublicLookup(goal, target) : undefined;
+      const cleanWechatGoal = stripAppTitlePrefix(goal, '微信发信');
+      const cleanFastGoal = fastApp ? stripAppTitlePrefix(goal, fastApp.name) : goal;
       const fastPayload = wechatSend
         ? {
             liveFastPath: {
               decision: {
                 action: 'new_task',
                 kind: 'mobile_task',
-                title: `微信发信：${goal.replace(/\s+/g, ' ').slice(0, 24)}`,
+                title: `微信发信：${cleanWechatGoal.replace(/\s+/g, ' ').slice(0, 24)}`,
                 args: {
-                  goal,
+                  goal: cleanWechatGoal,
                   scenario: 'generic_mobile',
                   appName: '微信',
                   expectedPackage: 'com.tencent.mm',
@@ -2181,9 +2221,9 @@ export class LiveWorkbench {
               decision: {
                 action: 'new_task',
                 kind: 'mobile_task',
-                title: `${fastApp.name}：${goal.replace(/\s+/g, ' ').slice(0, 26)}`,
+                title: `${fastApp.name}：${cleanFastGoal.replace(/\s+/g, ' ').slice(0, 26)}`,
                 args: {
-                  goal: `${goal}（只读查询，不预订、不下单、不付款）`,
+                  goal: `${cleanFastGoal}（只读查询，不预订、不下单、不付款）`,
                   scenario: 'generic_mobile',
                   appName: fastApp.name,
                   expectedPackage: fastApp.pkg,

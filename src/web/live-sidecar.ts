@@ -48,8 +48,8 @@ const NOISE_ONLY_RE = /^[嗯哦啊呃唉哈呵好的行行吧对是的嗯嗯哦�
 const FAST_SCREENSHOT_RE = /(?:(?:截个?图|截一下图|截个?屏|截屏)|(?:抓一眼|看一眼|拍一下|发一张).{0,10}(?:手机|屏幕|主屏|画面|照片)|(?:手机|屏幕|主屏|画面).{0,8}(?:什么状态|状态截图))/u;
 const FAST_ACTION_RE = /(?:美团|点评|淘宝|京东|微信|抖音|小红书|高德|携程|搜索|搜一下|查一下|查找|点餐|加购|购物车|下单|取号|排队|订座|点击|打开|填写|推荐)/u;
 const FAST_NEW_QUERY_RE = /(?:搜一下|查一下|帮我查|帮我搜|查查|搜搜|找一家|找一个|对比一下|怎么走|路线|天气|价格|评分|点评一下)/u;
-const FAST_RESUME_RE = /(?:解锁好了|解好了|解完了|验证好了|验证完了|验证码好了|验证码过了|滑块过了|登录好了|登好了|操作好了|弄好了|搞定了|处理好了|已完成|完成了|已验证|ok了|继续原任务|可以继续|继续吧|继续查|接着查|好了|^(?:正确的|正确|对的|是的|没错|确认|确认了|没问题|可以发了|继续发|继续发送|发吧)[。！!，,\s]*$)/iu;
-const SHORT_CONFIRM_RESUME_RE = /^(?:解锁好了|解好了|解完了|验证好了|验证完了|验证码好了|验证码过了|滑块过了|登录好了|登好了|操作好了|弄好了|搞定了|处理好了|已完成|完成了|已验证|ok了|继续原任务|可以继续|继续吧|继续查|接着查|好了|正确的|正确|对的|是的|没错|确认|确认了|没问题|可以发了|继续发|继续发送|发吧)[。！!，,\s]*$/iu;
+const FAST_RESUME_RE = /(?:解锁好了|解好了|解完了|验证好了|验证完了|验证码好了|验证码过了|滑块过了|登录好了|登好了|操作好了|弄好了|搞定了|处理好了|已完成|完成了|已验证|ok了|继续原任务|可以继续|继续吧|继续查|接着查|好了|^(?:继续|正确的|正确|对的|是的|没错|确认|确认了|没问题|可以发了|继续发|继续发送|发吧)[。！!，,\s]*$)/iu;
+const SHORT_CONFIRM_RESUME_RE = /^(?:解锁好了|解好了|解完了|验证好了|验证完了|验证码好了|验证码过了|滑块过了|登录好了|登好了|操作好了|弄好了|搞定了|处理好了|已完成|完成了|已验证|ok了|继续|继续原任务|可以继续|继续吧|继续查|接着查|好了|正确的|正确|对的|是的|没错|确认|确认了|没问题|可以发了|继续发|继续发送|发吧)[。！!，,\s]*$/iu;
 const FAST_CANCEL_RE = /(?:取消|停止|别查了|别跑了|别弄了|算了别).{0,8}(?:刚才|那个|这个)?(?:任务|排队|点餐|搜索|操作)?/u;
 const FAST_STATUS_RE = /(?:现在是什么情况|状态好了吗|跑完了吗|查完了吗|做好了吗|完成了吗|进度(?:怎么样|如何|到哪|怎样|呢)|现在到哪一步|好了没有)/u;
 
@@ -60,9 +60,9 @@ export function isResumeConfirmation(input: string): boolean {
 }
 
 const REFINEMENT_APP_MAP: Array<[RegExp, string]> = [
-  [/高德|百度地图|地图/u, 'map'],
-  [/美团|大众点评|点评/u, 'dining'],
-  [/淘宝|京东|拼多多/u, 'shop'],
+  [/高德|百度地图|地图|路线|导航|通勤|怎么走|怎么去|地铁|打车|公共交通/u, 'map'],
+  [/美团|大众点评|点评|餐厅|餐馆|酒家|粤菜|川菜|湘菜|火锅|美食|招牌菜/u, 'dining'],
+  [/淘宝|京东|拼多多|商品|鼠标|中性笔|购物车/u, 'shop'],
   [/微信/u, 'wechat'],
   [/携程|飞猪|12306/u, 'travel'],
   [/抖音|小红书|哔哩哔哩|b站|微博|头条/u, 'content'],
@@ -79,7 +79,7 @@ export function looksLikeTaskRefinement(input: string, activeGoal: string): bool
   const newDomains = new Set(REFINEMENT_APP_MAP.filter(([re]) => re.test(text)).map(([, d]) => d));
   const oldDomains = new Set(REFINEMENT_APP_MAP.filter(([re]) => re.test(activeGoal)).map(([, d]) => d));
   // 明确切到了另一个不同 App/领域（例如正在查高德，用户突然说查天气或发微信）→ 独立新任务，不是修正
-  if (newDomains.size > 0 && oldDomains.size > 0 && ![...newDomains].some((d) => oldDomains.has(d))) {
+  if (newDomains.size > 0 && (oldDomains.size === 0 || ![...newDomains].some((d) => oldDomains.has(d)))) {
     return false;
   }
   return true;
@@ -195,6 +195,7 @@ export class LiveSidecarRouter {
       hasActiveTask: boolean;
       activeTaskSummary: string;
       waitingTask?: SidecarWaitingTask;
+      soleRunningTask?: { id: string; goal: string; target?: SidecarDraft['target'] };
       model?: ModelProvider;
       modelName?: string;
     },
@@ -255,6 +256,9 @@ export class LiveSidecarRouter {
     if (NOISE_ONLY_RE.test(text)) {
       return { action: 'none', source: 'ignored', reason: 'filler_noise', durationMs: Date.now() - started };
     }
+    if (!opts.waitingTask && !this.draft && this.utterances.length === 0 && isResumeConfirmation(text) && !FAST_ACTION_RE.test(text)) {
+      return { action: 'none', source: 'ignored', reason: 'unmatched_confirmation', durationMs: Date.now() - started };
+    }
 
     // 1. 确定性快轨（0ms，绝不看模型脸色）
     if (FAST_SCREENSHOT_RE.test(text) && !FAST_ACTION_RE.test(text)) {
@@ -262,6 +266,23 @@ export class LiveSidecarRouter {
     }
     if (opts.hasActiveTask && FAST_CANCEL_RE.test(text)) {
       return { action: 'cancel', source: 'fast_rule', reason: 'matched_cancel_rule', durationMs: Date.now() - started };
+    }
+    if (opts.soleRunningTask && !this.draft && this.utterances.length === 0 && !TRAILING_CONTINUE_RE.test(text)
+        && looksLikeTaskRefinement(text, opts.soleRunningTask.goal)) {
+      this.markDispatched();
+      const base = opts.soleRunningTask.goal.trim();
+      const mergedGoal = base && !text.includes(base.slice(0, Math.min(8, base.length)))
+        ? `${base}；补充要求：${text}`
+        : text;
+      return {
+        action: 'revise',
+        source: 'fast_rule',
+        taskId: opts.soleRunningTask.id,
+        goal: mergedGoal,
+        target: opts.soleRunningTask.target ?? inferImplicitTarget(mergedGoal, 'auto'),
+        reason: 'matched_refinement_rule',
+        durationMs: Date.now() - started,
+      };
     }
 
     const history = this.pushUtterance(text);

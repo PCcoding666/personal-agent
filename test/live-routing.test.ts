@@ -36,6 +36,10 @@ test('spoken progress and send follow-ups beat resume, direct mobile and the sid
   assert.equal(isTaskStatusQuery('美团查一下附近的餐馆有没有发票'), false);
   assert.equal(isWeChatSendRequest('微信看看PCC发给我的消息'), false);
   assert.equal(resolveFastMobileApp('微信的省电策略是什么', 'auto')?.name, '微信');
+  for (const unsafe of ['帮我在美团给陶陶居酒家取一个2人号', '在美团取个号', '大众点评排个4人号', '美团订个座', '淘宝下个单']) {
+    assert.equal(resolveFastMobileApp(unsafe, 'mobile'), undefined, unsafe);
+  }
+  assert.equal(resolveFastMobileApp('在美团查一下陶陶居排队要多久', 'mobile')?.name, '美团');
 });
 
 test('model and sidecar use original requests, skip old status jobs, and dispatch two-phase WeChat send', async () => {
@@ -138,18 +142,56 @@ test('spoken confirmation resumes waiting task and task refinement revises activ
     assert.notEqual(app.store.getTask(waitTask.id)?.state, 'waiting_user');
     await app.control.command(ownerId, { type: 'cancel', taskId: waitTask.id, cmdId: 'cleanup-wait' });
 
-    // 2. Active Amap route task revised (cancelled & replaced) when user adds taxi + transit + cost/time
-    const routeEv = app.store.insertEvent({ source: 'lab:' + sessionId, externalId: 'r1', ownerId, senderId: ownerId, kind: 'dm', text: '高德地图查去广州南站路线' })!;
-    const routeTask = app.store.createTask(ownerId, '高德地图：查去广州南站路线', 'mobile_task', undefined, routeEv.requestId);
+    // 2. Active Amap route task with >26-char truncated title revised via spoken /utterance (0ms fast_rule, immune to flash timeout): recovers full checkpoint goal without double "高德地图：" prefix
+    const fullRouteGoal = '用高德地图查从当前位置去深圳北站怎么走，要最快的路线并告诉我东广场出入口';
+    const routeEv = app.store.insertEvent({ source: 'lab:' + sessionId, externalId: 'r1', ownerId, senderId: ownerId, kind: 'dm', text: fullRouteGoal })!;
+    const routeTask = app.store.createTask(ownerId, '高德地图：用高德地图查从当前位置去深圳北站怎么走，要最快的路线', 'mobile_task', undefined, routeEv.requestId);
     app.store.setEventStatus(routeEv.id, 'routed', routeTask.id);
-    app.store.updateTask(routeTask.id, { state: 'running', checkpoint: { args: { goal: '高德地图查去广州南站路线' } } });
-    const revised = await tool('dispatch_task', { goal: '既要看打车的，也要看公共交通，还要看分别的耗时和费用' });
+    app.store.updateTask(routeTask.id, { state: 'running', checkpoint: { args: { goal: `${fullRouteGoal}（只读查询，不预订、不下单、不付款）` } } });
+    const revisedUtter = await post('utterance', { text: '既要看打车的，也要看公共交通，还要看分别的耗时和费用', enableSidecar: true });
+    assert.equal(revisedUtter.decision.action, 'revise');
+    assert.equal(revisedUtter.decision.source, 'fast_rule');
+    assert.equal(revisedUtter.executedTool, 'dispatch_task');
+    const revised = revisedUtter.toolResult;
     assert.equal(revised.ok, true);
     assert.equal(revised.revised, true);
     assert.equal(revised.replacedTaskId, routeTask.id);
     assert.equal(revised.status, 'revised');
     assert.equal(app.store.getTask(routeTask.id)?.state, 'cancelled');
     await app.control.idle();
+    const revisedTasks = (await config()).tasks as Array<any>;
+    const newestRoute = revisedTasks.find((t) => t.requestId === revised.requestId);
+    assert.ok(newestRoute, 'revised task created');
+    assert.equal(newestRoute.goal.startsWith('高德地图：高德地图：'), false, newestRoute.goal);
+    const newestFull = app.store.getTask(newestRoute.id);
+    const newestCpGoal = String((newestFull?.checkpoint as any)?.args?.goal || '');
+    assert.match(newestCpGoal, /东广场出入口.*补充要求：既要看打车的/u);
+    assert.equal((newestCpGoal.match(/只读查询，不预订/gu) || []).length, 1);
+    await app.control.command(ownerId, { type: 'cancel', taskId: newestRoute.id, cmdId: 'cleanup-route' });
+
+    // 3. waiting_approval task surfaces approval summary and CANNOT be bypassed or duplicated by spoken "好了/继续/嗯/可以发了"
+    const aprEv = app.store.insertEvent({ source: 'lab:' + sessionId, externalId: 'apr1', ownerId, senderId: ownerId, kind: 'dm', text: '帮我在美团给陶陶居酒家取一个2人号' })!;
+    const aprTask = app.store.createTask(ownerId, '美团排队：陶陶居酒家', 'mobile_task', undefined, aprEv.requestId);
+    app.store.setEventStatus(aprEv.id, 'routed', aprTask.id);
+    const aprId = app.store.createApproval(aprTask.id, ownerId, '美团取号：陶陶居酒家 2人桌', { action: 'take_ticket' }, 600_000);
+    app.store.updateTask(aprTask.id, { state: 'waiting_user', waitingFor: `approval:${aprId}`, checkpoint: { args: { goal: '帮我在美团给陶陶居酒家取一个2人号' } } });
+    const snapApr = ((await config()).tasks as Array<any>).find((t) => t.id === aprTask.id);
+    assert.equal(Boolean(snapApr?.canResume), false);
+    assert.match(String(snapApr?.progress || ''), /待审批：美团取号：陶陶居酒家 2人桌/);
+    const taskCountBeforeConfirm = (await config()).tasks.length;
+    for (const spoken of ['好了', '继续', '嗯', '可以发了']) {
+      const u = await post('utterance', { text: spoken, enableSidecar: true });
+      assert.equal(u.decision.action, 'none', spoken);
+      assert.equal(app.store.getTask(aprTask.id)?.state, 'waiting_user', spoken);
+      assert.equal(app.store.getTask(aprTask.id)?.waitingFor, `approval:${aprId}`, spoken);
+      const d = await tool('dispatch_task', { goal: spoken });
+      assert.equal(d.ok, false, spoken);
+      assert.match(String(d.error || ''), /审批|没有处于等待|还没听到具体要求/, spoken);
+      const r = await tool('resume_task', { text: spoken });
+      assert.equal(r.ok, false, spoken);
+      assert.match(String(r.error || ''), /等待高风险写入审批/, spoken);
+    }
+    assert.equal((await config()).tasks.length, taskCountBeforeConfirm, 'confirmations must never spawn junk tasks');
   } finally {
     server.close();
     await app.close();
