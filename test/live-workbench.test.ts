@@ -1434,3 +1434,61 @@ test('lookup shows adjacent evidence frames and ignores untrusted frame paths',(
     assert.deepEqual(selectRunEvidence(root,id),[]);
   } finally {rmSync(root,{recursive:true,force:true});}
 });
+
+test('bailian-webrtc rejects Token Plan sk-sp- keys and accepts explicit PA_REALTIME_API_KEY override', async () => {
+  let upstreamCalled = 0;
+  const { app: app1, server: server1 } = await startLiveTestServer({
+    env: {
+      DASHSCOPE_API_KEY: 'sk-sp-test-token-plan-dummy',
+      DASHSCOPE_WORKSPACE_ID: 'ws-test1234567890',
+    },
+    fetchImpl: async () => {
+      upstreamCalled++;
+      return new Response('', { status: 200 });
+    },
+  });
+  try {
+    const cfg = await (await fetch(`${server1.url}/api/live/config`)).json() as any;
+    const bailian = cfg.providers.find((p: any) => p.id === 'bailian-webrtc');
+    assert.equal(bailian.ready, false);
+    assert.match(bailian.missingHint, /Token Plan.*PA_REALTIME_API_KEY/);
+
+    const sdpRes = await fetch(`${server1.url}/api/live/sdp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ provider: 'bailian-webrtc', model: 'qwen3.8-omni-flash-realtime', sdp: 'v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n' }),
+    });
+    assert.equal(sdpRes.status, 503);
+    const body = await sdpRes.json() as any;
+    assert.match(body.error, /Token Plan.*PA_REALTIME_API_KEY/);
+    assert.equal(upstreamCalled, 0, 'must reject sk-sp- before calling upstream WebRTC');
+  } finally { server1.close(); await app1.close(); }
+
+  const { app: app2, server: server2 } = await startLiveTestServer({
+    env: {
+      DASHSCOPE_API_KEY: 'sk-sp-test-token-plan-dummy',
+      PA_REALTIME_API_KEY: 'sk-ws-test-realtime-dummy',
+      PA_REALTIME_WORKSPACE_ID: 'ws-test1234567890',
+    },
+  });
+  try {
+    const cfg = await (await fetch(`${server2.url}/api/live/config`)).json() as any;
+    const bailian = cfg.providers.find((p: any) => p.id === 'bailian-webrtc');
+    assert.equal(bailian.ready, true);
+    assert.equal(bailian.keySource, 'PA_REALTIME_API_KEY');
+    assert.equal(bailian.missingHint, null);
+  } finally { server2.close(); await app2.close(); }
+
+  const { app: app3, server: server3 } = await startLiveTestServer({
+    env: {
+      PA_REALTIME_API_KEY: 'sk-sp-explicit-dummy',
+      PA_REALTIME_WORKSPACE_ID: 'ws-test1234567890',
+    },
+  });
+  try {
+    const cfg = await (await fetch(`${server3.url}/api/live/config`)).json() as any;
+    const bailian = cfg.providers.find((p: any) => p.id === 'bailian-webrtc');
+    assert.equal(bailian.ready, false);
+    assert.match(bailian.missingHint, /PA_REALTIME_API_KEY.*Token Plan/);
+  } finally { server3.close(); await app3.close(); }
+});
