@@ -1357,6 +1357,7 @@ class CrossAppAndTwoPhaseRunTests(unittest.IsolatedAsyncioTestCase):
         readonly_goal = run.build_generic_goal({'goal': '搜索一次性内裤5条装'})
         self.assertIn('一旦找到 2–3 个满足条件', readonly_goal)
         self.assertIn('不得提交申请或订单', readonly_goal)
+        self.assertIn('在这下车', readonly_goal)
 
         commit_goal = run.build_generic_goal(
             {'goal': '加入购物车'},
