@@ -1477,3 +1477,65 @@ class CrossAppAndTwoPhaseRunTests(unittest.IsolatedAsyncioTestCase):
         out = block(image=b'fake-png')
         self.assertEqual(out[0], 'txt')
         self.assertIn('省略本步截图', out[1])
+
+    async def test_virtual_frame_health_self_heals_once_and_stops_on_two_black_frames_without_caching(self):
+        from PIL import Image
+        import io
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        def png(color):
+            buf = io.BytesIO()
+            Image.new('RGB', (40, 40), color).save(buf, format='PNG')
+            return buf.getvalue()
+
+        black = png((0, 0, 0))
+        lit = png((20, 40, 60))
+
+        # Case 1: Transient black frame self-heals on first recapture and resets streak
+        frames = [black, lit]
+        start_app = AsyncMock()
+        driver = SimpleNamespace(
+            display_id=7,
+            screenshot=AsyncMock(side_effect=lambda: frames.pop(0)),
+            start_app=start_app,
+            get_ui_tree=AsyncMock(return_value={'phone_state': {'packageName': 'com.tencent.mm'}, 'a11y_tree': {}}),
+        )
+        latch = run.SafetyLatch()
+        cache = run.ScreenshotCache(driver, None, latch).install()
+        health = run.VirtualFrameHealth(
+            driver, latch, package='com.tencent.mm',
+            is_opaque=lambda: True, is_protected=lambda: False,
+            takeover_cls=run.ManualTakeover, sleep=AsyncMock(),
+        )
+        cache.on_raw_frame = health.inspect
+        got = await cache.capture(for_model=True)
+        self.assertEqual(got, lit)
+        self.assertEqual(health.consecutive_black_frames, 0)
+        start_app.assert_awaited_once_with('com.tencent.mm')
+
+        # Case 2: Persistent black frames never hit ScreenshotCache and trigger ManualTakeover on frame 2
+        persistent = [black, black, black]
+        driver2 = SimpleNamespace(
+            display_id=7,
+            screenshot=AsyncMock(side_effect=lambda: persistent.pop(0)),
+            start_app=AsyncMock(),
+            get_ui_tree=AsyncMock(return_value={'phone_state': {'packageName': 'com.tencent.mm'}, 'a11y_tree': {}}),
+        )
+        latch2 = run.SafetyLatch()
+        cache2 = run.ScreenshotCache(driver2, None, latch2).install()
+        health2 = run.VirtualFrameHealth(
+            driver2, latch2, package='com.tencent.mm',
+            is_opaque=lambda: True, is_protected=lambda: False,
+            takeover_cls=run.ManualTakeover, sleep=AsyncMock(),
+        )
+        cache2.on_raw_frame = health2.inspect
+        first = await cache2.capture(for_model=True)
+        self.assertEqual(first, black)
+        self.assertIsNone(cache2._entry, 'black frame must never be cached')
+        self.assertEqual(health2.consecutive_black_frames, 1)
+        with self.assertRaises(run.ManualTakeover):
+            await cache2.capture(for_model=True)
+        with self.assertRaises(run.ManualTakeover):
+            latch2.ensure()
+

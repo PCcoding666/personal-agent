@@ -11,6 +11,7 @@ never switched. When the person has to take over, the app's task moves to the ma
 """
 import asyncio
 import hashlib
+import io
 import json
 import zlib
 import os
@@ -91,6 +92,58 @@ def parse_a11y_probe(output, portal_package='com.mobilerun.portal'):
 
 class DisplayFocusLost(RuntimeError):
     """Focus is not on the hidden display; nothing was read or tapped."""
+
+
+def is_black_screenshot(png_bytes):
+    """Return True when a valid PNG screenshot is completely black (RGB max == 0)."""
+    if not png_bytes or not png_bytes.startswith(b'\x89PNG'):
+        return False
+    try:
+        from PIL import Image
+        im = Image.open(io.BytesIO(png_bytes)).convert('RGB')
+        ext = im.getextrema()
+        return all(hi == 0 for _, hi in ext)
+    except Exception:
+        return False
+
+
+class VirtualFrameHealth:
+    """Self-heal a bounced virtual-display window once and stop after two consecutive black frames."""
+
+    def __init__(self, driver, latch, *, package, is_opaque, is_protected, takeover_cls, sleep=asyncio.sleep):
+        self.driver = driver
+        self.latch = latch
+        self.package = package
+        self.is_opaque = is_opaque
+        self.is_protected = is_protected
+        self.takeover_cls = takeover_cls
+        self.sleep = sleep
+        self.consecutive_black_frames = 0
+
+    async def inspect(self, shot, *, recapture, for_model=False):
+        if self.is_protected() or not self.is_opaque():
+            return shot
+        if is_black_screenshot(shot):
+            if self.consecutive_black_frames == 0:
+                try:
+                    await self.driver.start_app(self.package)
+                    await self.sleep(1.0)
+                    shot = await recapture()
+                except Exception:
+                    pass
+            if is_black_screenshot(shot):
+                self.consecutive_black_frames += 1
+                if self.consecutive_black_frames >= 2 and for_model:
+                    self.enforce()
+                return shot
+        self.consecutive_black_frames = 0
+        return shot
+
+    def enforce(self):
+        if self.consecutive_black_frames >= 2:
+            self.latch.fail(self.takeover_cls(
+                '后台虚拟屏连续返回黑屏（窗口受系统防截屏保护或被主屏抢占），已停止盲操作。请先解锁手机在主屏查看或确认后重试。'
+            ))
 
 
 def parse_new_display(log_text):

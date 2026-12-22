@@ -40,7 +40,7 @@ from policy import (APP_PRIVACY_CONSENT_INSTRUCTION, BUTTON_LABEL_MAX, GENERIC_P
                     ui_tree_signature, visible, write_action_allowed)
 
 from waima import waima_goal, waima_evidence, unlabeled_click_ok
-from virtual_display import VirtualDisplay, display_driver_class
+from virtual_display import VirtualDisplay, VirtualFrameHealth, display_driver_class, is_black_screenshot
 from gui_verification import GuiVerification, VERIFICATION_RULE
 from scenarios import scenario_for, generic_target, app_matches, check_water_query, check_water_target, water_evidence, check_queue_target, queue_evidence, queue_barrier_reason, booking_evidence, booking_summary, check_booking_swipe, check_booking_choice, booking_next_step, check_ticket_navigation, ticket_button, confirm_button, ticket_evidence, TICKET_GOAL, own_label
 
@@ -76,19 +76,6 @@ class RecoverableObservation(PolicyRejection):
 
 class DeviceBusy(RuntimeError):
     """An incompatible process holds the lock. This attempt has not touched the device."""
-
-
-def is_black_screenshot(png_bytes):
-    """Return True when a valid PNG screenshot is completely black (RGB max == 0)."""
-    if not png_bytes or not png_bytes.startswith(b'\x89PNG'):
-        return False
-    try:
-        from PIL import Image
-        im = Image.open(io.BytesIO(png_bytes)).convert('RGB')
-        ext = im.getextrema()
-        return all(hi == 0 for _, hi in ext)
-    except Exception:
-        return False
 
 
 def should_attach_on_demand_vision(ui_obj, *, step=0, repeat_action_count=0):
@@ -709,6 +696,7 @@ class ScreenshotCache:
         self._active_span = False
         self.model_package = None
         self.skip_model_image = None
+        self.on_raw_frame = None
         self._pending_tree = None
 
     def invalidate(self):
@@ -809,12 +797,18 @@ class ScreenshotCache:
         start_epoch = self.epoch
         try:
             image = await self._call_raw(*args, inside_span=inside_span, **kwargs)
+            if self.on_raw_frame is not None:
+                image = await self.on_raw_frame(
+                    image,
+                    recapture=lambda: self._call_raw(*args, inside_span=True, **kwargs),
+                    for_model=for_model,
+                )
         except Exception:
             self.invalidate()
             raise
         capture_finished = self.clock()
         if (self.epoch == start_epoch and display == getattr(self.driver, 'display_id', None)
-                and image and not tiny_image(image)
+                and image and not tiny_image(image) and not is_black_screenshot(image)
                 and (self.private_input is None or not self.private_input.protected)):
             clean_tree = getattr(self.private_input, 'last_clean_tree', None) if self.private_input is not None else None
             sig = ui_tree_signature(clean_tree)
@@ -1687,7 +1681,17 @@ async def execute(req, trace=None):
         repeat_action_count = 0
         ocr_frame = None
         ocr_rows = []
-        consecutive_black_frames = 0
+        frame_health = None
+        if virtual_screen is not None:
+            frame_health = VirtualFrameHealth(
+                driver,
+                latch,
+                package=package,
+                is_opaque=lambda: package == 'com.tencent.mm' or not ((provider.last_raw_tree or {}).get('a11y_tree') or {}).get('children'),
+                is_protected=lambda: provider.private_input.protected or (root / 'private-evidence').exists(),
+                takeover_cls=ManualTakeover,
+            )
+            screenshot_cache.on_raw_frame = frame_health.inspect
 
         deadlock_warnings = 0
 
@@ -1796,29 +1800,11 @@ async def execute(req, trace=None):
             with trace.span("observe","screenshot") as shot_span:
                 shot = await screenshot_cache.capture(known_tree=provider.last_raw_tree, fresh=fresh_screenshot,
                                                       inside_span=True, span=shot_span)
-                if (virtual_screen is not None and package == 'com.tencent.mm'
-                        and not provider.private_input.protected and not (root / 'private-evidence').exists()
-                        and is_black_screenshot(shot)):
-                    # Try once to bring WeChat back onto the virtual display (singleTask can bounce back to main display).
-                    try:
-                        await driver.start_app(package)
-                        await asyncio.sleep(1.0)
-                        screenshot_cache.invalidate()
-                        shot = await screenshot_cache.capture(known_tree=provider.last_raw_tree, fresh=True,
-                                                              inside_span=True, span=shot_span)
-                    except Exception:
-                        pass
                 shot_span.finish(artifacts=[filename+".json",filename+".png"])
             (root / (filename + '.png')).write_bytes(shot)
             evidence.append(filename)
-            if (virtual_screen is not None and package == 'com.tencent.mm'
-                    and not provider.private_input.protected and not (root / 'private-evidence').exists()):
-                if is_black_screenshot(shot):
-                    consecutive_black_frames += 1
-                    if consecutive_black_frames >= 2:
-                        raise ManualTakeover('微信后台虚拟屏连续返回黑屏（可能被主屏微信抢占），已停止盲操作。请先检查或关闭主屏微信后重试。')
-                else:
-                    consecutive_black_frames = 0
+            if frame_health is not None:
+                frame_health.enforce()
             if provider.private_input.screenshot_changed:
                 provider.private_input.screenshot_changed = False
                 ui = await ctx.state_provider.get_state(fresh=True)
@@ -2358,10 +2344,12 @@ async def execute(req, trace=None):
         ui = await agent.state_provider.get_final_state()
         save(root / 'final-ui.json', {'text': ui.formatted_text, 'phone_state':ui.phone_state, 'elements':ui.elements})
         with trace.span('observe','screenshot') as shot_span:
-            (root / 'final.png').write_bytes(await screenshot_cache.capture(known_tree=provider.last_raw_tree, inside_span=True))
+            final_png = await screenshot_cache.capture(known_tree=provider.last_raw_tree, inside_span=True)
+            (root / 'final.png').write_bytes(final_png)
             shot_span.finish(artifacts=['final-ui.json','final.png'])
         if commit_mode and generic:
-            return dict(status='action_completed' if result.success else 'incomplete',
+            has_write_evidence = (write_action == 'checkout_preview' or req.get('_writePressed') is True) and not is_black_screenshot(final_png)
+            return dict(status='action_completed' if (result.success and has_write_evidence) else 'incomplete',
                         writeAction=write_action,
                         summary=str(result.reason or '已完成受限写入操作，最终确认与付款由你本人操作')[:GENERIC_ANSWER_MAX],
                         steps=result.steps)
