@@ -381,6 +381,31 @@ export function createConversation({messages, inbox, inquiryDock, onOpenTask, on
     };
   }
 
+  function attachmentGallery(attachments) {
+    const wrap = element('div', 'msg-attachments');
+    for (const att of attachments) {
+      if (att.isImage && typeof att.url === 'string' && att.url.startsWith('/api/lab/uploads/')) {
+        const link = element('a', 'msg-attach-img');
+        link.href = att.url;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        const img = element('img');
+        img.src = att.url;
+        img.alt = att.name || '上传图片';
+        img.loading = 'lazy';
+        link.append(img);
+        wrap.append(link);
+      } else if (typeof att.url === 'string' && att.url.startsWith('/api/lab/uploads/')) {
+        const link = element('a', 'msg-attach-file');
+        link.href = att.url;
+        link.download = att.name || 'attachment';
+        link.append(element('span', '', att.name || '附件'));
+        wrap.append(link);
+      }
+    }
+    return wrap;
+  }
+
   function showMessage(row, message) {
     const canSelect = writable() && !message.imported;
     updateSlot(row, JSON.stringify([message, canSelect]), () => {
@@ -388,9 +413,11 @@ export function createConversation({messages, inbox, inquiryDock, onOpenTask, on
       const caption = [message.role === 'user' ? '你' : 'PA', timestamp(message.at), message.imported && '微信历史 · 操作请回微信'].filter(Boolean).join(' · ');
       const body = message.nearbyCard ? nearbyResult(message, canSelect, scopedSend(sessionId))
         : message.role === 'user' ? element('div', 'message-text', message.text) : prose('message-text', message.text);
-      if (message.status==='expired') return [element('div','who',caption),body,
-        element('p','sub','这条指示已过期，未自动重发。请先核对记录，再决定是否重新发送。')];
-      return [element('div', 'who', caption), body];
+      const nodes = [element('div', 'who', caption)];
+      if (Array.isArray(message.attachments) && message.attachments.length) nodes.push(attachmentGallery(message.attachments));
+      nodes.push(body);
+      if (message.status==='expired') nodes.push(element('p','sub','这条指示已过期，未自动重发。请先核对记录，再决定是否重新发送。'));
+      return nodes;
     });
   }
 

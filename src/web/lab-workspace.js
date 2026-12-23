@@ -28,6 +28,7 @@ const timeFormat=new Intl.DateTimeFormat('zh-CN',{timeZone:TIME_ZONE,month:'nume
 const stamp=value=>Number.isFinite(Date.parse(value))?timeFormat.format(new Date(value)):'';
 const duration=ms=>ms<1000?Math.round(ms)+' 毫秒':ms<60000?(ms/1000).toFixed(1)+' 秒':Math.floor(ms/60000)+' 分 '+Math.floor((ms%60000)/1000)+' 秒';
 const drafts=new Map();
+const pendingAttachmentsBySession=new Map();
 const pendingChats=new Map();
 const sendingSessions=new Map();
 let sessionId,preferred=storage.get('pa-lab-session'), generation=0, snapshot, fresh=false;
@@ -35,7 +36,7 @@ let screenUrl, screenEpoch=0, screenBusy=false, panel='', openedView='chat', ses
 let viewerIdentity,lastSync,offline=false,initialized=false,connectionEpoch=0,viewerRole,firstLanding=true;
 let polling, again=false, lastConnectionError='';
 let sessionRows=[], query='', menuFor, renaming, creating=false, deleting=false;
-let lastVoicePolish=null, workerModelSignature='', workerModelBusy=false, modelSwitchNotice='';
+let lastVoicePolish=null, workerModelSignature='', workerModelBusy=false, modelSwitchNotice='', uploadingCount=0;
 const root=document.documentElement, drawer=$('drawer'), liveDialog=$('live-dialog');
 const narrow=matchMedia('(max-width:760px)'), wide=matchMedia('(min-width:1100px)');
 const mac=/Mac|iPhone|iPad/.test(navigator.platform);
@@ -61,6 +62,62 @@ const conversation=createConversation({inquiryDock:$('inquiry-dock'),isFresh:()=
 function clearVoicePolish(){
   lastVoicePolish=null;
   $('voice-raw').hidden=true;
+}
+function formatBytes(n){
+  if(!Number.isFinite(n)||n<1024)return (n||0)+' B';
+  if(n<1024*1024)return Math.round(n/1024)+' KB';
+  return (n/(1024*1024)).toFixed(1)+' MB';
+}
+function currentAttachments(id=sessionId){
+  return (id&&pendingAttachmentsBySession.get(id))||[];
+}
+function renderAttachments(){
+  const list=$('attach-list'),items=currentAttachments();
+  $('compose').dataset.hasFiles=String(items.length>0);
+  if(!items.length){list.hidden=true;list.replaceChildren();return;}
+  list.hidden=false;
+  list.innerHTML=items.map(att=>{
+    const removeBtn=`<button type="button" class="attach-remove" data-remove-att="${esc(att.id)}" aria-label="移除 ${esc(att.name)}" title="移除">${icon('close')}</button>`;
+    if(att.isImage){
+      return `<div class="attach-item is-image" title="${esc(att.name)} · ${esc(formatBytes(att.size))}"><img src="${esc(att.url)}" alt="${esc(att.name)}">${removeBtn}</div>`;
+    }
+    return `<div class="attach-item" title="${esc(att.name)} · ${esc(formatBytes(att.size))}">${icon('file')}<span class="attach-name">${esc(att.name)}</span><span class="attach-meta">${esc(formatBytes(att.size))}</span>${removeBtn}</div>`;
+  }).join('');
+}
+async function uploadFiles(fileList){
+  const origin=sessionId;
+  if(!fresh||!origin||!fileList?.length||document.body.classList.contains('readonly')||snapshot?.viewer?.perms?.task===false)return;
+  const existing=currentAttachments(origin);
+  const files=[...fileList];
+  if(existing.length+files.length>6){
+    showError(Error('单条消息最多附加 6 个文件。'));
+    return;
+  }
+  clearErrors();
+  for(const file of files){
+    if(file.size>15*1024*1024){showError(Error(`「${file.name}」超过 15 MB 上限。`));continue;}
+    if(!file.size){showError(Error(`「${file.name}」内容为空。`));continue;}
+    uploadingCount++;syncAvailability();
+    try{
+      const res=await fetch(`/api/lab/upload?sessionId=${encodeURIComponent(origin)}&name=${encodeURIComponent(file.name||'upload.bin')}`,{
+        method:'POST',
+        headers:{'content-type':file.type||'application/octet-stream'},
+        body:file,
+      });
+      if(res.status===401){location.assign('/login');return;}
+      const data=await res.json();
+      if(!res.ok)throw Error(data.error||'文件上传失败');
+      const cur=pendingAttachmentsBySession.get(origin)||[];
+      cur.push(data);
+      pendingAttachmentsBySession.set(origin,cur);
+      if(origin===sessionId){renderAttachments();fitInput();}
+    }catch(error){
+      if(origin===sessionId)showError(error);
+    }finally{
+      uploadingCount=Math.max(0,uploadingCount-1);
+      syncAvailability();
+    }
+  }
 }
 function syncWorkerModelLabel(options,currentId){
   const found=options?.find(o=>o.id===currentId);
@@ -214,12 +271,12 @@ function syncInbox(count=Number($('inbox-chip-count').textContent)||0) {
 }
 function fitInput() {
   const input=$('input');
-  $('starters').hidden=$('chat-view').dataset.empty!=='true'||!!input.value;
+  $('starters').hidden=$('chat-view').dataset.empty!=='true'||!!input.value||currentAttachments().length>0;
   input.style.height='auto';
   input.style.height=Math.min(input.scrollHeight,Math.round(innerHeight*.4))+'px';
 }
 function setEmpty(empty) {
-  $('chat-view').dataset.empty=String(empty);$('welcome').hidden=!empty;$('starters').hidden=!empty||!!$('input').value;
+  $('chat-view').dataset.empty=String(empty);$('welcome').hidden=!empty;$('starters').hidden=!empty||!!$('input').value||currentAttachments().length>0;
   if(empty) $('greeting').textContent=greeting(Number(new Intl.DateTimeFormat('en-GB',{timeZone:TIME_ZONE,hour:'2-digit',hour12:false}).format(new Date())));
 }
 function markNewChat() {
@@ -235,7 +292,7 @@ function setSession(id) {
   const saved=readDraft(id);
   if(!drafts.has(id)&&saved?.clientId&&!pendingChats.has(id))
     pendingChats.set(id,{text:saved.text.trim(),id:saved.clientId,unknown:true});
-  $('title').textContent='正在读取对话…';$('input').value=drafts.get(id)??saved?.text??'';fitInput();
+  $('title').textContent='正在读取对话…';$('input').value=drafts.get(id)??saved?.text??'';renderAttachments();fitInput();
   const known=sessionRows.find(s=>s.id===id);setEmpty(Boolean(known&&untouched(known)));
   storage.set('pa-lab-session',id);closePanel();clearErrors();syncAvailability();
 }
@@ -350,7 +407,7 @@ async function removeSession(id) {
   deleting=true;generation++;
   try {
     await api('/api/lab/sessions/'+encodeURIComponent(id)+'/delete','POST',{});
-    drafts.delete(id);storeDraft(id,"");pendingChats.delete(id);sendingSessions.delete(id);
+    drafts.delete(id);storeDraft(id,"");pendingAttachmentsBySession.delete(id);pendingChats.delete(id);sendingSessions.delete(id);
     sessionRows=sessionRows.filter(s=>s.id!==id);sessionsSignature='';
     // Still looking at the conversation that is gone: land on a fresh one. Someone who has
     // already opened another conversation while the request was out stays where they went.
@@ -453,15 +510,19 @@ function syncAvailability() {
   }
   $('personal-view').inert=!fresh;
   const sending=sendingSessions.has(sessionId)||!!pendingChats.get(sessionId)?.unknown;
-  const sendLabel=sending?'正在发送…':fresh?'发送':'等待连接恢复';
+  const uploading=uploadingCount>0;
+  const sendLabel=uploading?'正在上传文件…':sending?'正在发送…':fresh?'发送':'等待连接恢复';
   const label=fresh?'在线':offline?'离线':'连接中';
   if($('service-status').textContent!==label)$('service-status').textContent=label;
   $('service-status').dataset.stale=!fresh;
-  $('send').disabled=!fresh||sending||voice.state()!=='idle'||snapshot?.viewer?.perms?.task===false;
+  const canTask=snapshot?.viewer?.perms?.task!==false&&!document.body.classList.contains('readonly');
+  $('send').disabled=!fresh||sending||uploading||voice.state()!=='idle'||!canTask;
   $('send').title=sendLabel;$('send').setAttribute('aria-label',sendLabel);
   const voiceHint=voice.hintText();
-  $('input-hint').textContent=voiceHint||(sending?'正在发送…':modelSwitchNotice?modelSwitchNotice:lastVoicePolish?'已去除口水词 · Enter 发送':fresh?'Enter 发送 · Shift + Enter 换行':snapshot?'连接中断，正在重连…':'正在连接服务…');
+  $('input-hint').textContent=voiceHint||(uploading?'正在上传文件…':sending?'正在发送…':modelSwitchNotice?modelSwitchNotice:lastVoicePolish?'已去除口水词 · Enter 发送':fresh?'Enter 发送 · Shift + Enter 换行':snapshot?'连接中断，正在重连…':'正在连接服务…');
   voice.sync();
+  $('attach-btn').disabled=!fresh||uploading||voice.state()!=='idle'||!canTask;
+  $('file-input').disabled=!fresh||uploading||voice.state()!=='idle'||!canTask;
   $('worker-model').disabled=!fresh||workerModelBusy||viewerRole!=='admin';
   $('live-duplex').disabled=!fresh||!sessionId||voice.state()!=='idle'||viewerRole!=='admin'||!snapshot?.capabilities?.liveDuplex;
   $('open-phone').disabled=!fresh;
@@ -590,9 +651,11 @@ function reconcileChat(data){
 $('compose').onsubmit=async event=>{
   event.preventDefault();
   const origin=sessionId;
-  if(!fresh||!origin||sendingSessions.has(origin)||voice.state()!=='idle')return;
-  const text=$('input').value.trim();
-  if(!text)return;
+  if(!fresh||!origin||sendingSessions.has(origin)||uploadingCount>0||voice.state()!=='idle')return;
+  const rawText=$('input').value.trim();
+  const atts=[...currentAttachments(origin)];
+  if(!rawText&&!atts.length)return;
+  const text=rawText||`请查看上传的文件：${atts.map(a=>a.name).join('、')}`;
   clearVoicePolish();
   const pending=pendingChats.get(origin);
   if(pending?.unknown)return;
@@ -600,12 +663,14 @@ $('compose').onsubmit=async event=>{
   pendingChats.set(origin,{text,id});rememberDraft();sendingSessions.set(origin,id);clearErrors();syncAvailability();
   try {
     // 服务端收到后立刻返回 202；拿到 202 即清空输入框并释放发送按钮，不卡在后续轮询刷新上。
-    await api('/api/lab/sessions/'+encodeURIComponent(origin)+'/chat','POST',{text,clientId:id});
+    await api('/api/lab/sessions/'+encodeURIComponent(origin)+'/chat','POST',{text,clientId:id,...(atts.length?{attachments:atts.map(a=>a.id)}:{})});
     pendingChats.delete(origin);
-    clearDraft(origin,text);
+    pendingAttachmentsBySession.delete(origin);
+    if(origin===sessionId)renderAttachments();
+    clearDraft(origin,rawText);
     if(origin===sessionId){$('messages').scrollTop=$('messages').scrollHeight;void refresh();}
   }catch(error){
-    if(error.privateInput){clearDraft(origin,text);pendingChats.delete(origin);}
+    if(error.privateInput){clearDraft(origin,rawText);pendingChats.delete(origin);}
     if(error.unknown)pendingChats.set(origin,{id,text,unknown:true});
     if(origin===sessionId)showError(error);
   }
@@ -632,6 +697,35 @@ $('worker-model').onchange=async e=>{
     showError(error);
   }finally{workerModelBusy=false;syncAvailability();}
 };
+$('attach-btn').onclick=()=>$('file-input').click();
+$('file-input').onchange=e=>{
+  const files=e.target.files;
+  if(files?.length)void uploadFiles(files);
+  e.target.value='';
+};
+$('attach-list').onclick=e=>{
+  const btn=e.target.closest('[data-remove-att]');
+  if(!btn||!sessionId)return;
+  const attId=btn.dataset.removeAtt;
+  const next=currentAttachments(sessionId).filter(a=>a.id!==attId);
+  if(next.length)pendingAttachmentsBySession.set(sessionId,next);
+  else pendingAttachmentsBySession.delete(sessionId);
+  renderAttachments();fitInput();syncAvailability();$('input').focus();
+};
+$('input').addEventListener('paste',e=>{
+  const files=[...(e.clipboardData?.files||[])];
+  if(files.length){e.preventDefault();void uploadFiles(files);}
+});
+$('compose').addEventListener('dragover',e=>{
+  if(e.dataTransfer?.types?.includes('Files')){e.preventDefault();$('compose').dataset.drag='true';}
+});
+$('compose').addEventListener('dragleave',e=>{
+  if(!e.currentTarget.contains(e.relatedTarget))delete $('compose').dataset.drag;
+});
+$('compose').addEventListener('drop',e=>{
+  delete $('compose').dataset.drag;
+  if(e.dataTransfer?.files?.length){e.preventDefault();void uploadFiles(e.dataTransfer.files);}
+});
 $('live-duplex').onclick=openLiveDuplex;
 $('close-live').onclick=closeLiveDuplex;
 liveDialog.addEventListener('close',()=>{

@@ -2,9 +2,9 @@ import { personalRequest, importWeixin } from './lab-personal.ts';
 import { initHome, markSeen, results } from './lab-home.ts';
 import { polishTranscript } from './lab-voice-polish.ts';
 import { containsSensitivePreference } from '../core/preferences.ts';
-import { readFileSync, readdirSync, existsSync, mkdirSync, writeFileSync, renameSync, realpathSync, statSync, lstatSync } from 'node:fs';
-import { resolve, join, dirname, sep } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { readFileSync, readdirSync, existsSync, mkdirSync, writeFileSync, renameSync, realpathSync, statSync, lstatSync, rmSync } from 'node:fs';
+import { resolve, join, dirname, sep, basename, extname } from 'node:path';
+import { randomUUID, randomBytes } from 'node:crypto';
 import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -45,25 +45,27 @@ type Screen={bytes:Buffer;at:string;source:'device'|'worker'};
 class Denied extends Error {status:number;constructor(message:string,status=403){super(message);this.status=status;}}
 const CHAT_WINDOW_MS=10*60_000,CHAT_LIMIT=30,SESSION_LIMIT=100;
 const WORKER_MODEL_ID_RE=/^[A-Za-z][A-Za-z0-9._:-]{1,79}$/;
-const WORKER_MODEL_META:Record<string,{label:string;tag:string;vision:boolean}>={
-  'qwen4-max':{label:'Qwen4 Max',tag:'视觉·旗舰',vision:true},
-  'kimi-k3.1-pro':{label:'Kimi K3.1 Pro',tag:'视觉·Agent',vision:true},
-  'qwen3.8-max':{label:'Qwen3.8 Max',tag:'视觉·深度',vision:true},
-  'qwen3.8-flash':{label:'Qwen3.8 Flash',tag:'视觉·极速',vision:true},
-  'glm-5.4':{label:'GLM 5.4',tag:'视觉·推理',vision:true},
-  'deepseek-v4-pro':{label:'DeepSeek V4 Pro',tag:'深度',vision:false},
-  'deepseek-v4.1-flash':{label:'DeepSeek V4.1 Flash',tag:'极速',vision:false},
-  'MiniMax-M2.5':{label:'MiniMax M2.5',tag:'通用',vision:false},
-  'qwen3.7-max':{label:'Qwen3.7 Max',tag:'视觉',vision:true},
-  'qwen3.7-plus':{label:'Qwen3.7 Plus',tag:'均衡',vision:true},
-  'qwen-plus':{label:'Qwen Plus',tag:'均衡',vision:false},
-  'qwen-max':{label:'Qwen Max',tag:'旗舰',vision:false},
-  'deepseek-chat':{label:'DeepSeek Chat',tag:'通用',vision:false},
-  'deepseek-reasoner':{label:'DeepSeek Reasoner',tag:'推理',vision:false},
+const WORKER_MODEL_ALIASES:Record<string,string>={
+  'deepseek-v4.1-1214':'deepseek-v4.1-flash-1214',
 };
-const TOKEN_PLAN_WORKER_MODELS=['qwen4-max','kimi-k3.1-pro','qwen3.8-max','qwen3.8-flash','glm-5.4','deepseek-v4-pro','deepseek-v4.1-flash','MiniMax-M2.5'];
-const DASHSCOPE_WORKER_MODELS=['qwen4-max','kimi-k3.1-pro','qwen3.8-max','qwen3.8-flash','qwen-plus','qwen-max'];
-const DEEPSEEK_WORKER_MODELS=['deepseek-chat','deepseek-reasoner'];
+const CURATED_WORKER_MODELS=['qwen4-max','kimi-k3.1-pro','deepseek-v4.1-flash-1214'] as const;
+const MAX_UPLOAD_BYTES=15*1024*1024;
+const MAX_ATTACHMENTS_PER_CHAT=6;
+const UPLOAD_ID_RE=/^att_[a-f0-9]{16}$/;
+const TEXT_UPLOAD_EXT_RE=/^\.(?:txt|md|markdown|json|jsonl|csv|tsv|ya?ml|xml|log|py|ts|tsx|js|jsx|mjs|cjs|html|css|sql|sh|toml|ini|conf)$/i;
+
+function detectVerifiedImageMime(buf:Buffer):string|undefined {
+  if(buf.length>=8 && buf.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10]))) return 'image/png';
+  if(buf.length>=3 && buf[0]===0xff && buf[1]===0xd8 && buf[2]===0xff) return 'image/jpeg';
+  if(buf.length>=12 && buf.subarray(0,4).toString('ascii')==='RIFF' && buf.subarray(8,12).toString('ascii')==='WEBP') return 'image/webp';
+  if(buf.length>=6 && (buf.subarray(0,6).toString('ascii')==='GIF87a' || buf.subarray(0,6).toString('ascii')==='GIF89a')) return 'image/gif';
+  return undefined;
+}
+function sanitizeUploadName(raw:string):string {
+  const base=basename(String(raw||'').replace(/\\/g,'/')).replace(/[\x00-\x1f\x7f]/g,'').trim();
+  if(!base||base==='.'||base==='..')return 'upload.bin';
+  return base.length>120?base.slice(0,100)+extname(base).slice(0,20):base;
+}
 const MAX_AUDIO_BYTES=1_800_000;
 const AUDIO_MIME_MAP:Record<string,string>={
   'audio/webm':'audio/webm','audio/ogg':'audio/ogg','audio/opus':'audio/opus',
@@ -123,6 +125,7 @@ export class LocalLab {
   private guestChats=new Map<string,number[]>();
   private guestTranscribes=new Map<string,number[]>();
   private artifactRoot:string;
+  private uploadRoot:string;
   readonly controlFile:string;
   constructor(app:App,capture?:()=>Promise<Buffer>,deviceBusy?:()=>boolean,transcribe?:(audio:Buffer,mimeType:string)=>Promise<string>,polish?:(rawText:string)=>Promise<string>) {
     this.app=app;
@@ -134,6 +137,7 @@ export class LocalLab {
     });
     this.artifactRoot=resolve(app.config.mobile.artifactsDir);
     this.controlFile=resolve(app.config.mobile.controlFile??join(this.artifactRoot,'..','control.json'));
+    this.uploadRoot=resolve(dirname(this.controlFile),'uploads');
     this.capture=capture??(async()=>phoneScreen(await activeAdbTarget(app.config.mobile),{python:app.config.mobile.python,
       holdFile:holdPath(app.config.mobile),controlFile:this.controlFile}));
   }
@@ -174,7 +178,10 @@ export class LocalLab {
     for(const e of events) {
       const data=JSON.parse(e.body);const imported=e.source!==`lab:${id}`;
       const requestId=isRequestId(e.request_id)?e.request_id:(isRequestId(data.requestId)?data.requestId:undefined);
-      entries.push({id:`e${e.id}`,at:e.received_at,role:'user',text:imported&&containsSensitivePreference(data.text??'')?privateInputNotice:protectedText(data.text),status:e.status,imported,taskId:e.task_id,...(!imported?{clientId:e.external_id}:{}),requestId});
+      const rawAttachments=!imported&&Array.isArray(data.payload?.attachments)?data.payload.attachments:undefined;
+      const attachments=rawAttachments?.filter((a:any)=>a&&UPLOAD_ID_RE.test(String(a.id||''))&&typeof a.name==='string')
+        .map((a:any)=>({id:String(a.id),name:protectedText(a.name)||'附件',mime:String(a.mime||'application/octet-stream'),size:Number(a.size)||0,isImage:a.isImage===true,url:`/api/lab/uploads/${encodeURIComponent(id)}/${encodeURIComponent(String(a.id))}`}));
+      entries.push({id:`e${e.id}`,at:e.received_at,role:'user',text:imported&&containsSensitivePreference(data.text??'')?privateInputNotice:protectedText(data.text),status:e.status,imported,taskId:e.task_id,...(!imported?{clientId:e.external_id}:{}),...(attachments?.length?{attachments}:{}),requestId});
       const replies=this.app.store.db.prepare('SELECT m.* FROM messages m JOIN execution_trace_messages em ON em.message_id=m.id WHERE em.event_id=? AND m.owner_id=? ORDER BY m.id').all(e.id,this.app.config.owner.id) as any[];
       for(const r of replies) {
         if(imported&&e.replyIds&&!e.replyIds.has(r.id))continue;
@@ -398,21 +405,17 @@ export class LocalLab {
   private currentWorkerModel():string {
     return (this.app.config.mobile.model || this.app.config.worker.model || 'qwen-plus').trim();
   }
-  private workerModelOptions():Array<{id:string;label:string;tag?:string;vision?:boolean}> {
+  private workerModelOptions():Array<{id:string;label:string}> {
     const current=this.currentWorkerModel();
-    const isTokenPlan=/token-plan/i.test(`${this.app.config.mobile.apiBase??''} ${process.env.DASHSCOPE_BASE_URL??''}`);
-    const ids=new Set<string>();
-    if(current)ids.add(current);
-    if(this.app.config.worker.model?.trim())ids.add(this.app.config.worker.model.trim());
-    for(const m of (isTokenPlan?TOKEN_PLAN_WORKER_MODELS:DASHSCOPE_WORKER_MODELS))ids.add(m);
-    if(this.app.ctx.models.has('deepseek'))for(const m of DEEPSEEK_WORKER_MODELS)ids.add(m);
-    return [...ids].filter(m=>WORKER_MODEL_ID_RE.test(m)&&!looksLikePrivateIdentity(m)).map(id=>{
-      const meta=WORKER_MODEL_META[id];
-      return meta?{id,label:meta.label,tag:meta.tag,vision:meta.vision}:{id,label:id};
-    });
+    const ids:string[]=[...CURATED_WORKER_MODELS];
+    if(current && !ids.includes(current) && WORKER_MODEL_ID_RE.test(current) && !looksLikePrivateIdentity(current)) {
+      ids.unshift(current);
+    }
+    return ids.map(id=>({id,label:id}));
   }
   private applyWorkerModel(model:string):string {
-    const trimmed=model.trim();
+    const raw=model.trim();
+    const trimmed=WORKER_MODEL_ALIASES[raw]??raw;
     if(!WORKER_MODEL_ID_RE.test(trimmed)||looksLikePrivateIdentity(trimmed)||containsSensitivePreference(trimmed))throw new Error('无效的 Worker 模型标识');
     this.app.config.worker.model=trimmed;
     if(this.app.config.mobile.enabled||this.app.config.mobile.model)this.app.config.mobile.model=trimmed;
@@ -420,6 +423,18 @@ export class LocalLab {
     (this.app.ctx.runners.get('qwen') as {setModel?:(m:string)=>void}|undefined)?.setModel?.(trimmed);
     this.app.control.log(`[lab] Worker 执行模型已切换为 ${trimmed}`);
     return trimmed;
+  }
+  private readUploadMeta(sessionId:string,attId:string):{id:string;sessionId:string;name:string;mime:string;size:number;isImage:boolean;filePath:string}|undefined {
+    if(!/^[a-f0-9-]+$/.test(sessionId)||!UPLOAD_ID_RE.test(attId))return undefined;
+    const metaPath=join(this.uploadRoot,sessionId,`${attId}.json`);
+    if(!existsSync(metaPath))return undefined;
+    try{
+      const meta=JSON.parse(readFileSync(metaPath,'utf8'));
+      const full=resolve(String(meta.filePath||''));
+      const expectedDir=resolve(this.uploadRoot,sessionId)+sep;
+      if(!full.startsWith(expectedDir)||!existsSync(full))return undefined;
+      return {id:attId,sessionId,name:String(meta.name||'upload.bin'),mime:String(meta.mime||'application/octet-stream'),size:Number(meta.size)||0,isImage:meta.isImage===true,filePath:full};
+    }catch{return undefined;}
   }
   snapshot(id:string,workspace=false,guest?:Guest):any {
     const events=this.events(id);const tasks=[...new Set(events.map(e=>e.task_id).filter(Boolean))]
@@ -565,6 +580,59 @@ export class LocalLab {
           json(res,502,{error:message});return true;
         }
       }
+      if(path==='/api/lab/upload'){
+        if(req.method!=='POST'){json(res,405,{error:'方法不支持'});return true;}
+        const sid=String(url.searchParams.get('sessionId')||'').trim();
+        if(!/^[a-f0-9-]+$/.test(sid)){json(res,400,{error:'会话标识无效'});return true;}
+        const sess=this.session(sid);
+        if(guest){
+          this.requireTaskPerm(guest);
+          if(sess.principal!==guest.id)throw new Denied('会话不存在',404);
+          this.countChat(guest);
+        }
+        const cleanName=sanitizeUploadName(url.searchParams.get('name')||'upload.bin');
+        if(looksLikePrivateIdentity(cleanName)||containsSensitivePreference(cleanName)){
+          json(res,400,{error:privateInputNotice,privateInput:true});return true;
+        }
+        const buf=await rawBody(req,MAX_UPLOAD_BYTES);
+        if(!buf.length){json(res,400,{error:'上传文件内容为空'});return true;}
+        const verifiedImg=detectVerifiedImageMime(buf);
+        const rawMime=String(req.headers['content-type']||'application/octet-stream').split(';')[0].trim().toLowerCase();
+        const isImage=Boolean(verifiedImg);
+        const safeMime=verifiedImg||(rawMime&&/^[a-z0-9.+-]+\/[a-z0-9.+-]+$/.test(rawMime)&&!rawMime.startsWith('image/')?rawMime:'application/octet-stream');
+        const attId=`att_${randomBytes(8).toString('hex')}`;
+        const ext=(extname(cleanName).replace(/[^a-zA-Z0-9.]/g,'').slice(0,12))||(verifiedImg==='image/png'?'.png':verifiedImg==='image/jpeg'?'.jpg':verifiedImg==='image/webp'?'.webp':verifiedImg==='image/gif'?'.gif':'.bin');
+        const dir=join(this.uploadRoot,sid);
+        mkdirSync(dir,{recursive:true,mode:0o700});
+        const filePath=join(dir,`${attId}${ext}`);
+        writeFileSync(filePath,buf,{mode:0o600});
+        const meta={id:attId,sessionId:sid,name:cleanName,mime:safeMime,size:buf.length,isImage,filePath,createdAt:this.app.now().toISOString()};
+        writeFileSync(join(dir,`${attId}.json`),JSON.stringify(meta),{mode:0o600});
+        json(res,201,{id:attId,name:cleanName,mime:safeMime,size:buf.length,isImage,url:`/api/lab/uploads/${encodeURIComponent(sid)}/${attId}`});
+        return true;
+      }
+      const uploadRead=path.match(/^\/api\/lab\/uploads\/([a-f0-9-]+)\/(att_[a-f0-9]{16})$/);
+      if(uploadRead && req.method==='GET'){
+        const [,sid,attId]=uploadRead;
+        const sess=this.session(sid);
+        if(guest && sess.principal!==guest.id)throw new Denied('附件不存在',404);
+        const meta=this.readUploadMeta(sid,attId);
+        if(!meta)throw new Denied('附件不存在',404);
+        const bytes=readFileSync(meta.filePath);
+        const verifiedImg=meta.isImage?detectVerifiedImageMime(bytes):undefined;
+        if(verifiedImg){
+          res.writeHead(200,{'content-type':verifiedImg,'cache-control':'private, max-age=3600','x-content-type-options':'nosniff'});
+          res.end(bytes);return true;
+        }
+        const encoded=encodeURIComponent(meta.name);
+        res.writeHead(200,{
+          'content-type':'application/octet-stream',
+          'content-disposition':`attachment; filename="attachment"; filename*=UTF-8''${encoded}`,
+          'cache-control':'no-store',
+          'x-content-type-options':'nosniff',
+        });
+        res.end(bytes);return true;
+      }
       if(path==='/api/lab/worker-model'){
         adminOnly();
         if(req.method==='GET'){
@@ -668,6 +736,7 @@ export class LocalLab {
         this.app.store.db.prepare('DELETE FROM lab_sessions WHERE id=?').run(id);
         this.app.store.db.prepare('DELETE FROM lab_imports WHERE session_id=?').run(id);
         if(this.hasLiveMessagesTable())this.app.store.db.prepare('DELETE FROM live_messages WHERE session_id=?').run(id);
+        try{rmSync(join(this.uploadRoot,id),{recursive:true,force:true});}catch{/* ignore */}
         json(res,200,{deleted:true});return true;
       }
       if(action==='wake') {
@@ -689,6 +758,17 @@ export class LocalLab {
           nearbySelection={taskId:selection.taskId,index:selection.index};
           text=`查第 ${selection.index} 家排队`;
         }
+        const rawAttIds:unknown[]=Array.isArray(input.attachments)?input.attachments:[];
+        if(rawAttIds.length>MAX_ATTACHMENTS_PER_CHAT)throw new Error(`单条消息最多附加 ${MAX_ATTACHMENTS_PER_CHAT} 个文件`);
+        const resolvedAttachments=rawAttIds.map((aid:unknown)=>{
+          if(typeof aid!=='string'||!UPLOAD_ID_RE.test(aid))throw new Error('附件标识无效');
+          const meta=this.readUploadMeta(id,aid);
+          if(!meta)throw new Error('附件不存在或已失效，请重新上传');
+          return meta;
+        });
+        if((typeof text!=='string'||!text.trim()) && resolvedAttachments.length>0){
+          text=`请查看上传的文件：${resolvedAttachments.map(a=>a.name).join('、')}`;
+        }
         if(typeof text!=='string'||!text.trim()||text.length>6000)throw new Error('请输入6000字以内的指示');
         if (containsSensitivePreference(text)) { json(res,400,{error:privateInputNotice,privateInput:true});return true; }
         if(guest)this.countChat(guest);
@@ -696,9 +776,23 @@ export class LocalLab {
         const existing=this.app.store.getEventByExternalId(`lab:${id}`,input.clientId);
         const requestId=existing?.requestId ?? newRequestId();
         const context=messages.filter(m=>m.imported&&m.text!==privateInputNotice).slice(-20).map(m=>({role:m.role,content:m.text}));
+        for(const att of resolvedAttachments){
+          let snippet='';
+          if((att.mime.startsWith('text/')||TEXT_UPLOAD_EXT_RE.test(extname(att.name))) && att.size<=256*1024){
+            try{
+              const rawText=readFileSync(att.filePath,'utf8').slice(0,8000);
+              if(!rawText.includes('\u0000')&&!containsSensitivePreference(rawText)&&!looksLikePrivateIdentity(rawText)){
+                snippet=`\n文件内容摘录：\n${rawText}`;
+              }
+            }catch{/* ignore binary read */}
+          }
+          const loc=!guest?`，本机路径：${att.filePath}`:'';
+          context.push({role:'user',content:`[用户上传附件：${att.name}（${att.mime}，${att.size} 字节${loc}）]${snippet}`});
+        }
+        const publicAttachments=resolvedAttachments.map(a=>({id:a.id,name:a.name,mime:a.mime,size:a.size,isImage:a.isImage}));
         const hasPriorUserTurn=messages.some(m=>m.role==='user');
         const hasDialogueAnaphora=hasPriorUserTurn && /(?:这家|那家|刚才|上面|这个|那个|同上|它|换一家|再查|也是|改成|换成)/u.test(trimmed);
-        const canFastRoute=!guest && !nearbySelection && (this.app.ctx.router instanceof LlmRouter)
+        const canFastRoute=!guest && !nearbySelection && !resolvedAttachments.length && (this.app.ctx.router instanceof LlmRouter)
           && !this.unsettled(id) && !hasContinuationCue(trimmed) && !hasDialogueAnaphora;
         const runtime=canFastRoute ? this.app.control.routerContext().runtimeState?.() : undefined;
         const fastPayload=canFastRoute
@@ -708,7 +802,7 @@ export class LocalLab {
               preserveLabPresets: true,
             })
           : undefined;
-        const pending=this.app.control.ingest({source:`lab:${id}`,externalId:input.clientId,ownerId:this.app.config.owner.id,senderId:this.app.config.owner.id,kind:'dm',text:trimmed,requestId,payload:{conversationContext:context,...(!guest?{liveLookup:true}:{}),...(nearbySelection?{nearbySelection}:{}),...fastPayload}});
+        const pending=this.app.control.ingest({source:`lab:${id}`,externalId:input.clientId,ownerId:this.app.config.owner.id,senderId:this.app.config.owner.id,kind:'dm',text:trimmed,requestId,payload:{conversationContext:context,...(!guest?{liveLookup:true}:{}),...(nearbySelection?{nearbySelection}:{}),...(publicAttachments.length?{attachments:publicAttachments}:{}),...fastPayload}});
         this.app.store.db.prepare("UPDATE lab_sessions SET updated_at=?,title=CASE WHEN title=? THEN ? ELSE title END WHERE id=?").run(this.app.now().toISOString(),NEW_TITLE,trimmed.slice(0,32),id);
         void pending.catch(e=>this.app.control.log(`[${requestId}] 工作台路由失败：${e.message}`));
         res.setHeader('x-pa-request-id',requestId);json(res,202,{accepted:true,requestId});return true;

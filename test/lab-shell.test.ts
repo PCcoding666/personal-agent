@@ -423,7 +423,15 @@ test('/lab Worker 模型选择器立即切换真实执行模型并严格隔离�
   const initialSnap = (await f.request(f.url(id))).body;
   assert.equal(initialSnap.capabilities.liveDuplex, true);
   assert.equal(initialSnap.workerModels?.current, 'qwen4-max');
-  assert.ok(initialSnap.workerModels?.options.some((o: any) => o.id === 'kimi-k3.1-pro'));
+  assert.deepEqual(
+    initialSnap.workerModels?.options.map((o: any) => o.id),
+    ['qwen4-max', 'kimi-k3.1-pro', 'deepseek-v4.1-flash-1214'],
+  );
+
+  // 支持简写别名 deepseek-v4.1-1214 自动映射为百炼真实可用 ID deepseek-v4.1-flash-1214
+  const aliased = await f.request('/api/lab/worker-model', {model: 'deepseek-v4.1-1214'});
+  assert.equal(aliased.status, 200);
+  assert.equal(aliased.body.current, 'deepseek-v4.1-flash-1214');
 
   // 切换 Worker 模型后，下一条 mobile_task 立即拿到新模型
   const switched = await f.request('/api/lab/worker-model', {model: 'kimi-k3.1-pro'});
@@ -505,4 +513,81 @@ test('/lab 全双工模式支持同源嵌入、精确绑定当前对话并在对
   assert.deepEqual(userTexts, ['今天有什么安排？', '帮我记一下带充电器']);
   assert.ok(assistantTexts.includes('今天下午三点有个复盘。'));
   assert.ok(assistantTexts.includes('好的，已记下。'));
+});
+
+test('/lab 左下角加号文件上传校验图片魔数防 XSS、注入附件文本上下文并严格隔离访客会话', async t => {
+  const f = await fixture(t);
+  const sid = await f.session();
+
+  // 1. 合法 PNG 上传并可内联读取
+  const pngBytes = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), Buffer.alloc(24, 1)]);
+  const pngRes = await fetch(`${f.server.url}/api/lab/upload?sessionId=${sid}&name=${encodeURIComponent('截图.png')}`, {
+    method: 'POST',
+    headers: {'content-type': 'image/png'},
+    body: pngBytes,
+  });
+  assert.equal(pngRes.status, 201);
+  const pngMeta = await pngRes.json() as any;
+  assert.equal(pngMeta.isImage, true);
+  const getPng = await fetch(f.server.url + pngMeta.url);
+  assert.equal(getPng.status, 200);
+  assert.equal(getPng.headers.get('content-type'), 'image/png');
+  assert.equal(getPng.headers.get('x-content-type-options'), 'nosniff');
+
+  // 2. 伪装成 image/png 的 HTML/SVG 绝不按图片内联渲染，强制转为 attachment 下载防 XSS
+  const fakeImgRes = await fetch(`${f.server.url}/api/lab/upload?sessionId=${sid}&name=xss.png`, {
+    method: 'POST',
+    headers: {'content-type': 'image/png'},
+    body: Buffer.from('<script>alert(1)</script>'),
+  });
+  assert.equal(fakeImgRes.status, 201);
+  const fakeMeta = await fakeImgRes.json() as any;
+  assert.equal(fakeMeta.isImage, false);
+  const getFake = await fetch(f.server.url + fakeMeta.url);
+  assert.equal(getFake.headers.get('content-type'), 'application/octet-stream');
+  assert.match(getFake.headers.get('content-disposition') ?? '', /^attachment;/);
+
+  // 3. 文本附件随 chat 发送：对话气泡保留附件列表且将文件内容摘录注入 Router conversationContext
+  const noteRes = await fetch(`${f.server.url}/api/lab/upload?sessionId=${sid}&name=todo.md`, {
+    method: 'POST',
+    headers: {'content-type': 'text/markdown'},
+    body: Buffer.from('# 出行清单\n- 身份证\n- 充电宝'),
+  });
+  const noteMeta = await noteRes.json() as any;
+  let routedEvent: any;
+  f.app.ctx.router = {
+    decide: async ev => {
+      routedEvent = ev;
+      return {action: 'reply', text: '已读取你的出行清单。'};
+    },
+  };
+  const chatRes = await f.request(f.url(sid, 'chat'), {
+    text: '',
+    attachments: [pngMeta.id, noteMeta.id],
+    clientId: 'upload-chat-check-1',
+  });
+  assert.equal(chatRes.status, 202);
+  await f.app.control.idle();
+  const ctxText = JSON.stringify(routedEvent?.payload?.conversationContext ?? []);
+  assert.match(ctxText, /出行清单/);
+  assert.match(ctxText, /充电宝/);
+
+  const snap = (await f.request(f.url(sid))).body;
+  const firstUserMsg = snap.messages.find((m: any) => m.role === 'user');
+  assert.equal(firstUserMsg.attachments?.length, 2);
+  assert.equal(firstUserMsg.attachments[0].isImage, true);
+  assert.equal(firstUserMsg.attachments[1].name, 'todo.md');
+
+  // 4. 访客隔离：访客不能读取管理员会话的上传文件
+  const inv = f.app.control.access.createInvite({label: '上传隔离访客', perms: {task: true}});
+  const loginRes = await fetch(f.server.url + '/api/auth/login', {
+    method: 'POST',
+    headers: {'content-type': 'application/json', 'x-forwarded-for': '203.0.113.19', 'x-forwarded-proto': 'https'},
+    body: JSON.stringify({code: inv.code}),
+  });
+  const cookie = loginRes.headers.get('set-cookie')!.split(';')[0];
+  const guestGetAdminFile = await fetch(f.server.url + pngMeta.url, {
+    headers: {cookie, 'x-forwarded-for': '203.0.113.19', 'x-forwarded-proto': 'https'},
+  });
+  assert.equal(guestGetAdminFile.status, 404);
 });
