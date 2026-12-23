@@ -1,5 +1,6 @@
 import { personalRequest, importWeixin } from './lab-personal.ts';
 import { initHome, markSeen, results } from './lab-home.ts';
+import { polishTranscript } from './lab-voice-polish.ts';
 import { containsSensitivePreference } from '../core/preferences.ts';
 import { readFileSync, readdirSync, existsSync, mkdirSync, writeFileSync, renameSync, realpathSync, statSync, lstatSync } from 'node:fs';
 import { resolve, join, dirname, sep } from 'node:path';
@@ -29,7 +30,7 @@ const assets = new Map([
   ['personal.js','lab-personal.js'], ['personal.css','lab-personal.css'], ['shared.css','lab-shared.css'],
   ['workspace.js', 'lab-workspace.js'], ['conversation.js', 'lab-conversation.js'],
   ['detail.js', 'lab-detail.js'], ['workspace.css', 'lab-workspace.css'],
-  ['sessions.js', 'lab-sessions.js'], ['boot.js', 'lab-boot.js'],
+  ['sessions.js', 'lab-sessions.js'], ['boot.js', 'lab-boot.js'], ['voice.js', 'lab-voice.js'],
 ].map(([path, file]) => [`/lab/${path}`, {
   type: file.endsWith('.css') ? 'text/css' : 'text/javascript',
   content: readFileSync(new URL(file, import.meta.url), 'utf8'),
@@ -41,10 +42,27 @@ const protectedText=safeLabText;
 type Screen={bytes:Buffer;at:string;source:'device'|'worker'};
 class Denied extends Error {status:number;constructor(message:string,status=403){super(message);this.status=status;}}
 const CHAT_WINDOW_MS=10*60_000,CHAT_LIMIT=30,SESSION_LIMIT=100;
+const MAX_AUDIO_BYTES=1_800_000;
+const AUDIO_MIME_MAP:Record<string,string>={
+  'audio/webm':'audio/webm','audio/ogg':'audio/ogg','audio/opus':'audio/opus',
+  'audio/wav':'audio/wav','audio/wave':'audio/wav','audio/x-wav':'audio/wav',
+  'audio/mpeg':'audio/mpeg','audio/mp3':'audio/mpeg','audio/aac':'audio/aac',
+  'audio/flac':'audio/flac','audio/mp4':'audio/mp4','audio/m4a':'audio/mp4',
+};
 const json=(res:ServerResponse,status:number,value:unknown)=>{res.writeHead(status,{'content-type':'application/json; charset=utf-8','cache-control':'no-store'});res.end(JSON.stringify(value));};
 async function body(req:IncomingMessage):Promise<any> {
   let text='';for await(const chunk of req){text+=chunk;if(text.length>30_000)throw new Error('内容过长');}
   return JSON.parse(text||'{}');
+}
+async function rawBody(req:IncomingMessage,maxBytes:number):Promise<Buffer> {
+  const chunks:Buffer[]=[];let total=0;
+  for await(const chunk of req){
+    const buf=Buffer.isBuffer(chunk)?chunk:Buffer.from(chunk);
+    total+=buf.length;
+    if(total>maxBytes)throw new Denied('录音文件过大，请缩短录音时长',413);
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks,total);
 }
 const captureWithLock=`
 import fcntl, json, pathlib, subprocess, sys
@@ -74,15 +92,20 @@ export class LocalLab {
   private app:App;
   private capture:()=>Promise<Buffer>;
   private deviceBusy:()=>boolean;
+  private transcribeFn?:(audio:Buffer,mimeType:string)=>Promise<string>;
+  private polishFn?:(rawText:string)=>Promise<string>;
   private screen?:Screen;
   private screenFailedAt?:string;
   private capturePending?:Promise<Screen>;
   private screenEpoch=0;
   private guestChats=new Map<string,number[]>();
+  private guestTranscribes=new Map<string,number[]>();
   private artifactRoot:string;
   readonly controlFile:string;
-  constructor(app:App,capture?:()=>Promise<Buffer>,deviceBusy?:()=>boolean) {
+  constructor(app:App,capture?:()=>Promise<Buffer>,deviceBusy?:()=>boolean,transcribe?:(audio:Buffer,mimeType:string)=>Promise<string>,polish?:(rawText:string)=>Promise<string>) {
     this.app=app;
+    this.transcribeFn=transcribe;
+    this.polishFn=polish;
     initHome(app);
     this.deviceBusy=deviceBusy??(()=>{
       try{execFileSync(resolve(app.config.mobile.python),['-c',"import fcntl,pathlib; p=pathlib.Path.home()/'.local/state/personal-agent/mobile-device.lock'; p.parent.mkdir(parents=True,exist_ok=True); f=p.open('a'); fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)"],{timeout:1500,stdio:'ignore'});return false;}catch{return true;}
@@ -166,6 +189,29 @@ export class LocalLab {
     const now=Date.now(),recent=(this.guestChats.get(guest.id)??[]).filter(t=>t>now-CHAT_WINDOW_MS);
     if(recent.length>=CHAT_LIMIT)throw new Denied('发送太频繁，请稍后再试',429);
     this.guestChats.set(guest.id,[...recent,now]);
+  }
+  private countTranscribe(guest:Guest):void {
+    const now=Date.now(),recent=(this.guestTranscribes.get(guest.id)??[]).filter(t=>t>now-CHAT_WINDOW_MS);
+    if(recent.length>=CHAT_LIMIT)throw new Denied('语音识别太频繁，请稍后再试',429);
+    this.guestTranscribes.set(guest.id,[...recent,now]);
+  }
+  private asrTranscribe():((audio:Buffer,mimeType:string)=>Promise<string>)|undefined {
+    if(this.transcribeFn)return this.transcribeFn;
+    const model=this.app.ctx.models.get('dashscope');
+    if(!model?.transcribe)return undefined;
+    return (audio,mimeType)=>model.transcribe!(audio,mimeType,{model:this.app.config.asr?.model,timeoutMs:this.app.config.asr?.timeoutMs});
+  }
+  private async polishSpoken(rawText:string) {
+    if(this.app.config.asr?.polish===false)return {text:rawText.trim(),rawText:rawText.trim(),polished:false,polishEngine:'none' as const};
+    const textModel=this.app.ctx.models.get('dashscope')??this.app.ctx.models.get('deepseek');
+    const primaryModel=this.app.config.asr?.polishModel?.trim()||this.app.config.router.model;
+    return polishTranscript(rawText,{
+      model:textModel,
+      modelName:primaryModel,
+      fallbackModelName:primaryModel===this.app.config.router.model?this.app.config.worker.model:this.app.config.router.model,
+      timeoutMs:8_000,
+      customPolish:this.polishFn,
+    });
   }
   /** 失败或未完成的任务之后能做什么，以及当初的那条指令。只给本会话里的任务。 */
   private followUps(id:string,taskId:string,guest?:Guest):{task:FollowUpTask;instruction:string;options:FollowUpOption[]}|undefined {
@@ -330,7 +376,7 @@ export class LocalLab {
     const messages=this.sessionMessages(id,events);
     if(guest)for(const m of messages)delete m.previewImage;
     const view:any={session:{id:session.id,title:protectedText(session.title),created_at:session.created_at,updated_at:session.updated_at},messages,cases:this.app.control.cases.list(),tasks:tasks.map(t=>({id:t!.id,requestId:t!.requestId,title:protectedText(t!.title),state:t!.state,waitingFor:t!.waitingFor,result:protectedText(t!.result),waitReason:(t!.checkpoint as any)?.waitReason,canCancel:this.ownsTask(id,t!.id)&&!['done','failed','cancelled'].includes(t!.state)})),trace,runs:runs.filter(r=>traceIds.has(r.traceId)),approvals,phone,
-      ...labStatus(this.app,id,new Set(tasks.map(t=>t!.id)),phone,runs,messages,guest),capabilities:{mobile:!!this.app.config.mobile.enabled,computer:!!this.app.config.computer?.enabled&&!guest,query:true,privateForm:true,submitBooking:false,queueTicket:false,cancelTicket:false},localOnly:true};
+      ...labStatus(this.app,id,new Set(tasks.map(t=>t!.id)),phone,runs,messages,guest),capabilities:{mobile:!!this.app.config.mobile.enabled,computer:!!this.app.config.computer?.enabled&&!guest,voiceAsr:Boolean(this.asrTranscribe()),query:true,privateForm:true,submitBooking:false,queueTicket:false,cancelTicket:false},localOnly:true};
     // 失败或未完成的任务卡片上的「重试」「换一种方式」「改一下再发」；管理员视图同时附带智能挑选的关键截图画廊。
     const galleryByTrace=new Map<string,any[]>();
     if(!guest){
@@ -431,6 +477,33 @@ export class LocalLab {
           db.exec('COMMIT');
         }catch(error){db.exec('ROLLBACK');throw error;}
         json(res,201,{id,imported:seed.length});return true;
+      }
+      if(path==='/api/lab/transcribe'){
+        if(req.method!=='POST'){json(res,405,{error:'方法不支持'});return true;}
+        if(guest){this.requireTaskPerm(guest);this.countTranscribe(guest);}
+        const rawMime=String(req.headers['content-type']??'').split(';')[0].trim().toLowerCase();
+        const mimeType=AUDIO_MIME_MAP[rawMime];
+        if(!mimeType){json(res,400,{error:'不支持的音频格式'});return true;}
+        const transcribe=this.asrTranscribe();
+        if(!transcribe){json(res,503,{error:'服务端语音识别未配置（缺少 DASHSCOPE_API_KEY）',fallback:'browser'});return true;}
+        const audio=await rawBody(req,MAX_AUDIO_BYTES);
+        if(!audio.length){json(res,400,{error:'录音内容为空'});return true;}
+        try{
+          const rawText=(await transcribe(audio,mimeType)).trim();
+          const result=await this.polishSpoken(rawText);
+          json(res,200,{...result,engine:'dashscope'});return true;
+        }catch(err){
+          const message=guest?'语音识别暂时不可用，请稍后重试':(err as Error).message||'语音识别失败';
+          json(res,502,{error:message});return true;
+        }
+      }
+      if(path==='/api/lab/polish'){
+        if(req.method!=='POST'){json(res,405,{error:'方法不支持'});return true;}
+        if(guest){this.requireTaskPerm(guest);this.countTranscribe(guest);}
+        const input=await body(req);
+        if(typeof input.text!=='string'||input.text.length>6000){json(res,400,{error:'需要 6000 字以内的语音文本'});return true;}
+        const result=await this.polishSpoken(input.text);
+        json(res,200,result);return true;
       }
       if(path==='/api/lab/private-profile/request' && req.method==='POST'){
         adminOnly();

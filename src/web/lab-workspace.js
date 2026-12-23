@@ -3,6 +3,7 @@ import {createHome,storage,setBadge,draftAllowed,storeDraft,readDraft} from './h
 import {createConversation} from './conversation.js';
 import {createTaskDetail} from './detail.js';
 import {untouched, matchSessions, groupSessions, greeting} from './sessions.js';
+import {createVoiceInput, mergeTranscript} from './voice.js';
 
 const $ = id => document.getElementById(id);
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -34,6 +35,7 @@ let screenUrl, screenEpoch=0, screenBusy=false, panel='', openedView='chat', ses
 let viewerIdentity,lastSync,offline=false,initialized=false,connectionEpoch=0,viewerRole,firstLanding=true;
 let polling, again=false, lastConnectionError='';
 let sessionRows=[], query='', menuFor, renaming, creating=false, deleting=false;
+let lastVoicePolish=null;
 const root=document.documentElement, drawer=$('drawer');
 const narrow=matchMedia('(max-width:760px)'), wide=matchMedia('(min-width:1100px)');
 const mac=/Mac|iPhone|iPad/.test(navigator.platform);
@@ -56,6 +58,37 @@ const conversation=createConversation({inquiryDock:$('inquiry-dock'),isFresh:()=
     await refresh();
   },messages:$('messages'),inbox:$('inbox-list'),status,names,why,
   onDetails:openDetails,onOpenTask:openTask,onAction:act,onEdit:editInstruction,onError:showError});
+function clearVoicePolish(){
+  lastVoicePolish=null;
+  $('voice-raw').hidden=true;
+}
+const voice=createVoiceInput({
+  compose:$('compose'),button:$('voice'),bar:$('voice-bar'),wave:$('voice-wave'),
+  timer:$('voice-timer'),cancelButton:$('voice-cancel'),doneButton:$('voice-done'),
+  isOnline:()=>fresh&&!offline&&navigator.onLine,
+  hasServerAsr:()=>Boolean(snapshot?.capabilities?.voiceAsr),
+  canUse:()=>!document.body.classList.contains('readonly')&&snapshot?.viewer?.perms?.task!==false,
+  getSessionId:()=>sessionId,
+  onTranscript:({text,rawText,polished})=>{
+    const input=$('input');
+    const merged=mergeTranscript(input.value,text,input.selectionStart,input.selectionEnd);
+    input.value=merged.value;
+    fitInput();rememberDraft();
+    input.focus();
+    input.setSelectionRange(merged.cursor,merged.cursor);
+    if(polished&&rawText&&rawText!==text){
+      lastVoicePolish={rawText,polishedText:text,rangeStart:merged.rangeStart,rangeEnd:merged.rangeEnd};
+      $('voice-raw').hidden=false;
+    }else clearVoicePolish();
+    syncAvailability();
+  },
+  onError:showError,
+  onStateChange:next=>{
+    if(next==='recording'){clearErrors();clearVoicePolish();}
+    else if(next==='idle'){$('input').focus();fitInput();}
+    syncAvailability();
+  },
+});
 // 「改一下再发」：把原指令放回输入框，不覆盖已经写了一半的内容。
 function editInstruction(text) {
   const input=$('input');
@@ -102,7 +135,7 @@ function hideScreen(text) {
   $('phone-empty').textContent=text;$('screen-time').textContent='';
 }
 function showView(view) {
-  firstLanding=false;openedView=view;closePanel();clearErrors();toggleNav(false);
+  firstLanding=false;openedView=view;if(view!=='chat')voice.cancel();closePanel();clearErrors();toggleNav(false);
   $('chat-view').hidden=view!=='chat';$('inbox-view').hidden=view!=='inbox';
   $('results-view').hidden=view!=='results';$('settings').hidden=view!=='personal';
   $('title').hidden=view!=='chat';$('inbox-title').hidden=$('back-chat').hidden=view==='chat';
@@ -157,6 +190,7 @@ function markNewChat() {
 }
 function setSession(id) {
   if(id===sessionId)return;
+  voice.cancel();clearVoicePolish();
   if(sessionId)rememberDraft();
   generation++;sessionId=id;snapshot=undefined;fresh=false;sessionsSignature='';conversation.clear();
   const saved=readDraft(id);
@@ -382,9 +416,11 @@ function syncAvailability() {
   const label=fresh?'在线':offline?'离线':'连接中';
   if($('service-status').textContent!==label)$('service-status').textContent=label;
   $('service-status').dataset.stale=!fresh;
-  $('send').disabled=!fresh||sending||snapshot?.viewer?.perms?.task===false;
+  $('send').disabled=!fresh||sending||voice.state()!=='idle'||snapshot?.viewer?.perms?.task===false;
   $('send').title=sendLabel;$('send').setAttribute('aria-label',sendLabel);
-  $('input-hint').textContent=sending?'正在发送…':fresh?'Enter 发送 · Shift + Enter 换行':snapshot?'连接中断，正在重连…':'正在连接服务…';
+  const voiceHint=voice.hintText();
+  $('input-hint').textContent=voiceHint||(sending?'正在发送…':lastVoicePolish?'已去除口水词 · Enter 发送':fresh?'Enter 发送 · Shift + Enter 换行':snapshot?'连接中断，正在重连…':'正在连接服务…');
+  voice.sync();
   $('open-phone').disabled=!fresh;
   if(!fresh){$('pause').disabled=true;$('resume').disabled=true;$('wake').disabled=true;}
 }
@@ -511,9 +547,10 @@ function reconcileChat(data){
 $('compose').onsubmit=async event=>{
   event.preventDefault();
   const origin=sessionId;
-  if(!fresh||!origin||sendingSessions.has(origin))return;
+  if(!fresh||!origin||sendingSessions.has(origin)||voice.state()!=='idle')return;
   const text=$('input').value.trim();
   if(!text)return;
+  clearVoicePolish();
   const pending=pendingChats.get(origin);
   if(pending?.unknown)return;
   const id=pending?.text===text?pending.id:crypto.randomUUID();
@@ -532,7 +569,21 @@ $('compose').onsubmit=async event=>{
   finally{if(sendingSessions.get(origin)===id)sendingSessions.delete(origin);syncAvailability();}
 };
 $('input').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing&&e.keyCode!==229){e.preventDefault();$('compose').requestSubmit();}};
-$('input').addEventListener('input',()=>{fitInput();rememberDraft();});
+$('input').addEventListener('input',()=>{if(lastVoicePolish){clearVoicePolish();syncAvailability();}fitInput();rememberDraft();});
+$('voice-raw').onclick=()=>{
+  if(!lastVoicePolish)return;
+  const input=$('input'), {rawText,polishedText,rangeStart,rangeEnd}=lastVoicePolish;
+  const val=input.value;
+  if(val.slice(rangeStart,rangeEnd)===polishedText){
+    input.value=val.slice(0,rangeStart)+rawText+val.slice(rangeEnd);
+    const end=rangeStart+rawText.length;
+    input.setSelectionRange(end,end);
+  }else{
+    input.value=rawText;
+    input.setSelectionRange(rawText.length,rawText.length);
+  }
+  clearVoicePolish();fitInput();rememberDraft();syncAvailability();input.focus();
+};
 addEventListener('resize',fitInput);
 $('new').onclick=$('quick-new').onclick=()=>void newChat();
 $('import').onclick=()=>{if(!fresh||viewerRole!=='admin')return;showView('personal');void personal.importWeixin().catch(showError);};
@@ -610,7 +661,8 @@ document.addEventListener('keydown',e=>{
     if(!navOpen()) toggleNav(narrow.matches?true:undefined);
     $('session-search').focus();$('session-search').select();
   } else if(e.key==='Escape') {
-    if(menuFor) closeMenu();
+    if(voice.state()==='recording'){e.preventDefault();voice.cancel();}
+    else if(menuFor) closeMenu();
     else if(drawer.matches(':modal')) return;
     // A docked panel closes on Escape, except when the key belongs to a text field outside it.
     else if(drawer.open&&(drawer.contains(e.target)||!e.target.closest?.('input,textarea'))) closePanel();
@@ -646,7 +698,7 @@ for(const action of ['pause','resume','wake']) $(action).onclick=async()=>{
 };
 $('refresh-screen').onclick=getScreen;
 document.addEventListener('visibilitychange',()=>{
-  if(document.hidden){if(viewerRole==='guest')document.body.inert=true;connectionEpoch++;fresh=false;syncAvailability();hideScreen('等待读取最新画面');}
+  if(document.hidden){voice.cancel();if(viewerRole==='guest')document.body.inert=true;connectionEpoch++;fresh=false;syncAvailability();hideScreen('等待读取最新画面');}
   else void refresh().then(getScreen);
 });
 addEventListener('offline',disconnected);

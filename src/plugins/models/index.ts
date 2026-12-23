@@ -143,6 +143,80 @@ export class OpenAICompatibleModel implements ModelProvider {
     const data = (await res.json()) as any;
     return data.choices?.[0]?.message?.content ?? '';
   }
+
+  async transcribe(audio: Buffer, mimeType: string, opts?: { model?: string; timeoutMs?: number }): Promise<string> {
+    const isTokenPlan = /token-plan/i.test(this.baseUrl);
+    const requested = opts?.model?.trim();
+    const model = !requested || requested === 'auto'
+      ? (isTokenPlan ? 'qwen-audio-3.0-asr-flash' : 'qwen3-asr-flash')
+      : requested;
+    const timeoutMs = Number.isFinite(opts?.timeoutMs) && opts!.timeoutMs! >= 1000 ? opts!.timeoutMs! : 30_000;
+    const baseMime = mimeType.split(';')[0].trim().toLowerCase() || 'audio/webm';
+    const dataUri = `data:${baseMime};base64,${audio.toString('base64')}`;
+    const useNativeDashscope = isTokenPlan || /^(?:qwen-audio-|fun-asr)/i.test(model);
+    const formatMap: Record<string, string> = {
+      'audio/webm': 'webm', 'audio/ogg': 'ogg', 'audio/opus': 'opus', 'audio/wav': 'wav',
+      'audio/wave': 'wav', 'audio/x-wav': 'wav', 'audio/mpeg': 'mp3', 'audio/mp3': 'mp3',
+      'audio/mp4': 'm4a', 'audio/m4a': 'm4a', 'audio/aac': 'aac', 'audio/flac': 'flac',
+    };
+    const url = useNativeDashscope
+      ? new URL('/api/v1/services/aigc/multimodal-generation/generation', this.baseUrl).href
+      : `${this.baseUrl.replace(/\/$/, '')}/chat/completions`;
+    const headers: Record<string, string> = {
+      'content-type': 'application/json',
+      authorization: `Bearer ${this.apiKey}`,
+      ...(useNativeDashscope ? { 'X-DashScope-SSE': 'disable' } : {}),
+    };
+    const body = useNativeDashscope
+      ? {
+          model,
+          input: { messages: [{ role: 'user', content: [{ type: 'input_audio', input_audio: { data: dataUri } }] }] },
+          parameters: { format: formatMap[baseMime] ?? 'webm' },
+        }
+      : {
+          model,
+          messages: [{ role: 'user', content: [{ type: 'input_audio', input_audio: { data: dataUri } }] }],
+          stream: false,
+          asr_options: { enable_itn: true },
+        };
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        method: 'POST',
+        signal: AbortSignal.timeout(timeoutMs),
+        headers,
+        body: JSON.stringify(body),
+      });
+    } catch (error) {
+      if (isTimeout(error)) throw new Error('语音识别超时，请缩短录音或稍后重试');
+      throw new Error('语音识别服务连接失败，请稍后重试');
+    }
+    if (!res.ok) {
+      const detail = await errorDetail(res, this.apiKey);
+      // Token Plan 在纯静音或极短无效音频时会返回 HTTP 400 空 JSON `{}`，按未识别到语音处理。
+      if (useNativeDashscope && res.status === 400 && (!detail || detail === '{}')) return '';
+      if (res.status === 401 || res.status === 403) throw new Error('语音识别服务鉴权失败或无权限，请检查百炼 API Key');
+      if (res.status === 429) throw new Error('语音识别请求过于频繁，请稍后重试');
+      throw new Error(`语音识别失败（HTTP ${res.status}${detail ? '：' + detail : ''}）`);
+    }
+    const data = (await res.json()) as any;
+    if (useNativeDashscope) {
+      const text = data.output?.text ?? data.text ?? data.output?.sentence?.text ?? data.sentence?.text;
+      if (typeof text === 'string') return text.trim();
+      const nativeContent = data.output?.choices?.[0]?.message?.content;
+      if (typeof nativeContent === 'string') return nativeContent.trim();
+      if (Array.isArray(nativeContent)) {
+        return nativeContent.map((part: any) => (typeof part?.text === 'string' ? part.text : '')).join('').trim();
+      }
+      return '';
+    }
+    const content = data.choices?.[0]?.message?.content;
+    if (typeof content === 'string') return content.trim();
+    if (Array.isArray(content)) {
+      return content.map((part: any) => (typeof part?.text === 'string' ? part.text : '')).join('').trim();
+    }
+    return '';
+  }
 }
 
 export interface SearchOptions { fallbackModel?: string; timeoutMs?: number }

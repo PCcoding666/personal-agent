@@ -29,6 +29,7 @@ export interface AppConfig {
     maxToolChars: number; // 单条工具调用 / 结果入库上限
   };
   router: { provider: string; model: string };
+  asr?: { model: string; polishModel?: string; polish?: boolean; timeoutMs?: number };
   worker: {
     runtime: string;
     provider: string; // 内置千问执行器用的模型提供方；auto：有 DASHSCOPE_API_KEY 用 dashscope
@@ -94,6 +95,7 @@ export const DEFAULT_CONFIG: AppConfig = {
     maxToolChars: 1200,
   },
   router: { provider: 'auto', model: 'qwen-plus' }, // auto：有 DASHSCOPE_API_KEY 用千问，否则用离线规则版
+  asr: { model: 'auto', polish: true, timeoutMs: 30_000 },
   worker: { runtime: 'builtin', provider: 'auto', model: 'qwen-plus', maxConcurrent: 3 },
   channel: 'auto',
   weixin: { enabled: 'auto', tokenSource: 'own' },

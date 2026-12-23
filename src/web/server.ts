@@ -42,9 +42,9 @@ function weixinStatus(app: App): { bound: boolean; status?: string; lastPollAt?:
   return w ? { bound: !!w.bound, status: w.status, lastPollAt: w.lastPollAt, lastError: w.lastError } : { bound: false };
 }
 
-export function startWeb(app: App, port: number, opts: {captureScreen?:()=>Promise<Buffer>;deviceBusy?:()=>boolean;live?:LivePageOptions} = {}): Promise<{ url: string; adminToken: string; publicUrl?: string; close(): void }> {
+export function startWeb(app: App, port: number, opts: {captureScreen?:()=>Promise<Buffer>;deviceBusy?:()=>boolean;live?:LivePageOptions;transcribe?:(audio:Buffer,mimeType:string)=>Promise<string>;polish?:(rawText:string)=>Promise<string>} = {}): Promise<{ url: string; adminToken: string; publicUrl?: string; close(): void }> {
   const { control, store } = app;
-  const lab=new LocalLab(app,opts.captureScreen,opts.deviceBusy);
+  const lab=new LocalLab(app,opts.captureScreen,opts.deviceBusy,opts.transcribe,opts.polish);
   const liveWorkbench=new LiveWorkbench(app,{captureScreen:opts.captureScreen,...opts.live});
   const taskTraces=new TaskTraces(app);
   const adminToken=randomBytes(32).toString('base64url'); // 每次启动换一个，只写进 0600 的 data/server.json 给本机命令行用
