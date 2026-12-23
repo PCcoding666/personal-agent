@@ -1,5 +1,7 @@
 <div align="center">
 
+**简体中文** · [English](README.en.md)
+
 # Personal Agent
 
 **只服务本人的全栈个人 AI 助手 —— 全双工实时语音 · 跨 10 大编码助手统一记忆 · 后台虚拟屏操控安卓真机 · 云端 Linux 桌面 · 微信 / Web 工作台**
