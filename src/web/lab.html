@@ -24,6 +24,8 @@
       <symbol id="i-pulse" viewBox="0 0 24 24"><path d="M3 12h4l2.5-6 4.5 12 2.5-6H21"/></symbol>
       <symbol id="i-more" viewBox="0 0 24 24"><g fill="currentColor" stroke="none"><circle cx="6" cy="12" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="18" cy="12" r="1.5"/></g></symbol>
       <symbol id="i-send" viewBox="0 0 24 24"><path d="M12 19V6M6.5 11.5 12 6l5.5 5.5"/></symbol>
+      <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3.5M9 21.5h6"/></symbol>
+      <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5 10 17.5 19 7"/></symbol>
       <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
       <symbol id="i-theme" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 0 0 16z" fill="currentColor" stroke="none"/></symbol>
       <symbol id="i-history" viewBox="0 0 24 24"><path d="M4.5 12a7.5 7.5 0 1 0 2.4-5.5"/><path d="M4.5 4.5v3.8h3.8"/><path d="M12 8.2v4.1l2.8 1.6"/></symbol>
@@ -73,10 +75,20 @@
         <div id="messages" aria-label="对话与任务"></div>
         <div id="inquiry-dock" hidden></div>
         <footer class="composer">
-          <form id="compose">
+          <form id="compose" data-voice="idle">
             <textarea id="input" rows="1" maxlength="6000" aria-label="给 PA 的指示" placeholder="告诉 PA 要做什么…" required></textarea>
-            <div class="input-bottom"><span id="input-hint" class="hint">Enter 发送 · Shift + Enter 换行</span><button id="send" class="send" aria-label="发送" title="发送"><svg class="i" aria-hidden="true"><use href="#i-send"/></svg></button></div>
+            <div id="voice-bar" class="voice-bar" hidden>
+              <canvas id="voice-wave" class="voice-wave" aria-hidden="true"></canvas>
+              <span id="voice-timer" class="voice-timer" role="status" aria-live="polite">0:00</span>
+              <button id="voice-cancel" type="button" class="voice-action" aria-label="取消录音" title="取消录音（Esc）"><svg class="i" aria-hidden="true"><use href="#i-close"/></svg></button>
+              <button id="voice-done" type="button" class="voice-action voice-done" aria-label="完成录音并转写" title="完成并转写"><svg class="i" aria-hidden="true"><use href="#i-check"/></svg></button>
+            </div>
+            <div class="input-actions">
+              <button id="voice" type="button" class="voice-btn" aria-label="语音输入" aria-pressed="false" title="语音输入"><svg class="i" aria-hidden="true"><use href="#i-mic"/></svg></button>
+              <button id="send" class="send" aria-label="发送" title="发送"><svg class="i" aria-hidden="true"><use href="#i-send"/></svg></button>
+            </div>
           </form>
+          <div class="compose-meta"><span id="input-hint" class="hint">Enter 发送 · Shift + Enter 换行</span><button id="voice-raw" type="button" class="voice-raw" hidden>恢复原文</button></div>
           <div id="starters" role="group" aria-label="示例指示" hidden>
             <button type="button">帮我列一份周末出行清单</button>
             <button data-mobile type="button" hidden>查一下附近的粤菜</button>
