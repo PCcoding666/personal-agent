@@ -56,6 +56,7 @@ export function writeActionLabel(action: MobileWriteAction): string {
 
 export interface MobileRequest extends Omit<MobileOptions, 'run'> {
   liveLookup?: true;
+  mainScreenResume?: true;
   traceId?: string;
   requestId?: string;
   goal: string;
@@ -165,6 +166,7 @@ export interface MobileWaitContext {
 
 export interface MobileResult {
   transport?: 'usb' | 'network_adb' | 'portal';
+  handedOver?: boolean;
   status: 'preview_ready' | 'action_completed' | 'incomplete' | 'blocked' | 'error' | 'ready' | 'waiting_user' | 'ticket_taken' | 'device_busy';
   summary: string;
   artifactDir: string;
@@ -380,6 +382,7 @@ export async function runMobile(request: MobileRequest, progress?: (text: string
           result.unlockBeforeLaunch=raw.unlockBeforeLaunch===true;
         }
         if(['human_verification','manual_takeover','registration_choice','registration_form','private_input','private_review'].includes(raw.waitReason))result.waitReason=raw.waitReason;
+        if (raw.handedOver === true && result.status === 'waiting_user') result.handedOver = true;
         if (!privateWait && !onPrivateScreen && result.status === 'waiting_user') {
           if (typeof raw.pausedApp === 'string' && raw.pausedApp.trim()) {
             result.pausedApp = redact(raw.pausedApp.trim()).slice(0, 40);

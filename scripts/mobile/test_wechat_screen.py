@@ -44,11 +44,11 @@ class WechatScreenTests(unittest.TestCase):
     def test_only_wechat_uses_the_large_display(self):
         with patch.dict(os.environ, {}, clear=True):
             wechat = vd.VirtualDisplay('fixture', 'display.log', package=WX)
-            self.assertEqual(wechat.size, '1600x2900/480')
+            self.assertEqual(wechat.size, '1220x2712/480')
             self.assertEqual(wechat.video_max_size, 1920)
             for package in (None, WX+'.other', 'com.autonavi.minimap'):
                 display = vd.VirtualDisplay('fixture', 'display.log', package=package)
-                self.assertEqual(display.size, '540x1200/195')
+                self.assertEqual(display.size, '610x1356/240')
                 self.assertIsNone(display.video_max_size)
 
     def test_geometry_precedence_and_validation(self):

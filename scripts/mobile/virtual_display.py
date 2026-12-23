@@ -97,14 +97,28 @@ class DisplayFocusLost(RuntimeError):
 
 
 def is_black_screenshot(png_bytes):
-    """Return True when a valid PNG screenshot is completely black (RGB max == 0)."""
+    """Return True when a valid PNG screenshot is blacked out by SurfaceFlinger FLAG_SECURE.
+
+    Covers both pure-black virtual-display frames (RGB max == 0) and main-display FLAG_SECURE
+    blackouts where Android still composites the top status bar, bottom gesture bar, or edge
+    floating accessibility button over a >=99% pure-(0,0,0) app interior (dark-mode UIs like
+    WeChat use #111111/#191919 rather than (0,0,0) and have ~0% exact-zero pixels).
+    """
     if not png_bytes or not png_bytes.startswith(b'\x89PNG'):
         return False
     try:
         from PIL import Image
         im = Image.open(io.BytesIO(png_bytes)).convert('RGB')
         ext = im.getextrema()
-        return all(hi == 0 for _, hi in ext)
+        if all(hi == 0 for _, hi in ext):
+            return True
+        w, h = im.size
+        if w >= 200 and h >= 200:
+            body = im.crop((int(w * 0.10), int(h * 0.08), int(w * 0.90), int(h * 0.92)))
+            raw = body.resize((64, 64), Image.Resampling.NEAREST).tobytes()
+            zero_count = sum(1 for i in range(0, len(raw), 3) if raw[i] == 0 and raw[i + 1] == 0 and raw[i + 2] == 0)
+            return (zero_count / 4096) >= 0.99
+        return False
     except Exception:
         return False
 
@@ -112,7 +126,7 @@ def is_black_screenshot(png_bytes):
 class VirtualFrameHealth:
     """Self-heal a bounced virtual-display window once and stop after two consecutive black frames."""
 
-    def __init__(self, driver, latch, *, package, is_opaque, is_protected, takeover_cls, sleep=asyncio.sleep):
+    def __init__(self, driver, latch, *, package, is_opaque, is_protected, takeover_cls, sleep=asyncio.sleep, on_virtual=True):
         self.driver = driver
         self.latch = latch
         self.package = package
@@ -120,6 +134,7 @@ class VirtualFrameHealth:
         self.is_protected = is_protected
         self.takeover_cls = takeover_cls
         self.sleep = sleep
+        self.on_virtual = on_virtual
         self.consecutive_black_frames = 0
 
     async def inspect(self, shot, *, recapture, for_model=False):
@@ -143,9 +158,12 @@ class VirtualFrameHealth:
 
     def enforce(self):
         if self.consecutive_black_frames >= 2:
-            self.latch.fail(self.takeover_cls(
+            msg = (
                 '后台虚拟屏连续返回黑屏（窗口受系统防截屏保护或被主屏抢占），已停止盲操作。请先解锁手机在主屏查看或确认后重试。'
-            ))
+                if self.on_virtual else
+                '手机主屏上的目标应用仍受系统防截屏保护（如处于电话通话中、开启了系统屏幕共享防护或应用残留防截屏锁），画面全黑且无障碍节点为空，已停止盲操作。请结束通话或在后台彻底关闭重开该应用后再试。'
+            )
+            self.latch.fail(self.takeover_cls(msg))
 
 
 def parse_new_display(log_text):
@@ -189,10 +207,10 @@ def scrcpy_server(scrcpy='scrcpy'):
     return version[1], jar
 
 
-DEFAULT_VIRTUAL_DISPLAY_SIZE = '540x1200/195'
-# On the Redmi, WeChat clipped conversation names even at a 1220px width.
-# Keep the low-bandwidth default for other apps.
-WECHAT_DISPLAY_SIZE = '1600x2900/480'
+# Exact 0.5x and 1.0x of the Redmi physical panel (1220x2712 @ 480dpi = w407dp x h904dp, 9:20 aspect):
+# preserves identical layout proportions and avoids crossing Android's sw480dp foldable header threshold.
+DEFAULT_VIRTUAL_DISPLAY_SIZE = '610x1356/240'
+WECHAT_DISPLAY_SIZE = '1220x2712/480'
 VIRTUAL_DISPLAY_SIZE_RE = re.compile(r'^([1-9]\d{2,3})x([1-9]\d{2,3})/([1-9]\d{1,2})$', re.ASCII)
 
 

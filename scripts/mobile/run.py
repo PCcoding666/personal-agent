@@ -1521,10 +1521,20 @@ async def execute(req, trace=None):
     if device.startswith(('http://', 'https://')):
         driver = portal_driver(device, token_file=req.get('tokenFile'), **({'timeout': 5} if auto else {}))
     else:
-        driver = (display_driver_class(AndroidDriver) if virtual else AndroidDriver)(serial=device, use_tcp=True, portal_mode='required')
         from async_adbutils import adb
         from mobilerun_core_local.driver.android.portal import portal_ime_id, PORTAL_PACKAGE_NAME
-        keyboard = KeyboardRestore(await adb.device(serial=device), portal_ime_id(PORTAL_PACKAGE_NAME))
+        from virtual_display import PORTAL_TCP_NO_LISTEN, PORTAL_TCP_PROBE_CMD
+        adb_dev = await adb.device(serial=device)
+        use_tcp = True
+        if not virtual:
+            try:
+                tcp_probe = await asyncio.wait_for(adb_dev.shell(PORTAL_TCP_PROBE_CMD), timeout=3)
+                if PORTAL_TCP_NO_LISTEN in str(tcp_probe or ''):
+                    use_tcp = False
+            except Exception:
+                pass
+        driver = (display_driver_class(AndroidDriver) if virtual else AndroidDriver)(serial=device, use_tcp=use_tcp, portal_mode='required')
+        keyboard = KeyboardRestore(adb_dev, portal_ime_id(PORTAL_PACKAGE_NAME))
     try:
         if keyboard is None:
             try:
@@ -1571,7 +1581,12 @@ async def execute(req, trace=None):
         with trace.span("device_connect","check_lock"):
             # The hidden display keeps running while the phone is locked (verified 2026-11-18 on the Redmi).
             if virtual_screen is None:
-                await require_unlocked(driver, trace, allow_unlock_wait=nearby, before_launch=True)
+                if write_action == 'send_wechat_message' or req.get('mainScreenResume') is True:
+                    state = await screen_lock_state(driver, trace)
+                    if state in ('locked', 'screen_off'):
+                        raise ManualTakeover('微信聊天受系统防截屏保护（或页面已移交手机主屏），需在解锁的主屏执行。请先点亮并解锁手机，再点继续。手机尚未执行任何操作。')
+                else:
+                    await require_unlocked(driver, trace, allow_unlock_wait=nearby, before_launch=True)
             latch.ensure()
         if nearby:
             from nearby_restaurants import search_nearby
@@ -1682,7 +1697,7 @@ async def execute(req, trace=None):
         ocr_frame = None
         ocr_rows = []
         frame_health = None
-        if virtual_screen is not None:
+        if virtual_screen is not None or package == 'com.tencent.mm':
             frame_health = VirtualFrameHealth(
                 driver,
                 latch,
@@ -1690,6 +1705,7 @@ async def execute(req, trace=None):
                 is_opaque=lambda: package == 'com.tencent.mm' or not ((provider.last_raw_tree or {}).get('a11y_tree') or {}).get('children'),
                 is_protected=lambda: provider.private_input.protected or (root / 'private-evidence').exists(),
                 takeover_cls=ManualTakeover,
+                on_virtual=virtual_screen is not None,
             )
             screenshot_cache.on_raw_frame = frame_health.inspect
 
