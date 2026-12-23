@@ -1,12 +1,17 @@
-// 打电话任务（phone_call）：调用本地 voice-bot 电话桥接 HTTP 接口（POST /calls、GET /calls/:id）。
-// 流程：整理拨打计划 → 审批（与计划绑定）→ 登记操作（重启后不重拨）→ POST /calls → 定时查 GET /calls/{id} → 回报结论。
+// 打电话任务（phone_call）：支持 voice-bot（POST /calls、GET /calls/:id）与 ai-caller 蓝牙 HFP 网关（/v1/conversations）。
+// 流程：整理拨打计划 → 审批（与计划绑定）→ 登记操作（重启后不重拨）→ 发起拨号 → 定时查状态 → 回报结论。
 import { createHash } from 'node:crypto';
 import type { WorkerTools } from '../../core/plugin.ts';
 import type { Task, WorkerOutcome } from '../../core/types.ts';
 
+export type PhoneBackend = 'voice-bot' | 'ai-caller';
+
 export interface PhoneOptions {
-  baseUrl: string; // voice-bot bridge.py 的地址
-  dialer?: string; // mock / redmi / sip；留空用服务端默认
+  baseUrl: string; // voice-bot bridge.py 或 ai-caller 网关地址
+  backend?: PhoneBackend; // 默认 voice-bot；设为 ai-caller 走蓝牙 HFP 网关
+  dialer?: string; // voice-bot 线路：mock / redmi / sip；留空用服务端默认
+  device?: string; // ai-caller 已配对手机的蓝牙地址或名称；留空自动选唯一已连接/已配对手机
+  voice?: string; // ai-caller 可选 AI 音色
   pollSec: number;
   maxMinutes: number; // 超过这个时间还没结果就放弃
   fetch?: typeof fetch;
@@ -34,8 +39,31 @@ export interface PhoneCheckpoint {
   startedAt?: string;
 }
 
+export interface AiCallerDevice {
+  address: string;
+  name?: string | null;
+  paired?: boolean;
+  connected?: boolean;
+  hfp?: boolean;
+  recovering?: boolean;
+}
+
+export interface AiCallerTranscriptEvent {
+  role?: string;
+  text?: string;
+}
+
 const PHONE_RE = /^\+?\d{3,15}$/;
 const PHONE_IN_TEXT = /\+?\d[\d\s-]{6,}\d/;
+const AI_CALLER_LIVE_STATES = new Set(['dialing', 'answering', 'starting', 'active', 'ending']);
+const AI_CALLER_RETRY_CODES = new Set(['line_busy', 'line_recovering', 'device_recovering']);
+// 这些 503 均在拨号前由 ai-caller 预检拦截，确定尚未发出真实呼叫，可安全标记失败而非 unknown。
+const AI_CALLER_PREDIAL_503_CODES = new Set([
+  'ai_provider_not_configured',
+  'ai_model_unavailable',
+  'install_server_ai_dependencies',
+  'server_stopping',
+]);
 
 /** 把用户对"还缺什么"的回答并入参数：号码 → phone；其余文字 → goal（还没有目的时）或 extra。参数变了就重建计划。 */
 export function applyAnswers(cp: PhoneCheckpoint, answers: string[]): void {
@@ -81,6 +109,66 @@ export function describePlan(p: PhonePlan): string {
   return `给${p.callee ? `「${p.callee}」` : ''}${p.phone} 打电话：${p.goal}${p.context ? `（已知：${p.context}）` : ''}。只问不办。`;
 }
 
+/** 把通用电话计划转换为 ai-caller 的任务结构（严格保持只问不订、不泄露隐私与如实说明 AI 身份）。 */
+export function buildAiCallerTask(p: PhonePlan): { purpose: string; outcome: string; content: string; source: 'editor' } {
+  const safetyRules = [
+    '说话自然口语化，每次一两句短话，不要像念表。',
+    '对方问起身份时如实说明你是替主人打电话的 AI 助理。',
+    '只问不订、只问不办：不要答应付款、定金或办理业务，不要主动报手机号、验证码或身份证号。',
+    '不清楚的事情如实说不清楚，绝不编造；拿到明确结论后道谢并说再见。',
+  ].join('\n');
+  if (p.restaurant) {
+    const date = p.date ?? '今天';
+    const time = p.time ?? '18:00';
+    const size = p.party_size ?? 2;
+    const extra = p.extra ? `，其他要求：${p.extra}` : '';
+    return {
+      purpose: `向「${p.restaurant}」询问${date} ${time} ${size} 位是否有座`,
+      outcome: '确认是否有位子、大厅/包间、是否需排队或留位规则（只问不订）',
+      content: `给餐厅「${p.restaurant}」打电话，询问${date} ${time} ${size} 个人有没有位子${extra}。\n${safetyRules}`,
+      source: 'editor',
+    };
+  }
+  const target = p.callee ? `「${p.callee}」` : '对方';
+  return {
+    purpose: `给${target}打电话咨询：${p.goal}`,
+    outcome: '拿到明确答复要点（只问不办）',
+    content: `给${target}打电话，咨询目的：${p.goal}${p.context ? `\n已知信息：${p.context}` : ''}\n${safetyRules}`,
+    source: 'editor',
+  };
+}
+
+/** 从 ai-caller 控制台设备列表中选出目标已配对手机。 */
+export function selectAiCallerDevice(devices: AiCallerDevice[], wanted?: string): { device?: AiCallerDevice; error?: string } {
+  const paired = devices.filter((d) => d && typeof d.address === 'string' && d.paired !== false);
+  const query = wanted?.trim().toLowerCase();
+  if (query) {
+    const matched = paired.filter((d) => d.address.toLowerCase() === query || (d.name ?? '').trim().toLowerCase() === query);
+    if (matched.length === 1) return { device: matched[0] };
+    if (matched.length === 0) return { error: `ai-caller 未找到指定已配对手机「${wanted}」，请先在控制台配对。` };
+    return { error: `ai-caller 匹配到多部同名手机「${wanted}」，请改用蓝牙地址指定。` };
+  }
+  const connected = paired.filter((d) => d.connected);
+  if (connected.length === 1) return { device: connected[0] };
+  if (paired.length === 1) return { device: paired[0] };
+  if (paired.length === 0) return { error: 'ai-caller 暂无已配对手机，请先在控制台完成蓝牙配对。' };
+  return { error: `ai-caller 已配对 ${paired.length} 部手机，请在配置 phone.device 中指定目标蓝牙地址或名称。` };
+}
+
+/** 合并同说话人连续转写片段，便于向用户清晰汇报对话。 */
+export function mergeTranscriptLines(events: AiCallerTranscriptEvent[]): { role: string; text: string }[] {
+  const lines: { role: string; text: string }[] = [];
+  for (const ev of events) {
+    const role = typeof ev?.role === 'string' ? ev.role : '';
+    const text = typeof ev?.text === 'string' ? ev.text : '';
+    if (!role || !text) continue;
+    const prev = lines[lines.length - 1];
+    if (prev && prev.role === role) prev.text += text;
+    else lines.push({ role, text });
+  }
+  return lines.map((l) => ({ role: l.role, text: l.text.trim() })).filter((l) => l.text.length > 0);
+}
+
 const FAIL_HINT: Record<string, string> = {
   dial_failed: '没拨通：无人接听或对方拒接。可以稍后让我再打一次。',
   phone_locked: '线路手机锁屏了，没有拨出。请解锁手机或打开常亮后让我再打。',
@@ -88,11 +176,138 @@ const FAIL_HINT: Record<string, string> = {
   dialer_unavailable: '所选线路没有配置。',
   timeout: '通话超时。',
   line_error: '线路脚本异常。',
+  ai_provider_not_configured: 'ai-caller 未配置语音模型密钥（OPENAI_API_KEY 或 DASHSCOPE_API_KEY）。',
+  ai_model_unavailable: 'ai-caller 语音模型暂不可用，请检查网络与模型凭据。',
+  device_not_found: 'ai-caller 未找到已配对的目标手机。',
+  device_not_ready: '手机蓝牙免提（HFP）未就绪，请检查手机蓝牙连接。',
+  phone_disconnected: '通话期间手机蓝牙已断开。',
+  invalid_number: '电话号码格式不被网关接受。',
+  server_stopping: 'ai-caller 网关正在关闭。',
 };
+
+function apiErrorCode(body: any, status: number): string {
+  const nested = body?.error && typeof body.error === 'object' ? body.error.code : undefined;
+  if (typeof nested === 'string' && nested) return nested;
+  if (typeof body?.error === 'string' && body.error) return body.error;
+  return `http_${status}`;
+}
+
+async function ensureAiCallerDeviceReady(
+  f: typeof fetch,
+  base: string,
+  wanted?: string,
+): Promise<{ device?: AiCallerDevice; error?: string }> {
+  let consoleRes: Response;
+  try {
+    consoleRes = await f(`${base}/v1/console`, { signal: AbortSignal.timeout(10_000) });
+  } catch {
+    return { error: `无法连接 ai-caller 网关（${base}），请确认服务已启动。` };
+  }
+  const snapshot = (await consoleRes.json().catch(() => ({}))) as any;
+  if (!consoleRes.ok || !Array.isArray(snapshot?.devices)) {
+    const code = apiErrorCode(snapshot, consoleRes.status);
+    return { error: FAIL_HINT[code] ?? `ai-caller 状态检查失败（${code}）。` };
+  }
+  const picked = selectAiCallerDevice(snapshot.devices, wanted);
+  if (!picked.device) return { error: picked.error };
+  let device = picked.device;
+  if (device.recovering) return { error: '手机线路正在恢复中，请稍后再试。' };
+  if (device.connected && device.hfp) return { device };
+
+  // 已配对但未连接：先尝试拉起蓝牙 HFP 连接，再核对一次状态（此步未拨号，失败不产生 unknown）。
+  let connRes: Response;
+  try {
+    connRes = await f(`${base}/v1/management/${encodeURIComponent(device.address)}/connect`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+      signal: AbortSignal.timeout(25_000),
+    });
+  } catch {
+    return { error: `连接手机蓝牙（${device.name ?? device.address}）超时，请检查手机蓝牙是否开启。` };
+  }
+  if (!connRes.ok) {
+    const body = (await connRes.json().catch(() => ({}))) as any;
+    const code = apiErrorCode(body, connRes.status);
+    return { error: FAIL_HINT[code] ?? `连接手机蓝牙失败（${code}）。` };
+  }
+  try {
+    const recheck = await f(`${base}/v1/console`, { signal: AbortSignal.timeout(10_000) });
+    const next = (await recheck.json().catch(() => ({}))) as any;
+    const refreshed = Array.isArray(next?.devices)
+      ? (next.devices as AiCallerDevice[]).find((d) => d.address.toLowerCase() === device.address.toLowerCase())
+      : undefined;
+    if (refreshed && refreshed.connected && refreshed.hfp) return { device: refreshed };
+  } catch {
+    // 落入下方未就绪报错
+  }
+  return { error: FAIL_HINT.device_not_ready };
+}
+
+async function pollAiCaller(
+  cp: PhoneCheckpoint,
+  tools: WorkerTools,
+  opts: PhoneOptions,
+  f: typeof fetch,
+  base: string,
+): Promise<WorkerOutcome> {
+  const id = encodeURIComponent(cp.callId!);
+  let item: any = {};
+  try {
+    const res = await f(`${base}/v1/conversations/${id}`, { signal: AbortSignal.timeout(15_000) });
+    if (res.ok) item = await res.json().catch(() => ({}));
+  } catch (err) {
+    tools.log(`查 ai-caller 通话状态失败：${(err as Error).message}`);
+  }
+  const now = tools.now().getTime();
+  const state = typeof item?.state === 'string' ? item.state : '';
+
+  if (state === 'ended') {
+    let lines: { role: string; text: string }[] = [];
+    try {
+      const trRes = await f(`${base}/v1/conversations/${id}/transcript`, { signal: AbortSignal.timeout(15_000) });
+      if (trRes.ok) {
+        const tr = (await trRes.json().catch(() => ({}))) as any;
+        if (Array.isArray(tr?.events)) lines = mergeTranscriptLines(tr.events);
+      }
+    } catch (err) {
+      tools.log(`拉取 ai-caller 通话转写失败：${(err as Error).message}`);
+    }
+    const durationSec =
+      typeof item.answeredAt === 'number' && typeof item.endedAt === 'number' && item.endedAt >= item.answeredAt
+        ? Math.round(item.endedAt - item.answeredAt)
+        : undefined;
+    const out: string[] = [];
+    if (lines.length) {
+      out.push(`通话已结束${durationSec ? `（约 ${durationSec} 秒）` : ''}，对话记录：`);
+      for (const l of lines) out.push(`- ${l.role === 'ai' ? 'AI' : '对方'}：${l.text}`);
+    } else {
+      out.push(`通话已结束${durationSec ? `（约 ${durationSec} 秒）` : ''}，未采集到对话转写。`);
+    }
+    return { status: 'done', summary: out.join('\n') };
+  }
+
+  if (state && !AI_CALLER_LIVE_STATES.has(state)) {
+    const code = typeof item?.error === 'string' && item.error ? item.error : state;
+    return { status: 'failed', error: FAIL_HINT[code] ?? `电话失败（${code}）。` };
+  }
+
+  const started = cp.startedAt ? new Date(cp.startedAt).getTime() : now;
+  if (now - started > opts.maxMinutes * 60_000) {
+    return { status: 'failed', error: `电话 ${cp.callId} 超过 ${opts.maxMinutes} 分钟仍无结果（状态 ${state || '未知'}），已停止等待。` };
+  }
+  return {
+    status: 'waiting_event',
+    checkpoint: cp,
+    wakeAt: new Date(now + opts.pollSec * 1000).toISOString(),
+    note: `电话进行中：${state || '未知'}`,
+  };
+}
 
 export async function phoneCall(task: Task, cp: PhoneCheckpoint, answers: string[], tools: WorkerTools, opts: PhoneOptions): Promise<WorkerOutcome> {
   const f = opts.fetch ?? fetch;
   const base = opts.baseUrl.replace(/\/+$/, '');
+  const backend: PhoneBackend = opts.backend ?? 'voice-bot';
   if (answers.length && !cp.callId) applyAnswers(cp, answers);
 
   // 1. 计划
@@ -103,8 +318,8 @@ export async function phoneCall(task: Task, cp: PhoneCheckpoint, answers: string
   }
   const plan = cp.plan;
 
-  // 2. 审批（与计划绑定，计划变了要重新审批）
-  const auto = tools.autoApprove('phone_call', { ...plan, dialer: opts.dialer });
+  // 2. 审批（与计划绑定，计划变了要重新审批；ai-caller 真机蓝牙拨号始终走人工审批）
+  const auto = tools.autoApprove('phone_call', { ...plan, backend, dialer: opts.dialer });
   if (!auto && (!cp.approvalId || !tools.isApproved(cp.approvalId, plan))) {
     cp.approvalId = tools.requestApproval(`打电话：${plan.restaurant ?? plan.callee ?? plan.phone}`, plan);
     return { status: 'waiting_user', reason: 'approval', prompt: `请审批：${describePlan(plan)}`, checkpoint: cp, approvalId: cp.approvalId };
@@ -116,39 +331,75 @@ export async function phoneCall(task: Task, cp: PhoneCheckpoint, answers: string
 
   // 3. 发起（登记操作，重启后不重拨）
   if (!cp.callId) {
+    let aiCallerDevice: AiCallerDevice | undefined;
+    if (backend === 'ai-caller') {
+      const ready = await ensureAiCallerDeviceReady(f, base, opts.device);
+      if (!ready.device) return { status: 'failed', error: ready.error ?? FAIL_HINT.device_not_ready };
+      aiCallerDevice = ready.device;
+    }
+
     const act = tools.actions.prepare('phone_call', cp.approvalId!, plan);
     cp.actionId = act.id;
     if (act.state === 'committed' && act.result) cp.callId = act.result;
-    else if (act.state === 'unknown') return { status:'failed', outcome:'unknown', traceStatus:'incomplete', error:'上次拨号结果不明。请先核对通话记录，不会再次拨打。' };
+    else if (act.state === 'unknown') return { status: 'failed', outcome: 'unknown', traceStatus: 'incomplete', error: '上次拨号结果不明。请先核对通话记录，不会再次拨打。' };
     else {
       tools.actions.markUnknown(act.id);
       let res: Response;
       try {
-        res = await f(`${base}/calls`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...plan, dialer: opts.dialer }), signal: AbortSignal.timeout(15_000) });
+        if (backend === 'ai-caller') {
+          const payload: Record<string, unknown> = {
+            address: aiCallerDevice!.address,
+            number: plan.phone,
+            task: buildAiCallerTask(plan),
+          };
+          if (opts.voice) payload.voice = opts.voice;
+          res = await f(`${base}/v1/conversations`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(payload),
+            signal: AbortSignal.timeout(30_000),
+          });
+        } else {
+          res = await f(`${base}/calls`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ ...plan, dialer: opts.dialer }),
+            signal: AbortSignal.timeout(15_000),
+          });
+        }
       } catch {
-        return { status:'failed', outcome:'unknown', traceStatus:'incomplete', error:'没有收到拨号回执。请先核对通话记录，不会再次拨打。' };
+        return { status: 'failed', outcome: 'unknown', traceStatus: 'incomplete', error: '没有收到拨号回执。请先核对通话记录，不会再次拨打。' };
       }
       const body = (await res.json().catch(() => ({}))) as any;
-      if (res.status === 409) {
-        tools.actions.fail(act.id, 'line_busy');
+      const errCode = apiErrorCode(body, res.status);
+      if (res.status === 409 && (backend === 'voice-bot' || AI_CALLER_RETRY_CODES.has(errCode))) {
+        tools.actions.fail(act.id, errCode || 'line_busy');
         cp.actionId = undefined;
         return { status: 'waiting_event', checkpoint: cp, wakeAt: new Date(tools.now().getTime() + opts.pollSec * 2000).toISOString(), note: '线路忙，稍后再拨' };
       }
-      if (res.status>=500 || (res.ok && !body.call_id)) {
-        return { status:'failed', outcome:'unknown', traceStatus:'incomplete', error:'拨号回执不完整。请先核对通话记录，不会再次拨打。' };
+      const callId = backend === 'ai-caller' ? body?.id : body?.call_id;
+      const isSafePredial503 = backend === 'ai-caller' && res.status === 503 && AI_CALLER_PREDIAL_503_CODES.has(errCode);
+      if ((res.status >= 500 && !isSafePredial503) || (res.ok && !callId)) {
+        return { status: 'failed', outcome: 'unknown', traceStatus: 'incomplete', error: '拨号回执不完整。请先核对通话记录，不会再次拨打。' };
       }
       if (!res.ok) {
-        tools.actions.fail(act.id, `${res.status} ${body.error ?? ''}`);
-        return { status: 'failed', error: `电话服务拒绝了请求：${body.error ?? res.status}${body.detail ? `（${body.detail}）` : ''}` };
+        tools.actions.fail(act.id, `${res.status} ${errCode}`);
+        const detail = typeof body?.detail === 'string' ? `（${body.detail}）` : '';
+        return { status: 'failed', error: FAIL_HINT[errCode] ?? `电话服务拒绝了请求：${errCode}${detail}` };
       }
-      cp.callId = body.call_id;
+      cp.callId = String(callId);
       cp.startedAt = tools.now().toISOString();
-      tools.actions.commit(act.id, body.call_id);
-      await tools.notify(`在打了：${describePlan(plan)}（线路 ${body.dialer ?? opts.dialer ?? '默认'}）`);
+      tools.actions.commit(act.id, cp.callId);
+      const lineLabel = backend === 'ai-caller'
+        ? `蓝牙 HFP · ${aiCallerDevice?.name ?? aiCallerDevice?.address ?? '默认手机'}`
+        : (body.dialer ?? opts.dialer ?? '默认');
+      await tools.notify(`在打了：${describePlan(plan)}（线路 ${lineLabel}）`);
     }
   }
 
   // 4. 查结果
+  if (backend === 'ai-caller') return pollAiCaller(cp, tools, opts, f, base);
+
   let st: any;
   try {
     st = await (await f(`${base}/calls/${encodeURIComponent(cp.callId!)}`, { signal: AbortSignal.timeout(15_000) })).json();

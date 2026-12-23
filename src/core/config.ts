@@ -46,7 +46,7 @@ export interface AppConfig {
     openclawDir?: string;
     openclawAccount?: string;
   };
-  phone: { baseUrl: string; dialer?: string; pollSec: number; maxMinutes: number }; // voice-bot 电话工具接口
+  phone: { baseUrl: string; backend?: 'voice-bot' | 'ai-caller'; dialer?: string; device?: string; voice?: string; pollSec: number; maxMinutes: number }; // 电话工具接口（voice-bot 或 ai-caller 蓝牙 HFP）
   mobile: MobileOptions;
   computer: ComputerOptions; // 云电脑：云端 Linux 桌面，经 SSH 隧道访问（部署脚本 deploy/computer/deploy.sh）
   approvalTtlMinutes: number;

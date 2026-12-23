@@ -1268,10 +1268,12 @@ export class ControlService {
         const traceId=this.trace.lookup(`task:${task.id}`);
         const span=traceId ? this.trace.start(traceId,'approval_policy','execution',undefined,requestId) : undefined;
         const writeQueue=false; // ticket taking no longer needs a separate approval
-        const allowed=!!this.config.approval?.auto && !writeQueue && !(kind==='phone_call' && ((content as any)?.dialer ?? this.config.phone.dialer ?? 'mock')!=='mock');
+        const isAiCaller = ((content as { backend?: string } | undefined)?.backend ?? this.config.phone.backend) === 'ai-caller';
+        const allowed=!!this.config.approval?.auto && !writeQueue && !(kind==='phone_call' && (isAiCaller || ((content as any)?.dialer ?? this.config.phone.dialer ?? 'mock')!=='mock'));
         if(span) this.trace.end(span,allowed?'success':'waiting_user',allowed?'read_or_configured_auto':'explicit_approval_required');
         if (!allowed) return false;
         if (kind === 'phone_call') {
+          if (isAiCaller) return false;
           const dialer = (content as { dialer?: string } | undefined)?.dialer ?? this.config.phone.dialer ?? 'mock';
           if (dialer !== 'mock') return false; // 真拨电话有外部副作用，测试模式也要人点头
         }
