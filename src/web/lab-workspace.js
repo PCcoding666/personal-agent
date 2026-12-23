@@ -35,8 +35,8 @@ let screenUrl, screenEpoch=0, screenBusy=false, panel='', openedView='chat', ses
 let viewerIdentity,lastSync,offline=false,initialized=false,connectionEpoch=0,viewerRole,firstLanding=true;
 let polling, again=false, lastConnectionError='';
 let sessionRows=[], query='', menuFor, renaming, creating=false, deleting=false;
-let lastVoicePolish=null;
-const root=document.documentElement, drawer=$('drawer');
+let lastVoicePolish=null, workerModelSignature='', workerModelBusy=false, modelSwitchNotice='';
+const root=document.documentElement, drawer=$('drawer'), liveDialog=$('live-dialog');
 const narrow=matchMedia('(max-width:760px)'), wide=matchMedia('(min-width:1100px)');
 const mac=/Mac|iPhone|iPad/.test(navigator.platform);
 const keys=letter=>mac?'⌘⇧'+letter:'Ctrl+Shift+'+letter;
@@ -61,6 +61,45 @@ const conversation=createConversation({inquiryDock:$('inquiry-dock'),isFresh:()=
 function clearVoicePolish(){
   lastVoicePolish=null;
   $('voice-raw').hidden=true;
+}
+function syncWorkerModelLabel(options,currentId){
+  const found=options?.find(o=>o.id===currentId);
+  const short=found?found.label:currentId;
+  const full=found?.tag?`${found.label} · ${found.tag}`:short;
+  $('worker-model-label').textContent=short||'';
+  $('worker-model').title=full?`Worker 执行模型：${full}`:'切换 Worker 执行模型';
+}
+function renderWorkerModels(data){
+  const wrap=$('worker-model-wrap'),select=$('worker-model');
+  if(viewerRole!=='admin'||!data?.workerModels?.options?.length){
+    wrap.hidden=true;workerModelSignature='';return;
+  }
+  wrap.hidden=false;
+  const {current,options}=data.workerModels;
+  const sig=JSON.stringify([current,options]);
+  if(sig!==workerModelSignature&&document.activeElement!==select){
+    workerModelSignature=sig;
+    select.innerHTML=options.map(opt=>{
+      const label=opt.tag?`${opt.label} · ${opt.tag}`:opt.label;
+      return `<option value="${esc(opt.id)}">${esc(label)}</option>`;
+    }).join('');
+  }
+  if(!workerModelBusy&&select.value!==current&&options.some(o=>o.id===current))select.value=current;
+  syncWorkerModelLabel(options,select.value||current);
+}
+function effectiveTheme(){
+  if(root.dataset.theme==='dark'||root.dataset.theme==='light')return root.dataset.theme;
+  return matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light';
+}
+function openLiveDuplex(){
+  if(viewerRole!=='admin'||!fresh||!sessionId||liveDialog.open)return;
+  voice.cancel();clearErrors();
+  const frame=$('live-frame');
+  frame.src=`/lab/live?session=${encodeURIComponent(sessionId)}&embed=1&autostart=1&debug=0&theme=${effectiveTheme()}`;
+  liveDialog.showModal();
+}
+function closeLiveDuplex(){
+  if(liveDialog.open)liveDialog.close();
 }
 const voice=createVoiceInput({
   compose:$('compose'),button:$('voice'),bar:$('voice-bar'),wave:$('voice-wave'),
@@ -135,7 +174,7 @@ function hideScreen(text) {
   $('phone-empty').textContent=text;$('screen-time').textContent='';
 }
 function showView(view) {
-  firstLanding=false;openedView=view;if(view!=='chat')voice.cancel();closePanel();clearErrors();toggleNav(false);
+  firstLanding=false;openedView=view;if(view!=='chat'){voice.cancel();closeLiveDuplex();}closePanel();clearErrors();toggleNav(false);
   $('chat-view').hidden=view!=='chat';$('inbox-view').hidden=view!=='inbox';
   $('results-view').hidden=view!=='results';$('settings').hidden=view!=='personal';
   $('title').hidden=view!=='chat';$('inbox-title').hidden=$('back-chat').hidden=view==='chat';
@@ -190,7 +229,7 @@ function markNewChat() {
 }
 function setSession(id) {
   if(id===sessionId)return;
-  voice.cancel();clearVoicePolish();
+  voice.cancel();closeLiveDuplex();clearVoicePolish();
   if(sessionId)rememberDraft();
   generation++;sessionId=id;snapshot=undefined;fresh=false;sessionsSignature='';conversation.clear();
   const saved=readDraft(id);
@@ -370,6 +409,8 @@ async function load() {
     for(const t of data.inbox)badges.set(t.sessionId,'待处理');
     showSessions(sessions.map(s=>({...s,badge:badges.get(s.id)})));
     $('open-phone').hidden=!data.capabilities.mobile||viewerRole==='guest'&&!viewer.perms.screen;
+    $('live-duplex').hidden=viewerRole!=='admin'||!data.capabilities.liveDuplex;
+    renderWorkerModels(data);
     for(const b of document.querySelectorAll('[data-mobile]'))b.hidden=!data.capabilities.mobile||viewerRole==='guest';
     if(viewerRole==='admin')void personal.refresh().catch(()=>{});
     if(firstLanding){
@@ -419,8 +460,10 @@ function syncAvailability() {
   $('send').disabled=!fresh||sending||voice.state()!=='idle'||snapshot?.viewer?.perms?.task===false;
   $('send').title=sendLabel;$('send').setAttribute('aria-label',sendLabel);
   const voiceHint=voice.hintText();
-  $('input-hint').textContent=voiceHint||(sending?'正在发送…':lastVoicePolish?'已去除口水词 · Enter 发送':fresh?'Enter 发送 · Shift + Enter 换行':snapshot?'连接中断，正在重连…':'正在连接服务…');
+  $('input-hint').textContent=voiceHint||(sending?'正在发送…':modelSwitchNotice?modelSwitchNotice:lastVoicePolish?'已去除口水词 · Enter 发送':fresh?'Enter 发送 · Shift + Enter 换行':snapshot?'连接中断，正在重连…':'正在连接服务…');
   voice.sync();
+  $('worker-model').disabled=!fresh||workerModelBusy||viewerRole!=='admin';
+  $('live-duplex').disabled=!fresh||!sessionId||voice.state()!=='idle'||viewerRole!=='admin'||!snapshot?.capabilities?.liveDuplex;
   $('open-phone').disabled=!fresh;
   if(!fresh){$('pause').disabled=true;$('resume').disabled=true;$('wake').disabled=true;}
 }
@@ -569,7 +612,42 @@ $('compose').onsubmit=async event=>{
   finally{if(sendingSessions.get(origin)===id)sendingSessions.delete(origin);syncAvailability();}
 };
 $('input').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing&&e.keyCode!==229){e.preventDefault();$('compose').requestSubmit();}};
-$('input').addEventListener('input',()=>{if(lastVoicePolish){clearVoicePolish();syncAvailability();}fitInput();rememberDraft();});
+$('input').addEventListener('input',()=>{if(lastVoicePolish||modelSwitchNotice){clearVoicePolish();modelSwitchNotice='';syncAvailability();}fitInput();rememberDraft();});
+$('worker-model').onchange=async e=>{
+  const nextModel=e.target.value,prevModel=snapshot?.workerModels?.current;
+  if(!nextModel||nextModel===prevModel||workerModelBusy)return;
+  syncWorkerModelLabel(snapshot?.workerModels?.options,nextModel);
+  workerModelBusy=true;clearErrors();syncAvailability();
+  try{
+    const res=await api('/api/lab/worker-model','POST',{model:nextModel});
+    if(snapshot?.workerModels)snapshot.workerModels.current=res.current;
+    if(snapshot?.system?.worker)snapshot.system.worker.model=res.current;
+    syncWorkerModelLabel(res.options,res.current);
+    const picked=res.options?.find(o=>o.id===res.current)?.label||res.current;
+    modelSwitchNotice=`Worker 已切换为 ${picked}`;
+    setTimeout(()=>{if(modelSwitchNotice===`Worker 已切换为 ${picked}`){modelSwitchNotice='';syncAvailability();}},3600);
+    if(panel==='system')renderSystem();
+  }catch(error){
+    if(prevModel){$('worker-model').value=prevModel;syncWorkerModelLabel(snapshot?.workerModels?.options,prevModel);}
+    showError(error);
+  }finally{workerModelBusy=false;syncAvailability();}
+};
+$('live-duplex').onclick=openLiveDuplex;
+$('close-live').onclick=closeLiveDuplex;
+liveDialog.addEventListener('close',()=>{
+  const frame=$('live-frame');
+  if(frame.getAttribute('src')&&frame.getAttribute('src')!=='about:blank')frame.src='about:blank';
+  if(!$('live-duplex').hidden)$('live-duplex').focus({preventScroll:true});
+  void refresh();
+});
+addEventListener('message',e=>{
+  if(e.origin!==location.origin||!e.data||typeof e.data!=='object')return;
+  if(e.data.type==='pa-live-close'){closeLiveDuplex();}
+  else if(e.data.type==='pa-live-sync'){
+    if(typeof e.data.sessionId==='string'&&e.data.sessionId&&e.data.sessionId!==sessionId)void openSession(e.data.sessionId);
+    else void refresh();
+  }
+});
 $('voice-raw').onclick=()=>{
   if(!lastVoicePolish)return;
   const input=$('input'), {rawText,polishedText,rangeStart,rangeEnd}=lastVoicePolish;
@@ -652,7 +730,7 @@ $('theme').onclick=()=>{
   applyTheme();
 };
 document.addEventListener('keydown',e=>{
-  if(e.isComposing||e.keyCode===229||$('confirm').open) return;
+  if(e.isComposing||e.keyCode===229||$('confirm').open||liveDialog.open) return;
   const mod=e.metaKey||e.ctrlKey;
   if(mod&&e.shiftKey&&e.code==='KeyS'){e.preventDefault();toggleNav();}
   else if(mod&&e.shiftKey&&e.code==='KeyO'){e.preventDefault();void newChat();}

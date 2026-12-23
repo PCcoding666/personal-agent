@@ -52,6 +52,10 @@ export class BuiltinWorker implements WorkerRuntime {
     this.opts = opts;
   }
 
+  setWorkerModel(model: string): void {
+    if (this.opts.mobile) this.opts.mobile.model = model;
+  }
+
   async run(task: Task, inbox: InboundEvent[], tools: WorkerTools): Promise<WorkerOutcome> {
     const cp: Checkpoint = (task.checkpoint as Checkpoint) ?? {};
     const cmds = inbox.filter((e) => e.source === 'control').map((e) => e.payload as any);

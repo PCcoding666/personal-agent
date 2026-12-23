@@ -1,6 +1,21 @@
 import { LiveVoiceMonitor, checkDelivery, latencyText, geminiEvidence, geminiNoticeText, clipOpenAiCommentary } from './live-voice.js';
 
 const $ = (id) => document.getElementById(id);
+const rawSearch = typeof location !== 'undefined' && typeof location.search === 'string' ? location.search : '';
+const isEmbedMode = /(?:^\?|&)embed=1(?:&|$)/.test(rawSearch);
+const autoStartCall = /(?:^\?|&)autostart=1(?:&|$)/.test(rawSearch);
+const embedThemeMatch = rawSearch.match(/(?:^\?|&)theme=(dark|light)(?:&|$)/);
+if (isEmbedMode && document.body?.classList?.add) {
+  document.body.classList.add('embed-mode');
+  if (embedThemeMatch && document.body.dataset) document.body.dataset.theme = embedThemeMatch[1];
+}
+
+function notifyParentLab(type, extra = {}) {
+  if (!isEmbedMode || typeof window === 'undefined' || !window.parent || window.parent === window) return;
+  try {
+    window.parent.postMessage({ type, sessionId: state.activeSessionId, ...extra }, location.origin);
+  } catch { /* ignore */ }
+}
 
 const state = {
   config: null,
@@ -185,12 +200,83 @@ function setBadge(text, cls) {
   const el = $('conn-badge');
   el.textContent = text;
   el.className = `badge ${cls}`;
+  syncEmbedVoiceUI();
 }
 
 function setSpeaking(text, cls = '') {
   const el = $('speaking-indicator');
   el.textContent = text;
   el.className = `pill ${cls}`.trim();
+  syncEmbedVoiceUI();
+}
+
+function syncEmbedVoiceUI() {
+  if (!isEmbedMode) return;
+  const hero = $('embed-hero');
+  const dock = $('embed-dock');
+  if (hero) hero.hidden = false;
+  if (dock) dock.hidden = false;
+  const orb = $('live-orb');
+  const titleEl = $('embed-status-title');
+  const subEl = $('embed-status-sub');
+  const muteBtn = $('embed-mute');
+  const primaryBtn = $('embed-primary');
+  const popout = $('embed-popout');
+  if (popout && state.activeSessionId) {
+    popout.href = `/lab/live?session=${encodeURIComponent(state.activeSessionId)}`;
+  }
+  const badgeCls = $('conn-badge')?.className || '';
+  const badgeText = $('conn-badge')?.textContent || '';
+  const speakText = $('speaking-indicator')?.textContent || '';
+  let orbState = 'idle';
+  let title = '全双工实时语音就绪';
+  let sub = '点击下方「开始全双工通话」，允许麦克风后直接说话';
+  if (badgeCls.includes('error')) {
+    const lastErrText = $('transcript')?.lastElementChild?.textContent || '';
+    const isMicDenied = /permission denied|notallowederror|麦克风权限|getusermedia/i.test(lastErrText);
+    orbState = 'error';
+    title = isMicDenied ? '需要麦克风访问权限' : (badgeText || '连接未成功');
+    sub = isMicDenied
+      ? '请在浏览器地址栏允许麦克风权限后，点击下方「开始全双工通话」'
+      : '请检查实时语音凭证或网络后点击下方重新连接';
+  } else if (badgeCls.includes('connecting')) {
+    orbState = 'connecting';
+    title = badgeText || '正在连接全双工语音…';
+    sub = '正在建立低延迟双向音频通道';
+  } else if (state.active) {
+    if (state.muted) {
+      orbState = 'muted';
+      title = '麦克风已静音';
+      sub = '点击下方「取消静音」继续对话';
+    } else if (state.userSpeaking || speakText.includes('用户') || speakText.includes('聆听你')) {
+      orbState = 'user-speaking';
+      title = '正在听你说…';
+      sub = '说完停顿即自动响应或派发后台任务';
+    } else if (state.responseInFlight || speakText.includes('回答') || speakText.includes('播报')) {
+      orbState = 'ai-speaking';
+      title = 'PA 正在回答';
+      sub = '随时直接开口或点击下方按钮即可打断';
+    } else {
+      orbState = 'listening';
+      title = '正在聆听';
+      sub = '直接开口说话，支持随时打断 · 手机与网页任务同步写入当前对话';
+    }
+  }
+  if (orb) {
+    orb.dataset.state = orbState;
+    if (!state.active || state.muted) orb.style.setProperty('--orb-scale', '1');
+  }
+  if (titleEl) titleEl.textContent = title;
+  if (subEl) subEl.textContent = sub;
+  if (muteBtn) {
+    muteBtn.disabled = !state.active || !state.localAudioStream;
+    muteBtn.setAttribute('aria-pressed', String(Boolean(state.muted)));
+    muteBtn.textContent = state.muted ? '取消静音' : '静音';
+  }
+  if (primaryBtn) {
+    primaryBtn.textContent = state.active ? '打断播报' : '开始全双工通话';
+    primaryBtn.disabled = badgeCls.includes('connecting') && !state.active;
+  }
 }
 
 function applyDebugMode(enabled) {
@@ -299,6 +385,7 @@ function persistSessionMessage(role, label, text, opts = {}) {
         state.sessions = d.sessions;
         renderSessionSelector();
       }
+      notifyParentLab('pa-live-sync');
     })
     .catch(() => {});
 }
@@ -1438,6 +1525,13 @@ function startMicMeter(stream) {
       const db = rms > 0.0001 ? Math.round(20 * Math.log10(rms)) : -60;
       $('mic-bar').style.width = `${state.muted ? 0 : pct}%`;
       $('mic-db').textContent = state.muted ? 'MUTED' : `${db} dBFS`;
+      if (isEmbedMode) {
+        const orb = $('live-orb');
+        if (orb) {
+          const scale = state.muted ? 1 : (1 + Math.min(0.24, (pct / 100) * 0.26));
+          orb.style.setProperty('--orb-scale', scale.toFixed(3));
+        }
+      }
       state.meterRaf = requestAnimationFrame(tick);
     };
     state.meterRaf = requestAnimationFrame(tick);
@@ -2891,6 +2985,7 @@ function toggleMute() {
   state.muted = !state.muted;
   syncMicTrackEnabled();
   $('btn-mute').textContent = state.muted ? '取消静音' : '静音麦克风';
+  syncEmbedVoiceUI();
   logEvent('vad', state.muted ? '麦克风已静音' : '麦克风已恢复');
 }
 
@@ -2953,6 +3048,7 @@ function connectSse() {
     try {
       state.tasks = JSON.parse(ev.data);
       updateTasksUI();
+      notifyParentLab('pa-live-sync');
     } catch { /* ignore */ }
   });
   es.addEventListener('global_busy', (ev) => {
@@ -2976,6 +3072,7 @@ function connectSse() {
     if (item.localOnly) delete item.images;
     logEvent('pa', `PA 事件 [${item.kind}] ${item.title}`, item);
     if (item.kind === 'task_started') state.lastDispatchedMsgAt = Date.now();
+    notifyParentLab('pa-live-sync');
     if (state.activeProvider !== 'gemini-live') trackResult(item);
     const msgEl = appendMessage('system', item.title, item.detail);
     if (item.nearbyCard) attachNearbyCard(msgEl, item.nearbyCard);
@@ -3063,12 +3160,26 @@ async function loadConfig() {
   pSel.innerHTML = cfg.providers.map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.label)}</option>`).join('');
   if (prevProvider && cfg.providers.some((p) => p.id === prevProvider)) pSel.value = prevProvider;
   else if (cfg.defaultProvider && cfg.providers.some((p) => p.id === cfg.defaultProvider)) pSel.value = cfg.defaultProvider;
+  const embedPSel = $('embed-provider');
+  const embedVSel = $('embed-voice');
+  if (embedPSel) {
+    embedPSel.innerHTML = cfg.providers.map((p) => {
+      const short = p.id === 'openai-live' ? 'GPT-Live 1.2' : p.id === 'gemini-live' ? 'Gemini Live' : p.id === 'bailian-webrtc' ? '百炼 Qwen-Omni' : p.label;
+      return `<option value="${escapeHtml(p.id)}">${escapeHtml(short)}${p.ready ? '' : ' (未配)'}</option>`;
+    }).join('');
+    embedPSel.value = pSel.value;
+  }
   const syncProvider = () => {
     const cur = cfg.providers.find((p) => p.id === pSel.value) || cfg.providers[0];
+    if (embedPSel && embedPSel.value !== pSel.value) embedPSel.value = pSel.value;
     $('model-select').innerHTML = (cur.models || []).map((m) => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`).join('');
     if (cur.defaultModel) $('model-select').value = cur.defaultModel;
     $('vad-select').innerHTML = (cur.vadModes || ['semantic_vad_ec', 'semantic_vad', 'server_vad']).map((v) => `<option value="${escapeHtml(v)}">${escapeHtml(v)}</option>`).join('');
     $('voice-select').innerHTML = (cur.voices || ['Tina']).map((v) => `<option value="${escapeHtml(v)}">${escapeHtml(v)}</option>`).join('');
+    if (embedVSel) {
+      embedVSel.innerHTML = $('voice-select').innerHTML;
+      embedVSel.value = $('voice-select').value;
+    }
     const box = $('cred-status');
     if (cur.ready) {
       box.className = 'notice';
@@ -3080,6 +3191,7 @@ async function loadConfig() {
   };
   pSel.onchange = syncProvider;
   syncProvider();
+  syncEmbedVoiceUI();
 
   $('hot-context').textContent = cfg.hotContext?.summaryPrompt || '无热记忆';
   void refreshDebugSnapshot();
@@ -3167,6 +3279,42 @@ $('btn-refresh-debug').addEventListener('click', refreshDebugSnapshot);
 $('btn-export-log').addEventListener('click', exportJsonl);
 $('btn-clear-log').addEventListener('click', () => { state.logs = []; $('event-log').innerHTML = ''; });
 
+$('embed-provider')?.addEventListener('change', (e) => {
+  const next = e.target.value;
+  if ($('provider-select').value === next) return;
+  $('provider-select').value = next;
+  $('provider-select').dispatchEvent(new Event('change'));
+  if (state.active) {
+    stopCall(false);
+    void startCall();
+  }
+});
+$('embed-voice')?.addEventListener('change', (e) => {
+  $('voice-select').value = e.target.value;
+  if (state.active) {
+    stopCall(false);
+    void startCall();
+  }
+});
+$('embed-settings-btn')?.addEventListener('click', (e) => {
+  const open = !document.body.classList.contains('embed-settings-open');
+  document.body.classList.toggle('embed-settings-open', open);
+  e.currentTarget.setAttribute('aria-pressed', String(open));
+});
+$('embed-mute')?.addEventListener('click', toggleMute);
+$('embed-primary')?.addEventListener('click', () => {
+  if (state.active) manualCancelReply();
+  else void startCall();
+});
+$('embed-close')?.addEventListener('click', () => {
+  if (state.active) stopCall(false);
+  notifyParentLab('pa-live-sync');
+  notifyParentLab('pa-live-close');
+});
+window.addEventListener('pagehide', () => {
+  if (state.active) stopCall(false);
+});
+
 document.querySelectorAll('.tab').forEach((tab) => {
   tab.addEventListener('click', () => {
     const id = tab.dataset.tab;
@@ -3190,8 +3338,14 @@ $('show-deltas-toggle').addEventListener('change', (e) => {
 
 const urlDebug = new URLSearchParams(location.search).get('debug');
 const savedDebug = (() => { try { return localStorage.getItem('pa_live_debug'); } catch { return null; } })();
-applyDebugMode(urlDebug !== null ? urlDebug !== '0' : savedDebug !== '0');
+applyDebugMode(isEmbedMode ? urlDebug === '1' : (urlDebug !== null ? urlDebug !== '0' : savedDebug !== '0'));
 
 document.addEventListener('visibilitychange', refreshMobileLink);
 setInterval(refreshMobileLink, 15000);
-loadConfig().then(connectSse).catch((err) => logEvent('err', `初始化失败：${err.message}`));
+loadConfig()
+  .then(() => {
+    connectSse();
+    syncEmbedVoiceUI();
+    if (autoStartCall && !state.active) void startCall();
+  })
+  .catch((err) => logEvent('err', `初始化失败：${err.message}`));

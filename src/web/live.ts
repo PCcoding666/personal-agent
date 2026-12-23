@@ -690,7 +690,7 @@ export class LiveWorkbench {
     } else {
       this.inspectScreenFn = () => this.defaultInspectScreen();
     }
-    this.now = opts.now ?? (() => new Date());
+    this.now = opts.now ?? app.now;
     this.app.store.db.exec(`
       CREATE TABLE IF NOT EXISTS live_messages(
         id TEXT PRIMARY KEY,
@@ -1169,6 +1169,22 @@ export class LiveWorkbench {
     if (valid) {
       const found = this.listSessions().find((s) => s.id === valid);
       if (found) return found;
+      const row = this.app.store.db
+        .prepare('SELECT id, title, created_at, updated_at FROM lab_sessions WHERE id=? AND principal IS NULL')
+        .get(valid) as Record<string, unknown> | undefined;
+      if (row) {
+        const msgCnt = Number((this.app.store.db.prepare('SELECT COUNT(*) AS cnt FROM live_messages WHERE session_id=?').get(valid) as { cnt?: number } | undefined)?.cnt ?? 0);
+        const activeCnt = this.listTasksSnapshot(valid).filter((t) => ACTIVE_TASK_STATES.has(t.state)).length;
+        return {
+          id: valid,
+          shortCode: sessionShortCode(valid),
+          title: String(row.title || DEFAULT_LIVE_SESSION_TITLE),
+          createdAt: String(row.created_at || ''),
+          updatedAt: String(row.updated_at || ''),
+          messageCount: msgCnt,
+          activeTaskCount: activeCnt,
+        };
+      }
     }
     const existing = this.listSessions();
     if (existing.length > 0) return existing[0];
@@ -2620,10 +2636,15 @@ export class LiveWorkbench {
   async handle(req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {
     const asset = this.assets[url.pathname];
     if (asset && req.method === 'GET') {
+      const embed = url.pathname === '/lab/live' && url.searchParams.get('embed') === '1';
       res.writeHead(200, {
         'content-type': asset.type,
         'cache-control': 'no-store',
-        ...(url.pathname === '/lab/live' ? { 'x-frame-options': 'DENY' } : {}),
+        ...(url.pathname === '/lab/live'
+          ? (embed
+              ? { 'x-frame-options': 'SAMEORIGIN', 'content-security-policy': "frame-ancestors 'self'" }
+              : { 'x-frame-options': 'DENY' })
+          : {}),
       });
       res.end(asset.body);
       return true;
@@ -2640,7 +2661,9 @@ export class LiveWorkbench {
 
     if (url.pathname === '/api/live/sessions' && req.method === 'GET') {
       const active = this.ensureSession(url.searchParams.get('sessionId') ?? undefined);
-      json(res, 200, { sessions: this.listSessions(), activeSessionId: active.id });
+      const list = this.listSessions();
+      const sessions = list.some((s) => s.id === active.id) ? list : [active, ...list];
+      json(res, 200, { sessions, activeSessionId: active.id });
       return true;
     }
 
@@ -2785,7 +2808,8 @@ export class LiveWorkbench {
       const openai = readOpenAiCreds(this.env);
       const hotContext = this.buildHotContext();
       const activeSession = this.ensureSession(url.searchParams.get('sessionId') ?? undefined);
-      const sessions = this.listSessions();
+      const rawSessions = this.listSessions();
+      const sessions = rawSessions.some((s) => s.id === activeSession.id) ? rawSessions : [activeSession, ...rawSessions];
       json(res, 200, {
         defaultProvider: 'openai-live',
         providers: [

@@ -398,3 +398,111 @@ test('工作台任务卡片进度清洗与拼接逻辑过滤噪声、脱敏并�
     '理解与分派',
   );
 });
+
+test('/lab Worker 模型选择器立即切换真实执行模型并严格隔离访客视图', async t => {
+  const f = await fixture(t);
+  let capturedMobileModel = '';
+  f.app.config.mobile.enabled = true;
+  f.app.config.mobile.device = 'test-usb';
+  f.app.config.mobile.model = 'qwen4-max';
+  f.app.config.mobile.apiBase = 'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1';
+  const builtin = f.app.ctx.workers.get('builtin') as any;
+  if (builtin?.opts?.mobile) {
+    Object.assign(builtin.opts.mobile, {
+      enabled: true,
+      device: 'test-usb',
+      model: 'qwen4-max',
+      run: async (req: any) => {
+        capturedMobileModel = req.model;
+        return {status: 'preview_ready', summary: '高德最快路线：地铁2号线约41分钟', submitted: false, artifactDir: ''};
+      },
+    });
+  }
+
+  const id = await f.session();
+  const initialSnap = (await f.request(f.url(id))).body;
+  assert.equal(initialSnap.capabilities.liveDuplex, true);
+  assert.equal(initialSnap.workerModels?.current, 'qwen4-max');
+  assert.ok(initialSnap.workerModels?.options.some((o: any) => o.id === 'kimi-k3.1-pro'));
+
+  // 切换 Worker 模型后，下一条 mobile_task 立即拿到新模型
+  const switched = await f.request('/api/lab/worker-model', {model: 'kimi-k3.1-pro'});
+  assert.equal(switched.status, 200);
+  assert.equal(switched.body.current, 'kimi-k3.1-pro');
+  assert.equal(f.app.config.worker.model, 'kimi-k3.1-pro');
+  assert.equal(f.app.config.mobile.model, 'kimi-k3.1-pro');
+
+  f.app.ctx.router = {
+    decide: async () => ({
+      action: 'new_task',
+      kind: 'mobile_task',
+      title: '高德查路线',
+      args: {scenario: 'generic_mobile', appName: '高德地图', goal: '查广州南站最快路线'},
+    }),
+  };
+  await f.request(f.url(id, 'chat'), {text: '高德查广州南站', clientId: 'switch-model-check-1'});
+  await f.app.control.idle();
+  assert.equal(capturedMobileModel, 'kimi-k3.1-pro');
+
+  // 非法或含敏感信息的模型名一律拒绝
+  for (const bad of ['', '   ', 'bad model space', '../evil', '13900001234']) {
+    assert.equal((await f.request('/api/lab/worker-model', {model: bad})).status, 400);
+  }
+
+  // 访客权限边界：快照绝不暴露真实模型名与全双工入口，且禁止读写 /api/lab/worker-model
+  const inv = f.app.control.access.createInvite({label: '模型隔离访客', perms: {task: true}});
+  const loginRes = await fetch(f.server.url + '/api/auth/login', {
+    method: 'POST',
+    headers: {'content-type': 'application/json', 'x-forwarded-for': '203.0.113.10', 'x-forwarded-proto': 'https'},
+    body: JSON.stringify({code: inv.code}),
+  });
+  const cookie = loginRes.headers.get('set-cookie')!.split(';')[0];
+  const guestHeaders = {cookie, 'x-forwarded-for': '203.0.113.10', 'x-forwarded-proto': 'https'};
+  const guestSess = (await f.request('/api/lab/sessions', {}, guestHeaders)).body.id;
+  const guestSnap = (await f.request(f.url(guestSess), undefined, guestHeaders)).body;
+  assert.equal(guestSnap.capabilities.liveDuplex, false);
+  assert.equal(guestSnap.workerModels, undefined);
+  assert.equal(guestSnap.system.worker.model, 'PA');
+  assert.doesNotMatch(JSON.stringify(guestSnap), /kimi-k3\.1-pro|qwen4-max/);
+  assert.equal((await f.request('/api/lab/worker-model', undefined, guestHeaders)).status, 403);
+  assert.equal((await f.request('/api/lab/worker-model', {model: 'qwen4-max'}, guestHeaders)).status, 403);
+});
+
+test('/lab 全双工模式支持同源嵌入、精确绑定当前对话并在对话流同步语音记录且不重复派单输入', async t => {
+  const f = await fixture(t);
+  // 创建超过 30 个会话，验证旧会话进入全双工仍精确绑定该 sessionId
+  const oldest = await f.session();
+  await f.request(f.url(oldest, 'rename'), {title: '第 1 个历史对话'});
+  for (let i = 0; i < 32; i++) await f.session();
+
+  const standalone = await fetch(f.server.url + '/lab/live');
+  assert.equal(standalone.headers.get('x-frame-options'), 'DENY');
+  const embedded = await fetch(`${f.server.url}/lab/live?session=${oldest}&embed=1&autostart=1&debug=0`);
+  assert.equal(embedded.status, 200);
+  assert.equal(embedded.headers.get('x-frame-options'), 'SAMEORIGIN');
+  assert.match(embedded.headers.get('content-security-policy') ?? '', /frame-ancestors 'self'/);
+
+  const liveCfg = (await f.request(`/api/live/config?sessionId=${encodeURIComponent(oldest)}`)).body;
+  assert.equal(liveCfg.activeSessionId, oldest);
+  assert.ok(liveCfg.sessions.some((s: any) => s.id === oldest));
+
+  // 全双工纯语音轮次自动同步进 /lab 对话流；与派单重名的用户口语不重复出现两次
+  await f.request(`/api/live/sessions/${oldest}/messages`, {role: 'user', label: '你', text: '今天有什么安排？'});
+  await f.request(`/api/live/sessions/${oldest}/messages`, {role: 'assistant', label: 'PA', text: '今天下午三点有个复盘。'});
+  f.app.advance(2);
+  f.app.ctx.router = {decide: async () => ({action: 'reply', text: '好的，已记下。'})};
+  await f.request(`/api/live/sessions/${oldest}/messages`, {role: 'user', label: '你', text: '帮我记一下带充电器'});
+  await f.request(f.url(oldest, 'chat'), {text: '帮我记一下带充电器', clientId: 'live-dedupe-check-1'});
+  await f.app.control.idle();
+
+  const snap = (await f.request(f.url(oldest))).body;
+  const userTexts = snap.timeline
+    .filter((e: any) => e.kind === 'message' && e.message.role === 'user')
+    .map((e: any) => e.message.text);
+  const assistantTexts = snap.timeline
+    .filter((e: any) => e.kind === 'message' && e.message.role === 'assistant')
+    .map((e: any) => e.message.text);
+  assert.deepEqual(userTexts, ['今天有什么安排？', '帮我记一下带充电器']);
+  assert.ok(assistantTexts.includes('今天下午三点有个复盘。'));
+  assert.ok(assistantTexts.includes('好的，已记下。'));
+});

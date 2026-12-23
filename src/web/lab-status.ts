@@ -209,9 +209,9 @@ function makeTimeline(messages: ChatEntry[], tasks: WorkItem[], requests: WorkIt
     if(message.role==='assistant' && message.taskId && anchors.has(message.taskId))continue;
     timeline.push({kind:'message',key:message.id,message});
     if(message.role!=='user')continue;
-    const eventId=Number(message.id.slice(1));
+    const eventId=message.id.startsWith('e')?Number(message.id.slice(1)):NaN;
     const task=message.taskId && anchors.get(message.taskId)===message ? tasksById.get(message.taskId) : undefined;
-    const work=task??requestsByEvent.get(eventId);
+    const work=task??(Number.isFinite(eventId)?requestsByEvent.get(eventId):undefined);
     if(!work)continue;
     const imported=message.imported||work.sessionId!==sessionId;
     timeline.push({kind:work.kind,key:'work:e'+(work.originEventId??eventId),task:work,imported,

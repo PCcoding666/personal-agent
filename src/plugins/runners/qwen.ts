@@ -29,6 +29,10 @@ export class QwenRunner implements HarnessRunner {
     this.opts = opts;
   }
 
+  setModel(model: string): void {
+    this.opts.model = model;
+  }
+
   async run(req: HarnessRunRequest): Promise<HarnessRunResult> {
     const cwd = resolve(req.cwd);
     const messages: ChatMessage[] = [
