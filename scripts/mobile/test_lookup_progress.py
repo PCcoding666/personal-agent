@@ -305,3 +305,33 @@ class TestProgress(unittest.TestCase):
         p_strict.observe(transit_ui, transit_ocr, 't1')
         p_strict.observe(taxi_ui, cleaned_taxi_ocr, 't2')
         self.assertFalse(p_strict.ready)
+
+    def test_implicit_fastest_route_query_without_explicit_origin_or_mode_converges(self):
+        fast_goal = '我想去广州南站，你看一下怎么去最快（只读查询，不预订、不下单、不付款）'
+        p = LookupProgress(fast_goal, AMAP)
+        self.assertTrue(p.route)
+        transit_rec = screen(
+            '高德推荐，已选中，按钮', '地铁优先，按钮',
+            '方案1，50分钟，最快，步行650米，12站，⁦6元⁩，广州南站进站',
+            '步行7分钟，18号线，7号线', '起点，我的位置', '终点，广州南站', '切换起终点，按钮',
+        )
+        taxi_screen = cab('广州南站(东进站口)')
+        p.observe(transit_rec, [], 'm1')
+        self.assertFalse(p.ready)
+        self.assertIn('已核实公共交通方案', p.route_hint())
+        self.assertIn('打车', p.route_hint())
+        p.observe(taxi_screen, CAB_OCR, 't1')
+        self.assertTrue(p.ready)
+        self.assertEqual(p.route_hint(), '')
+        summary = p.evidence()
+        for phrase in ('我的位置到广州南站，地铁50分钟，6元', '测试路到广州南站(东进站口)，打车约36分钟，特惠快车25.9-41.8元', '打车用时较短'):
+            self.assertIn(phrase, summary)
+
+        # Single-mode queries must not force dual-leg taxi+metro check, and explicit custom origin must not match 我的位置
+        self.assertFalse(LookupProgress('去广州南站坐地铁怎么走最快', AMAP).route)
+        self.assertFalse(LookupProgress('开车去广州南站最快路线', AMAP).route)
+        p_custom_origin = LookupProgress('从广州东站去广州南站怎么去最快', AMAP)
+        self.assertTrue(p_custom_origin.route)
+        p_custom_origin.observe(transit_rec, [], 'm2')
+        p_custom_origin.observe(taxi_screen, CAB_OCR, 't2')
+        self.assertFalse(p_custom_origin.ready)

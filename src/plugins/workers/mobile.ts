@@ -158,8 +158,10 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
   try {
     // Unlock waits only come from the main-screen path; after the person unlocks, stay on it.
     const screen = cp.screenResumeAttempt && scenario==='nearby_restaurants' ? {virtualDisplay:false} : {};
-    const visionMode = cp.args?.visionMode === 'on_demand' ? { visionMode: 'on_demand' as const } : {};
     const liveLookup = !!tools.observeLiveLookup && !tools.guestTask && !writeAction && singleAppLookup(plan);
+    const visionMode = cp.args?.visionMode === 'on_demand' || (cp.args?.visionMode !== 'always' && !writeAction && singleAppLookup(plan))
+      ? { visionMode: 'on_demand' as const }
+      : {};
     const result = await (opts.run ?? ((r) => runMobile(r, tools.log, tools.observeLiveLookup)))({
       ...opts, ...plan, ...privateRun, ...screen, ...visionMode,
       ...(liveLookup ? {liveLookup:true as const, timeoutSec:Math.min(LIVE_LOOKUP_SECONDS,opts.timeoutSec)} : {}),

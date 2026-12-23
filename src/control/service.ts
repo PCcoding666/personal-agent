@@ -1193,8 +1193,7 @@ export class ControlService {
     const requestId = task.requestId ?? (task.checkpoint as { requestId?: string } | undefined)?.requestId;
     return {
       publicLookupTrace: publicTraceId ? this.trace.publicLookup(publicTraceId, requestId) : undefined,
-      observeLiveLookup:task.kind==='mobile_task' && task.ownerId===this.config.owner.id && !guest &&
-        this.messageOrigin(task.id)?.liveLookup === 1
+      observeLiveLookup:task.kind==='mobile_task' && task.ownerId===this.config.owner.id && !guest
         ? read=>{ this.lookupReaders.set(task.id,read); } : undefined,
       mobilePrivateContext:(task.kind==='mobile_task'||task.kind==='orchestrate')&&task.ownerId===this.config.owner.id&&!guest?{owner:this.profiles.scopeForOwner(),taskId:task.id}:undefined,
       recordQueue:task.kind==='mobile_task'&&task.ownerId===this.config.owner.id&&!guest

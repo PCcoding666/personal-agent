@@ -24,6 +24,7 @@ class LiveIO:
     TREE_SECONDS = 6
     SCREENSHOT_SECONDS = 8
     RETRY_DELAY = 0.3
+    STALE_ATTEMPTS = 4
 
     def __init__(self, private):
         self.private = private
@@ -93,7 +94,8 @@ class LiveIO:
 
     async def _observe(self, name, seconds, read, invalidate=None):
         nested = self.in_capture.get()
-        for attempt in (1, 2):
+        max_attempts = max(2, self.STALE_ATTEMPTS)
+        for attempt in range(1, max_attempts + 1):
             self.latch.ensure()
             if not nested and name == 'screenshot_io':
                 print('PA_PROGRESS 正在核对手机画面', file=sys.stderr, flush=True)
@@ -126,7 +128,10 @@ class LiveIO:
                 if isinstance(exc, PortalReadFailure) and not exc.retryable:
                     self.latch.fail(exc)
                 # HTTP already retries its GET once with lock rechecks.
-                if (attempt == 2 or isinstance(exc, PortalReadFailure) or self.private.protected
+                # Dead/hung links cap at 2 attempts; StaleSnapshot means Portal answered
+                # while a heavy page (e.g. Amap 30+ ride quotes) is still hydrating.
+                limit = self.STALE_ATTEMPTS if isinstance(exc, StaleSnapshot) else 2
+                if (attempt >= limit or isinstance(exc, PortalReadFailure) or self.private.protected
                         or (self.trace.root / 'private-evidence').exists()):
                     if isinstance(exc, StaleSnapshot):
                         if getattr(self.private.driver, 'display_id', None) is not None:
@@ -137,7 +142,7 @@ class LiveIO:
                     self.latch.fail(LiveReadStop(f'手机{label}{cause}。'))
                 print('PA_PROGRESS 手机读取未成功，重新核对一次界面', file=sys.stderr, flush=True)
                 # Portal caps a11y reads at 2s and keeps refreshing in the background; wait longer on StaleSnapshot so heavy transitions (e.g. Amap route page) finish loading.
-                delay = self.RETRY_DELAY * 6 if isinstance(exc, StaleSnapshot) else self.RETRY_DELAY
+                delay = self.RETRY_DELAY * (4 + 2 * attempt) if isinstance(exc, StaleSnapshot) else self.RETRY_DELAY
                 await asyncio.sleep(delay)
             except (DeviceConnectionError, PolicyRejection) as exc:
                 # FastAgent swallows screenshot exceptions. A lock, takeover

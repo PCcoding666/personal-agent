@@ -277,7 +277,7 @@ export async function runMobile(request: MobileRequest, progress?: (text: string
     // Read only this attempt's atomic, structured checkpoint. Never recover text
     // from arbitrary subprocess output, logs, a prior attempt or a protected run.
     const canStage = request.liveLookup && request.scenario === 'generic_mobile' && request.mode === 'preview' &&
-      !request.preparingWrite && !request.writeAction && !request.privateFormOnly && !publicPayload.privateViewOnly &&
+      !request.preparingWrite && !request.writeAction && !request.privateFormOnly &&
       !request.currentApp && !request.allowedPackages && !request.switchApps?.length && !request.switchAppNames?.length;
     // Allow cleanup after the runner's own deadline. Slow teardown must not
     // occupy a second lookup's slot for the normal runner's full grace period.
@@ -370,7 +370,7 @@ export async function runMobile(request: MobileRequest, progress?: (text: string
         }
         if (raw.waitReason === 'call_user' && raw.status === 'waiting_user') {
           if (request.scenario !== 'generic_mobile' || request.mode !== 'preview' || request.preparingWrite || request.writeAction ||
-              request.allowedPackages || request.privateFormOnly || request.privateViewOnly || raw.submitted ||
+              request.allowedPackages || request.privateFormOnly || raw.submitted ||
               onPrivateScreen || existsSync(privateMarker)) throw new Error('当前任务不能通过查询追问继续。');
           result.waitReason = 'call_user';
           if (typeof raw.partialResult === 'string') result.partialResult = redact(raw.partialResult).slice(0, 640);

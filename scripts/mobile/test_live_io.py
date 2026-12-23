@@ -38,6 +38,7 @@ class LiveIOTests(unittest.IsolatedAsyncioTestCase):
         self.io.TREE_SECONDS = 0.03
         self.io.SCREENSHOT_SECONDS = 0.1
         self.io.RETRY_DELAY = 0
+        self.io.STALE_ATTEMPTS = 2
         self.private.guard_screenshots()
         self.cache = run.ScreenshotCache(d, self.private, self.latch, self.trace).install()
         self.cache.model_package = APP
@@ -222,3 +223,11 @@ class LiveIOTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([r['reasonCode'] for r in self.ends('screenshot_io')], ['timeout']*2)
         self.assertIsNone(self.cache.take_model_tree())
         self.assertIsNone(self.private.last_clean_tree)
+
+    async def test_heavy_page_stale_snapshot_recovers_within_default_stale_attempts(self):
+        self.io.STALE_ATTEMPTS = LiveIO.STALE_ATTEMPTS
+        stale = {**page(), 'degraded': True}
+        self.driver.read.side_effect = [stale, stale, stale, page()]
+        self.assertEqual((await self.provider.get_state()).formatted_text, '路线')
+        self.assertEqual(self.driver.read.await_count, 4)
+        self.assertFalse(self.latch.failure)

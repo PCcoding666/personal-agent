@@ -189,7 +189,12 @@ class LookupProgress:
     def __init__(self, goal, package):
         self.goal = compact(goal)
         self.package = package
-        self.route = (package == 'com.autonavi.minimap' and bool(re.search(r'地铁|公共交通|公交', goal)) and '打车' in goal)
+        explicit_multi_mode = bool(re.search(r'地铁|公共交通|公交', goal)) and bool(re.search(r'打车|网约车|出租', goal))
+        implicit_fastest_mode = (
+            not re.search(r'地铁|公共交通|公交|打车|网约车|出租|驾车|开车|自驾|骑行|步行|高铁|火车', goal)
+            and bool(re.search(r'怎么(?:去|走).{0,6}最快|如何(?:去|走)?.{0,6}最快|最快的?(?:交通|出行)?(?:方式|方案|路[线径])|哪种(?:交通|出行)?(?:方式)?(?:更)?快|怎么(?:去|走)(?:最|比较)(?:快|省时|方便)', self.goal))
+        )
+        self.route = package == 'com.autonavi.minimap' and (explicit_multi_mode or implicit_fastest_mode)
         self.dining = package == 'com.sankuai.meituan' and bool(re.search('评分|人均|餐厅|招牌菜|差评', goal))
         self.ranking = package == 'com.taobao.taobao' and '榜' in goal
         self.menu = DiningProgress(self.goal) if self.dining else None
@@ -266,6 +271,15 @@ class LookupProgress:
                 menu.reminded.add(key)
                 return (f'此店仅核实{len(store.signatures)}/{menu.count}道。请在「商家招牌」横向小幅左滑，'
                         '保留最后一道作衔接。不要把网友推荐或未显示的条目当成招牌。若没有更多再返回换店。')
+        return ''
+
+    def route_hint(self):
+        if self.disabled or not self.route or self.ready:
+            return ''
+        if 'taxi' in self.legs and 'metro' not in self.legs:
+            return f'系统已核实打车方案（{self.legs["taxi"][2]}）。还缺公共交通（地铁/公交）耗时与票价，下一步请直接点击顶部「公共交通」按钮读取，不要再点驾车或重复识图。'
+        if 'metro' in self.legs and 'taxi' not in self.legs:
+            return f'系统已核实公共交通方案（{self.legs["metro"][2]}）。还缺打车耗时与预估价，下一步请直接点击顶部「打车」按钮（若进入后未直接显示报价，不要盲点空白控件，直接调用 tap_text("在这下车") 确认选点），不要点进方案详情页。'
         return ''
 
     def observe(self, ui, rows, frame, *, screenshot=None):
@@ -429,8 +443,11 @@ class LookupProgress:
         if 'metro' in self.legs and 'taxi' in self.legs:
             metro, taxi = self.legs['metro'], self.legs['taxi']
             same = metro[0] == taxi[0] and (metro[0] in self.goal or metro[0] == '我的位置')
-            local = metro[0] == '我的位置' and re.search(r'现在的位置|当前位置|我这里|我的位置|从这里|从我这', self.goal)
-            compare = (self.metro_first and re.search(r'交通方式|出行方式|最快的?(?:方案|路线)|哪个快|哪个更快|哪种快|哪种更快', self.goal)
+            local = metro[0] == '我的位置' and (
+                re.search(r'现在的位置|当前位置|我这里|我的位置|从这里|从我这', self.goal)
+                or not re.search(r'从(?!我|这|当|现)[^，,。；;（(]{1,18}(?:去|到|往|走|出发)|起点(?:是|为|在|设)', self.goal)
+            )
+            compare = (self.metro_first and re.search(r'交通方式|出行方式|最快的?(?:方案|路线)|怎么(?:去|走).{0,6}最快|如何(?:去|走)?.{0,6}最快|哪个快|哪个更快|哪种快|哪种更快', self.goal)
                        and not re.search(r'最快的?(?:公交|地铁)|地铁优先|最短|全部方案|所有方案', self.goal))
             extra = re.search(r'途经|截图|换乘|最早|最晚|末班|出发时间|明天|后天|顺路|绕路|公交车|步行多久|再去|几号线', self.goal)
             self.ready = bool((same or local) and not extra and

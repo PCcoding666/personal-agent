@@ -3,6 +3,9 @@ import { test } from 'node:test';
 import { setup } from './helpers.ts';
 import { startWeb } from '../src/web/server.ts';
 import { resolveFastMobileApp } from '../src/web/live.ts';
+import { LlmRouter } from '../src/router/router.ts';
+import { builtinWorkerPlugin } from '../src/plugins/workers/builtin.ts';
+import { singleAppLookup } from '../src/mobile/live-budget.ts';
 import { isTaskStatusQuery, isWeChatSendRequest, isResumeConfirmation, looksLikeTaskRefinement, LiveSidecarRouter } from '../src/web/live-sidecar.ts';
 
 const progress = '嗯,现在进度如何呢';
@@ -192,6 +195,117 @@ test('spoken confirmation resumes waiting task and task refinement revises activ
       assert.match(String(r.error || ''), /等待高风险写入审批/, spoken);
     }
     assert.equal((await config()).tasks.length, taskCountBeforeConfirm, 'confirmations must never spawn junk tasks');
+  } finally {
+    server.close();
+    await app.close();
+  }
+});
+
+test('/lab chat hits deterministic single-app fast-path and keeps liveLookup + on_demand accelerations even under privateViewOnly', async () => {
+  assert.equal(
+    singleAppLookup({ scenario: 'generic_mobile', appName: '高德地图', privateViewOnly: true, mode: 'preview' }),
+    true,
+    'unnamed-app privateViewOnly must not disable single-app read-only accelerations',
+  );
+
+  let routerCalls = 0;
+  const mobileRequests: Array<any> = [];
+  const app = await setup(
+    {
+      mobile: {
+        enabled: true,
+        device: 'redmi-fixture',
+        python: 'unused',
+        model: 'fixture-mobile',
+        apiBase: 'https://example.invalid/v1',
+        apiKeyEnv: 'TEST_KEY',
+        maxSteps: 35,
+        timeoutSec: 600,
+        artifactsDir: '/tmp/pa-fast-lab',
+        run: async (req: any) => {
+          mobileRequests.push(req);
+          return {
+            status: 'preview_ready',
+            summary: '我的位置到广州南站，地铁50分钟，6元；三只自由鸡到广州南站(东进站口)，打车约34分钟，特惠快车42-55元。',
+            artifactDir: '/tmp/pa-fast-lab/r1',
+            steps: 6,
+            device: 'redmi-fixture',
+            model: 'fixture-mobile',
+            submitted: false,
+          };
+        },
+      } as any,
+    },
+    [],
+  );
+  await app.ctx.use(builtinWorkerPlugin({ defaultCwd: '/tmp', handoffDir: '/tmp', mobile: app.config.mobile }));
+  app.ctx.router = new LlmRouter(
+    {
+      name: 'fixture',
+      chat: async () => {
+        routerCalls += 1;
+        return JSON.stringify({
+          action: 'new_task',
+          kind: 'mobile_task',
+          title: '查商品价格',
+          args: {
+            scenario: 'generic_mobile',
+            appName: '小象超市',
+            goal: '查询500ml苏打水价格（不下单、不付款）',
+          },
+        });
+      },
+    },
+    'fixture-router',
+  );
+
+  const server = await startWeb(app, 0, { deviceBusy: () => false });
+  try {
+    // 1. /lab chat on "我想去广州南站，你看一下怎么去最快" skips LlmRouter (0 calls) and runs with liveLookup + on_demand
+    const s1 = (await (await fetch(`${server.url}/api/lab/sessions`, { method: 'POST', body: '{}' })).json() as { id: string }).id;
+    const r1 = await fetch(`${server.url}/api/lab/sessions/${s1}/chat`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ text: '我想去广州南站，你看一下怎么去最快', clientId: 'lab-fast-gzsouth-01' }),
+    });
+    assert.equal(r1.status, 202);
+    await app.control.idle();
+    assert.equal(routerCalls, 0, 'deterministic route query on /lab must skip slow LLM Router');
+    assert.equal(mobileRequests.length, 1);
+    assert.equal(mobileRequests[0].expectedPackage, 'com.autonavi.minimap');
+    assert.equal(mobileRequests[0].liveLookup, true);
+    assert.equal(mobileRequests[0].timeoutSec, 90);
+    assert.equal(mobileRequests[0].visionMode, 'on_demand');
+    assert.equal(mobileRequests[0].privateViewOnly, undefined);
+
+    // 2. Non-fast-path query routed by LlmRouter (unnamed app -> privateViewOnly: true) STILL gets liveLookup + 90s budget + on_demand across /lab and Weixin
+    const s2 = (await (await fetch(`${server.url}/api/lab/sessions`, { method: 'POST', body: '{}' })).json() as { id: string }).id;
+    await fetch(`${server.url}/api/lab/sessions/${s2}/chat`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ text: '帮我看一下500ml苏打水一箱多少钱', clientId: 'lab-router-unnamed-01' }),
+    });
+    await app.control.idle();
+    assert.equal(routerCalls, 1);
+    assert.equal(mobileRequests.length, 2);
+    assert.equal(mobileRequests[1].privateViewOnly, true, 'vault autofill protection stays intact for unnamed apps');
+    assert.equal(mobileRequests[1].liveLookup, true, 'accelerations stay enabled even with privateViewOnly=true');
+    assert.equal(mobileRequests[1].timeoutSec, 90);
+    assert.equal(mobileRequests[1].visionMode, 'on_demand');
+
+    await app.control.ingest({
+      source: 'weixin',
+      externalId: 'wx-unnamed-01',
+      ownerId: app.config.owner.id,
+      senderId: app.config.owner.id,
+      kind: 'dm',
+      text: '帮我看一下500ml苏打水一箱多少钱',
+    });
+    await app.control.idle();
+    assert.equal(mobileRequests.length, 3);
+    assert.equal(mobileRequests[2].privateViewOnly, true);
+    assert.equal(mobileRequests[2].liveLookup, true, 'Weixin channel also gets default read-only accelerations');
+    assert.equal(mobileRequests[2].visionMode, 'on_demand');
   } finally {
     server.close();
     await app.close();

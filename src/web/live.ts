@@ -495,7 +495,7 @@ const FAST_MOBILE_APPS: ReadonlyArray<readonly [RegExp, string, string]> = [
 const FAST_MOBILE_UNSAFE_RE = /(?:付款|支付|下(?:一?个)?单|结算|提交订单|买单|加购|购物车|订(?:一?[个张桌间])?(?:座|位|桌|房|单)|预订|预定|预约|取号|排号|(?:取|排|拿)(?:一?[个张]|(?:\d+|[一二两三四五六七八九十]+)人?){1,2}(?:排队)?号|报名|填表|登录|注册|发(?:送)?(?:一?[个条句])?(?:消息|信息|微信|短信)|发给|发送给|评论|点赞|收藏|转发|私密|身份证|手机号|银行卡|密码|验证码|云电脑|codex|claude|dsh|代码|仓库|git)/iu;
 const FAST_READONLY_SUFFIX_RE = /（只读查询，不预订、不下单、不付款）\s*$/u;
 
-function stripAppTitlePrefix(text: string, appName?: string): string {
+export function stripAppTitlePrefix(text: string, appName?: string): string {
   let out = text.trim();
   if (appName) {
     const escaped = appName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -507,7 +507,60 @@ function stripAppTitlePrefix(text: string, appName?: string): string {
 const ROUTE_QUERY_HINT_RE = /(?:交通路线|最短的?路[线径]|最快的?路[线径]|怎么去|怎么走|导航去|坐地铁|打车去|公交路线|地铁和打车|地铁.{0,8}打车|打车.{0,8}地铁|交通方式|通勤|从.{0,10}(?:当前|现在).{0,4}位置.{0,4}去|去[^，,。]{1,18}(?:比较方便|方便吗|怎么最方便))/u;
 const DINING_QUERY_HINT_RE = /(?:餐厅|粤菜|顺德菜|川菜|湘菜|火锅|潮汕|烧烤|日料|茶餐厅|招牌菜|菜单|附近美食|评分最高)/u;
 const IMPLICIT_DINING_MOBILE_RE = /(?:附近.{0,12}(?:餐厅|菜|美食|火锅|评分)|招牌菜|差评|人均\s*\d+)/u;
+const PRESET_MOBILE_SCENARIO_RE = /(?:排队|排多久|等位|几桌|矿泉水|报名)/u;
+const SIMPLE_NEARBY_CARD_RE = /附近/u;
+const COMPLEX_DINING_FILTER_RE = /(?:评分|人均|预算|\d+\s*元|招牌菜|差评|评价|包间|停车|聚餐|[市省区县路街站店馆城湾港园场院楼](?:附近))/u;
 const FAST_PUBLIC_LOOKUP_RE = /(?:天气|气温|降雨|台风|空气质量|pm2\.5|汇率|油价|股价|市值|金价|放假|节假日|限行|航班动态|几点日出|几点日落|什么时候上映|最新新闻|热搜|官网|票价|开放时间)/iu;
+
+export function buildFastReadOnlyPayload(
+  goal: string,
+  opts: { mobileEnabled: boolean; mobileOnline?: boolean | 'unknown'; preserveLabPresets?: boolean },
+): { liveFastPath: { decision: Record<string, unknown> } } | undefined {
+  const trimmed = goal.trim();
+  if (!trimmed) return undefined;
+  if (opts.mobileEnabled && opts.mobileOnline !== false) {
+    const skipForPreset = opts.preserveLabPresets && (
+      PRESET_MOBILE_SCENARIO_RE.test(trimmed)
+      || (SIMPLE_NEARBY_CARD_RE.test(trimmed) && DINING_QUERY_HINT_RE.test(trimmed) && !COMPLEX_DINING_FILTER_RE.test(trimmed))
+    );
+    const fastApp = !skipForPreset ? resolveFastMobileApp(trimmed, 'auto') : undefined;
+    if (fastApp) {
+      const cleanFastGoal = stripAppTitlePrefix(trimmed, fastApp.name);
+      return {
+        liveFastPath: {
+          decision: {
+            action: 'new_task',
+            kind: 'mobile_task',
+            title: `${fastApp.name}：${cleanFastGoal.replace(/\s+/g, ' ').slice(0, 26)}`,
+            args: {
+              goal: `${cleanFastGoal}${FAST_READONLY_SUFFIX_RE.test(cleanFastGoal) ? '' : '（只读查询，不预订、不下单、不付款）'}`,
+              scenario: 'generic_mobile',
+              appName: fastApp.name,
+              expectedPackage: fastApp.pkg,
+              visionMode: 'on_demand',
+            },
+            ack: `正在用手机${fastApp.name}直通查询（已跳过慢路由）。`,
+          },
+        },
+      };
+    }
+  }
+  const fastLookup = resolveFastPublicLookup(trimmed, 'auto');
+  if (fastLookup) {
+    return {
+      liveFastPath: {
+        decision: {
+          action: 'new_task',
+          kind: 'public_lookup',
+          title: fastLookup.title,
+          args: { query: fastLookup.query },
+          ack: `正在并行检索公开信息：${fastLookup.title}（不占用手机队列）。`,
+        },
+      },
+    };
+  }
+  return undefined;
+}
 
 export function resolveFastMobileApp(goal: string, target: string, explicitAppName?: string): { name: string; pkg: string } | undefined {
   if (FAST_MOBILE_UNSAFE_RE.test(goal.replace(/\s+/gu, '')) || isWeChatSendRequest(goal, explicitAppName) || isTaskStatusQuery(goal)) return undefined;

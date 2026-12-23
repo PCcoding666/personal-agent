@@ -1628,7 +1628,7 @@ async def execute(req, trace=None):
 
         lookup = None
         if (deadlock and req.get('mode') == 'preview' and not current_app and not fill_only
-                and not req.get('privateViewOnly') and not req.get('writeAction') and not req.get('preparingWrite')
+                and not req.get('writeAction') and not req.get('preparingWrite')
                 and switch_apps == [package] and not isinstance(req.get('allowedPackages'), list)):
             lookup = LookupProgress(req['goal'], package)
             req['_lookup'] = lookup
@@ -1636,9 +1636,9 @@ async def execute(req, trace=None):
                          if lookup and req.get('liveLookup') else None)
         install_guarded_http_reader(driver, trace)
         provider.private_input = PrivateInput(private_req, driver, package, latch)
-        if lookup_budget and not provider.private_input.view_only and not req.get('switchApps') and not req.get('switchAppNames'):
-            if virtual_screen is not None:
-                driver.compress_live_tree = True
+        if virtual_screen is not None:
+            driver.compress_live_tree = True
+        if lookup and not req.get('switchApps') and not req.get('switchAppNames'):
             LiveIO(provider.private_input).install()
         if generic and package == 'com.tencent.mobileqq' and os.environ.get('PA_MOBILE_PUBLIC_RESULT_OCR') == '1':
             from public_result_ocr import guard_with_public_results
@@ -1650,7 +1650,7 @@ async def execute(req, trace=None):
         provider.private_input.on_state_change = screenshot_cache.invalidate
         provider.screenshot_cache = screenshot_cache
         if local_group or group_read(req, package):
-            if not lookup or package != 'com.tencent.mm':
+            if not lookup or package != 'com.tencent.mm' or req.get('privateViewOnly'):
                 return dict(status='blocked', steps=0, summary='微信群消息只允许在微信单应用只读任务中核对。')
             # No auto-fill, retained frames, app switching or external model calls.
             req['_wechatLocal'] = True
@@ -2174,8 +2174,9 @@ async def execute(req, trace=None):
         # The on-demand virtual driver already checks PNG bytes on capture.
         # OCR taps require a new, guarded frame. Don't transfer a probe frame
         # that will expire before the first action on a slow wireless link.
+        on_demand_vision = req.get('visionMode') == 'on_demand' or (lookup is not None and req.get('visionMode') != 'always')
         live_display = bool(virtual_screen is not None and provider.private_input.live_io and
-                            req.get('vision') and req.get('visionMode') == 'on_demand')
+                            req.get('vision') and on_demand_vision)
         if live_display:
             screenshot_cache.skip_model_image = lambda: live_text_navigation(
                 lookup, 'model', provider.recent[-1] if provider.recent else None,
@@ -2305,10 +2306,19 @@ async def execute(req, trace=None):
                     if timer and prior == 35 and not req.get('_timeExtended'):
                         req['_timeExtended'] = True
                         timer.reschedule(timer.when() + 600)
+            turn_hints = []
             if plan and not provider.private_input.protected and provider.recent:
                 package_name = provider.recent[-1].phone_state.get('packageName')
                 progressing = preview_budget and preview_budget.limit < 70 and preview_budget.has_progress(package_name)
-                hint = plan.checkpoint(package_name, preview_budget.limit if preview_budget else req['maxSteps'], progressing)
+                plan_hint = plan.checkpoint(package_name, preview_budget.limit if preview_budget else req['maxSteps'], progressing)
+                if plan_hint:
+                    turn_hints.append(plan_hint)
+            if lookup and not provider.private_input.protected:
+                r_hint = lookup.route_hint()
+                if r_hint:
+                    turn_hints.append(r_hint)
+            if turn_hints:
+                hint = '\n'.join(turn_hints)
                 # Only annotate the current model input. Do not append stale deadlines to history.
                 messages = list(args[1])
                 for i in reversed(range(len(messages))):
@@ -2322,7 +2332,7 @@ async def execute(req, trace=None):
                 latch=latch if provider.private_input.live_io else None, **kwargs
             )
         if vision:
-            on_demand = req.get('visionMode') == 'on_demand'
+            on_demand = on_demand_vision
             fast_module.ImageBlock = model_image_block(
                 fast_module.ImageBlock,
                 fast_module.TextBlock,

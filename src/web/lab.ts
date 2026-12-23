@@ -22,6 +22,8 @@ import { selectRunEvidence } from './mobile-evidence.ts';
 import { FOLLOW_UP_LIMIT, followUpDecision, followUpOptions, followUpText, type FollowUpOption, type FollowUpTask } from '../control/follow-ups.ts';
 import type { Guest, Principal } from '../control/access.ts';
 import { isRequestId, newRequestId } from '../control/trace.ts';
+import { LlmRouter, hasContinuationCue } from '../router/router.ts';
+import { buildFastReadOnlyPayload } from './live.ts';
 
 const exec=promisify(execFile);
 const HTML=readFileSync(new URL('./lab.html',import.meta.url),'utf8');
@@ -612,11 +614,24 @@ export class LocalLab {
         if(typeof text!=='string'||!text.trim()||text.length>6000)throw new Error('请输入6000字以内的指示');
         if (containsSensitivePreference(text)) { json(res,400,{error:privateInputNotice,privateInput:true});return true; }
         if(guest)this.countChat(guest);
+        const trimmed=text.trim();
         const existing=this.app.store.getEventByExternalId(`lab:${id}`,input.clientId);
         const requestId=existing?.requestId ?? newRequestId();
         const context=messages.filter(m=>m.imported&&m.text!==privateInputNotice).slice(-20).map(m=>({role:m.role,content:m.text}));
-        const pending=this.app.control.ingest({source:`lab:${id}`,externalId:input.clientId,ownerId:this.app.config.owner.id,senderId:this.app.config.owner.id,kind:'dm',text:text.trim(),requestId,payload:{conversationContext:context,...(nearbySelection?{nearbySelection}:{})}});
-        this.app.store.db.prepare("UPDATE lab_sessions SET updated_at=?,title=CASE WHEN title=? THEN ? ELSE title END WHERE id=?").run(this.app.now().toISOString(),NEW_TITLE,text.trim().slice(0,32),id);
+        const hasPriorUserTurn=messages.some(m=>m.role==='user');
+        const hasDialogueAnaphora=hasPriorUserTurn && /(?:这家|那家|刚才|上面|这个|那个|同上|它|换一家|再查|也是|改成|换成)/u.test(trimmed);
+        const canFastRoute=!guest && !nearbySelection && (this.app.ctx.router instanceof LlmRouter)
+          && !this.unsettled(id) && !hasContinuationCue(trimmed) && !hasDialogueAnaphora;
+        const runtime=canFastRoute ? this.app.control.routerContext().runtimeState?.() : undefined;
+        const fastPayload=canFastRoute
+          ? buildFastReadOnlyPayload(trimmed, {
+              mobileEnabled: this.app.config.mobile.enabled,
+              mobileOnline: runtime?.phoneHealth?.online,
+              preserveLabPresets: true,
+            })
+          : undefined;
+        const pending=this.app.control.ingest({source:`lab:${id}`,externalId:input.clientId,ownerId:this.app.config.owner.id,senderId:this.app.config.owner.id,kind:'dm',text:trimmed,requestId,payload:{conversationContext:context,...(!guest?{liveLookup:true}:{}),...(nearbySelection?{nearbySelection}:{}),...fastPayload}});
+        this.app.store.db.prepare("UPDATE lab_sessions SET updated_at=?,title=CASE WHEN title=? THEN ? ELSE title END WHERE id=?").run(this.app.now().toISOString(),NEW_TITLE,trimmed.slice(0,32),id);
         void pending.catch(e=>this.app.control.log(`[${requestId}] 工作台路由失败：${e.message}`));
         res.setHeader('x-pa-request-id',requestId);json(res,202,{accepted:true,requestId});return true;
       }
