@@ -337,8 +337,18 @@ class HiddenDisplayTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await d._probe_portal(Portal('0.7.28-pa3')))
         no_tcp_dev = type('D', (), {'shell': lambda self, cmd: asyncio.sleep(0, result=vd.PORTAL_TCP_NO_LISTEN if '1F90' in cmd else 'ok')})()
         p_skip = Portal('0.7.28-pa4', prefer_tcp=True, device=no_tcp_dev)
+        p_skip.calls = 0
+        async def counted_gv():
+            p_skip.calls += 1
+            return p_skip.version
+        p_skip.get_version = counted_gv
         self.assertTrue(await d._probe_portal(p_skip))
         self.assertFalse(p_skip.prefer_tcp)
+        # Immediate follow-up get_version inside AndroidDriver.connect() reuses the probed value once.
+        self.assertEqual(await p_skip.get_version(), '0.7.28-pa4')
+        self.assertEqual(p_skip.calls, 1)
+        self.assertEqual(await p_skip.get_version(), '0.7.28-pa4')
+        self.assertEqual(p_skip.calls, 2)
         yes_tcp_dev = type('D', (), {'shell': lambda self, cmd: asyncio.sleep(0, result='0: 0100007F:1F90 00000000:0000 0A' if '1F90' in cmd else 'ok')})()
         p_keep = Portal('0.7.28-pa4', prefer_tcp=True, device=yes_tcp_dev)
         self.assertTrue(await d._probe_portal(p_keep))

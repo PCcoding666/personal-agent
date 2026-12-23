@@ -185,3 +185,41 @@ class ObservationPairTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.private.protected)
         self.assertIsNone(self.cache.take_model_tree())
         self.assertTrue((self.trace.root / "private-evidence").exists())
+
+    async def test_generic_text_first_navigation_and_reuse_recent_final_state(self):
+        self.setup_device()
+        generic_pkg = 'com.taobao.taobao'
+        ledger = run.LookupProgress('搜东方树叶500ml茉莉花茶价格', generic_pkg)
+        rich_ui = SimpleNamespace(
+            phone_state={'packageName': generic_pkg},
+            elements=[{'text': f'控件{i}', 'contentDescription': ''} for i in range(14)],
+            formatted_text='搜索 东方树叶',
+        )
+        sparse_ui = SimpleNamespace(
+            phone_state={'packageName': generic_pkg},
+            elements=[{'text': '价格', 'contentDescription': ''}],
+            formatted_text='价格',
+        )
+        # Generic read-only lookup skips expensive screenshots on text-rich initial nav (step < 3)
+        # and pre-action clicks, while keeping step >= 3 model vision, sparse pages, and final frames.
+        self.assertTrue(run.live_text_navigation(ledger, 'model', None, step=0))
+        self.assertTrue(run.live_text_navigation(ledger, 'model', rich_ui, step=2))
+        self.assertFalse(run.live_text_navigation(ledger, 'model', rich_ui, step=3))
+        self.assertFalse(run.live_text_navigation(ledger, 'model', sparse_ui, step=1))
+        self.assertTrue(run.live_text_navigation(ledger, 'before-click', rich_ui, step=4))
+        self.assertFalse(run.live_text_navigation(ledger, 'before-click', sparse_ui, step=4))
+        self.assertFalse(run.live_text_navigation(ledger, 'before-read-text', rich_ui, step=1))
+        self.assertFalse(run.live_text_navigation(ledger, 'final', rich_ui, step=1))
+
+        # reuse_recent_final_state reuses same-epoch fresh get_final_state once, and refreshes after mutation.
+        first = await self.provider.get_final_state()
+        self.assertEqual(self.device.reads, 1)
+        reused = await self.provider.reuse_recent_final_state()
+        self.assertIs(reused, first)
+        self.assertEqual(self.device.reads, 1)
+        # Second call after consumption or after mutation must do a fresh read.
+        await self.provider.get_final_state()
+        self.assertEqual(self.device.reads, 2)
+        await self.device.tap(1, 1)
+        await self.provider.reuse_recent_final_state()
+        self.assertEqual(self.device.reads, 3)

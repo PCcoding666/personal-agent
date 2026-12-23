@@ -311,7 +311,7 @@ class VirtualDisplay:
                 if self.display_id is not None:
                     self._drain = asyncio.create_task(self._discard_video())
                     return self.display_id
-            await asyncio.sleep(0.3)
+            await asyncio.sleep(0.08)
         await self.close()
         raise DeviceConnectionError('virtual_display_unavailable', '无法在手机上创建后台虚拟屏（scrcpy 没有返回显示编号）。手机未执行任何操作。')
 
@@ -482,6 +482,17 @@ def display_driver_class(base):
                 version = await asyncio.wait_for(portal.get_version(), 10)
                 if not re.match(r'\d+\.\d+', str(version)):
                     return False
+                if not getattr(portal, 'tcp_available', False):
+                    # Avoid AndroidDriver.connect() immediately paying a second 1.4s content query for version.
+                    orig_get_version = portal.get_version
+                    used = False
+                    async def _cached_version_once(*args, **kwargs):
+                        nonlocal used
+                        if not used:
+                            used = True
+                            return version
+                        return await orig_get_version(*args, **kwargs)
+                    portal.get_version = _cached_version_once
             except Exception:
                 return False
             if dev is not None:
