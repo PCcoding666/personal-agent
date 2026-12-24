@@ -198,3 +198,63 @@ test('public lookup keeps the failed page, provider tools and evidence on the re
     await app.close();
   }
 });
+
+test('Token Plan 端点走 chat/completions(enable_search) 而非 /responses，自动将 kimi 切到千问联网并拦截私网伪造来源', async t => {
+  const { OpenAICompatibleModel } = await import('../src/plugins/models/index.ts');
+  const { discoverPublicPages, verifyPublicUrl } = await import('../src/plugins/models/public-pages.ts');
+
+  // 子路径私网与带凭证 URL 在归一化后依然被 SSRF 守卫拒绝
+  await assert.rejects(discoverPublicPages('https://127.0.0.1/shop/buy-mac/m5-max', question, '2026-12-24'));
+  await assert.rejects(discoverPublicPages('https://user:secret@example.com/shop/buy-mac', question, '2026-12-24'));
+  assert.equal(await verifyPublicUrl('https://127.0.0.1/secret'), false);
+  assert.equal(await verifyPublicUrl('http://example.com/insecure'), false);
+
+  const seenBodies: any[] = [];
+  let replyPayload: any;
+  t.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+    assert.doesNotMatch(url, /\/responses$/, 'Token Plan 严禁调用会挂起超时的 /responses 接口');
+    assert.match(url, /\/chat\/completions$/);
+    const body = JSON.parse(String(init?.body ?? '{}'));
+    seenBodies.push(body);
+    return Response.json(replyPayload);
+  });
+
+  const model = new OpenAICompatibleModel('dashscope', 'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1', 'sk-test-token-plan');
+
+  // 1. 服务方返回已验证来源 + kimi 自动切换为 qwen4-max 执行联网搜索
+  replyPayload = {
+    choices: [{
+      message: {
+        content: JSON.stringify({
+          complete: true,
+          summary: '16 英寸 M5 Max 128GB/2TB 官方售价 RMB 53,012，官网链接 https://www.apple.com.cn/shop/buy-mac/macbook-pro',
+        }),
+      },
+    }],
+    search_info: {
+      search_results: [{ url: 'https://www.apple.com.cn/shop/buy-mac/macbook-pro' }],
+    },
+  };
+  const ok = await model.publicLookup('kimi-k3.1-pro', '128G 的m5 max价格？', '2026-12-24', '', undefined, { fallbackModel: '' });
+  assert.equal(ok.complete, true);
+  assert.deepEqual(ok.sources, ['https://www.apple.com.cn/shop/buy-mac/macbook-pro']);
+  assert.equal(seenBodies.at(-1)?.model, 'qwen4-max');
+  assert.equal(seenBodies.at(-1)?.enable_search, true);
+  assert.equal(seenBodies.at(-1)?.enable_thinking, false);
+
+  // 2. 若模型仅给出私网/不可达伪造链接且无 search_info，必须拒绝放行而非伪造核实通过
+  replyPayload = {
+    choices: [{
+      message: {
+        content: JSON.stringify({
+          complete: true,
+          summary: '伪造内网来源 https://127.0.0.1/fake-price',
+        }),
+      },
+    }],
+  };
+  await assert.rejects(
+    () => model.publicLookup('qwen4-max', '128G 的m5 max价格？', '2026-12-24', '', undefined, { fallbackModel: '' }),
+    /未返回可核对的网页来源/,
+  );
+});
