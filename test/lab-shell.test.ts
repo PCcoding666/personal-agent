@@ -591,3 +591,65 @@ test('/lab 左下角加号文件上传校验图片魔数防 XSS、注入附件�
   });
   assert.equal(guestGetAdminFile.status, 404);
 });
+
+test('/lab 上传图片自动调用多模态识图注入上下文，且纯文本 Worker 模型自动回退到 qwen4-max 识图', async t => {
+  const {OpenAICompatibleModel} = await import('../src/plugins/models/index.ts');
+  let seenVisionBody: any;
+  t.mock.method(globalThis, 'fetch', async (url: string | URL | Request, init?: RequestInit) => {
+    const u = String(url);
+    if (u.startsWith('https://token-plan.example.test/')) {
+      seenVisionBody = JSON.parse(String(init?.body ?? '{}'));
+      return Response.json({choices: [{message: {content: '图中写着：广州南站西进站口，检票口 B12'}}]});
+    }
+    return (t.mock as any).originalFetch ? (t.mock as any).originalFetch(url, init) : Response.error();
+  });
+  const visionModel = new OpenAICompatibleModel('dashscope', 'https://token-plan.example.test/v1', 'sk-vision-test');
+  const desc = await visionModel.describeImage(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), 'image/png', {
+    prompt: '检票口是哪个',
+    model: 'deepseek-v4.1-flash-1214',
+  });
+  assert.equal(desc, '图中写着：广州南站西进站口，检票口 B12');
+  assert.equal(seenVisionBody?.model, 'qwen4-max');
+  assert.equal(seenVisionBody?.enable_thinking, false);
+  assert.match(seenVisionBody?.messages?.[1]?.content?.[0]?.image_url?.url ?? '', /^data:image\/png;base64,/);
+  t.mock.restoreAll();
+
+  const app = await setup();
+  app.config.mobile.artifactsDir = join(app.fx.root, 'mobile', 'runs');
+  const seenPrompts: string[] = [];
+  const server = await startWeb(app, 0, {
+    deviceBusy: () => false,
+    captureScreen: async () => { throw new Error('No test device'); },
+    describeImage: async (_img, _mime, prompt) => {
+      seenPrompts.push(prompt ?? '');
+      return '图中显示：登机口 A18，起飞时间 19:35';
+    },
+  });
+  t.after(async () => { server.close(); await app.control.idle(); await app.close(); });
+
+  const sid = ((await (await fetch(server.url + '/api/lab/sessions', {
+    method: 'POST', headers: {'content-type': 'application/json'}, body: '{}',
+  })).json()) as any).id as string;
+  const pngBytes = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), Buffer.alloc(24, 2)]);
+  const up = await (await fetch(`${server.url}/api/lab/upload?sessionId=${sid}&name=ticket.png`, {
+    method: 'POST', headers: {'content-type': 'image/png'}, body: pngBytes,
+  })).json() as any;
+
+  let capturedCtx = '';
+  app.ctx.router = {
+    decide: async ev => {
+      capturedCtx = JSON.stringify((ev.payload as any)?.conversationContext ?? []);
+      return {action: 'reply', text: '你的登机口是 A18，19:35 起飞。'};
+    },
+  };
+  const chat = await fetch(`${server.url}/api/lab/sessions/${sid}/chat`, {
+    method: 'POST',
+    headers: {'content-type': 'application/json'},
+    body: JSON.stringify({text: '帮我看一下图里登机口是几号', attachments: [up.id], clientId: 'vision-chat-1'}),
+  });
+  assert.equal(chat.status, 202);
+  await app.control.idle();
+  assert.deepEqual(seenPrompts, ['帮我看一下图里登机口是几号']);
+  assert.match(capturedCtx, /图片视觉识别内容/);
+  assert.match(capturedCtx, /登机口 A18/);
+});

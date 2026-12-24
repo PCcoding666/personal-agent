@@ -118,6 +118,7 @@ export class LocalLab {
   private deviceBusy:()=>boolean;
   private transcribeFn?:(audio:Buffer,mimeType:string)=>Promise<string>;
   private polishFn?:(rawText:string)=>Promise<string>;
+  private describeImageFn?:(image:Buffer,mimeType:string,prompt?:string)=>Promise<string>;
   private screen?:Screen;
   private screenFailedAt?:string;
   private capturePending?:Promise<Screen>;
@@ -127,10 +128,11 @@ export class LocalLab {
   private artifactRoot:string;
   private uploadRoot:string;
   readonly controlFile:string;
-  constructor(app:App,capture?:()=>Promise<Buffer>,deviceBusy?:()=>boolean,transcribe?:(audio:Buffer,mimeType:string)=>Promise<string>,polish?:(rawText:string)=>Promise<string>) {
+  constructor(app:App,capture?:()=>Promise<Buffer>,deviceBusy?:()=>boolean,transcribe?:(audio:Buffer,mimeType:string)=>Promise<string>,polish?:(rawText:string)=>Promise<string>,describeImage?:(image:Buffer,mimeType:string,prompt?:string)=>Promise<string>) {
     this.app=app;
     this.transcribeFn=transcribe;
     this.polishFn=polish;
+    this.describeImageFn=describeImage;
     initHome(app);
     this.deviceBusy=deviceBusy??(()=>{
       try{execFileSync(resolve(app.config.mobile.python),['-c',"import fcntl,pathlib; p=pathlib.Path.home()/'.local/state/personal-agent/mobile-device.lock'; p.parent.mkdir(parents=True,exist_ok=True); f=p.open('a'); fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)"],{timeout:1500,stdio:'ignore'});return false;}catch{return true;}
@@ -229,6 +231,12 @@ export class LocalLab {
     const model=this.app.ctx.models.get('dashscope');
     if(!model?.transcribe)return undefined;
     return (audio,mimeType)=>model.transcribe!(audio,mimeType,{model:this.app.config.asr?.model,timeoutMs:this.app.config.asr?.timeoutMs});
+  }
+  private imageDescriber():((image:Buffer,mimeType:string,prompt?:string)=>Promise<string>)|undefined {
+    if(this.describeImageFn)return this.describeImageFn;
+    const model=this.app.ctx.models.get('dashscope');
+    if(!model?.describeImage)return undefined;
+    return (image,mimeType,prompt)=>model.describeImage!(image,mimeType,{prompt,model:this.currentWorkerModel(),timeoutMs:18_000});
   }
   private async polishSpoken(rawText:string) {
     if(this.app.config.asr?.polish===false)return {text:rawText.trim(),rawText:rawText.trim(),polished:false,polishEngine:'none' as const};
@@ -776,9 +784,20 @@ export class LocalLab {
         const existing=this.app.store.getEventByExternalId(`lab:${id}`,input.clientId);
         const requestId=existing?.requestId ?? newRequestId();
         const context=messages.filter(m=>m.imported&&m.text!==privateInputNotice).slice(-20).map(m=>({role:m.role,content:m.text}));
-        for(const att of resolvedAttachments){
+        const describer=resolvedAttachments.some(a=>a.isImage)?this.imageDescriber():undefined;
+        const attachmentNotes=await Promise.all(resolvedAttachments.map(async att=>{
           let snippet='';
-          if((att.mime.startsWith('text/')||TEXT_UPLOAD_EXT_RE.test(extname(att.name))) && att.size<=256*1024){
+          if(att.isImage && describer && att.size<=6*1024*1024){
+            try{
+              const visionText=(await describer(readFileSync(att.filePath),att.mime,trimmed)).trim();
+              const safeVision=protectedText(visionText);
+              if(safeVision&&safeVision!==privateInputNotice){
+                snippet=`\n图片视觉识别内容：\n${safeVision.slice(0,2000)}`;
+              }
+            }catch(e){
+              this.app.control.log(`[${requestId}] 图片视觉识别跳过（${att.name}）：${(e as Error).message}`);
+            }
+          }else if((att.mime.startsWith('text/')||TEXT_UPLOAD_EXT_RE.test(extname(att.name))) && att.size<=256*1024){
             try{
               const rawText=readFileSync(att.filePath,'utf8').slice(0,8000);
               if(!rawText.includes('\u0000')&&!containsSensitivePreference(rawText)&&!looksLikePrivateIdentity(rawText)){
@@ -787,8 +806,9 @@ export class LocalLab {
             }catch{/* ignore binary read */}
           }
           const loc=!guest?`，本机路径：${att.filePath}`:'';
-          context.push({role:'user',content:`[用户上传附件：${att.name}（${att.mime}，${att.size} 字节${loc}）]${snippet}`});
-        }
+          return {role:'user' as const,content:`[用户上传附件：${att.name}（${att.mime}，${att.size} 字节${loc}）]${snippet}`};
+        }));
+        context.push(...attachmentNotes);
         const publicAttachments=resolvedAttachments.map(a=>({id:a.id,name:a.name,mime:a.mime,size:a.size,isImage:a.isImage}));
         const hasPriorUserTurn=messages.some(m=>m.role==='user');
         const hasDialogueAnaphora=hasPriorUserTurn && /(?:这家|那家|刚才|上面|这个|那个|同上|它|换一家|再查|也是|改成|换成)/u.test(trimmed);
