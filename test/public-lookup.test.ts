@@ -257,4 +257,50 @@ test('Token Plan 端点走 chat/completions(enable_search) 而非 /responses，�
     () => model.publicLookup('qwen4-max', '128G 的m5 max价格？', '2026-12-24', '', undefined, { fallbackModel: '' }),
     /未返回可核对的网页来源/,
   );
+
+  // 3. 若底层模型静默忽略 enable_search（无 search_info 且 prompt_tokens < 600），即使编造官网根链接也必须拒绝采信
+  replyPayload = {
+    usage: { prompt_tokens: 88, completion_tokens: 40 },
+    choices: [{
+      message: {
+        content: JSON.stringify({
+          complete: true,
+          summary: '离线记忆猜测售价约 5 万元，参考 https://www.apple.com.cn/shop/buy-mac/macbook-pro',
+        }),
+      },
+    }],
+  };
+  await assert.rejects(
+    () => model.publicLookup('qwen4-max', '128G 的m5 max价格？', '2026-12-24', '', undefined, { fallbackModel: '' }),
+    /未实际执行联网搜索/,
+  );
+
+  // 4. 若模型误输出伪 tool_call JSON 数组，必须拒收而非透传给用户
+  replyPayload = {
+    usage: { prompt_tokens: 5800, completion_tokens: 50 },
+    choices: [{
+      message: {
+        content: '[{"tool":"web_search","query":"东方树叶500ml 价格"}]',
+      },
+    }],
+  };
+  await assert.rejects(
+    () => model.publicLookup('qwen4-max', '东方树叶500ml卖多少钱一瓶？', '2026-12-24', '', undefined, { fallbackModel: '' }),
+    /无法解析|未提供完整/,
+  );
+
+  // 5. summary 内偶发未转义双引号破坏 JSON 时，容错提取正文且不向用户泄露 JSON 外壳
+  replyPayload = {
+    usage: { prompt_tokens: 6400, completion_tokens: 80 },
+    search_info: { search_results: [{ url: 'https://www.weather.com.cn/weather/101280101.shtml' }] },
+    choices: [{
+      message: {
+        content: '{"complete":true,"summary":"广州市气象台已预警"25日起降温"，今日7~17℃。来源：https://www.weather.com.cn/weather/101280101.shtml"}',
+      },
+    }],
+  };
+  const recovered = await model.publicLookup('qwen4-max', '今天广州天气怎么样？', '2026-12-25', '', undefined, { fallbackModel: '' });
+  assert.equal(recovered.complete, true);
+  assert.doesNotMatch(recovered.text, /^\{"complete"/);
+  assert.match(recovered.text, /今日7~17℃/);
 });

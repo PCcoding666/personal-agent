@@ -158,7 +158,6 @@ export class OpenAICompatibleModel implements ModelProvider {
           enable_search: true,
           search_options: { forced_search: true, enable_source: true },
           enable_thinking: false,
-          response_format: { type: 'json_object' },
           messages: [
             {
               role: 'system',
