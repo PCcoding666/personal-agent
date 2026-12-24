@@ -1366,6 +1366,7 @@ class CrossAppAndTwoPhaseRunTests(unittest.IsolatedAsyncioTestCase):
         readonly_goal = run.build_generic_goal({'goal': '搜索一次性内裤5条装'})
         self.assertIn('一旦找到 2–3 个满足条件', readonly_goal)
         self.assertIn('不得提交申请或订单', readonly_goal)
+        self.assertIn('在这下车', readonly_goal)
 
         commit_goal = run.build_generic_goal(
             {'goal': '加入购物车'},
@@ -1375,6 +1376,33 @@ class CrossAppAndTwoPhaseRunTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('二阶段受限写入已审批', commit_goal)
         self.assertIn('只允许执行“加入购物车”', commit_goal)
         self.assertNotIn('一旦找到 2–3 个满足条件', commit_goal)
+        self.assertNotIn('在这下车', commit_goal)
+
+    def test_lookup_error_preserves_partial_result_without_leaking_private_evidence(self):
+        import io
+        import json
+        from types import SimpleNamespace
+
+        async def fail_with_partial(req, trace):
+            req['_lookup'] = SimpleNamespace(evidence=lambda: '已查到地铁49分钟，打车预估45元。')
+            raise RuntimeError('Portal 读取中断')
+
+        with TemporaryDirectory() as tmp:
+            request = json.dumps({'artifactDir': tmp, 'device': 'fixture', 'timeoutSec': 1})
+            response = io.StringIO()
+            with (patch.object(run, 'run_with_fallback', fail_with_partial),
+                  patch('mac_power.hold_awake', return_value=None),
+                  patch('mac_power.note_sleep'),
+                  patch('portal_connection.bypass_proxy_for_loopback'),
+                  patch('run.os.umask'),
+                  patch('sys.stdin', io.StringIO(request)),
+                  patch('sys.stdout', response)):
+                self.assertEqual(run.main(), 1)
+            res = json.loads(response.getvalue().split('PA_RESULT ')[1])
+            self.assertEqual(res['status'], 'error')
+            self.assertEqual(res['partialResult'], '已查到地铁49分钟，打车预估45元。')
+            self.assertIn('后续页面读取中断', res['summary'])
+            self.assertIn('Portal 读取中断', res['summary'])
 
     def test_build_pause_context_and_barrier_filtering(self):
         from types import SimpleNamespace

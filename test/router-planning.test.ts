@@ -393,3 +393,20 @@ test('既有预设场景与直通规则回归不受影响', async () => {
   assert.equal(booking.action, 'new_task');
   if (booking.action === 'new_task') assert.equal(booking.args?.scenario, 'dianping_booking');
 });
+
+test('LlmRouter.decide passes noThinking=true and bounded timeoutMs to prevent reasoning latency bloat', async () => {
+  const seenOpts: Array<Record<string, unknown> | undefined> = [];
+  const router = new LlmRouter({
+    name: 'fixture',
+    chat: async (_m, _msgs, opts) => {
+      seenOpts.push(opts as Record<string, unknown> | undefined);
+      return JSON.stringify({ action: 'reply', text: 'ok' });
+    },
+  }, 'qwen3.8-flash');
+  const d = await router.decide(dm('查一下最近会话'), [], ctx);
+  assert.equal(d.action, 'reply');
+  assert.equal(seenOpts.length, 1);
+  assert.equal(seenOpts[0]?.json, true);
+  assert.equal(seenOpts[0]?.noThinking, true);
+  assert.equal(seenOpts[0]?.timeoutMs, 25_000);
+});

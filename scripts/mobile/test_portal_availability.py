@@ -260,6 +260,19 @@ class AdbReadTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(caught.exception.retryable)
         self.assertEqual(caught.exception.phase, 'stale')
 
+    async def test_transient_invalid_tree_during_navigation_is_retried_once(self):
+        broken = {'status': 'error'}
+        d = self.driver(broken, TREE)
+        with patch.object(availability.asyncio, 'sleep', AsyncMock()):
+            self.assertEqual(await availability.read_ui(d, None, PACKAGE, False), TREE)
+        self.assertEqual(d.get_ui_tree.await_count, 2)
+
+        d_fail = self.driver(broken, broken)
+        with patch.object(availability.asyncio, 'sleep', AsyncMock()):
+            with self.assertRaisesRegex(ValueError, 'Portal 界面数据格式无效'):
+                await availability.read_ui(d_fail, None, PACKAGE, False)
+        self.assertEqual(d_fail.get_ui_tree.await_count, 2)
+
     async def test_hidden_display_wrong_app_is_not_a_lock(self):
         d = self.driver(dict(TREE, phone_state={'packageName': 'com.miui.home'}))
         with self.assertRaises(availability.WrongApp):

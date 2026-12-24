@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setup } from './helpers.ts';
 import { startWeb } from '../src/web/server.ts';
-import { resolveFastMobileApp, geminiStatusTools, effectiveLiveTaskState } from '../src/web/live.ts';
+import { resolveFastMobileApp, resolveFastPublicLookup, buildFastReadOnlyPayload, geminiStatusTools, effectiveLiveTaskState } from '../src/web/live.ts';
 import { LlmRouter } from '../src/router/router.ts';
 import { builtinWorkerPlugin } from '../src/plugins/workers/builtin.ts';
 import { singleAppLookup } from '../src/mobile/live-budget.ts';
@@ -579,4 +579,32 @@ test('extreme concurrency: double revise->revise, simultaneous waiting_user + wa
     server.close();
     await app.close();
   }
+});
+
+test('no-App-name natural spoken queries hit 0ms deterministic fast-route safely without hijacking writes or explicit apps', () => {
+  // Natural spoken travel queries without "高德"
+  assert.equal(resolveFastMobileApp('去白云机场要多久', 'auto')?.name, '高德地图');
+  assert.equal(resolveFastMobileApp('从这里到深圳北站坐什么车最快', 'auto')?.name, '高德地图');
+  assert.equal(resolveFastMobileApp('去广州南站打车多少钱', 'auto')?.name, '高德地图');
+  // Write/order intent stays blocked from fast-path
+  assert.equal(resolveFastMobileApp('去白云机场帮我打车下单', 'auto'), undefined);
+  assert.equal(resolveFastMobileApp('帮我在美团给陶陶居取一个2人号', 'auto'), undefined);
+
+  // Natural spoken web/public queries without App names
+  assert.equal(resolveFastPublicLookup('明天广州会下雨吗', 'auto')?.query, '明天广州会下雨吗');
+  assert.equal(resolveFastPublicLookup('美元对人民币今天多少', 'auto')?.query, '美元对人民币今天多少');
+  assert.equal(
+    resolveFastPublicLookup('帮我查一下东方树叶500ml茉莉花茶在网上现在卖多少钱一瓶', 'auto')?.query,
+    '帮我查一下东方树叶500ml茉莉花茶在网上现在卖多少钱一瓶',
+  );
+  // Explicit mobile app stays on mobile, never hijacked by public_lookup
+  assert.equal(resolveFastPublicLookup('在淘宝查东方树叶500ml卖多少钱', 'auto'), undefined);
+  assert.equal(resolveFastMobileApp('在淘宝查东方树叶500ml卖多少钱', 'auto')?.name, '淘宝');
+
+  // Offline phone degrades web-price / weather queries straight to public_lookup, skips mobile fast-path
+  const offlineWeb = buildFastReadOnlyPayload('帮我查一下东方树叶500ml在网上现在卖多少钱一瓶', { mobileEnabled: true, mobileOnline: false });
+  assert.equal(offlineWeb?.liveFastPath.decision.kind, 'public_lookup');
+  const onlineTravel = buildFastReadOnlyPayload('去白云机场要多久', { mobileEnabled: true, mobileOnline: true });
+  assert.equal(onlineTravel?.liveFastPath.decision.kind, 'mobile_task');
+  assert.equal((onlineTravel?.liveFastPath.decision.args as any)?.appName, '高德地图');
 });
