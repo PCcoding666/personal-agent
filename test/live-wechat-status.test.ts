@@ -126,3 +126,160 @@ test('WeChat status questions stay with the original task, and progress has no r
   assert.equal(wechatReadStage(['微信群名已核实，本机已核对 2/5 条消息','微信对话：私密消息']), '已核实群名，正在本机核对消息，已核对 2/5 条。');
   assert.equal(wechatReadStage(['微信群名已核实，本机已核对 2/5 条消息 secret']),undefined);
 });
+
+import { builtinWorkerPlugin } from '../src/plugins/workers/builtin.ts';
+import { LlmRouter } from '../src/router/router.ts';
+
+test('handedOver virtual-display pause resumes on main screen (virtualDisplay=false) through both preview and commit_action without interrupting first background attempt', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pa-main-resume-'));
+  const previewDir = join(root, '2026-12-24T01-00-00-000Z-1234abcd');
+  mkdirSync(previewDir, { recursive: true });
+  writeFileSync(
+    join(previewDir, 'final.png'),
+    Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC', 'base64'),
+  );
+  const calls: Array<any> = [];
+  const app = await setup(
+    {
+      mobile: {
+        enabled: true,
+        device: 'redmi-fixture',
+        virtualDisplay: true,
+        python: 'unused',
+        model: 'fixture-mobile',
+        apiBase: 'https://example.invalid/v1',
+        apiKeyEnv: 'TEST_KEY',
+        maxSteps: 30,
+        timeoutSec: 120,
+        artifactsDir: root,
+        run: async (req: any) => {
+          calls.push(req);
+          if (req.writeAction === 'send_wechat_message') {
+            if (req.virtualDisplay === true) {
+              return {
+                status: 'waiting_user',
+                waitReason: 'manual_takeover',
+                handedOver: true,
+                summary: '后台虚拟屏连续返回黑屏，已把这个页面移到手机主屏，解锁后可以直接接着操作。',
+                artifactDir: previewDir,
+                steps: 1,
+                device: 'redmi-fixture',
+                model: 'fixture-mobile',
+                submitted: false,
+              };
+            }
+            if (req.mode === 'preview') {
+              return { status: 'preview_ready', summary: '已打开文件传输助手并核对唯一目标', artifactDir: previewDir, steps: 2, device: 'redmi-fixture', model: 'fixture-mobile', submitted: false };
+            }
+            return { status: 'action_completed', writeAction: 'send_wechat_message', summary: '已向文件传输助手发送消息', artifactDir: previewDir, steps: 2, device: 'redmi-fixture', model: 'fixture-mobile', submitted: true };
+          }
+          if (calls.length === 1) {
+            return {
+              status: 'waiting_user',
+              waitReason: 'manual_takeover',
+              handedOver: true,
+              summary: '后台虚拟屏连续返回黑屏，已把这个页面移到手机主屏，解锁后可以直接接着操作。',
+              artifactDir: root,
+              steps: 1,
+              device: 'redmi-fixture',
+              model: 'fixture-mobile',
+              submitted: false,
+            };
+          }
+          return {
+            status: 'preview_ready',
+            summary: '主屏接续查询成功',
+            artifactDir: root,
+            steps: 3,
+            device: 'redmi-fixture',
+            model: 'fixture-mobile',
+            submitted: false,
+          };
+        },
+      } as any,
+    },
+    [],
+  );
+  await app.ctx.use(builtinWorkerPlugin({ defaultCwd: '/tmp', handoffDir: '/tmp', mobile: app.config.mobile }));
+  app.ctx.router = new LlmRouter(
+    {
+      name: 'fixture',
+      chat: async (_m, msgs) => {
+        const last = msgs.at(-1)?.content ?? '';
+        if (last.includes('文件传输助手')) {
+          return JSON.stringify({
+            action: 'new_task',
+            kind: 'mobile_task',
+            title: '微信发信给文件传输助手',
+            args: { scenario: 'generic_mobile', appName: '微信', writeAction: 'send_wechat_message', goal: '给文件传输助手发测试消息' },
+          });
+        }
+        return JSON.stringify({
+          action: 'new_task',
+          kind: 'mobile_task',
+          title: '查询票务应用',
+          args: { scenario: 'generic_mobile', appName: '12306', goal: '查看广州南到深圳北列车时刻' },
+        });
+      },
+    },
+    'fixture-router',
+  );
+  const server = await startWeb(app, 0, { deviceBusy: () => false });
+  try {
+    // 1. Read-only virtual-display task hits black screen (handedOver: true) -> clicking continue resumes with virtualDisplay=false
+    const s1 = (await (await fetch(`${server.url}/api/lab/sessions`, { method: 'POST', body: '{}' })).json() as { id: string }).id;
+    await fetch(`${server.url}/api/lab/sessions/${s1}/chat`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ text: '帮我看一下12306广州南到深圳北时刻', clientId: 'black-resume-01' }),
+    });
+    await app.control.idle();
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].virtualDisplay, true, 'first read-only attempt starts on virtual display');
+    const view1 = await (await fetch(`${server.url}/api/lab/sessions/${s1}?view=workspace`)).json() as any;
+    assert.equal(view1.tasks[0].state, 'waiting_user');
+    const waitToken = view1.activity[0]?.waitToken;
+    assert.ok(waitToken);
+    const ansRes = await fetch(`${server.url}/api/lab/sessions/${s1}/answer`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ taskId: view1.tasks[0].id, text: '好了', waitToken }),
+    });
+    assert.equal(ansRes.status, 200);
+    await app.control.idle();
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].virtualDisplay, false, 'resuming after handedOver black screen must stay on main display');
+    assert.equal(calls[1].mainScreenResume, true);
+    const view1Done = await (await fetch(`${server.url}/api/lab/sessions/${s1}`)).json() as any;
+    assert.equal(view1Done.tasks[0].state, 'done');
+
+    // 2. WeChat send starts gently on background virtual display (no foreground interruption), and if handedOver black-screens, resuming carries virtualDisplay=false across BOTH preview and commit_action
+    const s2 = (await (await fetch(`${server.url}/api/lab/sessions`, { method: 'POST', body: '{}' })).json() as { id: string }).id;
+    await fetch(`${server.url}/api/lab/sessions/${s2}/chat`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ text: '在微信给文件传输助手发消息说早安', clientId: 'wx-main-01' }),
+    });
+    await app.control.idle();
+    assert.equal(calls.length, 3);
+    assert.equal(calls[2].virtualDisplay, true, 'starts silently on background virtual display');
+    const view2 = await (await fetch(`${server.url}/api/lab/sessions/${s2}?view=workspace`)).json() as any;
+    assert.equal(view2.tasks[0].state, 'waiting_user');
+    const ansRes2 = await fetch(`${server.url}/api/lab/sessions/${s2}/answer`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ taskId: view2.tasks[0].id, text: '好了', waitToken: view2.activity[0]?.waitToken }),
+    });
+    assert.equal(ansRes2.status, 200);
+    await app.control.idle();
+    assert.equal(calls.length, 5);
+    assert.equal(calls[3].mode, 'preview');
+    assert.equal(calls[3].virtualDisplay, false);
+    assert.equal(calls[4].mode, 'commit_action');
+    assert.equal(calls[4].virtualDisplay, false);
+  } finally {
+    server.close();
+    await app.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

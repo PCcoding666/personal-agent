@@ -11,6 +11,7 @@ never switched. When the person has to take over, the app's task moves to the ma
 """
 import asyncio
 import hashlib
+import io
 import json
 import zlib
 import os
@@ -46,6 +47,8 @@ def portal_supports_target_display(dumpsys_package):
 
 
 A11Y_MARK = '@@PA_A11Y@@'
+PORTAL_TCP_NO_LISTEN = '@@PA_NO_TCP@@'
+PORTAL_TCP_PROBE_CMD = f"grep -iE ':1F90 [0-9A-F]+:0000 0A' /proc/net/tcp /proc/net/tcp6 2>/dev/null || echo {PORTAL_TCP_NO_LISTEN}"
 A11Y_PROBE_CMD = (
     'settings get secure accessibility_enabled'
     f'; echo {A11Y_MARK}; '
@@ -93,6 +96,76 @@ class DisplayFocusLost(RuntimeError):
     """Focus is not on the hidden display; nothing was read or tapped."""
 
 
+def is_black_screenshot(png_bytes):
+    """Return True when a valid PNG screenshot is blacked out by SurfaceFlinger FLAG_SECURE.
+
+    Covers both pure-black virtual-display frames (RGB max == 0) and main-display FLAG_SECURE
+    blackouts where Android still composites the top status bar, bottom gesture bar, or edge
+    floating accessibility button over a >=99% pure-(0,0,0) app interior (dark-mode UIs like
+    WeChat use #111111/#191919 rather than (0,0,0) and have ~0% exact-zero pixels).
+    """
+    if not png_bytes or not png_bytes.startswith(b'\x89PNG'):
+        return False
+    try:
+        from PIL import Image
+        im = Image.open(io.BytesIO(png_bytes)).convert('RGB')
+        ext = im.getextrema()
+        if all(hi == 0 for _, hi in ext):
+            return True
+        w, h = im.size
+        if w >= 200 and h >= 200:
+            body = im.crop((int(w * 0.10), int(h * 0.08), int(w * 0.90), int(h * 0.92)))
+            raw = body.resize((64, 64), Image.Resampling.NEAREST).tobytes()
+            zero_count = sum(1 for i in range(0, len(raw), 3) if raw[i] == 0 and raw[i + 1] == 0 and raw[i + 2] == 0)
+            return (zero_count / 4096) >= 0.99
+        return False
+    except Exception:
+        return False
+
+
+class VirtualFrameHealth:
+    """Self-heal a bounced virtual-display window once and stop after two consecutive black frames."""
+
+    def __init__(self, driver, latch, *, package, is_opaque, is_protected, takeover_cls, sleep=asyncio.sleep, on_virtual=True):
+        self.driver = driver
+        self.latch = latch
+        self.package = package
+        self.is_opaque = is_opaque
+        self.is_protected = is_protected
+        self.takeover_cls = takeover_cls
+        self.sleep = sleep
+        self.on_virtual = on_virtual
+        self.consecutive_black_frames = 0
+
+    async def inspect(self, shot, *, recapture, for_model=False):
+        if self.is_protected() or not self.is_opaque():
+            return shot
+        if is_black_screenshot(shot):
+            if self.consecutive_black_frames == 0:
+                try:
+                    await self.driver.start_app(self.package)
+                    await self.sleep(1.0)
+                    shot = await recapture()
+                except Exception:
+                    pass
+            if is_black_screenshot(shot):
+                self.consecutive_black_frames += 1
+                if self.consecutive_black_frames >= 2 and for_model:
+                    self.enforce()
+                return shot
+        self.consecutive_black_frames = 0
+        return shot
+
+    def enforce(self):
+        if self.consecutive_black_frames >= 2:
+            msg = (
+                '后台虚拟屏连续返回黑屏（窗口受系统防截屏保护或被主屏抢占），已停止盲操作。请先解锁手机在主屏查看或确认后重试。'
+                if self.on_virtual else
+                '手机主屏上的目标应用仍受系统防截屏保护（如处于电话通话中、开启了系统屏幕共享防护或应用残留防截屏锁），画面全黑且无障碍节点为空，已停止盲操作。请结束通话或在后台彻底关闭重开该应用后再试。'
+            )
+            self.latch.fail(self.takeover_cls(msg))
+
+
 def parse_new_display(log_text):
     match = NEW_DISPLAY.search(log_text or '')
     return int(match[1]) if match else None
@@ -134,10 +207,10 @@ def scrcpy_server(scrcpy='scrcpy'):
     return version[1], jar
 
 
-DEFAULT_VIRTUAL_DISPLAY_SIZE = '540x1200/195'
-# On the Redmi, WeChat clipped conversation names even at a 1220px width.
-# Keep the low-bandwidth default for other apps.
-WECHAT_DISPLAY_SIZE = '1600x2900/480'
+# Exact 0.5x and 1.0x of the Redmi physical panel (1220x2712 @ 480dpi = w407dp x h904dp, 9:20 aspect):
+# preserves identical layout proportions and avoids crossing Android's sw480dp foldable header threshold.
+DEFAULT_VIRTUAL_DISPLAY_SIZE = '610x1356/240'
+WECHAT_DISPLAY_SIZE = '1220x2712/480'
 VIRTUAL_DISPLAY_SIZE_RE = re.compile(r'^([1-9]\d{2,3})x([1-9]\d{2,3})/([1-9]\d{1,2})$', re.ASCII)
 
 
@@ -238,7 +311,7 @@ class VirtualDisplay:
                 if self.display_id is not None:
                     self._drain = asyncio.create_task(self._discard_video())
                     return self.display_id
-            await asyncio.sleep(0.3)
+            await asyncio.sleep(0.08)
         await self.close()
         raise DeviceConnectionError('virtual_display_unavailable', '无法在手机上创建后台虚拟屏（scrcpy 没有返回显示编号）。手机未执行任何操作。')
 
@@ -396,14 +469,32 @@ def display_driver_class(base):
             # The upstream probe reads the main screen, which may be locked or mid-transition.
             # This mode reads only the hidden display, so verify Portal version plus accessibility state
             # (the version provider answers even when the accessibility service is off).
+            dev = getattr(self, 'device', None) or getattr(portal, 'device', None)
+            if dev is not None and getattr(portal, 'prefer_tcp', False):
+                try:
+                    tcp_probe = await asyncio.wait_for(dev.shell(PORTAL_TCP_PROBE_CMD), 3)
+                    if PORTAL_TCP_NO_LISTEN in str(tcp_probe or ''):
+                        portal.prefer_tcp = False
+                except Exception:
+                    pass
             try:
                 await portal.connect()
                 version = await asyncio.wait_for(portal.get_version(), 10)
                 if not re.match(r'\d+\.\d+', str(version)):
                     return False
+                if not getattr(portal, 'tcp_available', False):
+                    # Avoid AndroidDriver.connect() immediately paying a second 1.4s content query for version.
+                    orig_get_version = portal.get_version
+                    used = False
+                    async def _cached_version_once(*args, **kwargs):
+                        nonlocal used
+                        if not used:
+                            used = True
+                            return version
+                        return await orig_get_version(*args, **kwargs)
+                    portal.get_version = _cached_version_once
             except Exception:
                 return False
-            dev = getattr(self, 'device', None) or getattr(portal, 'device', None)
             if dev is not None:
                 try:
                     probe = await asyncio.wait_for(dev.shell(A11Y_PROBE_CMD), 10)

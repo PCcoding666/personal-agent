@@ -1,6 +1,21 @@
-import { LiveVoiceMonitor, checkDelivery, latencyText, geminiEvidence, geminiNoticeText, clipOpenAiCommentary } from './live-voice.js';
+import { LiveVoiceMonitor, checkDelivery, latencyText, geminiEvidence, geminiNoticeText, clipOpenAiCommentary, formatOpenAiAnnouncement } from './live-voice.js';
 
 const $ = (id) => document.getElementById(id);
+const rawSearch = typeof location !== 'undefined' && typeof location.search === 'string' ? location.search : '';
+const isEmbedMode = /(?:^\?|&)embed=1(?:&|$)/.test(rawSearch);
+const autoStartCall = /(?:^\?|&)autostart=1(?:&|$)/.test(rawSearch);
+const embedThemeMatch = rawSearch.match(/(?:^\?|&)theme=(dark|light)(?:&|$)/);
+if (isEmbedMode && document.body?.classList?.add) {
+  document.body.classList.add('embed-mode');
+  if (embedThemeMatch && document.body.dataset) document.body.dataset.theme = embedThemeMatch[1];
+}
+
+function notifyParentLab(type, extra = {}) {
+  if (!isEmbedMode || typeof window === 'undefined' || !window.parent || window.parent === window) return;
+  try {
+    window.parent.postMessage({ type, sessionId: state.activeSessionId, ...extra }, location.origin);
+  } catch { /* ignore */ }
+}
 
 const state = {
   config: null,
@@ -185,12 +200,83 @@ function setBadge(text, cls) {
   const el = $('conn-badge');
   el.textContent = text;
   el.className = `badge ${cls}`;
+  syncEmbedVoiceUI();
 }
 
 function setSpeaking(text, cls = '') {
   const el = $('speaking-indicator');
   el.textContent = text;
   el.className = `pill ${cls}`.trim();
+  syncEmbedVoiceUI();
+}
+
+function syncEmbedVoiceUI() {
+  if (!isEmbedMode) return;
+  const hero = $('embed-hero');
+  const dock = $('embed-dock');
+  if (hero) hero.hidden = false;
+  if (dock) dock.hidden = false;
+  const orb = $('live-orb');
+  const titleEl = $('embed-status-title');
+  const subEl = $('embed-status-sub');
+  const muteBtn = $('embed-mute');
+  const primaryBtn = $('embed-primary');
+  const popout = $('embed-popout');
+  if (popout && state.activeSessionId) {
+    popout.href = `/lab/live?session=${encodeURIComponent(state.activeSessionId)}`;
+  }
+  const badgeCls = $('conn-badge')?.className || '';
+  const badgeText = $('conn-badge')?.textContent || '';
+  const speakText = $('speaking-indicator')?.textContent || '';
+  let orbState = 'idle';
+  let title = '全双工实时语音就绪';
+  let sub = '点击下方「开始全双工通话」，允许麦克风后直接说话';
+  if (badgeCls.includes('error')) {
+    const lastErrText = $('transcript')?.lastElementChild?.textContent || '';
+    const isMicDenied = /permission denied|notallowederror|麦克风权限|getusermedia/i.test(lastErrText);
+    orbState = 'error';
+    title = isMicDenied ? '需要麦克风访问权限' : (badgeText || '连接未成功');
+    sub = isMicDenied
+      ? '请在浏览器地址栏允许麦克风权限后，点击下方「开始全双工通话」'
+      : '请检查实时语音凭证或网络后点击下方重新连接';
+  } else if (badgeCls.includes('connecting')) {
+    orbState = 'connecting';
+    title = badgeText || '正在连接全双工语音…';
+    sub = '正在建立低延迟双向音频通道';
+  } else if (state.active) {
+    if (state.muted) {
+      orbState = 'muted';
+      title = '麦克风已静音';
+      sub = '点击下方「取消静音」继续对话';
+    } else if (state.userSpeaking || speakText.includes('用户') || speakText.includes('聆听你')) {
+      orbState = 'user-speaking';
+      title = '正在听你说…';
+      sub = '说完停顿即自动响应或派发后台任务';
+    } else if (state.responseInFlight || speakText.includes('回答') || speakText.includes('播报')) {
+      orbState = 'ai-speaking';
+      title = 'PA 正在回答';
+      sub = '随时直接开口或点击下方按钮即可打断';
+    } else {
+      orbState = 'listening';
+      title = '正在聆听';
+      sub = '直接开口说话，支持随时打断 · 手机与网页任务同步写入当前对话';
+    }
+  }
+  if (orb) {
+    orb.dataset.state = orbState;
+    if (!state.active || state.muted) orb.style.setProperty('--orb-scale', '1');
+  }
+  if (titleEl) titleEl.textContent = title;
+  if (subEl) subEl.textContent = sub;
+  if (muteBtn) {
+    muteBtn.disabled = !state.active || !state.localAudioStream;
+    muteBtn.setAttribute('aria-pressed', String(Boolean(state.muted)));
+    muteBtn.textContent = state.muted ? '取消静音' : '静音';
+  }
+  if (primaryBtn) {
+    primaryBtn.textContent = state.active ? '打断播报' : '开始全双工通话';
+    primaryBtn.disabled = badgeCls.includes('connecting') && !state.active;
+  }
 }
 
 function applyDebugMode(enabled) {
@@ -299,6 +385,7 @@ function persistSessionMessage(role, label, text, opts = {}) {
         state.sessions = d.sessions;
         renderSessionSelector();
       }
+      notifyParentLab('pa-live-sync');
     })
     .catch(() => {});
 }
@@ -1010,10 +1097,10 @@ function buildInstructions() {
     '【工具协作规则】',
     '1. 问近期在做什么或历史记忆：调用 recall_context。',
     '2. 若后台任务板中有 waiting_user 任务（例如手机 App 触发安全验证/验证码等待人工解锁），用户说“好了 / 解锁好了 / 验证完了 / 继续”时，必须调用 resume_task 恢复原任务继续执行，严禁调用 dispatch_task 新建重复任务！',
-    '3. 让你查天气/查路线/查餐厅/点餐加购/操作手机/查云电脑/派编码任务：注意用户手机上的高德地图和美团自带实时 GPS 默认定位，问“到某地最快路线”或“附近餐厅”时无需追问出发位置，直接触发工具/委派后台使用默认定位查询！如果用户中途插入了一个新的独立需求（例如查广州天气或查高德通勤），只把新需求写进 dispatch_task 的 goal，严禁把前面已经派发过的旧任务再粘连合并进来！如果用户正在分句报多个菜品或条件，先简短说“记下了，还有吗？”，等用户说完后再把完整内容拼进非空字符串参数 goal 调用一次 dispatch_task（必须带 goal！）。若是餐厅推荐、商品挑选等视觉决策类需求，主动在 goal 里加上“顺便查看招牌菜品与用户评价页面以便留存清晰截图给用户看”。收到 ok=true 或委派提交确认后只能说“已在后台提交执行，有结果会同步给你”，绝不能重复多次提交或声称已经查完。',
+    '3. 让你查天气/查路线/查餐厅/点餐加购/操作手机/查云电脑/派编码任务：注意用户手机上的高德地图和美团自带实时 GPS 默认定位，问“到某地最快路线”或“附近餐厅”时无需追问出发位置，直接触发工具/委派后台使用默认定位查询！如果用户中途插入了一个新的独立需求（例如查广州天气或查高德通勤），只把新需求写进 dispatch_task 的 goal，严禁把前面已经派发过的旧任务再粘连合并进来！如果用户正在分句报多个菜品或条件，先简短说“记下了，还有吗？”，等用户说完后再把完整内容拼进非空字符串参数 goal 调用一次 dispatch_task（必须带 goal！）。严禁替用户擅自扩写无关维度（未要求时不强塞招牌菜/差评/多平台对比/重选定位），保持 goal 精炼贴合原话。收到 ok=true 或委派提交确认后只能说“已在后台提交执行，有结果会同步给你”，绝不能重复多次提交或声称已经查完。收到 waiting_user / waiting_approval / failed / running 通知时必须严格按真实状态口头转述，绝不把暂停、待审批、执行中或失败说成已完成，也绝不脑补价格、路线或发送结果。',
     '等待补充条件时，向用户简短说明已有结果和缺项。用户明确选择条件或“仅看已有结果”时，用 resume_task 传原 taskId 和原话 text。问进度或失败原因只调用 get_task_status，勿新派任务。',
     '给微信联系人发消息：必须先确认收件人和消息正文，再调用 dispatch_task（goal 里必须保留“微信”、收件人名称和完整消息正文）。后台会先在微信核对唯一联系人再发送文字消息；若搜到多个同名联系人或群聊会暂停请你确认。严禁在收到后台发送完成结果前声称消息已发出；询问是否发出只查 get_task_status，保留用户原话放在 query。',
-    '4. 用户刚派完单后改条件：先 get_task_status 或传 replaceActive=true 替换旧任务，不要盲目连派两个重复任务。',
+    '4. 用户对刚派发或执行中的同类任务补充/修正条件（例如刚查完路线又补充“既要看打车也要看公共交通，还要看耗时和费用”，或查餐厅补充“还要看差评”）：不要新建第二条重复任务！请把「原任务目标 + 新增补充条件」合并成完整 goal，并传 replaceActive=true 调 dispatch_task 修正原任务（后台会自动取消旧单再按新条件查）。',
     '5. 用户说“给我看一眼手机照片/画面/主屏幕”：必须先真实调用 get_phone_screen（不要调 dispatch_task），等工具真正返回后再按返回字段如实回答，绝不许未调工具就猜测手机状态。',
     '6. 用户普通插话（“嗯嗯/等一下”）只打断说话，绝不要调用 cancel_task；只有明确说“取消/停止那个任务”才调用 cancel_task。',
     '',
@@ -1438,6 +1525,13 @@ function startMicMeter(stream) {
       const db = rms > 0.0001 ? Math.round(20 * Math.log10(rms)) : -60;
       $('mic-bar').style.width = `${state.muted ? 0 : pct}%`;
       $('mic-db').textContent = state.muted ? 'MUTED' : `${db} dBFS`;
+      if (isEmbedMode) {
+        const orb = $('live-orb');
+        if (orb) {
+          const scale = state.muted ? 1 : (1 + Math.min(0.24, (pct / 100) * 0.26));
+          orb.style.setProperty('--orb-scale', scale.toFixed(3));
+        }
+      }
       state.meterRaf = requestAnimationFrame(tick);
     };
     state.meterRaf = requestAnimationFrame(tick);
@@ -2332,8 +2426,7 @@ function flushPendingAnnouncement() {
       while (state.pendingAnnouncements.length) {
         const item = state.pendingAnnouncements[0];
         const task = item.taskId && state.tasks.find(t => t.id === item.taskId);
-        const prefix = task && !task.localOnly ? '「' + task.goal + '」' : item.taskId ? '「' + item.taskId + '」' : '';
-        const text = clipOpenAiCommentary(`${prefix}${item.title}：${item.detail}`);
+        const text = formatOpenAiAnnouncement(item, task);
         sendModelEvent({ type: 'session.commentary.append', delegation_id: null, content: text });
         const row = state.deliveries.get(item.id);
         if (row) row.attempts++;
@@ -2544,6 +2637,10 @@ function restoreVoiceResults() {
   }
   for (const row of state.deliveries.values()) {
     if (row.gemini || !row.enabled || row.ended || row.ack != null || row.subtitle != null || row.attempts >= 2) continue;
+    if (row.item.kind === 'task_progress') {
+      row.ended = true;
+      continue;
+    }
     if (row.item.kind === 'task_wait' && row.item.taskId && latest.get(row.item.taskId) !== row.item.id) continue;
     if (now - row.received > 120000 || !$('auto-announce-toggle').checked) {
       row.ended = true;
@@ -2891,6 +2988,7 @@ function toggleMute() {
   state.muted = !state.muted;
   syncMicTrackEnabled();
   $('btn-mute').textContent = state.muted ? '取消静音' : '静音麦克风';
+  syncEmbedVoiceUI();
   logEvent('vad', state.muted ? '麦克风已静音' : '麦克风已恢复');
 }
 
@@ -2953,6 +3051,7 @@ function connectSse() {
     try {
       state.tasks = JSON.parse(ev.data);
       updateTasksUI();
+      notifyParentLab('pa-live-sync');
     } catch { /* ignore */ }
   });
   es.addEventListener('global_busy', (ev) => {
@@ -2976,6 +3075,7 @@ function connectSse() {
     if (item.localOnly) delete item.images;
     logEvent('pa', `PA 事件 [${item.kind}] ${item.title}`, item);
     if (item.kind === 'task_started') state.lastDispatchedMsgAt = Date.now();
+    notifyParentLab('pa-live-sync');
     if (state.activeProvider !== 'gemini-live') trackResult(item);
     const msgEl = appendMessage('system', item.title, item.detail);
     if (item.nearbyCard) attachNearbyCard(msgEl, item.nearbyCard);
@@ -3002,6 +3102,12 @@ function connectSse() {
       const imgHint = Array.isArray(item.images) && item.images.length
         ? `（同时已在页面贴出 ${item.images.length} 张关键截图：${item.images.map((i) => i.label).join('、')}，可顺口提醒用户看图）`
         : '';
+      // Supersede older progress heartbeats for the same task so heartbeats never pile up or outlive completion.
+      if (item.taskId) {
+        state.pendingAnnouncements = state.pendingAnnouncements.filter(
+          (queued) => !(queued.kind === 'task_progress' && queued.taskId === item.taskId),
+        );
+      }
       state.pendingAnnouncements.push({ ...item, detail: `${item.detail}${imgHint}` });
       if (state.pendingAnnouncements.length > (state.activeProvider === 'openai-live' ? 40 : 5)) state.pendingAnnouncements.shift();
       state.pendingAnnounce = true;
@@ -3062,12 +3168,27 @@ async function loadConfig() {
   const prevProvider = pSel.value;
   pSel.innerHTML = cfg.providers.map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.label)}</option>`).join('');
   if (prevProvider && cfg.providers.some((p) => p.id === prevProvider)) pSel.value = prevProvider;
+  else if (cfg.defaultProvider && cfg.providers.some((p) => p.id === cfg.defaultProvider)) pSel.value = cfg.defaultProvider;
+  const embedPSel = $('embed-provider');
+  const embedVSel = $('embed-voice');
+  if (embedPSel) {
+    embedPSel.innerHTML = cfg.providers.map((p) => {
+      const short = p.id === 'openai-live' ? 'GPT-Live 1.2' : p.id === 'gemini-live' ? 'Gemini Live' : p.id === 'bailian-webrtc' ? '百炼 Qwen-Omni' : p.label;
+      return `<option value="${escapeHtml(p.id)}">${escapeHtml(short)}${p.ready ? '' : ' (未配)'}</option>`;
+    }).join('');
+    embedPSel.value = pSel.value;
+  }
   const syncProvider = () => {
     const cur = cfg.providers.find((p) => p.id === pSel.value) || cfg.providers[0];
+    if (embedPSel && embedPSel.value !== pSel.value) embedPSel.value = pSel.value;
     $('model-select').innerHTML = (cur.models || []).map((m) => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`).join('');
     if (cur.defaultModel) $('model-select').value = cur.defaultModel;
     $('vad-select').innerHTML = (cur.vadModes || ['semantic_vad_ec', 'semantic_vad', 'server_vad']).map((v) => `<option value="${escapeHtml(v)}">${escapeHtml(v)}</option>`).join('');
     $('voice-select').innerHTML = (cur.voices || ['Tina']).map((v) => `<option value="${escapeHtml(v)}">${escapeHtml(v)}</option>`).join('');
+    if (embedVSel) {
+      embedVSel.innerHTML = $('voice-select').innerHTML;
+      embedVSel.value = $('voice-select').value;
+    }
     const box = $('cred-status');
     if (cur.ready) {
       box.className = 'notice';
@@ -3079,6 +3200,7 @@ async function loadConfig() {
   };
   pSel.onchange = syncProvider;
   syncProvider();
+  syncEmbedVoiceUI();
 
   $('hot-context').textContent = cfg.hotContext?.summaryPrompt || '无热记忆';
   void refreshDebugSnapshot();
@@ -3166,6 +3288,42 @@ $('btn-refresh-debug').addEventListener('click', refreshDebugSnapshot);
 $('btn-export-log').addEventListener('click', exportJsonl);
 $('btn-clear-log').addEventListener('click', () => { state.logs = []; $('event-log').innerHTML = ''; });
 
+$('embed-provider')?.addEventListener('change', (e) => {
+  const next = e.target.value;
+  if ($('provider-select').value === next) return;
+  $('provider-select').value = next;
+  $('provider-select').dispatchEvent(new Event('change'));
+  if (state.active) {
+    stopCall(false);
+    void startCall();
+  }
+});
+$('embed-voice')?.addEventListener('change', (e) => {
+  $('voice-select').value = e.target.value;
+  if (state.active) {
+    stopCall(false);
+    void startCall();
+  }
+});
+$('embed-settings-btn')?.addEventListener('click', (e) => {
+  const open = !document.body.classList.contains('embed-settings-open');
+  document.body.classList.toggle('embed-settings-open', open);
+  e.currentTarget.setAttribute('aria-pressed', String(open));
+});
+$('embed-mute')?.addEventListener('click', toggleMute);
+$('embed-primary')?.addEventListener('click', () => {
+  if (state.active) manualCancelReply();
+  else void startCall();
+});
+$('embed-close')?.addEventListener('click', () => {
+  if (state.active) stopCall(false);
+  notifyParentLab('pa-live-sync');
+  notifyParentLab('pa-live-close');
+});
+window.addEventListener('pagehide', () => {
+  if (state.active) stopCall(false);
+});
+
 document.querySelectorAll('.tab').forEach((tab) => {
   tab.addEventListener('click', () => {
     const id = tab.dataset.tab;
@@ -3189,8 +3347,14 @@ $('show-deltas-toggle').addEventListener('change', (e) => {
 
 const urlDebug = new URLSearchParams(location.search).get('debug');
 const savedDebug = (() => { try { return localStorage.getItem('pa_live_debug'); } catch { return null; } })();
-applyDebugMode(urlDebug !== null ? urlDebug !== '0' : savedDebug !== '0');
+applyDebugMode(isEmbedMode ? urlDebug === '1' : (urlDebug !== null ? urlDebug !== '0' : savedDebug !== '0'));
 
 document.addEventListener('visibilitychange', refreshMobileLink);
 setInterval(refreshMobileLink, 15000);
-loadConfig().then(connectSse).catch((err) => logEvent('err', `初始化失败：${err.message}`));
+loadConfig()
+  .then(() => {
+    connectSse();
+    syncEmbedVoiceUI();
+    if (autoStartCall && !state.active) void startCall();
+  })
+  .catch((err) => logEvent('err', `初始化失败：${err.message}`));

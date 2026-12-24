@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { LiveInputPacer } from '../src/web/live-input.ts';
 
 const browserModule = '../src/web/live-voice.js';
-const { LiveVoiceMonitor, checkDelivery, latencyText, clipOpenAiCommentary } = await import(browserModule);
+const { LiveVoiceMonitor, checkDelivery, latencyText, clipOpenAiCommentary, condenseForVoice, formatOpenAiAnnouncement, geminiNoticeText } = await import(browserModule);
 const pcm100 = Buffer.alloc(4800).toString('base64');
 
 test('GPT audio pacer holds only fresh PCM and never flushes after a timer stall', (t) => {
@@ -167,4 +167,55 @@ test('rejected commentary error clears pending receipt instead of tearing down h
     m.audio(100);
     assert.equal(m.problem(), '');
   }
+});
+
+test('voice announcements align strictly with real taskState to prevent hallucinations across all states', () => {
+  const task = { id: 'task_1', goal: '高德地图：查去广州南站最快路线', localOnly: false };
+  // Done preserves exact concise format
+  const doneMsg = formatOpenAiAnnouncement(
+    { kind: 'pa_message', taskState: 'done', taskId: 'task_1', title: 'PA 后台任务回复', detail: '打车22分钟，地铁50分钟' },
+    task,
+  );
+  assert.equal(doneMsg, '「高德地图：查去广州南站最快路线」PA 后台任务回复：打车22分钟，地铁50分钟');
+
+  // Non-terminal / error states must carry unmissable anti-hallucination tags
+  const runningMsg = formatOpenAiAnnouncement(
+    { kind: 'task_progress', taskState: 'running', taskId: 'task_1', title: '后台任务阶段进展', detail: '已用 30 秒，正在读取界面' },
+    task,
+  );
+  assert.match(runningMsg, /后台执行中，尚未完成/);
+  const waitUserMsg = formatOpenAiAnnouncement(
+    { kind: 'task_wait', taskState: 'waiting_user', taskId: 'task_1', title: 'PA 需要人工确认或介入', detail: '请处理验证码' },
+    task,
+  );
+  assert.match(waitUserMsg, /已暂停等待用户处理，尚未完成/);
+  const waitAprMsg = formatOpenAiAnnouncement(
+    { kind: 'task_wait', taskState: 'waiting_approval', taskId: 'task_1', title: 'PA 需要高风险写入审批', detail: '确认取号' },
+    task,
+  );
+  assert.match(waitAprMsg, /待高风险审批，尚未执行，不可口头放行/);
+  const failedMsg = formatOpenAiAnnouncement(
+    { kind: 'pa_message', taskState: 'failed', taskId: 'task_1', title: 'PA 后台任务执行失败', detail: '设备连接断开' },
+    task,
+  );
+  assert.match(failedMsg, /执行失败，未完成，严禁声称已完成/);
+
+  // Gemini local notice alignment
+  assert.match(geminiNoticeText({ kind: 'task_progress', taskState: 'running', detail: '已用 30 秒：正在查价' }), /尚未完成/);
+  assert.match(geminiNoticeText({ kind: 'task_wait', taskState: 'waiting_approval', detail: '确认取号' }), /手动确认审批.*不能口头放行/);
+  assert.match(geminiNoticeText({ kind: 'pa_message', taskState: 'failed', detail: '连接断开' }), /执行失败，没有完成/);
+
+  // Long markdown essay + raw URLs are condensed into listenable speech while keeping key facts
+  const longEssay = [
+    '### 去广州南站最快方案对比',
+    '- **打车（最快）**：预计 **23分钟**，费用约 **20.1-26元**，详情见 https://amap.com/route/very/long/path/with/query?from=a&to=b&mode=taxi',
+    '- **地铁（2号线）**：预计 **49分钟**，票价 **6元**，从市二宫进站直达广州南站，中途无需换乘。',
+    '- **备选说明**：' + '附带大量冗长换乘细节与沿途站点说明。'.repeat(25),
+  ].join('\n');
+  const spoken = condenseForVoice(longEssay, 160);
+  assert.ok(!spoken.includes('###') && !spoken.includes('**') && !spoken.includes('https://'), 'must strip markdown and raw URLs for speech');
+  assert.match(spoken, /23分钟/);
+  assert.match(spoken, /20\.1-26元/);
+  assert.match(spoken, /完整细节请看任务卡/);
+  assert.ok(spoken.length <= 190, `condensed speech must stay concise, got ${spoken.length}`);
 });

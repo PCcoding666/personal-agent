@@ -398,3 +398,258 @@ test('工作台任务卡片进度清洗与拼接逻辑过滤噪声、脱敏并�
     '理解与分派',
   );
 });
+
+test('/lab Worker 模型选择器立即切换真实执行模型并严格隔离访客视图', async t => {
+  const f = await fixture(t);
+  let capturedMobileModel = '';
+  f.app.config.mobile.enabled = true;
+  f.app.config.mobile.device = 'test-usb';
+  f.app.config.mobile.model = 'qwen4-max';
+  f.app.config.mobile.apiBase = 'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1';
+  const builtin = f.app.ctx.workers.get('builtin') as any;
+  if (builtin?.opts?.mobile) {
+    Object.assign(builtin.opts.mobile, {
+      enabled: true,
+      device: 'test-usb',
+      model: 'qwen4-max',
+      run: async (req: any) => {
+        capturedMobileModel = req.model;
+        return {status: 'preview_ready', summary: '高德最快路线：地铁2号线约41分钟', submitted: false, artifactDir: ''};
+      },
+    });
+  }
+
+  const id = await f.session();
+  const initialSnap = (await f.request(f.url(id))).body;
+  assert.equal(initialSnap.capabilities.liveDuplex, true);
+  assert.equal(initialSnap.workerModels?.current, 'qwen4-max');
+  assert.deepEqual(
+    initialSnap.workerModels?.options.map((o: any) => o.id),
+    ['qwen4-max', 'kimi-k3.1-pro', 'deepseek-v4.1-flash-1214'],
+  );
+
+  // 支持简写别名 deepseek-v4.1-1214 自动映射为百炼真实可用 ID deepseek-v4.1-flash-1214
+  const aliased = await f.request('/api/lab/worker-model', {model: 'deepseek-v4.1-1214'});
+  assert.equal(aliased.status, 200);
+  assert.equal(aliased.body.current, 'deepseek-v4.1-flash-1214');
+
+  // 切换 Worker 模型后，下一条 mobile_task 立即拿到新模型
+  const switched = await f.request('/api/lab/worker-model', {model: 'kimi-k3.1-pro'});
+  assert.equal(switched.status, 200);
+  assert.equal(switched.body.current, 'kimi-k3.1-pro');
+  assert.equal(f.app.config.worker.model, 'kimi-k3.1-pro');
+  assert.equal(f.app.config.mobile.model, 'kimi-k3.1-pro');
+
+  f.app.ctx.router = {
+    decide: async () => ({
+      action: 'new_task',
+      kind: 'mobile_task',
+      title: '高德查路线',
+      args: {scenario: 'generic_mobile', appName: '高德地图', goal: '查广州南站最快路线'},
+    }),
+  };
+  await f.request(f.url(id, 'chat'), {text: '高德查广州南站', clientId: 'switch-model-check-1'});
+  await f.app.control.idle();
+  assert.equal(capturedMobileModel, 'kimi-k3.1-pro');
+
+  // 非法或含敏感信息的模型名一律拒绝
+  for (const bad of ['', '   ', 'bad model space', '../evil', '13900001234']) {
+    assert.equal((await f.request('/api/lab/worker-model', {model: bad})).status, 400);
+  }
+
+  // 访客权限边界：快照绝不暴露真实模型名与全双工入口，且禁止读写 /api/lab/worker-model
+  const inv = f.app.control.access.createInvite({label: '模型隔离访客', perms: {task: true}});
+  const loginRes = await fetch(f.server.url + '/api/auth/login', {
+    method: 'POST',
+    headers: {'content-type': 'application/json', 'x-forwarded-for': '203.0.113.10', 'x-forwarded-proto': 'https'},
+    body: JSON.stringify({code: inv.code}),
+  });
+  const cookie = loginRes.headers.get('set-cookie')!.split(';')[0];
+  const guestHeaders = {cookie, 'x-forwarded-for': '203.0.113.10', 'x-forwarded-proto': 'https'};
+  const guestSess = (await f.request('/api/lab/sessions', {}, guestHeaders)).body.id;
+  const guestSnap = (await f.request(f.url(guestSess), undefined, guestHeaders)).body;
+  assert.equal(guestSnap.capabilities.liveDuplex, false);
+  assert.equal(guestSnap.workerModels, undefined);
+  assert.equal(guestSnap.system.worker.model, 'PA');
+  assert.doesNotMatch(JSON.stringify(guestSnap), /kimi-k3\.1-pro|qwen4-max/);
+  assert.equal((await f.request('/api/lab/worker-model', undefined, guestHeaders)).status, 403);
+  assert.equal((await f.request('/api/lab/worker-model', {model: 'qwen4-max'}, guestHeaders)).status, 403);
+});
+
+test('/lab 全双工模式支持同源嵌入、精确绑定当前对话并在对话流同步语音记录且不重复派单输入', async t => {
+  const f = await fixture(t);
+  // 创建超过 30 个会话，验证旧会话进入全双工仍精确绑定该 sessionId
+  const oldest = await f.session();
+  await f.request(f.url(oldest, 'rename'), {title: '第 1 个历史对话'});
+  for (let i = 0; i < 32; i++) await f.session();
+
+  const standalone = await fetch(f.server.url + '/lab/live');
+  assert.equal(standalone.headers.get('x-frame-options'), 'DENY');
+  const embedded = await fetch(`${f.server.url}/lab/live?session=${oldest}&embed=1&autostart=1&debug=0`);
+  assert.equal(embedded.status, 200);
+  assert.equal(embedded.headers.get('x-frame-options'), 'SAMEORIGIN');
+  assert.match(embedded.headers.get('content-security-policy') ?? '', /frame-ancestors 'self'/);
+
+  const liveCfg = (await f.request(`/api/live/config?sessionId=${encodeURIComponent(oldest)}`)).body;
+  assert.equal(liveCfg.activeSessionId, oldest);
+  assert.ok(liveCfg.sessions.some((s: any) => s.id === oldest));
+
+  // 全双工纯语音轮次自动同步进 /lab 对话流；与派单重名的用户口语不重复出现两次
+  await f.request(`/api/live/sessions/${oldest}/messages`, {role: 'user', label: '你', text: '今天有什么安排？'});
+  await f.request(`/api/live/sessions/${oldest}/messages`, {role: 'assistant', label: 'PA', text: '今天下午三点有个复盘。'});
+  f.app.advance(2);
+  f.app.ctx.router = {decide: async () => ({action: 'reply', text: '好的，已记下。'})};
+  await f.request(`/api/live/sessions/${oldest}/messages`, {role: 'user', label: '你', text: '帮我记一下带充电器'});
+  await f.request(f.url(oldest, 'chat'), {text: '帮我记一下带充电器', clientId: 'live-dedupe-check-1'});
+  await f.app.control.idle();
+
+  const snap = (await f.request(f.url(oldest))).body;
+  const userTexts = snap.timeline
+    .filter((e: any) => e.kind === 'message' && e.message.role === 'user')
+    .map((e: any) => e.message.text);
+  const assistantTexts = snap.timeline
+    .filter((e: any) => e.kind === 'message' && e.message.role === 'assistant')
+    .map((e: any) => e.message.text);
+  assert.deepEqual(userTexts, ['今天有什么安排？', '帮我记一下带充电器']);
+  assert.ok(assistantTexts.includes('今天下午三点有个复盘。'));
+  assert.ok(assistantTexts.includes('好的，已记下。'));
+});
+
+test('/lab 左下角加号文件上传校验图片魔数防 XSS、注入附件文本上下文并严格隔离访客会话', async t => {
+  const f = await fixture(t);
+  const sid = await f.session();
+
+  // 1. 合法 PNG 上传并可内联读取
+  const pngBytes = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), Buffer.alloc(24, 1)]);
+  const pngRes = await fetch(`${f.server.url}/api/lab/upload?sessionId=${sid}&name=${encodeURIComponent('截图.png')}`, {
+    method: 'POST',
+    headers: {'content-type': 'image/png'},
+    body: pngBytes,
+  });
+  assert.equal(pngRes.status, 201);
+  const pngMeta = await pngRes.json() as any;
+  assert.equal(pngMeta.isImage, true);
+  const getPng = await fetch(f.server.url + pngMeta.url);
+  assert.equal(getPng.status, 200);
+  assert.equal(getPng.headers.get('content-type'), 'image/png');
+  assert.equal(getPng.headers.get('x-content-type-options'), 'nosniff');
+
+  // 2. 伪装成 image/png 的 HTML/SVG 绝不按图片内联渲染，强制转为 attachment 下载防 XSS
+  const fakeImgRes = await fetch(`${f.server.url}/api/lab/upload?sessionId=${sid}&name=xss.png`, {
+    method: 'POST',
+    headers: {'content-type': 'image/png'},
+    body: Buffer.from('<script>alert(1)</script>'),
+  });
+  assert.equal(fakeImgRes.status, 201);
+  const fakeMeta = await fakeImgRes.json() as any;
+  assert.equal(fakeMeta.isImage, false);
+  const getFake = await fetch(f.server.url + fakeMeta.url);
+  assert.equal(getFake.headers.get('content-type'), 'application/octet-stream');
+  assert.match(getFake.headers.get('content-disposition') ?? '', /^attachment;/);
+
+  // 3. 文本附件随 chat 发送：对话气泡保留附件列表且将文件内容摘录注入 Router conversationContext
+  const noteRes = await fetch(`${f.server.url}/api/lab/upload?sessionId=${sid}&name=todo.md`, {
+    method: 'POST',
+    headers: {'content-type': 'text/markdown'},
+    body: Buffer.from('# 出行清单\n- 身份证\n- 充电宝'),
+  });
+  const noteMeta = await noteRes.json() as any;
+  let routedEvent: any;
+  f.app.ctx.router = {
+    decide: async ev => {
+      routedEvent = ev;
+      return {action: 'reply', text: '已读取你的出行清单。'};
+    },
+  };
+  const chatRes = await f.request(f.url(sid, 'chat'), {
+    text: '',
+    attachments: [pngMeta.id, noteMeta.id],
+    clientId: 'upload-chat-check-1',
+  });
+  assert.equal(chatRes.status, 202);
+  await f.app.control.idle();
+  const ctxText = JSON.stringify(routedEvent?.payload?.conversationContext ?? []);
+  assert.match(ctxText, /出行清单/);
+  assert.match(ctxText, /充电宝/);
+
+  const snap = (await f.request(f.url(sid))).body;
+  const firstUserMsg = snap.messages.find((m: any) => m.role === 'user');
+  assert.equal(firstUserMsg.attachments?.length, 2);
+  assert.equal(firstUserMsg.attachments[0].isImage, true);
+  assert.equal(firstUserMsg.attachments[1].name, 'todo.md');
+
+  // 4. 访客隔离：访客不能读取管理员会话的上传文件
+  const inv = f.app.control.access.createInvite({label: '上传隔离访客', perms: {task: true}});
+  const loginRes = await fetch(f.server.url + '/api/auth/login', {
+    method: 'POST',
+    headers: {'content-type': 'application/json', 'x-forwarded-for': '203.0.113.19', 'x-forwarded-proto': 'https'},
+    body: JSON.stringify({code: inv.code}),
+  });
+  const cookie = loginRes.headers.get('set-cookie')!.split(';')[0];
+  const guestGetAdminFile = await fetch(f.server.url + pngMeta.url, {
+    headers: {cookie, 'x-forwarded-for': '203.0.113.19', 'x-forwarded-proto': 'https'},
+  });
+  assert.equal(guestGetAdminFile.status, 404);
+});
+
+test('/lab 上传图片自动调用多模态识图注入上下文，且纯文本 Worker 模型自动回退到 qwen4-max 识图', async t => {
+  const {OpenAICompatibleModel} = await import('../src/plugins/models/index.ts');
+  let seenVisionBody: any;
+  t.mock.method(globalThis, 'fetch', async (url: string | URL | Request, init?: RequestInit) => {
+    const u = String(url);
+    if (u.startsWith('https://token-plan.example.test/')) {
+      seenVisionBody = JSON.parse(String(init?.body ?? '{}'));
+      return Response.json({choices: [{message: {content: '图中写着：广州南站西进站口，检票口 B12'}}]});
+    }
+    return (t.mock as any).originalFetch ? (t.mock as any).originalFetch(url, init) : Response.error();
+  });
+  const visionModel = new OpenAICompatibleModel('dashscope', 'https://token-plan.example.test/v1', 'sk-vision-test');
+  const desc = await visionModel.describeImage(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), 'image/png', {
+    prompt: '检票口是哪个',
+    model: 'deepseek-v4.1-flash-1214',
+  });
+  assert.equal(desc, '图中写着：广州南站西进站口，检票口 B12');
+  assert.equal(seenVisionBody?.model, 'qwen4-max');
+  assert.equal(seenVisionBody?.enable_thinking, false);
+  assert.match(seenVisionBody?.messages?.[1]?.content?.[0]?.image_url?.url ?? '', /^data:image\/png;base64,/);
+  t.mock.restoreAll();
+
+  const app = await setup();
+  app.config.mobile.artifactsDir = join(app.fx.root, 'mobile', 'runs');
+  const seenPrompts: string[] = [];
+  const server = await startWeb(app, 0, {
+    deviceBusy: () => false,
+    captureScreen: async () => { throw new Error('No test device'); },
+    describeImage: async (_img, _mime, prompt) => {
+      seenPrompts.push(prompt ?? '');
+      return '图中显示：登机口 A18，起飞时间 19:35';
+    },
+  });
+  t.after(async () => { server.close(); await app.control.idle(); await app.close(); });
+
+  const sid = ((await (await fetch(server.url + '/api/lab/sessions', {
+    method: 'POST', headers: {'content-type': 'application/json'}, body: '{}',
+  })).json()) as any).id as string;
+  const pngBytes = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), Buffer.alloc(24, 2)]);
+  const up = await (await fetch(`${server.url}/api/lab/upload?sessionId=${sid}&name=ticket.png`, {
+    method: 'POST', headers: {'content-type': 'image/png'}, body: pngBytes,
+  })).json() as any;
+
+  let capturedCtx = '';
+  app.ctx.router = {
+    decide: async ev => {
+      capturedCtx = JSON.stringify((ev.payload as any)?.conversationContext ?? []);
+      return {action: 'reply', text: '你的登机口是 A18，19:35 起飞。'};
+    },
+  };
+  const chat = await fetch(`${server.url}/api/lab/sessions/${sid}/chat`, {
+    method: 'POST',
+    headers: {'content-type': 'application/json'},
+    body: JSON.stringify({text: '帮我看一下图里登机口是几号', attachments: [up.id], clientId: 'vision-chat-1'}),
+  });
+  assert.equal(chat.status, 202);
+  await app.control.idle();
+  assert.deepEqual(seenPrompts, ['帮我看一下图里登机口是几号']);
+  assert.match(capturedCtx, /图片视觉识别内容/);
+  assert.match(capturedCtx, /登机口 A18/);
+});

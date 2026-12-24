@@ -156,10 +156,20 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
   if (action.state === 'unknown' || action.state === 'failed') return { status:'failed', traceStatus:'incomplete', error:'未能核实上次手机任务的结果。请先核对手机页面，不会自动重跑。' };
   tools.actions.markUnknown(action.id);
   try {
-    // Unlock waits only come from the main-screen path; after the person unlocks, stay on it.
-    const screen = cp.screenResumeAttempt && scenario==='nearby_restaurants' ? {virtualDisplay:false} : {};
-    const visionMode = cp.args?.visionMode === 'on_demand' ? { visionMode: 'on_demand' as const } : {};
+    // Unlock waits and virtual-display black-screen handoffs resume on the native main screen so clicking
+    // "继续这项任务" never loops back into a non-secure scrcpy virtual display. First attempts stay on the
+    // background virtual display so they never interrupt an active phone call or foreground app.
+    const useMainScreen = Boolean(
+      (cp.screenResumeAttempt && scenario === 'nearby_restaurants')
+      || cp.mainScreenResume === true,
+    );
+    const screen = useMainScreen
+      ? { virtualDisplay: false, ...(cp.mainScreenResume === true ? { mainScreenResume: true as const } : {}) }
+      : {};
     const liveLookup = !!tools.observeLiveLookup && !tools.guestTask && !writeAction && singleAppLookup(plan);
+    const visionMode = cp.args?.visionMode === 'on_demand' || (cp.args?.visionMode !== 'always' && !writeAction && singleAppLookup(plan))
+      ? { visionMode: 'on_demand' as const }
+      : {};
     const result = await (opts.run ?? ((r) => runMobile(r, tools.log, tools.observeLiveLookup)))({
       ...opts, ...plan, ...privateRun, ...screen, ...visionMode,
       ...(liveLookup ? {liveLookup:true as const, timeoutSec:Math.min(LIVE_LOOKUP_SECONDS,opts.timeoutSec)} : {}),
@@ -207,6 +217,7 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
       tools.actions.fail(action.id,result.waitReason ?? 'human_verification');
       cp.humanVerification=result.waitReason!=='manual_takeover';
       cp.waitReason=result.waitReason ?? 'human_verification';cp.waitPrompt=result.summary;
+      if (result.handedOver === true) cp.mainScreenResume = true;
       cp.waitContext=buildWaitContext(result);
       return {status:'waiting_user',reason:'question',prompt:result.summary,checkpoint:cp};
     }
@@ -401,7 +412,10 @@ async function commitPhase(
   }
   tools.actions.markUnknown(action.id);
   try {
-    const result = await (opts.run ?? ((r) => runMobile(r, tools.log)))({ ...opts, ...commitPlan, ...privateRun, traceId: cp.traceId, requestId });
+    const commitScreen = cp.mainScreenResume === true
+      ? { virtualDisplay: false, mainScreenResume: true as const }
+      : {};
+    const result = await (opts.run ?? ((r) => runMobile(r, tools.log)))({ ...opts, ...commitPlan, ...privateRun, ...commitScreen, traceId: cp.traceId, requestId });
     tools.reportHealth?.('phone', true);
     // A checkout preview can already be on the confirmation screen. Adding or booking
     // needs an actual write receipt as well as the model's success flag.
@@ -421,6 +435,7 @@ async function commitPhase(
       cp.humanVerification = result.waitReason !== 'manual_takeover';
       cp.waitReason = result.waitReason ?? 'human_verification';
       cp.waitPrompt = result.summary;
+      if (result.handedOver === true) cp.mainScreenResume = true;
       cp.waitContext = buildWaitContext(result);
       return { status: 'waiting_user', reason: 'question', prompt: result.summary, checkpoint: cp };
     }

@@ -25,7 +25,7 @@ import {
   readSafeEvidencePng,
   type VisualEvidenceItem,
 } from './mobile-evidence.ts';
-import { isTaskStatusQuery, isSendStatusQuery, isWeChatSendRequest, isLookupReply, LiveSidecarRouter, type SidecarDecision, type SidecarDraft } from './live-sidecar.ts';
+import { isTaskStatusQuery, isSendStatusQuery, isWeChatSendRequest, isLookupReply, isResumeConfirmation, isApprovalConfirmation, looksLikeTaskRefinement, LiveSidecarRouter, type SidecarDecision, type SidecarDraft } from './live-sidecar.ts';
 import { acceptLocalWebSocket, rejectUpgrade } from './live-ws.ts';
 
 const execFileAsync = promisify(execFile);
@@ -206,10 +206,26 @@ function phoneStage(logs:readonly string[]):string {
   return '正在准备手机查询。';
 }
 
+export function effectiveLiveTaskState(state: string | undefined, waitingFor?: string): string | undefined {
+  if (state === 'waiting_user' && typeof waitingFor === 'string' && waitingFor.startsWith('approval:')) {
+    return 'waiting_approval';
+  }
+  return state;
+}
+
 function describeLiveTask(t:LiveTaskItem):string {
-  const state:Record<string,string>={running:'执行中',queued:'排队中',waiting_user:'已暂停，等待处理',done:'已结束',failed:'执行失败',cancelled:'已取消'};
+  const effState = effectiveLiveTaskState(t.state, t.waitingFor) ?? t.state;
+  const state:Record<string,string>={
+    running:'执行中',
+    queued:'排队中',
+    waiting_user:'已暂停，等待处理',
+    waiting_approval:'已暂停，等待高风险写入审批（不可口头放行）',
+    done:'已结束',
+    failed:'执行失败（未完成）',
+    cancelled:'已取消',
+  };
   const timing=t.timing ? '排队 '+t.timing.queueSec+' 秒，执行 '+t.timing.runSec+' 秒' : '已用 '+t.elapsedSec+' 秒';
-  return '「'+t.goal+'」'+(state[t.state]??t.state)+'，'+timing+'。'+(t.result || (t.progress===t.state?'':t.progress));
+  return '「'+t.goal+'」'+(state[effState]??effState)+'，'+timing+'。'+(t.result || (t.progress===t.state?'':t.progress));
 }
 
 export interface LiveSessionSummary {
@@ -259,7 +275,7 @@ export interface LiveEventPayload {
   at: string;
   taskState?: string;
   localOnly?: boolean;
-  kind: 'task_started' | 'task_wait' | 'task_done' | 'task_cancelled' | 'pa_message' | 'health_alert';
+  kind: 'task_started' | 'task_progress' | 'task_wait' | 'task_done' | 'task_cancelled' | 'pa_message' | 'health_alert';
   sessionId?: string;
   taskId?: string;
   requestId?: string;
@@ -324,6 +340,7 @@ export interface LivePageOptions {
   inspectScreen?: () => Promise<SmartScreenResult>;
   createUpstreamWs?: (url: string, headers: Record<string, string>) => UpstreamWsLike;
   now?: () => Date;
+  heartbeatIntervalMs?: number;
 }
 
 interface BailianCreds {
@@ -423,19 +440,21 @@ export function geminiStatusTools(tasks: LiveTaskItem[]): Array<Record<string, u
   const tools = buildGeminiToolsPayload();
   const status = tools.find(t => t.name === 'get_task_status')!;
   const lines = tasks.slice(0, 6).map(t => {
-    const waiting = t.state === 'waiting_user' ? (
+    const effState = effectiveLiveTaskState(t.state, t.waitingFor) ?? t.state;
+    const waiting = effState === 'waiting_approval' ? '等待高风险写入审批（不可口头放行）'
+      : effState === 'waiting_user' ? (
       /群名|群聊|聊天标题/.test(t.progress) ? '需要确认群聊或群名' :
       /验证/.test(t.progress) ? '等待本人验证' :
       /解锁/.test(t.progress) ? '等待解锁' :
       /排队/.test(t.progress) ? '等待重新排队' :
       /重复操作|没有新信息/.test(t.progress) ? '页面无进展，已停止操作' : '等待本人补充信息'
-    ) : '';
-    const stage = t.state === 'running' && /^(?:正在本机核对微信群名|已核实群名)/.test(t.progress)
+    ) : effState === 'failed' ? '执行失败（未完成）' : '';
+    const stage = effState === 'running' && /^(?:正在本机核对微信群名|已核实群名)/.test(t.progress)
       ? (t.progress.startsWith('已核实群名') ? '群名已核实，正在核对消息' : '正在核对微信群名') : '';
-    return [t.id, t.state, waiting || stage].filter(Boolean).join(' ');
+    return [t.id, effState, waiting || stage].filter(Boolean).join(' ');
   });
   status.description += '\n最近一次后台快照 ' + lines.join('，') +
-    '。状态追问必须调用本工具确认。waiting_user 已暂停，禁止让用户继续等待。未收到恢复工具成功回执前不得宣称恢复。';
+    '。状态追问必须调用本工具确认。waiting_user 与 waiting_approval 均已暂停，failed 为未完成，严禁声称已完成或让用户继续盲等。未收到恢复工具成功回执前不得宣称恢复。';
   return tools;
 }
 
@@ -492,11 +511,75 @@ const FAST_MOBILE_APPS: ReadonlyArray<readonly [RegExp, string, string]> = [
   [/去哪儿/u, '去哪儿', 'com.Qunar'],
 ];
 // 涉及写入、下单、订座、取号、私密填写、发消息、跨多 App 协作的任务不走直通，一律交完整 Router 处理
-const FAST_MOBILE_UNSAFE_RE = /(?:付款|支付|下单|结算|提交订单|买单|加购|购物车|订座|预订|预定|预约|取号|排号|报名|填表|登录|注册|发(?:送)?(?:一?[个条句])?(?:消息|信息|微信|短信)|发给|发送给|评论|点赞|收藏|转发|私密|身份证|手机号|银行卡|密码|验证码|云电脑|codex|claude|dsh|代码|仓库|git)/iu;
-const ROUTE_QUERY_HINT_RE = /(?:交通路线|最短的?路[线径]|最快的?路[线径]|怎么去|导航去|坐地铁|打车去|公交路线|地铁和打车|地铁.{0,8}打车|打车.{0,8}地铁|交通方式|通勤|从.{0,10}(?:当前|现在).{0,4}位置.{0,4}去)/u;
+const FAST_MOBILE_UNSAFE_RE = /(?:付款|支付|下(?:一?个)?单|结算|提交订单|买单|加购|购物车|订(?:一?[个张桌间])?(?:座|位|桌|房|单)|预订|预定|预约|取号|排号|(?:取|排|拿)(?:一?[个张]|(?:\d+|[一二两三四五六七八九十]+)人?){1,2}(?:排队)?号|报名|填表|登录|注册|发(?:送)?(?:一?[个条句])?(?:消息|信息|微信|短信)|发给|发送给|评论|点赞|收藏|转发|私密|身份证|手机号|银行卡|密码|验证码|云电脑|codex|claude|dsh|代码|仓库|git)/iu;
+const FAST_READONLY_SUFFIX_RE = /（只读查询，不预订、不下单、不付款）\s*$/u;
+
+export function stripAppTitlePrefix(text: string, appName?: string): string {
+  let out = text.trim();
+  if (appName) {
+    const escaped = appName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(`^(?:${escaped}：\\s*)+`, 'u');
+    out = out.replace(re, '');
+  }
+  return out.replace(/^(?:微信发信：|\S{2,6}地图：)\s*(?=\S{2,6}地图：)/u, '').trim();
+}
+const ROUTE_QUERY_HINT_RE = /(?:交通路线|最短的?路[线径]|最快的?路[线径]|怎么去|怎么走|导航去|坐地铁|打车去|公交路线|地铁和打车|地铁.{0,8}打车|打车.{0,8}地铁|交通方式|通勤|从.{0,10}(?:当前|现在).{0,4}位置.{0,4}去|去[^，,。]{1,18}(?:比较方便|方便吗|怎么最方便))/u;
 const DINING_QUERY_HINT_RE = /(?:餐厅|粤菜|顺德菜|川菜|湘菜|火锅|潮汕|烧烤|日料|茶餐厅|招牌菜|菜单|附近美食|评分最高)/u;
 const IMPLICIT_DINING_MOBILE_RE = /(?:附近.{0,12}(?:餐厅|菜|美食|火锅|评分)|招牌菜|差评|人均\s*\d+)/u;
+const PRESET_MOBILE_SCENARIO_RE = /(?:排队|排多久|等位|几桌|矿泉水|报名)/u;
+const SIMPLE_NEARBY_CARD_RE = /附近/u;
+const COMPLEX_DINING_FILTER_RE = /(?:评分|人均|预算|\d+\s*元|招牌菜|差评|评价|包间|停车|聚餐|[市省区县路街站店馆城湾港园场院楼](?:附近))/u;
 const FAST_PUBLIC_LOOKUP_RE = /(?:天气|气温|降雨|台风|空气质量|pm2\.5|汇率|油价|股价|市值|金价|放假|节假日|限行|航班动态|几点日出|几点日落|什么时候上映|最新新闻|热搜|官网|票价|开放时间)/iu;
+
+export function buildFastReadOnlyPayload(
+  goal: string,
+  opts: { mobileEnabled: boolean; mobileOnline?: boolean | 'unknown'; preserveLabPresets?: boolean },
+): { liveFastPath: { decision: Record<string, unknown> } } | undefined {
+  const trimmed = goal.trim();
+  if (!trimmed) return undefined;
+  if (opts.mobileEnabled && opts.mobileOnline !== false) {
+    const skipForPreset = opts.preserveLabPresets && (
+      PRESET_MOBILE_SCENARIO_RE.test(trimmed)
+      || (SIMPLE_NEARBY_CARD_RE.test(trimmed) && DINING_QUERY_HINT_RE.test(trimmed) && !COMPLEX_DINING_FILTER_RE.test(trimmed))
+    );
+    const fastApp = !skipForPreset ? resolveFastMobileApp(trimmed, 'auto') : undefined;
+    if (fastApp) {
+      const cleanFastGoal = stripAppTitlePrefix(trimmed, fastApp.name);
+      return {
+        liveFastPath: {
+          decision: {
+            action: 'new_task',
+            kind: 'mobile_task',
+            title: `${fastApp.name}：${cleanFastGoal.replace(/\s+/g, ' ').slice(0, 26)}`,
+            args: {
+              goal: `${cleanFastGoal}${FAST_READONLY_SUFFIX_RE.test(cleanFastGoal) ? '' : '（只读查询，不预订、不下单、不付款）'}`,
+              scenario: 'generic_mobile',
+              appName: fastApp.name,
+              expectedPackage: fastApp.pkg,
+              visionMode: 'on_demand',
+            },
+            ack: `正在用手机${fastApp.name}直通查询（已跳过慢路由）。`,
+          },
+        },
+      };
+    }
+  }
+  const fastLookup = resolveFastPublicLookup(trimmed, 'auto');
+  if (fastLookup) {
+    return {
+      liveFastPath: {
+        decision: {
+          action: 'new_task',
+          kind: 'public_lookup',
+          title: fastLookup.title,
+          args: { query: fastLookup.query },
+          ack: `正在并行检索公开信息：${fastLookup.title}（不占用手机队列）。`,
+        },
+      },
+    };
+  }
+  return undefined;
+}
 
 export function resolveFastMobileApp(goal: string, target: string, explicitAppName?: string): { name: string; pkg: string } | undefined {
   if (FAST_MOBILE_UNSAFE_RE.test(goal.replace(/\s+/gu, '')) || isWeChatSendRequest(goal, explicitAppName) || isTaskStatusQuery(goal)) return undefined;
@@ -605,6 +688,9 @@ export class LiveWorkbench {
   private recentModelTool = new Map<string, { at: number; sessionId?: string; query: string }>();
   private screenCache = new Map<string, { png: Buffer; at: string }>();
   private lastDispatchedBySession = new Map<string, { at: number; goal: string; requestId: string }>();
+  private inFlightDispatches = new Map<string, Promise<unknown>>();
+  private lastHeartbeatByTask = new Map<string, { at: number; progress: string }>();
+  private heartbeatIntervalMs: number;
   private requestToSession = new Map<string, string>();
   private pollTimer?: NodeJS.Timeout;
   private assets: Record<string, { type: string; body: string }>;
@@ -626,7 +712,10 @@ export class LiveWorkbench {
     } else {
       this.inspectScreenFn = () => this.defaultInspectScreen();
     }
-    this.now = opts.now ?? (() => new Date());
+    this.now = opts.now ?? app.now;
+    this.heartbeatIntervalMs = typeof opts.heartbeatIntervalMs === 'number' && opts.heartbeatIntervalMs >= 100
+      ? opts.heartbeatIntervalMs
+      : 25_000;
     this.app.store.db.exec(`
       CREATE TABLE IF NOT EXISTS live_messages(
         id TEXT PRIMARY KEY,
@@ -728,12 +817,24 @@ export class LiveWorkbench {
       return true;
     }
 
+    const safeUpstreamSend = (raw: string): boolean => {
+      if (closed || !upstream || upstream.readyState !== 1) return false;
+      try {
+        upstream.send(raw);
+        return true;
+      } catch {
+        client.sendText(JSON.stringify({ event_type: 'pa.ws.closed', code: 1006, reason: 'upstream_send_error' }));
+        cleanup();
+        return false;
+      }
+    };
+
     upstream.addEventListener('open', () => {
       upstreamOpen = true;
       this.recordSdpAudit({ at: this.now().toISOString(), provider: 'gemini-live', model: 'ws-proxy', region: 'global', sessionId: sid, status: 101, durationMs: Date.now() - started, ok: true });
       client.sendText(JSON.stringify({ event_type: 'pa.ws.open' }));
       while (queued.length && upstream && upstream.readyState === 1) {
-        upstream.send(queued.shift()!);
+        if (!safeUpstreamSend(queued.shift()!)) break;
       }
     });
 
@@ -758,6 +859,10 @@ export class LiveWorkbench {
       const msg = String(ev?.message || ev?.error?.message || 'Google WebSocket 连接失败（请检查本机代理 7890）');
       this.recordSdpAudit({ at: this.now().toISOString(), provider: 'gemini-live', model: 'ws-proxy', region: 'global', sessionId: sid, status: 502, durationMs: Date.now() - started, ok: false, error: msg.slice(0, 180) });
       client.sendText(JSON.stringify({ event_type: 'error', error: { message: msg, code: 'upstream_ws_error' } }));
+      if (!upstreamOpen || upstream?.readyState !== 1) {
+        client.sendText(JSON.stringify({ event_type: 'pa.ws.closed', code: 1006, reason: 'upstream_ws_error' }));
+        cleanup();
+      }
     });
 
     upstream.addEventListener('close', (ev: any) => {
@@ -771,7 +876,7 @@ export class LiveWorkbench {
     const forwardUpstream = (jsonStr: string) => {
       if (closed) return;
       if (upstreamOpen && upstream && upstream.readyState === 1) {
-        upstream.send(jsonStr);
+        safeUpstreamSend(jsonStr);
       } else if (queued.length < 32) {
         queued.push(jsonStr);
       }
@@ -896,6 +1001,18 @@ export class LiveWorkbench {
       return true;
     }
 
+    const safeUpstreamSend = (raw: string): boolean => {
+      if (closed || !upstream || upstream.readyState !== 1) return false;
+      try {
+        upstream.send(raw);
+        return true;
+      } catch {
+        client.sendText(JSON.stringify({ type: 'pa.ws.closed', code: 1006, reason: 'upstream_send_error' }));
+        cleanup();
+        return false;
+      }
+    };
+
     upstream.addEventListener('open', () => {
       if (closed) return;
       upstreamOpen = true;
@@ -904,7 +1021,7 @@ export class LiveWorkbench {
       while (queued.length && upstream && upstream.readyState === 1) {
         const packet = queued.shift()!;
         if (packet.audio !== undefined) pacer.push(packet.raw, packet.audio, packet.at);
-        else upstream.send(packet.raw);
+        else if (!safeUpstreamSend(packet.raw)) break;
       }
     });
 
@@ -936,6 +1053,10 @@ export class LiveWorkbench {
       const msg = String(ev?.message || ev?.error?.message || 'OpenAI Live WebSocket 连接失败（请检查本机代理 7890）');
       this.recordSdpAudit({ at: this.now().toISOString(), provider: 'openai-live', model: 'ws-proxy', region: 'global', sessionId: sid, status: 502, durationMs: Date.now() - started, ok: false, error: msg.slice(0, 180) });
       client.sendText(JSON.stringify({ type: 'error', error: { message: msg, code: 'upstream_ws_error' } }));
+      if (!upstreamOpen || upstream?.readyState !== 1) {
+        client.sendText(JSON.stringify({ type: 'pa.ws.closed', code: 1006, reason: 'upstream_ws_error' }));
+        cleanup();
+      }
     });
 
     upstream.addEventListener('close', (ev: any) => {
@@ -950,7 +1071,7 @@ export class LiveWorkbench {
       if (closed) return;
       if (upstreamOpen && upstream && upstream.readyState === 1) {
         if (audio !== undefined) pacer.push(jsonStr, audio);
-        else upstream.send(jsonStr);
+        else safeUpstreamSend(jsonStr);
       } else if (queued.length < 32) {
         queued.push({ raw: jsonStr, audio, at: performance.now() });
       }
@@ -1105,6 +1226,22 @@ export class LiveWorkbench {
     if (valid) {
       const found = this.listSessions().find((s) => s.id === valid);
       if (found) return found;
+      const row = this.app.store.db
+        .prepare('SELECT id, title, created_at, updated_at FROM lab_sessions WHERE id=? AND principal IS NULL')
+        .get(valid) as Record<string, unknown> | undefined;
+      if (row) {
+        const msgCnt = Number((this.app.store.db.prepare('SELECT COUNT(*) AS cnt FROM live_messages WHERE session_id=?').get(valid) as { cnt?: number } | undefined)?.cnt ?? 0);
+        const activeCnt = this.listTasksSnapshot(valid).filter((t) => ACTIVE_TASK_STATES.has(t.state)).length;
+        return {
+          id: valid,
+          shortCode: sessionShortCode(valid),
+          title: String(row.title || DEFAULT_LIVE_SESSION_TITLE),
+          createdAt: String(row.created_at || ''),
+          updatedAt: String(row.updated_at || ''),
+          messageCount: msgCnt,
+          activeTaskCount: activeCnt,
+        };
+      }
     }
     const existing = this.listSessions();
     if (existing.length > 0) return existing[0];
@@ -1438,10 +1575,20 @@ export class LiveWorkbench {
     const images = this.resolveTaskImages(msg.taskId, msg.requestId, msg.data?.previewImage);
     const sessionId = this.resolveTaskSessionId(msg.taskId, msg.requestId);
     const relatedTask = msg.taskId ? this.app.store.getTask(msg.taskId) : undefined;
-    const title = isWait
-      ? (relatedTask?.checkpoint as {waitReason?:string}|undefined)?.waitReason === 'call_user'
-        ? 'PA 等你补充查询条件' : 'PA 需要人工确认或介入'
-      : 'PA 后台任务回复';
+    const rawState = relatedTask?.state;
+    const effTaskState = msg.type === 'approval_card'
+      ? 'waiting_approval'
+      : effectiveLiveTaskState(rawState, relatedTask?.waitingFor ?? undefined);
+    const isApprovalWait = effTaskState === 'waiting_approval';
+    const isFailed = effTaskState === 'failed';
+    const title = isApprovalWait
+      ? 'PA 需要高风险写入审批'
+      : isWait
+        ? (relatedTask?.checkpoint as {waitReason?:string}|undefined)?.waitReason === 'call_user'
+          ? 'PA 等你补充查询条件' : 'PA 需要人工确认或介入'
+        : isFailed
+          ? 'PA 后台任务执行失败'
+          : 'PA 后台任务回复';
     const detail = text.slice(0, 1600);
     if (sessionId) {
       this.appendSessionMessage(sessionId, {
@@ -1456,14 +1603,14 @@ export class LiveWorkbench {
       sessionId,
       kind: 'pa_outbound',
       summary: `${title}：${detail.slice(0, 160)}`,
-      status: isWait ? 'waiting_user' : 'ok',
+      status: isApprovalWait ? 'waiting_approval' : isWait ? 'waiting_user' : isFailed ? 'failed' : 'ok',
       taskId: msg.taskId,
       requestId: msg.requestId,
-      payload: { title, detail: detail.slice(0, 600), imagesCount: images.length },
+      payload: { title, taskState: effTaskState, detail: detail.slice(0, 600), imagesCount: images.length },
     });
     this.emitEvent({
       kind: isWait ? 'task_wait' : 'pa_message',
-      taskState: msg.taskId ? this.app.store.getTask(msg.taskId)?.state : undefined,
+      taskState: effTaskState,
       ...(sessionId ? { sessionId } : {}),
       taskId: msg.taskId,
       requestId: msg.requestId,
@@ -1473,6 +1620,9 @@ export class LiveWorkbench {
       ...(msg.nearbyCard ? { nearbyCard: msg.nearbyCard } : {}),
       announce: true,
     });
+    if (msg.taskId && effTaskState !== 'running') {
+      this.lastHeartbeatByTask.delete(msg.taskId);
+    }
     this.broadcastTasks();
     this.broadcastSessionsDirty();
   }
@@ -1520,7 +1670,47 @@ export class LiveWorkbench {
     }
   }
 
+  private emitProgressHeartbeats(): void {
+    const nowMs = this.now().getTime();
+    const allTasks = this.listTasksSnapshot();
+    const runningIds = new Set<string>();
+    for (const t of allTasks) {
+      if (t.state !== 'running') continue;
+      runningIds.add(t.id);
+      if (t.localOnly || /微信|com\.tencent\.mm|wechat/iu.test(t.goal)) continue;
+      if (t.elapsedSec * 1000 < this.heartbeatIntervalMs) continue;
+      const prev = this.lastHeartbeatByTask.get(t.id);
+      if (prev && nowMs - prev.at < this.heartbeatIntervalMs) continue;
+      const stage = (t.progress && t.progress !== t.state ? t.progress : '正在处理中').slice(0, 120);
+      this.lastHeartbeatByTask.set(t.id, { at: nowMs, progress: stage });
+      const detail = `「${t.goal}」仍在执行中（已用 ${t.elapsedSec} 秒）：${stage}`;
+      this.recordTrace({
+        sessionId: t.sessionId,
+        kind: 'task_progress',
+        summary: `阶段心跳：${detail.slice(0, 160)}`,
+        status: 'running',
+        taskId: t.id,
+        requestId: t.requestId,
+        payload: { elapsedSec: t.elapsedSec, progress: stage },
+      });
+      this.emitEvent({
+        kind: 'task_progress',
+        taskState: 'running',
+        ...(t.sessionId ? { sessionId: t.sessionId } : {}),
+        taskId: t.id,
+        requestId: t.requestId,
+        title: '后台任务阶段进展',
+        detail,
+        announce: true,
+      });
+    }
+    for (const id of [...this.lastHeartbeatByTask.keys()]) {
+      if (!runningIds.has(id)) this.lastHeartbeatByTask.delete(id);
+    }
+  }
+
   private broadcastTasksIfChanged(): void {
+    this.emitProgressHeartbeats();
     for (const client of this.sseClients) {
       const tasksJson = JSON.stringify(this.listTasksSnapshot(client.sessionId));
       const busyJson = JSON.stringify(this.computeGlobalBusy(client.sessionId));
@@ -1553,6 +1743,17 @@ export class LiveWorkbench {
     return { activeCount: active.length, activeOtherTasks: other };
   }
 
+  private resolveTaskRawGoal(taskId: string, fallbackTitle: string): string {
+    const real = this.app.store.getTask(taskId);
+    const cpArgs = (real?.checkpoint as { args?: { goal?: unknown; query?: unknown } } | undefined)?.args;
+    const raw = typeof cpArgs?.goal === 'string' && cpArgs.goal.trim()
+      ? cpArgs.goal.trim()
+      : typeof cpArgs?.query === 'string' && cpArgs.query.trim()
+        ? cpArgs.query.trim()
+        : fallbackTitle.trim();
+    return raw.replace(FAST_READONLY_SUFFIX_RE, '').trim() || fallbackTitle.trim();
+  }
+
   private listTasksSnapshot(sessionId?: string): LiveTaskItem[] {
     const nowMs = this.now().getTime();
     const rows = this.app.store.db
@@ -1580,16 +1781,23 @@ export class LiveWorkbench {
       let canResume = false;
       let choicePrompt = '';
       let queuePrompt = '';
+      let waitPrompt = '';
+      let approvalPrompt = '';
       let resumeLabel: string | undefined;
       if (state === 'waiting_user' && waitingFor === 'question') {
         const fullTask = this.app.store.getTask(id);
         const cp = fullTask?.checkpoint as Record<string, unknown> | undefined;
         canResume = true;
         if (cp?.waitReason === 'call_user') choicePrompt = String(cp.waitPrompt || '请补充查询条件。');
-        if(cp?.waitReason==='queue_budget') queuePrompt=String(cp.waitPrompt || '已暂停排队。');
+        else if (cp?.waitReason === 'queue_budget') queuePrompt = String(cp.waitPrompt || '已暂停排队。');
+        else if (typeof cp?.waitPrompt === 'string' && cp.waitPrompt.trim()) waitPrompt = cp.waitPrompt.trim();
+        else if (fullTask) waitPrompt = this.app.store.latestWaitQuestion(fullTask)?.trim() || '';
         resumeLabel = queuePrompt ? '重新排队' : (cp?.humanVerification || cp?.waitReason === 'human_verification' || cp?.waitReason === 'manual_takeover')
           ? '已完成验证，继续'
           : '继续任务';
+      } else if (state === 'waiting_user' && waitingFor?.startsWith('approval:')) {
+        const apr = this.app.store.getApproval(waitingFor.slice('approval:'.length));
+        if (apr?.summary) approvalPrompt = `待审批：${apr.summary}`;
       }
       const timing=row.kind==='mobile_task' ? this.app.control.phoneTiming(id) : undefined;
       const phase=state==='running' && row.kind==='mobile_task' ? phoneStage(this.app.control.taskProgressLogs(id)) : '';
@@ -1608,7 +1816,7 @@ export class LiveWorkbench {
         ...(canResume ? { canResume, resumeLabel } : {}),
         ...(choicePrompt ? {needsChoice:true, resumeLabel:choicePrompt.includes('重新查询')?'重新查询':'补充条件'} : {}),
         ...(timing ? {timing} : {}),
-        progress: queuePrompt || queueProgress || choicePrompt || (partial ? '阶段结果（仍在核对） '+partial : '') || phase || (waitingFor ? `等待处理：${waitingFor}` : result ? result.slice(0, 140) : state),
+        progress: queuePrompt || queueProgress || choicePrompt || waitPrompt || approvalPrompt || (partial ? '阶段结果（仍在核对） '+partial : '') || phase || (waitingFor ? `等待处理：${waitingFor}` : result ? result.slice(0, 140) : state),
         ...(result ? { result } : {}),
         ...(requestId ? { requestId } : {}),
         ...(taskSessionId ? { sessionId: taskSessionId } : {}),
@@ -1647,7 +1855,7 @@ export class LiveWorkbench {
     }
     if (activeTasks.length) {
       lines.push('当前正在进行的 PA 后台任务：');
-      for (const t of activeTasks) lines.push(`- (${t.id} / ${t.kind}) ${t.title} [${t.state}]`);
+      for (const t of activeTasks) lines.push(`- (${t.id} / ${t.kind}) ${t.title} [${effectiveLiveTaskState(t.state, t.waitingFor) ?? t.state}]`);
     }
     return {
       recentSessions,
@@ -1732,20 +1940,33 @@ export class LiveWorkbench {
       }
       return { ok: true, turnId, decision: { action: 'none', source: 'ignored', durationMs: 0 }, draft: sidecar.getDraft() ?? null };
     }
+    const pendingDispatch = this.inFlightDispatches.get(sessionId ?? '__global__');
+    if (pendingDispatch) {
+      await Promise.race([pendingDispatch.catch(() => undefined), new Promise((r) => setTimeout(r, 1500))]);
+    }
     const active = this.listTasksSnapshot(sessionId).filter((t) => ACTIVE_TASK_STATES.has(t.state));
-    const activeSummary = active.map((t) => `${t.id}: ${t.goal} [${t.state}${t.waitingFor ? `/${t.waitingFor}` : ''}]`).join('；');
+    const hasPendingApproval = active.some((t) => effectiveLiveTaskState(t.state, t.waitingFor) === 'waiting_approval');
+    const activeSummary = active.map((t) => `${t.id}: ${this.resolveTaskRawGoal(t.id, t.goal)} [${effectiveLiveTaskState(t.state, t.waitingFor) ?? t.state}${t.waitingFor ? `/${t.waitingFor}` : ''}]`).join('；');
     const choices = active.filter(t=>t.needsChoice);
     const resumable = active.filter(t => t.state === 'waiting_user' && t.canResume && !t.needsChoice);
     const waitingTaskItem = choices.length && isLookupReply(cleaned)
       ? choices[0] : resumable.length === 1 ? resumable[0] : undefined;
+    const runningOrQueued = active.filter((t) => t.state === 'running' || t.state === 'queued');
+    const soleRunning = runningOrQueued.length === 1 ? runningOrQueued[0] : undefined;
+    const soleRunningGoal = soleRunning ? this.resolveTaskRawGoal(soleRunning.id, soleRunning.goal) : '';
+    const soleRunningTarget: SidecarDraft['target'] | undefined = soleRunning
+      ? (soleRunning.kind === 'mobile_task' ? 'mobile' : soleRunning.kind === 'computer_task' ? 'computer' : 'auto')
+      : undefined;
     const routerModelName = this.app.config.router.model || 'qwen3.8-flash';
     const providerName = this.app.config.router.provider === 'auto' ? 'dashscope' : this.app.config.router.provider;
     const modelProvider = this.app.ctx.models.get(providerName) ?? this.app.ctx.models.get('dashscope');
 
     const decision = await sidecar.classify(cleaned, {
       hasActiveTask: active.length > 0,
+      hasPendingApproval,
       activeTaskSummary: activeSummary,
       ...(waitingTaskItem ? { waitingTask: { id: waitingTaskItem.id, goal: waitingTaskItem.goal, waitingFor: waitingTaskItem.waitingFor, needsChoice:waitingTaskItem.needsChoice } } : {}),
+      ...(soleRunning && soleRunningGoal ? { soleRunningTask: { id: soleRunning.id, goal: soleRunningGoal, target: soleRunningTarget } } : {}),
       model: modelProvider,
       modelName: routerModelName,
     });
@@ -1761,6 +1982,7 @@ export class LiveWorkbench {
     const actionToTool: Partial<Record<SidecarDecision['action'], string>> = {
       screenshot: 'get_phone_screen',
       dispatch: 'dispatch_task',
+      revise: 'dispatch_task',
       message_draft: 'prepare_wechat_draft',
       resume: 'resume_task',
       recall: 'recall_context',
@@ -1838,8 +2060,13 @@ export class LiveWorkbench {
     }
 
     let args: Record<string, unknown> = {};
-    if (toolName === 'dispatch_task') args = { goal: decision.goal || cleaned, target: decision.target || 'auto' };
-    else if (toolName === 'prepare_wechat_draft') args = { goal: cleaned };
+    if (toolName === 'dispatch_task') {
+      args = {
+        goal: decision.goal || cleaned,
+        target: decision.target || 'auto',
+        ...(decision.action === 'revise' ? { replaceActive: true, ...(decision.taskId ? { reviseTaskId: decision.taskId } : {}) } : {}),
+      };
+    } else if (toolName === 'prepare_wechat_draft') args = { goal: cleaned };
     else if (toolName === 'resume_task') args = { ...(decision.taskId ? { taskId: decision.taskId } : {}), text: decision.answerText || cleaned };
     else if (toolName === 'get_task_status') args = {query: cleaned};
     else if (toolName === 'recall_context') args = { query: decision.query || cleaned, limit: 5 };
@@ -1913,7 +2140,7 @@ export class LiveWorkbench {
       this.emitEvent({
         kind: 'pa_message',
         ...(sessionId ? { sessionId } : {}),
-        ...(top ? {taskId:top.id, taskState:top.state, localOnly:top.localOnly} : {}),
+        ...(top ? { taskId: top.id, taskState: effectiveLiveTaskState(top.state, top.waitingFor), localOnly: top.localOnly } : {}),
         title: '旁路进度查询',
         detail: summary,
         ...(top?.images?.length ? { images: top.images } : {}),
@@ -2007,6 +2234,12 @@ export class LiveWorkbench {
         } else if (waiting.length > 1) {
           return {ok:false, error:'有多项查询等待选择，请在对应任务卡补充条件。'};
         }
+      } else if (name === 'dispatch_task' && (isResumeConfirmation(query) || isApprovalConfirmation(query)) && !explicitApp && !ACTION_INTENT_RE.test(query)) {
+        const resumable = validSid
+          ? this.listTasksSnapshot(validSid).filter(t => t.state === 'waiting_user' && t.canResume && !t.needsChoice)
+          : [];
+        name = 'resume_task';
+        args = resumable.length === 1 ? { taskId: resumable[0].id, text: query } : { text: query };
       }
     }
     // A refused resume must not suppress the user's subsequent genuine confirmation.
@@ -2077,8 +2310,8 @@ export class LiveWorkbench {
     }
 
     if (name === 'dispatch_task') {
-      const goal = typeof args.goal === 'string' ? args.goal.trim() : '';
-      if (/^(?:那|然后|你|你可以|可以)?帮我[，,。！!\s]*$/u.test(goal)) {
+      let goal = typeof args.goal === 'string' ? args.goal.trim() : '';
+      if (/^(?:那|然后|你|你可以|可以)?帮我[，,。！!\s]*$/u.test(goal) || /^[嗯哦啊呃唉哈呵好的行行吧对是的嗯嗯哦哦啊哈哈\s，。！？,.!?~～]+$/u.test(goal)) {
         return finalize({ok:false, error:'还没听到具体要求，请继续说。'});
       }
       if (!goal) return finalize({ ok: false, error: '缺少任务目标 goal' });
@@ -2089,15 +2322,33 @@ export class LiveWorkbench {
       const target = typeof args.target === 'string' && ['auto', 'mobile', 'computer', 'harness'].includes(args.target)
         ? args.target
         : 'auto';
-      const replaceActive = args.replaceActive === true;
+      let replaceActive = args.replaceActive === true;
       const allowParallel = args.allowParallel === true;
+      let reviseTaskId = typeof args.reviseTaskId === 'string' ? args.reviseTaskId.trim() : '';
+
+      // 等待同会话上一笔刚发起的异步 ingest 完成入库（最多 1500ms），杜绝连续 revise -> revise 竞态留双单
+      const dedupeKey = validSid ?? '__global__';
+      const pendingDispatch = this.inFlightDispatches.get(dedupeKey);
+      if (pendingDispatch) {
+        await Promise.race([pendingDispatch.catch(() => undefined), new Promise((r) => setTimeout(r, 1500))]);
+      }
 
       // 防同会话短时间重复派单：
       // - 模型侧连续 8s 重复调 dispatch_task 默认拦截（除非传 replaceActive 或 allowParallel）
       // - 旁路侧仅拦截高度相似的重复目标，允许用户中途快速插入或拆单派发独立新任务（如美团+天气+高德）
       const active = this.listTasksSnapshot(validSid).filter((t) => ACTIVE_TASK_STATES.has(t.state));
+      const runningOrQueued = active.filter((t) => t.state === 'running' || t.state === 'queued');
+      const soleActiveBase = runningOrQueued.length === 1
+        ? this.resolveTaskRawGoal(runningOrQueued[0].id, runningOrQueued[0].goal)
+        : '';
+      if (!replaceActive && runningOrQueued.length === 1 && looksLikeTaskRefinement(goal, soleActiveBase)) {
+        replaceActive = true;
+        reviseTaskId = runningOrQueued[0].id;
+        if (soleActiveBase && !goal.includes(soleActiveBase.slice(0, Math.min(8, soleActiveBase.length)))) {
+          goal = `${soleActiveBase}；补充要求：${goal}`;
+        }
+      }
       const nowMs = this.now().getTime();
-      const dedupeKey = validSid ?? '__global__';
       const lastDispatched = this.lastDispatchedBySession.get(dedupeKey);
       const shouldDedupe = !replaceActive
         && lastDispatched
@@ -2112,9 +2363,16 @@ export class LiveWorkbench {
         });
       }
 
+      let replacedTaskId: string | undefined;
       if (replaceActive && active.length > 0) {
-        const latest = active[0];
-        await this.app.control.command(ownerId, { type: 'cancel', taskId: latest.id, cmdId: randomUUID() });
+        // 优先替换明确指定或正在运行/排队的任务，绝不误取消并存的 waiting_approval 审批单或 waiting_user 任务
+        const targetTask = (reviseTaskId ? active.find((t) => t.id === reviseTaskId) : undefined)
+          ?? runningOrQueued[0]
+          ?? active.find((t) => effectiveLiveTaskState(t.state, t.waitingFor) !== 'waiting_approval');
+        if (targetTask) {
+          replacedTaskId = targetTask.id;
+          await this.app.control.command(ownerId, { type: 'cancel', taskId: targetTask.id, cmdId: randomUUID() });
+        }
       }
 
       const requestId = newRequestId();
@@ -2133,15 +2391,17 @@ export class LiveWorkbench {
         ? resolveFastMobileApp(goal, target, explicitApp)
         : undefined;
       const fastLookup = !wechatSend && !fastApp && validSid ? resolveFastPublicLookup(goal, target) : undefined;
+      const cleanWechatGoal = stripAppTitlePrefix(goal, '微信发信');
+      const cleanFastGoal = fastApp ? stripAppTitlePrefix(goal, fastApp.name) : goal;
       const fastPayload = wechatSend
         ? {
             liveFastPath: {
               decision: {
                 action: 'new_task',
                 kind: 'mobile_task',
-                title: `微信发信：${goal.replace(/\s+/g, ' ').slice(0, 24)}`,
+                title: `微信发信：${cleanWechatGoal.replace(/\s+/g, ' ').slice(0, 24)}`,
                 args: {
-                  goal,
+                  goal: cleanWechatGoal,
                   scenario: 'generic_mobile',
                   appName: '微信',
                   expectedPackage: 'com.tencent.mm',
@@ -2157,9 +2417,9 @@ export class LiveWorkbench {
               decision: {
                 action: 'new_task',
                 kind: 'mobile_task',
-                title: `${fastApp.name}：${goal.replace(/\s+/g, ' ').slice(0, 26)}`,
+                title: `${fastApp.name}：${cleanFastGoal.replace(/\s+/g, ' ').slice(0, 26)}`,
                 args: {
-                  goal: `${goal}（只读查询，不预订、不下单、不付款）`,
+                  goal: `${cleanFastGoal}（只读查询，不预订、不下单、不付款）`,
                   scenario: 'generic_mobile',
                   appName: fastApp.name,
                   expectedPackage: fastApp.pkg,
@@ -2183,7 +2443,7 @@ export class LiveWorkbench {
             }
           : undefined;
       // 真实非阻塞派发：使用 lab:<sessionId> 复用 ControlService 的按事件会话隔离能力
-      void this.app.control.ingest({
+      const ingestPromise = this.app.control.ingest({
         source,
         externalId: randomUUID(),
         ownerId,
@@ -2205,7 +2465,12 @@ export class LiveWorkbench {
           announce: true,
         });
         this.broadcastTasks();
+      }).finally(() => {
+        if (this.inFlightDispatches.get(dedupeKey) === ingestPromise) {
+          this.inFlightDispatches.delete(dedupeKey);
+        }
       });
+      this.inFlightDispatches.set(dedupeKey, ingestPromise);
       const channelDesc = wechatSend
         ? 'mobile两阶段发信:微信'
         : fastApp
@@ -2213,15 +2478,15 @@ export class LiveWorkbench {
           : fastLookup
             ? 'public_lookup并发直通'
             : target;
-      const detail = `目标：${goal}（建议通道：${channelDesc}，请求：${requestId}）`;
+      const detail = `${replacedTaskId ? `已修正原任务（取消 ${replacedTaskId} 并按补充条件重派）· ` : ''}目标：${goal}（建议通道：${channelDesc}，请求：${requestId}）`;
       if (validSid) {
-        this.appendSessionMessage(validSid, { role: 'system', label: '已异步派发真实 PA 任务', text: detail });
+        this.appendSessionMessage(validSid, { role: 'system', label: replacedTaskId ? '已修正原任务并重新派发' : '已异步派发真实 PA 任务', text: detail });
       }
       this.emitEvent({
         kind: 'task_started',
         ...(validSid ? { sessionId: validSid } : {}),
         requestId,
-        title: '已异步派发真实 PA 任务',
+        title: replacedTaskId ? '已修正原任务并重新派发' : '已异步派发真实 PA 任务',
         detail,
         announce: false,
       });
@@ -2231,14 +2496,17 @@ export class LiveWorkbench {
         ok: true,
         requestId,
         ...(validSid ? { sessionId: validSid } : {}),
+        ...(replacedTaskId ? { revised: true, replacedTaskId } : {}),
         target: wechatSend || fastApp ? 'mobile' : fastLookup ? 'public_lookup' : target,
         fastPath: Boolean(wechatSend || fastApp || fastLookup),
         ...(wechatSend ? { appName: '微信', writeAction: 'send_wechat_message' } : fastApp ? { appName: fastApp.name } : {}),
         ...(fastLookup ? { fastKind: 'public_lookup' } : (wechatSend || fastApp) ? { fastKind: 'mobile_task' } : {}),
-        status: 'dispatched',
-        note: wechatSend
-          ? '已提交给 Personal Agent 后台执行微信两阶段发信：先在微信核对唯一联系人，确认无重名后直接发送文字消息（重名或群聊会暂停请你确认）。请简短告诉用户正在核对联系人准备发送，未收到后台发送成功回执前不要声称已发出。'
-          : '已提交给 Personal Agent 真实后台执行（审批与私密护栏保持开启）。请简短告诉用户已开始后台处理，并继续对话；结果或需人工确认时系统会主动推送。',
+        status: replacedTaskId ? 'revised' : 'dispatched',
+        note: replacedTaskId
+          ? '已取消旧任务并按补充后的完整条件重新提交后台执行（不会重复排两个任务）。请简短告诉用户已修正原任务继续查询。'
+          : wechatSend
+            ? '已提交给 Personal Agent 后台执行微信两阶段发信：先在微信核对唯一联系人，确认无重名后直接发送文字消息（重名或群聊会暂停请你确认）。请简短告诉用户正在核对联系人准备发送，未收到后台发送成功回执前不要声称已发出。'
+            : '已提交给 Personal Agent 真实后台执行（审批与私密护栏保持开启）。请简短告诉用户已开始后台处理，并继续对话；结果或需人工确认时系统会主动推送。',
       });
     }
 
@@ -2254,6 +2522,7 @@ export class LiveWorkbench {
               title: real.title,
               kind: real.kind,
               state: real.state,
+              effectiveState: effectiveLiveTaskState(real.state, real.waitingFor ?? undefined),
               progress: this.listTasksSnapshot(validSid).find(t => t.id === real.id)?.progress,
               outcome: real.outcome ?? undefined,
               waitingFor: real.waitingFor ?? undefined,
@@ -2303,10 +2572,14 @@ export class LiveWorkbench {
     if (name === 'cancel_task') {
       let requestedId = typeof args.taskId === 'string' ? args.taskId.trim() : '';
       if (!requestedId) {
+        const pickCancelTarget = (list: Array<{ id: string; state: string; waitingFor?: string | null }>) =>
+          list.find((t) => t.state === 'running' || t.state === 'queued')
+          ?? list.find((t) => effectiveLiveTaskState(t.state, t.waitingFor ?? undefined) === 'waiting_user')
+          ?? list[0];
         const scopedActive = validSid
-          ? this.listTasksSnapshot(validSid).find((t) => ACTIVE_TASK_STATES.has(t.state))
+          ? pickCancelTarget(this.listTasksSnapshot(validSid).filter((t) => ACTIVE_TASK_STATES.has(t.state)))
           : undefined;
-        const latestActive = validSid ? scopedActive : this.app.store.activeTasks(ownerId)[0];
+        const latestActive = validSid ? scopedActive : pickCancelTarget(this.app.store.activeTasks(ownerId));
         if (latestActive) requestedId = latestActive.id;
       }
       if (!requestedId) return finalize({ ok: false, error: '当前没有运行中的真实后台任务' });
@@ -2375,8 +2648,8 @@ export class LiveWorkbench {
       if (!rawText) return finalize({ok:false,error:'没有收到明确的用户回复，任务仍在等待。'});
       if (isHumanWait) {
         const actual = rawText.replace(/[\s。！!，,]/gu,'');
-        const confirmed = !/没|未|不|吗|[?？]/u.test(actual)
-          && /(?:好了|已完成|完成了|已验证|验证完了|解完了|验证码过了|滑块过了|搞定了|ok了)$/iu.test(actual);
+        const confirmed = !/没(?!错|问题)|未|不|吗|[?？]/u.test(actual)
+          && /(?:好了|已完成|完成了|已验证|验证完了|解完了|验证码过了|滑块过了|搞定了|ok了|正确的|正确|对的|是的|没错|确认|确认了|没问题|可以发了|继续发|继续发送|发吧)$/iu.test(actual);
         if (!confirmed || (origin === 'model' && callId)) {
           return finalize({ok:false,error:'请本人处理后通过语音旁路或任务卡确认完成，任务仍在等待。'});
         }
@@ -2500,10 +2773,15 @@ export class LiveWorkbench {
   async handle(req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {
     const asset = this.assets[url.pathname];
     if (asset && req.method === 'GET') {
+      const embed = url.pathname === '/lab/live' && url.searchParams.get('embed') === '1';
       res.writeHead(200, {
         'content-type': asset.type,
         'cache-control': 'no-store',
-        ...(url.pathname === '/lab/live' ? { 'x-frame-options': 'DENY' } : {}),
+        ...(url.pathname === '/lab/live'
+          ? (embed
+              ? { 'x-frame-options': 'SAMEORIGIN', 'content-security-policy': "frame-ancestors 'self'" }
+              : { 'x-frame-options': 'DENY' })
+          : {}),
       });
       res.end(asset.body);
       return true;
@@ -2520,7 +2798,9 @@ export class LiveWorkbench {
 
     if (url.pathname === '/api/live/sessions' && req.method === 'GET') {
       const active = this.ensureSession(url.searchParams.get('sessionId') ?? undefined);
-      json(res, 200, { sessions: this.listSessions(), activeSessionId: active.id });
+      const list = this.listSessions();
+      const sessions = list.some((s) => s.id === active.id) ? list : [active, ...list];
+      json(res, 200, { sessions, activeSessionId: active.id });
       return true;
     }
 
@@ -2665,22 +2945,26 @@ export class LiveWorkbench {
       const openai = readOpenAiCreds(this.env);
       const hotContext = this.buildHotContext();
       const activeSession = this.ensureSession(url.searchParams.get('sessionId') ?? undefined);
-      const sessions = this.listSessions();
+      const rawSessions = this.listSessions();
+      const sessions = rawSessions.some((s) => s.id === activeSession.id) ? rawSessions : [activeSession, ...rawSessions];
       json(res, 200, {
+        defaultProvider: 'openai-live',
         providers: [
           {
-            id: 'bailian-webrtc',
-            label: '阿里云百炼 Qwen-Omni-Realtime (WebRTC)',
-            ready: Boolean(bailian),
-            region: bailian?.region ?? 'cn-beijing',
-            workspaceMasked: bailian ? maskWorkspace(bailian.workspaceId) : null,
-            keySource: bailian?.keySource ?? null,
-            workspaceSource: bailian?.workspaceSource ?? null,
-            models: BAILIAN_REALTIME_MODELS,
-            defaultModel: 'qwen3.8-omni-flash-realtime',
-            vadModes: LIVE_VAD_MODES,
-            voices: LIVE_VOICES,
-            missingHint: bailian ? null : bailianCredsMissingHint(this.env).hint,
+            id: 'openai-live',
+            label: 'OpenAI GPT-Live-1.2 (后端 WS 代理 + Client Delegation)',
+            ready: Boolean(openai),
+            region: 'global',
+            transport: 'ws-proxy',
+            workspaceMasked: openai ? openai.apiBase.replace(/^https:\/\//, '') : null,
+            keySource: openai?.keySource ?? null,
+            models: OPENAI_LIVE_MODELS,
+            defaultModel: 'gpt-live-1.2',
+            vadModes: ['duplex_native'],
+            voices: OPENAI_VOICES,
+            missingHint: openai
+              ? null
+              : '缺少 OPENAI_API_KEY（或 PA_OPENAI_API_KEY）。在 .env 填入后重启即可接入 GPT-Live-1.2 同台对比。',
           },
           {
             id: 'gemini-live',
@@ -2699,20 +2983,18 @@ export class LiveWorkbench {
               : '缺少 GEMINI_API_KEY（或 GOOGLE_API_KEY / PA_GEMINI_API_KEY）。在 .env 填入后刷新即可与百炼同台对比。',
           },
           {
-            id: 'openai-live',
-            label: 'OpenAI GPT-Live-1.2 (后端 WS 代理 + Client Delegation)',
-            ready: Boolean(openai),
-            region: 'global',
-            transport: 'ws-proxy',
-            workspaceMasked: openai ? openai.apiBase.replace(/^https:\/\//, '') : null,
-            keySource: openai?.keySource ?? null,
-            models: OPENAI_LIVE_MODELS,
-            defaultModel: 'gpt-live-1.2',
-            vadModes: ['duplex_native'],
-            voices: OPENAI_VOICES,
-            missingHint: openai
-              ? null
-              : '缺少 OPENAI_API_KEY（或 PA_OPENAI_API_KEY）。在 .env 填入后重启即可接入 GPT-Live-1.2 同台对比。',
+            id: 'bailian-webrtc',
+            label: '阿里云百炼 Qwen-Omni-Realtime (WebRTC)',
+            ready: Boolean(bailian),
+            region: bailian?.region ?? 'cn-beijing',
+            workspaceMasked: bailian ? maskWorkspace(bailian.workspaceId) : null,
+            keySource: bailian?.keySource ?? null,
+            workspaceSource: bailian?.workspaceSource ?? null,
+            models: BAILIAN_REALTIME_MODELS,
+            defaultModel: 'qwen3.8-omni-flash-realtime',
+            vadModes: LIVE_VAD_MODES,
+            voices: LIVE_VOICES,
+            missingHint: bailian ? null : bailianCredsMissingHint(this.env).hint,
           },
         ],
         tools: LIVE_TOOL_DEFINITIONS,

@@ -273,7 +273,7 @@ class HiddenDisplayTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(any(a[0] == 'push' for a in f.calls))
             command = f.spawned[0]
             self.assertTrue(command.startswith('cp /data/local/tmp/pa-scrcpy-5.0.1.keep /data/local/tmp/pa-scrcpy-'))
-            for option in ('new_display=540x1200/195', 'power_on=false', 'control=false', 'max_fps=1', 'cleanup=true',
+            for option in ('new_display=610x1356/240', 'power_on=false', 'control=false', 'max_fps=1', 'cleanup=true',
                            'display_ime_policy=hide'):
                 self.assertIn(option, command)
             await f.close()
@@ -281,11 +281,11 @@ class HiddenDisplayTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(('forward', '--remove', f'tcp:{self.port}'), f.calls)
 
     def test_virtual_display_size_env_override_and_validation(self):
-        self.assertEqual(vd.resolve_virtual_display_size(env={}), '540x1200/195')
+        self.assertEqual(vd.resolve_virtual_display_size(env={}), '610x1356/240')
         self.assertEqual(vd.resolve_virtual_display_size(env={'PA_MOBILE_VIRTUAL_DISPLAY_SIZE': '720x1600/260'}), '720x1600/260')
         self.assertEqual(vd.resolve_virtual_display_size(env={'PA_MOBILE_VIRTUAL_DISPLAY_SIZE': '1220x2712/440'}), '1220x2712/440')
         for bad in ('bad;rm -rf /', '000x000/00', '9999x9999/999', '721x1600/260', '７２０x１６００/２６０', '100x200/80'):
-            self.assertEqual(vd.resolve_virtual_display_size(env={'PA_MOBILE_VIRTUAL_DISPLAY_SIZE': bad}), '540x1200/195', bad)
+            self.assertEqual(vd.resolve_virtual_display_size(env={'PA_MOBILE_VIRTUAL_DISPLAY_SIZE': bad}), '610x1356/240', bad)
         self.assertEqual(vd.resolve_virtual_display_size('1080x2400/420', env={'PA_MOBILE_VIRTUAL_DISPLAY_SIZE': '1220x2712/440'}), '1080x2400/420')
         with self.assertRaises(ValueError):
             vd.resolve_virtual_display_size('bad;id')
@@ -311,13 +311,48 @@ class HiddenDisplayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(vd.root_tasks(STACKS, 5, 'com.sankuai'), [])
         self.assertEqual(vd.root_tasks(STACKS, 0, 'com.miui.home'), [9])
 
+    def test_black_screenshot_detects_main_screen_flag_secure_with_status_bar_but_passes_dark_mode_ui(self):
+        import io
+        from PIL import Image, ImageDraw
+        # Main-screen FLAG_SECURE blackout: white top status bar + edge floating button, pure (0,0,0) app body
+        sec = Image.new('RGB', (1220, 2712), (0, 0, 0))
+        d1 = ImageDraw.Draw(sec)
+        d1.rectangle((40, 20, 1180, 110), fill=(255, 255, 255))
+        d1.rectangle((1160, 1200, 1215, 1320), fill=(127, 127, 127))
+        b1 = io.BytesIO(); sec.save(b1, format='PNG')
+        self.assertTrue(vd.is_black_screenshot(b1.getvalue()))
+
+        # Real dark-mode WeChat UI (#111111 background, not pure (0,0,0)) must NOT be treated as blacked-out
+        dark = Image.new('RGB', (1220, 2712), (17, 17, 17))
+        b2 = io.BytesIO(); dark.save(b2, format='PNG')
+        self.assertFalse(vd.is_black_screenshot(b2.getvalue()))
+
     async def test_probe_only_needs_a_portal_version(self):
         class Portal:
-            def __init__(self, version): self.version = version
+            def __init__(self, version, prefer_tcp=False, device=None):
+                self.version, self.prefer_tcp, self.device = version, prefer_tcp, device
             async def connect(self): pass
             async def get_version(self): return self.version
         d = vd.display_driver_class(Base)()
         self.assertTrue(await d._probe_portal(Portal('0.7.28-pa3')))
+        no_tcp_dev = type('D', (), {'shell': lambda self, cmd: asyncio.sleep(0, result=vd.PORTAL_TCP_NO_LISTEN if '1F90' in cmd else 'ok')})()
+        p_skip = Portal('0.7.28-pa4', prefer_tcp=True, device=no_tcp_dev)
+        p_skip.calls = 0
+        async def counted_gv():
+            p_skip.calls += 1
+            return p_skip.version
+        p_skip.get_version = counted_gv
+        self.assertTrue(await d._probe_portal(p_skip))
+        self.assertFalse(p_skip.prefer_tcp)
+        # Immediate follow-up get_version inside AndroidDriver.connect() reuses the probed value once.
+        self.assertEqual(await p_skip.get_version(), '0.7.28-pa4')
+        self.assertEqual(p_skip.calls, 1)
+        self.assertEqual(await p_skip.get_version(), '0.7.28-pa4')
+        self.assertEqual(p_skip.calls, 2)
+        yes_tcp_dev = type('D', (), {'shell': lambda self, cmd: asyncio.sleep(0, result='0: 0100007F:1F90 00000000:0000 0A' if '1F90' in cmd else 'ok')})()
+        p_keep = Portal('0.7.28-pa4', prefer_tcp=True, device=yes_tcp_dev)
+        self.assertTrue(await d._probe_portal(p_keep))
+        self.assertTrue(p_keep.prefer_tcp)
         self.assertFalse(await d._probe_portal(Portal('unknown')))
 
 if __name__=='__main__': unittest.main()

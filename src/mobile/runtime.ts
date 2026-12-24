@@ -56,6 +56,7 @@ export function writeActionLabel(action: MobileWriteAction): string {
 
 export interface MobileRequest extends Omit<MobileOptions, 'run'> {
   liveLookup?: true;
+  mainScreenResume?: true;
   traceId?: string;
   requestId?: string;
   goal: string;
@@ -165,6 +166,7 @@ export interface MobileWaitContext {
 
 export interface MobileResult {
   transport?: 'usb' | 'network_adb' | 'portal';
+  handedOver?: boolean;
   status: 'preview_ready' | 'action_completed' | 'incomplete' | 'blocked' | 'error' | 'ready' | 'waiting_user' | 'ticket_taken' | 'device_busy';
   summary: string;
   artifactDir: string;
@@ -277,7 +279,7 @@ export async function runMobile(request: MobileRequest, progress?: (text: string
     // Read only this attempt's atomic, structured checkpoint. Never recover text
     // from arbitrary subprocess output, logs, a prior attempt or a protected run.
     const canStage = request.liveLookup && request.scenario === 'generic_mobile' && request.mode === 'preview' &&
-      !request.preparingWrite && !request.writeAction && !request.privateFormOnly && !publicPayload.privateViewOnly &&
+      !request.preparingWrite && !request.writeAction && !request.privateFormOnly &&
       !request.currentApp && !request.allowedPackages && !request.switchApps?.length && !request.switchAppNames?.length;
     // Allow cleanup after the runner's own deadline. Slow teardown must not
     // occupy a second lookup's slot for the normal runner's full grace period.
@@ -370,7 +372,7 @@ export async function runMobile(request: MobileRequest, progress?: (text: string
         }
         if (raw.waitReason === 'call_user' && raw.status === 'waiting_user') {
           if (request.scenario !== 'generic_mobile' || request.mode !== 'preview' || request.preparingWrite || request.writeAction ||
-              request.allowedPackages || request.privateFormOnly || request.privateViewOnly || raw.submitted ||
+              request.allowedPackages || request.privateFormOnly || raw.submitted ||
               onPrivateScreen || existsSync(privateMarker)) throw new Error('当前任务不能通过查询追问继续。');
           result.waitReason = 'call_user';
           if (typeof raw.partialResult === 'string') result.partialResult = redact(raw.partialResult).slice(0, 640);
@@ -380,6 +382,7 @@ export async function runMobile(request: MobileRequest, progress?: (text: string
           result.unlockBeforeLaunch=raw.unlockBeforeLaunch===true;
         }
         if(['human_verification','manual_takeover','registration_choice','registration_form','private_input','private_review'].includes(raw.waitReason))result.waitReason=raw.waitReason;
+        if (raw.handedOver === true && result.status === 'waiting_user') result.handedOver = true;
         if (!privateWait && !onPrivateScreen && result.status === 'waiting_user') {
           if (typeof raw.pausedApp === 'string' && raw.pausedApp.trim()) {
             result.pausedApp = redact(raw.pausedApp.trim()).slice(0, 40);

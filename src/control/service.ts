@@ -91,7 +91,7 @@ function usesMobileNow(task?: Task): boolean {
   return Array.isArray(steps) && steps[idx]?.tool === 'mobile_task';
 }
 
-const verificationDone = /^(?:好了|已完成|完成了|验证好了|验证码好了|已验证|ok了)[。！!\s]*$/i;
+const verificationDone = /^(?:好了|已完成|完成了|验证好了|验证码好了|已验证|ok了|正确的|正确|对的|是的|没错|确认|确认了|没问题|可以发了|发吧)[。！!\s]*$/i;
 
 function resumedCheckpoint(cp: Record<string, any>) {
   const resumed = {
@@ -1193,8 +1193,7 @@ export class ControlService {
     const requestId = task.requestId ?? (task.checkpoint as { requestId?: string } | undefined)?.requestId;
     return {
       publicLookupTrace: publicTraceId ? this.trace.publicLookup(publicTraceId, requestId) : undefined,
-      observeLiveLookup:task.kind==='mobile_task' && task.ownerId===this.config.owner.id && !guest &&
-        this.messageOrigin(task.id)?.liveLookup === 1
+      observeLiveLookup:task.kind==='mobile_task' && task.ownerId===this.config.owner.id && !guest
         ? read=>{ this.lookupReaders.set(task.id,read); } : undefined,
       mobilePrivateContext:(task.kind==='mobile_task'||task.kind==='orchestrate')&&task.ownerId===this.config.owner.id&&!guest?{owner:this.profiles.scopeForOwner(),taskId:task.id}:undefined,
       recordQueue:task.kind==='mobile_task'&&task.ownerId===this.config.owner.id&&!guest

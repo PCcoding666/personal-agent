@@ -47,6 +47,7 @@ export interface ModelProvider {
   name: string;
   chat(model: string, messages: ChatMessage[], opts?: { json?: boolean; timeoutMs?: number; noThinking?: boolean }): Promise<string>;
   transcribe?(audio: Buffer, mimeType: string, opts?: { model?: string; timeoutMs?: number }): Promise<string>;
+  describeImage?(image: Buffer, mimeType: string, opts?: { prompt?: string; model?: string; timeoutMs?: number }): Promise<string>;
 }
 
 /** Router 会话：判断事件归属。可读取上下文检索结果，但不执行任务。 */

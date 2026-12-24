@@ -2,9 +2,9 @@ import { personalRequest, importWeixin } from './lab-personal.ts';
 import { initHome, markSeen, results } from './lab-home.ts';
 import { polishTranscript } from './lab-voice-polish.ts';
 import { containsSensitivePreference } from '../core/preferences.ts';
-import { readFileSync, readdirSync, existsSync, mkdirSync, writeFileSync, renameSync, realpathSync, statSync, lstatSync } from 'node:fs';
-import { resolve, join, dirname, sep } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { readFileSync, readdirSync, existsSync, mkdirSync, writeFileSync, renameSync, realpathSync, statSync, lstatSync, rmSync } from 'node:fs';
+import { resolve, join, dirname, sep, basename, extname } from 'node:path';
+import { randomUUID, randomBytes } from 'node:crypto';
 import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -22,6 +22,8 @@ import { selectRunEvidence } from './mobile-evidence.ts';
 import { FOLLOW_UP_LIMIT, followUpDecision, followUpOptions, followUpText, type FollowUpOption, type FollowUpTask } from '../control/follow-ups.ts';
 import type { Guest, Principal } from '../control/access.ts';
 import { isRequestId, newRequestId } from '../control/trace.ts';
+import { LlmRouter, hasContinuationCue } from '../router/router.ts';
+import { buildFastReadOnlyPayload } from './live.ts';
 
 const exec=promisify(execFile);
 const HTML=readFileSync(new URL('./lab.html',import.meta.url),'utf8');
@@ -42,6 +44,28 @@ const protectedText=safeLabText;
 type Screen={bytes:Buffer;at:string;source:'device'|'worker'};
 class Denied extends Error {status:number;constructor(message:string,status=403){super(message);this.status=status;}}
 const CHAT_WINDOW_MS=10*60_000,CHAT_LIMIT=30,SESSION_LIMIT=100;
+const WORKER_MODEL_ID_RE=/^[A-Za-z][A-Za-z0-9._:-]{1,79}$/;
+const WORKER_MODEL_ALIASES:Record<string,string>={
+  'deepseek-v4.1-1214':'deepseek-v4.1-flash-1214',
+};
+const CURATED_WORKER_MODELS=['qwen4-max','kimi-k3.1-pro','deepseek-v4.1-flash-1214'] as const;
+const MAX_UPLOAD_BYTES=15*1024*1024;
+const MAX_ATTACHMENTS_PER_CHAT=6;
+const UPLOAD_ID_RE=/^att_[a-f0-9]{16}$/;
+const TEXT_UPLOAD_EXT_RE=/^\.(?:txt|md|markdown|json|jsonl|csv|tsv|ya?ml|xml|log|py|ts|tsx|js|jsx|mjs|cjs|html|css|sql|sh|toml|ini|conf)$/i;
+
+function detectVerifiedImageMime(buf:Buffer):string|undefined {
+  if(buf.length>=8 && buf.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10]))) return 'image/png';
+  if(buf.length>=3 && buf[0]===0xff && buf[1]===0xd8 && buf[2]===0xff) return 'image/jpeg';
+  if(buf.length>=12 && buf.subarray(0,4).toString('ascii')==='RIFF' && buf.subarray(8,12).toString('ascii')==='WEBP') return 'image/webp';
+  if(buf.length>=6 && (buf.subarray(0,6).toString('ascii')==='GIF87a' || buf.subarray(0,6).toString('ascii')==='GIF89a')) return 'image/gif';
+  return undefined;
+}
+function sanitizeUploadName(raw:string):string {
+  const base=basename(String(raw||'').replace(/\\/g,'/')).replace(/[\x00-\x1f\x7f]/g,'').trim();
+  if(!base||base==='.'||base==='..')return 'upload.bin';
+  return base.length>120?base.slice(0,100)+extname(base).slice(0,20):base;
+}
 const MAX_AUDIO_BYTES=1_800_000;
 const AUDIO_MIME_MAP:Record<string,string>={
   'audio/webm':'audio/webm','audio/ogg':'audio/ogg','audio/opus':'audio/opus',
@@ -94,6 +118,7 @@ export class LocalLab {
   private deviceBusy:()=>boolean;
   private transcribeFn?:(audio:Buffer,mimeType:string)=>Promise<string>;
   private polishFn?:(rawText:string)=>Promise<string>;
+  private describeImageFn?:(image:Buffer,mimeType:string,prompt?:string)=>Promise<string>;
   private screen?:Screen;
   private screenFailedAt?:string;
   private capturePending?:Promise<Screen>;
@@ -101,17 +126,20 @@ export class LocalLab {
   private guestChats=new Map<string,number[]>();
   private guestTranscribes=new Map<string,number[]>();
   private artifactRoot:string;
+  private uploadRoot:string;
   readonly controlFile:string;
-  constructor(app:App,capture?:()=>Promise<Buffer>,deviceBusy?:()=>boolean,transcribe?:(audio:Buffer,mimeType:string)=>Promise<string>,polish?:(rawText:string)=>Promise<string>) {
+  constructor(app:App,capture?:()=>Promise<Buffer>,deviceBusy?:()=>boolean,transcribe?:(audio:Buffer,mimeType:string)=>Promise<string>,polish?:(rawText:string)=>Promise<string>,describeImage?:(image:Buffer,mimeType:string,prompt?:string)=>Promise<string>) {
     this.app=app;
     this.transcribeFn=transcribe;
     this.polishFn=polish;
+    this.describeImageFn=describeImage;
     initHome(app);
     this.deviceBusy=deviceBusy??(()=>{
       try{execFileSync(resolve(app.config.mobile.python),['-c',"import fcntl,pathlib; p=pathlib.Path.home()/'.local/state/personal-agent/mobile-device.lock'; p.parent.mkdir(parents=True,exist_ok=True); f=p.open('a'); fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)"],{timeout:1500,stdio:'ignore'});return false;}catch{return true;}
     });
     this.artifactRoot=resolve(app.config.mobile.artifactsDir);
     this.controlFile=resolve(app.config.mobile.controlFile??join(this.artifactRoot,'..','control.json'));
+    this.uploadRoot=resolve(dirname(this.controlFile),'uploads');
     this.capture=capture??(async()=>phoneScreen(await activeAdbTarget(app.config.mobile),{python:app.config.mobile.python,
       holdFile:holdPath(app.config.mobile),controlFile:this.controlFile}));
   }
@@ -152,7 +180,10 @@ export class LocalLab {
     for(const e of events) {
       const data=JSON.parse(e.body);const imported=e.source!==`lab:${id}`;
       const requestId=isRequestId(e.request_id)?e.request_id:(isRequestId(data.requestId)?data.requestId:undefined);
-      entries.push({id:`e${e.id}`,at:e.received_at,role:'user',text:imported&&containsSensitivePreference(data.text??'')?privateInputNotice:protectedText(data.text),status:e.status,imported,taskId:e.task_id,...(!imported?{clientId:e.external_id}:{}),requestId});
+      const rawAttachments=!imported&&Array.isArray(data.payload?.attachments)?data.payload.attachments:undefined;
+      const attachments=rawAttachments?.filter((a:any)=>a&&UPLOAD_ID_RE.test(String(a.id||''))&&typeof a.name==='string')
+        .map((a:any)=>({id:String(a.id),name:protectedText(a.name)||'附件',mime:String(a.mime||'application/octet-stream'),size:Number(a.size)||0,isImage:a.isImage===true,url:`/api/lab/uploads/${encodeURIComponent(id)}/${encodeURIComponent(String(a.id))}`}));
+      entries.push({id:`e${e.id}`,at:e.received_at,role:'user',text:imported&&containsSensitivePreference(data.text??'')?privateInputNotice:protectedText(data.text),status:e.status,imported,taskId:e.task_id,...(!imported?{clientId:e.external_id}:{}),...(attachments?.length?{attachments}:{}),requestId});
       const replies=this.app.store.db.prepare('SELECT m.* FROM messages m JOIN execution_trace_messages em ON em.message_id=m.id WHERE em.event_id=? AND m.owner_id=? ORDER BY m.id').all(e.id,this.app.config.owner.id) as any[];
       for(const r of replies) {
         if(imported&&e.replyIds&&!e.replyIds.has(r.id))continue;
@@ -200,6 +231,12 @@ export class LocalLab {
     const model=this.app.ctx.models.get('dashscope');
     if(!model?.transcribe)return undefined;
     return (audio,mimeType)=>model.transcribe!(audio,mimeType,{model:this.app.config.asr?.model,timeoutMs:this.app.config.asr?.timeoutMs});
+  }
+  private imageDescriber():((image:Buffer,mimeType:string,prompt?:string)=>Promise<string>)|undefined {
+    if(this.describeImageFn)return this.describeImageFn;
+    const model=this.app.ctx.models.get('dashscope');
+    if(!model?.describeImage)return undefined;
+    return (image,mimeType,prompt)=>model.describeImage!(image,mimeType,{prompt,model:this.currentWorkerModel(),timeoutMs:18_000});
   }
   private async polishSpoken(rawText:string) {
     if(this.app.config.asr?.polish===false)return {text:rawText.trim(),rawText:rawText.trim(),polished:false,polishEngine:'none' as const};
@@ -352,7 +389,60 @@ export class LocalLab {
       AND (SELECT origin.source FROM task_inbox i JOIN events origin ON origin.id=i.event_id
         WHERE i.task_id=t.id AND origin.owner_id=t.owner_id ORDER BY origin.id LIMIT 1)=?`).all(this.app.config.owner.id,`lab:${id}`) as any[];
     for(const e of answers)entries.push({id:`e${e.id}`,at:e.received_at,role:'user',text:protectedText(JSON.parse(e.body).text),status:e.status,taskId:e.task_id,imported:false});
+    if(this.hasLiveMessagesTable() && this.session(id).principal===null){
+      const norm=(s:unknown)=>String(s??'').replace(/[\s，。！？,.!?；;：:~～]+/gu,'').toLowerCase();
+      const existingUsers=entries.filter(e=>e.role==='user').map(e=>({t:Date.parse(e.at)||0,n:norm(e.text)}));
+      const voiceRows=this.app.store.db.prepare(
+        "SELECT rowid, role, text, created_at FROM live_messages WHERE session_id=? AND role IN ('user','assistant') ORDER BY rowid ASC LIMIT 160"
+      ).all(id) as {rowid:number;role:'user'|'assistant';text:string;created_at:string}[];
+      for(const r of voiceRows){
+        const cleaned=protectedText(r.text);
+        if(!cleaned)continue;
+        if(r.role==='user'){
+          const rn=norm(cleaned),rt=Date.parse(r.created_at)||0;
+          if(rn && existingUsers.some(u=>u.n && Math.abs(u.t-rt)<=25_000 && (u.n===rn||u.n.includes(rn)||rn.includes(u.n))))continue;
+        }
+        entries.push({id:`v${r.rowid}`,at:r.created_at,role:r.role,text:cleaned,type:'voice',imported:false});
+      }
+    }
     return entries.sort((a,b)=>a.at.localeCompare(b.at)||a.id[0].localeCompare(b.id[0])||Number(a.id.slice(1))-Number(b.id.slice(1)));
+  }
+  private hasLiveMessagesTable():boolean {
+    return Boolean(this.app.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='live_messages'").get());
+  }
+  private currentWorkerModel():string {
+    return (this.app.config.mobile.model || this.app.config.worker.model || 'qwen-plus').trim();
+  }
+  private workerModelOptions():Array<{id:string;label:string}> {
+    const current=this.currentWorkerModel();
+    const ids:string[]=[...CURATED_WORKER_MODELS];
+    if(current && !ids.includes(current) && WORKER_MODEL_ID_RE.test(current) && !looksLikePrivateIdentity(current)) {
+      ids.unshift(current);
+    }
+    return ids.map(id=>({id,label:id}));
+  }
+  private applyWorkerModel(model:string):string {
+    const raw=model.trim();
+    const trimmed=WORKER_MODEL_ALIASES[raw]??raw;
+    if(!WORKER_MODEL_ID_RE.test(trimmed)||looksLikePrivateIdentity(trimmed)||containsSensitivePreference(trimmed))throw new Error('无效的 Worker 模型标识');
+    this.app.config.worker.model=trimmed;
+    if(this.app.config.mobile.enabled||this.app.config.mobile.model)this.app.config.mobile.model=trimmed;
+    (this.app.ctx.workers.get('builtin') as {setWorkerModel?:(m:string)=>void}|undefined)?.setWorkerModel?.(trimmed);
+    (this.app.ctx.runners.get('qwen') as {setModel?:(m:string)=>void}|undefined)?.setModel?.(trimmed);
+    this.app.control.log(`[lab] Worker 执行模型已切换为 ${trimmed}`);
+    return trimmed;
+  }
+  private readUploadMeta(sessionId:string,attId:string):{id:string;sessionId:string;name:string;mime:string;size:number;isImage:boolean;filePath:string}|undefined {
+    if(!/^[a-f0-9-]+$/.test(sessionId)||!UPLOAD_ID_RE.test(attId))return undefined;
+    const metaPath=join(this.uploadRoot,sessionId,`${attId}.json`);
+    if(!existsSync(metaPath))return undefined;
+    try{
+      const meta=JSON.parse(readFileSync(metaPath,'utf8'));
+      const full=resolve(String(meta.filePath||''));
+      const expectedDir=resolve(this.uploadRoot,sessionId)+sep;
+      if(!full.startsWith(expectedDir)||!existsSync(full))return undefined;
+      return {id:attId,sessionId,name:String(meta.name||'upload.bin'),mime:String(meta.mime||'application/octet-stream'),size:Number(meta.size)||0,isImage:meta.isImage===true,filePath:full};
+    }catch{return undefined;}
   }
   snapshot(id:string,workspace=false,guest?:Guest):any {
     const events=this.events(id);const tasks=[...new Set(events.map(e=>e.task_id).filter(Boolean))]
@@ -376,7 +466,7 @@ export class LocalLab {
     const messages=this.sessionMessages(id,events);
     if(guest)for(const m of messages)delete m.previewImage;
     const view:any={session:{id:session.id,title:protectedText(session.title),created_at:session.created_at,updated_at:session.updated_at},messages,cases:this.app.control.cases.list(),tasks:tasks.map(t=>({id:t!.id,requestId:t!.requestId,title:protectedText(t!.title),state:t!.state,waitingFor:t!.waitingFor,result:protectedText(t!.result),waitReason:(t!.checkpoint as any)?.waitReason,canCancel:this.ownsTask(id,t!.id)&&!['done','failed','cancelled'].includes(t!.state)})),trace,runs:runs.filter(r=>traceIds.has(r.traceId)),approvals,phone,
-      ...labStatus(this.app,id,new Set(tasks.map(t=>t!.id)),phone,runs,messages,guest),capabilities:{mobile:!!this.app.config.mobile.enabled,computer:!!this.app.config.computer?.enabled&&!guest,voiceAsr:Boolean(this.asrTranscribe()),query:true,privateForm:true,submitBooking:false,queueTicket:false,cancelTicket:false},localOnly:true};
+      ...labStatus(this.app,id,new Set(tasks.map(t=>t!.id)),phone,runs,messages,guest),capabilities:{mobile:!!this.app.config.mobile.enabled,computer:!!this.app.config.computer?.enabled&&!guest,voiceAsr:Boolean(this.asrTranscribe()),liveDuplex:!guest,query:true,privateForm:true,submitBooking:false,queueTicket:false,cancelTicket:false},localOnly:true};
     // 失败或未完成的任务卡片上的「重试」「换一种方式」「改一下再发」；管理员视图同时附带智能挑选的关键截图画廊。
     const galleryByTrace=new Map<string,any[]>();
     if(!guest){
@@ -395,7 +485,7 @@ export class LocalLab {
       const offer=this.followUps(id,next.task.id,guest);
       return offer?{...next,followUps:offer.options,instruction:protectedText(offer.instruction)}:next;
     });
-    if(!guest)return {...view,viewer:{role:'admin'}};
+    if(!guest)return {...view,workerModels:{current:this.currentWorkerModel(),options:this.workerModelOptions()},viewer:{role:'admin'}};
     // 访客视图：去掉 owner 的跟踪事项、设备标识、模型与渠道信息，别人的任务只留“有人在用”。
     const mine=this.guestSessions(guest);
     const mask=(p:any)=>({...p,device:'手机',privateProfile:false,busy:p.busy.map((t:any)=>this.guestOwnsTask(guest,t.id)?t:{id:'other',title:'其他人的任务',state:t.state})});
@@ -464,8 +554,9 @@ export class LocalLab {
         if(!seed.length && input.reuseEmpty===true) {
           // The page asks for a conversation to start in; one that was never used serves as well as a new row.
           // 只在同一个人名下找：访客拿不到别人的空对话，owner 也不会接手访客的。
+          const liveGuard=this.hasLiveMessagesTable()?' AND NOT EXISTS (SELECT 1 FROM live_messages lm WHERE lm.session_id=s.id)':'';
           const spare=this.app.store.db.prepare(`SELECT s.id FROM lab_sessions s WHERE s.title=? AND s.seed_events='[]'
-            AND NOT EXISTS (SELECT 1 FROM events e WHERE e.source='lab:'||s.id) AND s.principal IS ? ORDER BY s.created_at DESC LIMIT 1`).get(NEW_TITLE,guest?.id??null) as {id:string}|undefined;
+            AND NOT EXISTS (SELECT 1 FROM events e WHERE e.source='lab:'||s.id)${liveGuard} AND s.principal IS ? ORDER BY s.created_at DESC LIMIT 1`).get(NEW_TITLE,guest?.id??null) as {id:string}|undefined;
           if(spare){json(res,200,{id:spare.id,reused:true,imported:0});return true;}
         }
         const db=this.app.store.db;
@@ -496,6 +587,70 @@ export class LocalLab {
           const message=guest?'语音识别暂时不可用，请稍后重试':(err as Error).message||'语音识别失败';
           json(res,502,{error:message});return true;
         }
+      }
+      if(path==='/api/lab/upload'){
+        if(req.method!=='POST'){json(res,405,{error:'方法不支持'});return true;}
+        const sid=String(url.searchParams.get('sessionId')||'').trim();
+        if(!/^[a-f0-9-]+$/.test(sid)){json(res,400,{error:'会话标识无效'});return true;}
+        const sess=this.session(sid);
+        if(guest){
+          this.requireTaskPerm(guest);
+          if(sess.principal!==guest.id)throw new Denied('会话不存在',404);
+          this.countChat(guest);
+        }
+        const cleanName=sanitizeUploadName(url.searchParams.get('name')||'upload.bin');
+        if(looksLikePrivateIdentity(cleanName)||containsSensitivePreference(cleanName)){
+          json(res,400,{error:privateInputNotice,privateInput:true});return true;
+        }
+        const buf=await rawBody(req,MAX_UPLOAD_BYTES);
+        if(!buf.length){json(res,400,{error:'上传文件内容为空'});return true;}
+        const verifiedImg=detectVerifiedImageMime(buf);
+        const rawMime=String(req.headers['content-type']||'application/octet-stream').split(';')[0].trim().toLowerCase();
+        const isImage=Boolean(verifiedImg);
+        const safeMime=verifiedImg||(rawMime&&/^[a-z0-9.+-]+\/[a-z0-9.+-]+$/.test(rawMime)&&!rawMime.startsWith('image/')?rawMime:'application/octet-stream');
+        const attId=`att_${randomBytes(8).toString('hex')}`;
+        const ext=(extname(cleanName).replace(/[^a-zA-Z0-9.]/g,'').slice(0,12))||(verifiedImg==='image/png'?'.png':verifiedImg==='image/jpeg'?'.jpg':verifiedImg==='image/webp'?'.webp':verifiedImg==='image/gif'?'.gif':'.bin');
+        const dir=join(this.uploadRoot,sid);
+        mkdirSync(dir,{recursive:true,mode:0o700});
+        const filePath=join(dir,`${attId}${ext}`);
+        writeFileSync(filePath,buf,{mode:0o600});
+        const meta={id:attId,sessionId:sid,name:cleanName,mime:safeMime,size:buf.length,isImage,filePath,createdAt:this.app.now().toISOString()};
+        writeFileSync(join(dir,`${attId}.json`),JSON.stringify(meta),{mode:0o600});
+        json(res,201,{id:attId,name:cleanName,mime:safeMime,size:buf.length,isImage,url:`/api/lab/uploads/${encodeURIComponent(sid)}/${attId}`});
+        return true;
+      }
+      const uploadRead=path.match(/^\/api\/lab\/uploads\/([a-f0-9-]+)\/(att_[a-f0-9]{16})$/);
+      if(uploadRead && req.method==='GET'){
+        const [,sid,attId]=uploadRead;
+        const sess=this.session(sid);
+        if(guest && sess.principal!==guest.id)throw new Denied('附件不存在',404);
+        const meta=this.readUploadMeta(sid,attId);
+        if(!meta)throw new Denied('附件不存在',404);
+        const bytes=readFileSync(meta.filePath);
+        const verifiedImg=meta.isImage?detectVerifiedImageMime(bytes):undefined;
+        if(verifiedImg){
+          res.writeHead(200,{'content-type':verifiedImg,'cache-control':'private, max-age=3600','x-content-type-options':'nosniff'});
+          res.end(bytes);return true;
+        }
+        const encoded=encodeURIComponent(meta.name);
+        res.writeHead(200,{
+          'content-type':'application/octet-stream',
+          'content-disposition':`attachment; filename="attachment"; filename*=UTF-8''${encoded}`,
+          'cache-control':'no-store',
+          'x-content-type-options':'nosniff',
+        });
+        res.end(bytes);return true;
+      }
+      if(path==='/api/lab/worker-model'){
+        adminOnly();
+        if(req.method==='GET'){
+          json(res,200,{current:this.currentWorkerModel(),options:this.workerModelOptions()});return true;
+        }
+        if(req.method!=='POST'){json(res,405,{error:'方法不支持'});return true;}
+        const input=await body(req);
+        if(typeof input.model!=='string'||!input.model.trim()){json(res,400,{error:'请选择有效的 Worker 模型'});return true;}
+        const nextModel=this.applyWorkerModel(input.model);
+        json(res,200,{ok:true,current:nextModel,options:this.workerModelOptions()});return true;
       }
       if(path==='/api/lab/polish'){
         if(req.method!=='POST'){json(res,405,{error:'方法不支持'});return true;}
@@ -588,6 +743,8 @@ export class LocalLab {
           .all(`lab:${id}`,this.app.config.owner.id) as {id:number}[]) this.app.store.setEventStatus(stale.id,'ignored');
         this.app.store.db.prepare('DELETE FROM lab_sessions WHERE id=?').run(id);
         this.app.store.db.prepare('DELETE FROM lab_imports WHERE session_id=?').run(id);
+        if(this.hasLiveMessagesTable())this.app.store.db.prepare('DELETE FROM live_messages WHERE session_id=?').run(id);
+        try{rmSync(join(this.uploadRoot,id),{recursive:true,force:true});}catch{/* ignore */}
         json(res,200,{deleted:true});return true;
       }
       if(action==='wake') {
@@ -609,14 +766,64 @@ export class LocalLab {
           nearbySelection={taskId:selection.taskId,index:selection.index};
           text=`查第 ${selection.index} 家排队`;
         }
+        const rawAttIds:unknown[]=Array.isArray(input.attachments)?input.attachments:[];
+        if(rawAttIds.length>MAX_ATTACHMENTS_PER_CHAT)throw new Error(`单条消息最多附加 ${MAX_ATTACHMENTS_PER_CHAT} 个文件`);
+        const resolvedAttachments=rawAttIds.map((aid:unknown)=>{
+          if(typeof aid!=='string'||!UPLOAD_ID_RE.test(aid))throw new Error('附件标识无效');
+          const meta=this.readUploadMeta(id,aid);
+          if(!meta)throw new Error('附件不存在或已失效，请重新上传');
+          return meta;
+        });
+        if((typeof text!=='string'||!text.trim()) && resolvedAttachments.length>0){
+          text=`请查看上传的文件：${resolvedAttachments.map(a=>a.name).join('、')}`;
+        }
         if(typeof text!=='string'||!text.trim()||text.length>6000)throw new Error('请输入6000字以内的指示');
         if (containsSensitivePreference(text)) { json(res,400,{error:privateInputNotice,privateInput:true});return true; }
         if(guest)this.countChat(guest);
+        const trimmed=text.trim();
         const existing=this.app.store.getEventByExternalId(`lab:${id}`,input.clientId);
         const requestId=existing?.requestId ?? newRequestId();
         const context=messages.filter(m=>m.imported&&m.text!==privateInputNotice).slice(-20).map(m=>({role:m.role,content:m.text}));
-        const pending=this.app.control.ingest({source:`lab:${id}`,externalId:input.clientId,ownerId:this.app.config.owner.id,senderId:this.app.config.owner.id,kind:'dm',text:text.trim(),requestId,payload:{conversationContext:context,...(nearbySelection?{nearbySelection}:{})}});
-        this.app.store.db.prepare("UPDATE lab_sessions SET updated_at=?,title=CASE WHEN title=? THEN ? ELSE title END WHERE id=?").run(this.app.now().toISOString(),NEW_TITLE,text.trim().slice(0,32),id);
+        const describer=resolvedAttachments.some(a=>a.isImage)?this.imageDescriber():undefined;
+        const attachmentNotes=await Promise.all(resolvedAttachments.map(async att=>{
+          let snippet='';
+          if(att.isImage && describer && att.size<=6*1024*1024){
+            try{
+              const visionText=(await describer(readFileSync(att.filePath),att.mime,trimmed)).trim();
+              const safeVision=protectedText(visionText);
+              if(safeVision&&safeVision!==privateInputNotice){
+                snippet=`\n图片视觉识别内容：\n${safeVision.slice(0,2000)}`;
+              }
+            }catch(e){
+              this.app.control.log(`[${requestId}] 图片视觉识别跳过（${att.name}）：${(e as Error).message}`);
+            }
+          }else if((att.mime.startsWith('text/')||TEXT_UPLOAD_EXT_RE.test(extname(att.name))) && att.size<=256*1024){
+            try{
+              const rawText=readFileSync(att.filePath,'utf8').slice(0,8000);
+              if(!rawText.includes('\u0000')&&!containsSensitivePreference(rawText)&&!looksLikePrivateIdentity(rawText)){
+                snippet=`\n文件内容摘录：\n${rawText}`;
+              }
+            }catch{/* ignore binary read */}
+          }
+          const loc=!guest?`，本机路径：${att.filePath}`:'';
+          return {role:'user' as const,content:`[用户上传附件：${att.name}（${att.mime}，${att.size} 字节${loc}）]${snippet}`};
+        }));
+        context.push(...attachmentNotes);
+        const publicAttachments=resolvedAttachments.map(a=>({id:a.id,name:a.name,mime:a.mime,size:a.size,isImage:a.isImage}));
+        const hasPriorUserTurn=messages.some(m=>m.role==='user');
+        const hasDialogueAnaphora=hasPriorUserTurn && /(?:这家|那家|刚才|上面|这个|那个|同上|它|换一家|再查|也是|改成|换成)/u.test(trimmed);
+        const canFastRoute=!guest && !nearbySelection && !resolvedAttachments.length && (this.app.ctx.router instanceof LlmRouter)
+          && !this.unsettled(id) && !hasContinuationCue(trimmed) && !hasDialogueAnaphora;
+        const runtime=canFastRoute ? this.app.control.routerContext().runtimeState?.() : undefined;
+        const fastPayload=canFastRoute
+          ? buildFastReadOnlyPayload(trimmed, {
+              mobileEnabled: this.app.config.mobile.enabled,
+              mobileOnline: runtime?.phoneHealth?.online,
+              preserveLabPresets: true,
+            })
+          : undefined;
+        const pending=this.app.control.ingest({source:`lab:${id}`,externalId:input.clientId,ownerId:this.app.config.owner.id,senderId:this.app.config.owner.id,kind:'dm',text:trimmed,requestId,payload:{conversationContext:context,...(!guest?{liveLookup:true}:{}),...(nearbySelection?{nearbySelection}:{}),...(publicAttachments.length?{attachments:publicAttachments}:{}),...fastPayload}});
+        this.app.store.db.prepare("UPDATE lab_sessions SET updated_at=?,title=CASE WHEN title=? THEN ? ELSE title END WHERE id=?").run(this.app.now().toISOString(),NEW_TITLE,trimmed.slice(0,32),id);
         void pending.catch(e=>this.app.control.log(`[${requestId}] 工作台路由失败：${e.message}`));
         res.setHeader('x-pa-request-id',requestId);json(res,202,{accepted:true,requestId});return true;
       }

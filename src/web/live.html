@@ -116,6 +116,27 @@
 
     <!-- 中栏：事件会话切换 + 实时对话流 + 真实 PA 后台任务板 -->
     <section class="panel center">
+      <div id="embed-hero" class="embed-hero" hidden>
+        <div class="embed-topbar">
+          <div class="embed-pills">
+            <select id="embed-provider" class="embed-select" aria-label="选择实时语音引擎"></select>
+            <select id="embed-voice" class="embed-select" aria-label="选择语音音色"></select>
+          </div>
+          <div class="embed-tools">
+            <button id="embed-settings-btn" class="ghost" type="button" aria-pressed="false">参数与调试</button>
+            <a id="embed-popout" class="ghost embed-link" href="/lab/live" target="_blank" rel="noopener">独立台 ↗</a>
+          </div>
+        </div>
+        <div class="embed-stage">
+          <div id="live-orb" class="live-orb" data-state="idle" aria-hidden="true">
+            <div class="live-orb-ring"></div>
+            <div class="live-orb-core"></div>
+          </div>
+          <div id="embed-status-title" class="embed-status-title">准备进入全双工实时语音</div>
+          <div id="embed-status-sub" class="embed-status-sub">直接开口说话，随时可打断；派发的手机与网页任务会同步到当前对话</div>
+        </div>
+      </div>
+
       <div class="session-bar">
         <div class="session-bar-main">
           <span class="session-label">事件会话</span>
@@ -218,6 +239,12 @@
       </div>
     </section>
   </main>
+
+  <footer id="embed-dock" class="embed-dock" hidden>
+    <button id="embed-mute" class="dock-btn" type="button" disabled aria-pressed="false" title="静音或恢复麦克风">静音</button>
+    <button id="embed-primary" class="dock-btn dock-primary" type="button">开始全双工通话</button>
+    <button id="embed-close" class="dock-btn dock-hangup" type="button" title="挂断并返回对话">结束返回</button>
+  </footer>
 
   <script type="module" src="/lab/live.js"></script>
 </body>

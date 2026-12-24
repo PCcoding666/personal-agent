@@ -79,9 +79,11 @@ test('/lab/live serves Debug Mode UI without mock controls and never exposes raw
     const rawText = await cfgRes.text();
     assert.ok(!rawText.includes('sk-test-secret-key-should-never-leak'), 'API key must never appear in config response');
     const cfg = JSON.parse(rawText);
-    assert.equal(cfg.providers[0].id, 'bailian-webrtc');
-    assert.equal(cfg.providers[0].ready, true);
-    assert.equal(cfg.providers[0].workspaceMasked, 'ws-tes...7890');
+    assert.equal(cfg.defaultProvider, 'openai-live');
+    assert.equal(cfg.providers[0].id, 'openai-live');
+    const bailian = cfg.providers.find((p: any) => p.id === 'bailian-webrtc');
+    assert.equal(bailian.ready, true);
+    assert.equal(bailian.workspaceMasked, 'ws-tes...7890');
     assert.equal(cfg.tools.length, 6);
     assert.ok(cfg.tools.some((t: any) => t.function?.name === 'resume_task'));
     assert.ok(cfg.runtime && typeof cfg.runtime.mobile?.enabled === 'boolean');

@@ -1,5 +1,5 @@
 // Read public, anonymous HTTPS pages. Pin the connection to the checked IPv4 address.
-import { resolve4 } from 'node:dns/promises';
+import { resolve4, Resolver } from 'node:dns/promises';
 import { BlockList, isIP } from 'node:net';
 import { get } from 'node:https';
 import { PublicLookupError, publicStep, type PublicLookupTrace } from '../../core/public-lookup-trace.ts';
@@ -14,18 +14,49 @@ for (const cidr of [
   reserved.addSubnet(address, Number(prefix), 'ipv4');
 }
 
-async function readPage(url: URL, signal: AbortSignal): Promise<string> {
+const MAX_REDIRECTS = 3;
+const fakeIpRange = new BlockList();
+fakeIpRange.addSubnet('198.18.0.0', 15, 'ipv4');
+const publicDnsResolver = new Resolver();
+publicDnsResolver.setServers(['223.5.5.5', '119.29.29.29']);
+
+function assertSafePublicHttpsUrl(url: URL): void {
   if (url.protocol !== 'https:' || url.username || url.password || url.port || !url.hostname.includes('.') || isIP(url.hostname)) {
     throw new PublicLookupError('需要公开 HTTPS 网页', 'public_invalid_url');
   }
-  const address = (await resolve4(url.hostname)).find(ip => !reserved.check(ip, 'ipv4'));
+}
+
+async function resolvePublicIpv4(hostname: string): Promise<string> {
+  let ips = await resolve4(hostname);
+  let address = ips.find(ip => !reserved.check(ip, 'ipv4'));
+  // 本机开启 Clash/Surge TUN Fake-IP 时，系统 DNS 会对公网域名统一返回 198.18.0.0/15；
+  // 此时改查公共 DNS 解析真实 IPv4，并继续用完整 reserved 黑名单校验防 SSRF。
+  if (!address && ips.length > 0 && ips.every(ip => fakeIpRange.check(ip, 'ipv4'))) {
+    ips = await publicDnsResolver.resolve4(hostname);
+    address = ips.find(ip => !reserved.check(ip, 'ipv4'));
+  }
   if (!address) throw new PublicLookupError('没有可读取的公网地址', 'public_no_address');
+  return address;
+}
+
+async function readPage(url: URL, signal: AbortSignal, hops = 0): Promise<string> {
+  assertSafePublicHttpsUrl(url);
+  const address = await resolvePublicIpv4(url.hostname);
   return new Promise((resolve, reject) => {
     const req = get({ hostname: address, servername: url.hostname, path: url.pathname + url.search,
-      headers: { Host: url.hostname, Accept: 'text/html' }, agent: false, signal }, res => {
-      if (res.statusCode !== 200 || !/text\/html/i.test(res.headers['content-type'] ?? '')) {
+      headers: { Host: url.hostname, Accept: 'text/html,application/xhtml+xml' }, agent: false, signal }, res => {
+      const code = res.statusCode ?? 0;
+      if ([301, 302, 303, 307, 308].includes(code) && res.headers.location && hops < MAX_REDIRECTS) {
+        const loc = res.headers.location;
         res.destroy();
-        reject(new PublicLookupError('未取得公开 HTML 页面', res.statusCode === 200 ? 'public_non_html' : 'public_http_error', res.statusCode));
+        let nextUrl: URL;
+        try { nextUrl = new URL(loc, url); } catch (e) { reject(e); return; }
+        readPage(nextUrl, signal, hops + 1).then(resolve, reject);
+        return;
+      }
+      if (code !== 200 || !/text\/html|application\/xhtml\+xml/i.test(res.headers['content-type'] ?? '')) {
+        res.destroy();
+        reject(new PublicLookupError('未取得公开 HTML 页面', code === 200 ? 'public_non_html' : 'public_http_error', code));
         return;
       }
       let bytes = 0;
@@ -39,6 +70,49 @@ async function readPage(url: URL, signal: AbortSignal): Promise<string> {
       res.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
     });
     req.on('error', reject);
+  });
+}
+
+/** 校验模型联网检索给出的公开 HTTPS 来源链接是否真实可达（含 SSRF 网段拦截与最多 3 跳安全重定向）。 */
+export async function verifyPublicUrl(rawUrl: string, signal: AbortSignal = AbortSignal.timeout(6_000), hops = 0): Promise<boolean> {
+  let url: URL;
+  try {
+    url = new URL(rawUrl);
+    assertSafePublicHttpsUrl(url);
+  } catch {
+    return false;
+  }
+  let address: string;
+  try {
+    address = await resolvePublicIpv4(url.hostname);
+  } catch {
+    return false;
+  }
+  return new Promise<boolean>((resolve) => {
+    const req = get({
+      hostname: address,
+      servername: url.hostname,
+      path: url.pathname + url.search,
+      headers: {
+        Host: url.hostname,
+        Accept: 'text/html,application/xhtml+xml,application/pdf;q=0.9,*/*;q=0.8',
+        'User-Agent': 'Mozilla/5.0 (compatible; PersonalAgent/0.2)',
+      },
+      agent: false,
+      signal,
+    }, (res) => {
+      const code = res.statusCode ?? 0;
+      const loc = res.headers.location;
+      res.destroy();
+      if ([301, 302, 303, 307, 308].includes(code) && loc && hops < MAX_REDIRECTS) {
+        let nextUrl: URL;
+        try { nextUrl = new URL(loc, url); } catch { resolve(false); return; }
+        verifyPublicUrl(nextUrl.href, signal, hops + 1).then(resolve, () => resolve(false));
+        return;
+      }
+      resolve(code >= 200 && code < 300);
+    });
+    req.on('error', () => resolve(false));
   });
 }
 
@@ -90,16 +164,31 @@ export function ticketCatalog(html: string, query: string, date: string): string
 }
 
 export async function discoverPublicPages(homepage: string, query: string, date: string, trace?: PublicLookupTrace): Promise<{ url: string; text: string; catalog?: string }[]> {
-  const home = await publicStep(trace, 'public_homepage_check', { url: homepage }, () => new URL(homepage),
-    url => ({ summary: url.pathname !== '/' || url.search || url.hash ? '地址不是官网首页，跳过抓取。' : '使用此地址尝试读取官网首页。' }));
-  if (home.pathname !== '/' || home.search || home.hash) return [];
+  const parsed = await publicStep(trace, 'public_homepage_check', { url: homepage }, () => new URL(homepage),
+    url => ({ summary: url.pathname !== '/' || url.search || url.hash ? '已将候选子链接归一化到官网首页并一并核对。' : '使用此地址尝试读取官网首页。' }));
+  // 保留原始凭证/协议/端口供 readPage 统一拦截（如 user:secret@example.com 或 127.0.0.1），仅归一化路径到根首页。
+  const hasSubPath = parsed.pathname !== '/' || Boolean(parsed.search);
+  const home = new URL(parsed.href);
+  home.pathname = '/';
+  home.search = '';
+  home.hash = '';
+  const directCandidate = hasSubPath ? (() => { const u = new URL(parsed.href); u.hash = ''; return u; })() : undefined;
   const signal = AbortSignal.timeout(12_000);
   const read = (url: URL) => publicStep(trace, 'public_page_read', { url: url.href }, () => readPage(url, signal),
     html => ({ httpStatus: 200, excerpt: visibleText(html).slice(0, 1400) }));
   const html = await read(home);
   const links = await publicStep(trace, 'public_link_selection', { url: home.href }, () => relevantLinks(html, home, query),
     links => ({ urls: links.map(url => url.href), summary: '找到 ' + links.length + ' 个相关的同站链接。' }));
-  const found = await Promise.allSettled(links.map(async url => {
+  const targets: URL[] = [];
+  const seen = new Set<string>();
+  for (const candidate of [...(directCandidate ? [directCandidate] : []), ...links]) {
+    if (!seen.has(candidate.href)) {
+      seen.add(candidate.href);
+      targets.push(candidate);
+    }
+    if (targets.length >= 4) break;
+  }
+  const found = await Promise.allSettled(targets.map(async url => {
     const page = await read(url);
     return { url: url.href, text: visibleText(page).slice(0, 14_000), catalog: ticketCatalog(page, query, date) };
   }));

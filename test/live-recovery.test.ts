@@ -493,3 +493,25 @@ test('Gemini status received before the user caption closes cancels the fallback
   assert.match(p.speech[0].text,/请确认群名/);
   p.stopCall();
 });
+
+test('WS reconnect skips ephemeral task_progress heartbeats while restoring waiting_approval with anti-hallucination tag', async (t) => {
+  const p = page(t);
+  await p.startCall();
+  const first = p.sockets[0];
+  first.onopen();
+  first.event({ type: 'session.started' });
+  first.event({ type: 'pa.ws.closed', code: 1006 });
+  first.close();
+  // While disconnected, a progress heartbeat and an approval wait arrive over SSE
+  p.live({ id: 'hb_1', kind: 'task_progress', taskState: 'running', taskId: 'task_run', title: '后台任务阶段进展', detail: '仍在执行中（已用 30 秒）' });
+  p.live({ id: 'apr_1', kind: 'task_wait', taskState: 'waiting_approval', taskId: 'task_apr', title: 'PA 需要高风险写入审批', detail: '确认取号' });
+  p.tick(500);
+  const restored = p.sockets[1];
+  restored.onopen();
+  restored.event({ type: 'session.started' });
+  const contents = restored.notices().map((e: any) => e.content);
+  assert.equal(contents.length, 1, 'ephemeral task_progress must not replay after reconnect');
+  assert.match(contents[0], /待高风险审批，尚未执行，不可口头放行/);
+  assert.match(contents[0], /确认取号/);
+  p.stopCall();
+});
