@@ -187,13 +187,26 @@ QUEUE_GOAL = (
 
 def queue_barrier_reason(text, elements=()):
     # Visible resource identifiers expose slider challenges even when text is blank.
-    metadata=' '.join(str(n.get(k) or '') for n in visible_nodes(elements)
-                      for k in ['resourceId','resource-id','id','className','guardLabel'])
-    observed=text+' '+metadata
-    if re.search(r'验证码|安全验证|图形验证|请依次点击|拖动.*滑块|滑块.*拼图|puzzleSliderContainer',observed,re.I):
+    from gui_verification import BEHAVIORAL_SLIDER, BEHAVIORAL_SLIDER_ID, observed_identifier_lines
+    text_lines = [line for line in str(text or '').splitlines() if line.strip()]
+    guard_lines = [
+        line
+        for n in visible_nodes(elements or ())
+        if not n.get('children') and str(n.get('guardLabel') or '').strip()
+        for line in str(n.get('guardLabel') or '').splitlines()
+        if line.strip()
+    ]
+    id_lines = observed_identifier_lines(elements)
+    if (
+        any(BEHAVIORAL_SLIDER.search(line) for line in (*text_lines, *guard_lines))
+        or any(BEHAVIORAL_SLIDER_ID.search(ident) for ident in id_lines)
+    ):
         return 'human_verification'
-    if re.search(r'手机号|手机号码',observed): return 'contact_required'
-    if re.search(r'取号需支付|付费取号|支付.*取号|取号.*(?:收费|费用|付费|押金|订金)',observed): return 'payment_required'
+    observed = '\n'.join((*text_lines, *guard_lines, *id_lines))
+    if re.search(r'验证码|安全验证|图形验证|请依次点击|拖动.*滑块|滑块.*拼图|puzzleSliderContainer', observed, re.I):
+        return 'human_verification'
+    if re.search(r'手机号|手机号码', observed): return 'contact_required'
+    if re.search(r'取号需支付|付费取号|支付.*取号|取号.*(?:收费|费用|付费|押金|订金)', observed): return 'payment_required'
     return None
 
 
@@ -248,11 +261,11 @@ def check_queue_target(node, ui, target=None):
             label=own_label(node).strip()
             thumb=l<=x<right<=r and t<=y<bottom<=min(b,t+_sy(ui,300)) and not re.search(r'取号|排号|购|买|付|领|订',label)
         except (KeyError,ValueError,TypeError): thumb=False
-        text=' '.join(own_label(n) for n in visible_nodes(ui.elements))
+        text='\n'.join(own_label(n) for n in visible_nodes(ui.elements))
         if thumb and not queue_barrier_reason(text,ui.elements): return
     check_target(node, ui.formatted_text)
     if not list(visible_nodes([node])): raise ValueError('目标不可见，停止操作')
-    text=' '.join(own_label(n)+' '+str(n.get('guardLabel','')) for n in visible_nodes(ui.elements))
+    text='\n'.join(own_label(n) for n in visible_nodes(ui.elements))
     barrier=queue_barrier_reason(text,ui.elements)
     if barrier: raise ValueError(barrier+': 页面要求人工验证、手机号或付费，停止操作')
     # Queue and cancellation controls need positive read-only identification.
@@ -755,7 +768,8 @@ def _clickable_with_label(ui, allowed):
 
 def _ticket_page_guard(ui, target):
     text=' '.join(own_label(n) for n in visible_nodes(ui.elements))
-    barrier=queue_barrier_reason(text,ui.elements)
+    barrier_text='\n'.join(own_label(n) for n in visible_nodes(ui.elements))
+    barrier=queue_barrier_reason(barrier_text,ui.elements)
     if barrier: raise ValueError(barrier+': 页面要求人工验证、手机号或付费，停止取号')
     if re.search(DISTANCE_LIMIT,text): raise ValueError('美团当前不允许取号（距离限制、未开放或已结束），停止取号')
     restaurant=(target or {}).get('restaurant') or ''

@@ -244,8 +244,18 @@ class QueueScenarioTests(unittest.TestCase):
         self.assertFalse(self.evidence(page)['ready'])
 
     def test_observed_puzzle_slider_requires_human_and_is_never_clicked(self):
-        from scenarios import check_queue_target, queue_barrier
-        for field,value in [('text','请拖动下方滑块完成拼图'),('resourceId','puzzleSliderContainer'),('resourceId','com.meituan:id/puzzleSliderContainer')]:
+        from scenarios import check_queue_target, queue_barrier, queue_barrier_reason
+        for field,value in [
+            ('text','请拖动下方滑块完成拼图'),
+            ('text','安全验证：请完成拼图'),
+            ('text','按住滑块拖动到缺口'),
+            ('text','Drag the slider to complete the puzzle'),
+            ('resourceId','puzzleSliderContainer'),
+            ('resourceId','com.meituan:id/puzzleSliderContainer'),
+            ('resourceId','com.app:id/geetest_slider_button'),
+            ('resourceId','com.netease.nis:id/yidun_slider'),
+            ('resourceId','com.app:id/captcha_slider_bar'),
+        ]:
             page=self.page()
             page.elements.append({field:value,'bounds':'0,500,600,700'})
             result=self.evidence(page)
@@ -254,6 +264,9 @@ class QueueScenarioTests(unittest.TestCase):
             with self.assertRaises(ValueError): check_queue_target({'text':'查看排队'},page)
         self.assertTrue(queue_barrier('请拖动下方滑块完成拼图'))
         self.assertTrue(queue_barrier('puzzleSliderContainer'))
+        self.assertFalse(queue_barrier('向右滑动解锁'))
+        self.assertIsNone(queue_barrier_reason('', [{'className':'android.widget.SeekBar','resourceId':'com.app:id/player_seekbar','visible':True}]))
+        self.assertIsNone(queue_barrier_reason('', [{'text':'拖动排序','visible':True}, {'text':'音量滑块','visible':True}]))
 
     def test_shop_navigation_requires_explicit_target_and_no_hidden_write_children(self):
         from scenarios import check_queue_target
