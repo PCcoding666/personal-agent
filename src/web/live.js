@@ -1,4 +1,4 @@
-import { LiveVoiceMonitor, checkDelivery, latencyText, geminiEvidence, geminiNoticeText, clipOpenAiCommentary } from './live-voice.js';
+import { LiveVoiceMonitor, checkDelivery, latencyText, geminiEvidence, geminiNoticeText, clipOpenAiCommentary, formatOpenAiAnnouncement } from './live-voice.js';
 
 const $ = (id) => document.getElementById(id);
 const rawSearch = typeof location !== 'undefined' && typeof location.search === 'string' ? location.search : '';
@@ -1097,7 +1097,7 @@ function buildInstructions() {
     '【工具协作规则】',
     '1. 问近期在做什么或历史记忆：调用 recall_context。',
     '2. 若后台任务板中有 waiting_user 任务（例如手机 App 触发安全验证/验证码等待人工解锁），用户说“好了 / 解锁好了 / 验证完了 / 继续”时，必须调用 resume_task 恢复原任务继续执行，严禁调用 dispatch_task 新建重复任务！',
-    '3. 让你查天气/查路线/查餐厅/点餐加购/操作手机/查云电脑/派编码任务：注意用户手机上的高德地图和美团自带实时 GPS 默认定位，问“到某地最快路线”或“附近餐厅”时无需追问出发位置，直接触发工具/委派后台使用默认定位查询！如果用户中途插入了一个新的独立需求（例如查广州天气或查高德通勤），只把新需求写进 dispatch_task 的 goal，严禁把前面已经派发过的旧任务再粘连合并进来！如果用户正在分句报多个菜品或条件，先简短说“记下了，还有吗？”，等用户说完后再把完整内容拼进非空字符串参数 goal 调用一次 dispatch_task（必须带 goal！）。若是餐厅推荐、商品挑选等视觉决策类需求，主动在 goal 里加上“顺便查看招牌菜品与用户评价页面以便留存清晰截图给用户看”。收到 ok=true 或委派提交确认后只能说“已在后台提交执行，有结果会同步给你”，绝不能重复多次提交或声称已经查完。',
+    '3. 让你查天气/查路线/查餐厅/点餐加购/操作手机/查云电脑/派编码任务：注意用户手机上的高德地图和美团自带实时 GPS 默认定位，问“到某地最快路线”或“附近餐厅”时无需追问出发位置，直接触发工具/委派后台使用默认定位查询！如果用户中途插入了一个新的独立需求（例如查广州天气或查高德通勤），只把新需求写进 dispatch_task 的 goal，严禁把前面已经派发过的旧任务再粘连合并进来！如果用户正在分句报多个菜品或条件，先简短说“记下了，还有吗？”，等用户说完后再把完整内容拼进非空字符串参数 goal 调用一次 dispatch_task（必须带 goal！）。严禁替用户擅自扩写无关维度（未要求时不强塞招牌菜/差评/多平台对比/重选定位），保持 goal 精炼贴合原话。收到 ok=true 或委派提交确认后只能说“已在后台提交执行，有结果会同步给你”，绝不能重复多次提交或声称已经查完。收到 waiting_user / waiting_approval / failed / running 通知时必须严格按真实状态口头转述，绝不把暂停、待审批、执行中或失败说成已完成，也绝不脑补价格、路线或发送结果。',
     '等待补充条件时，向用户简短说明已有结果和缺项。用户明确选择条件或“仅看已有结果”时，用 resume_task 传原 taskId 和原话 text。问进度或失败原因只调用 get_task_status，勿新派任务。',
     '给微信联系人发消息：必须先确认收件人和消息正文，再调用 dispatch_task（goal 里必须保留“微信”、收件人名称和完整消息正文）。后台会先在微信核对唯一联系人再发送文字消息；若搜到多个同名联系人或群聊会暂停请你确认。严禁在收到后台发送完成结果前声称消息已发出；询问是否发出只查 get_task_status，保留用户原话放在 query。',
     '4. 用户对刚派发或执行中的同类任务补充/修正条件（例如刚查完路线又补充“既要看打车也要看公共交通，还要看耗时和费用”，或查餐厅补充“还要看差评”）：不要新建第二条重复任务！请把「原任务目标 + 新增补充条件」合并成完整 goal，并传 replaceActive=true 调 dispatch_task 修正原任务（后台会自动取消旧单再按新条件查）。',
@@ -2426,8 +2426,7 @@ function flushPendingAnnouncement() {
       while (state.pendingAnnouncements.length) {
         const item = state.pendingAnnouncements[0];
         const task = item.taskId && state.tasks.find(t => t.id === item.taskId);
-        const prefix = task && !task.localOnly ? '「' + task.goal + '」' : item.taskId ? '「' + item.taskId + '」' : '';
-        const text = clipOpenAiCommentary(`${prefix}${item.title}：${item.detail}`);
+        const text = formatOpenAiAnnouncement(item, task);
         sendModelEvent({ type: 'session.commentary.append', delegation_id: null, content: text });
         const row = state.deliveries.get(item.id);
         if (row) row.attempts++;
@@ -2638,6 +2637,10 @@ function restoreVoiceResults() {
   }
   for (const row of state.deliveries.values()) {
     if (row.gemini || !row.enabled || row.ended || row.ack != null || row.subtitle != null || row.attempts >= 2) continue;
+    if (row.item.kind === 'task_progress') {
+      row.ended = true;
+      continue;
+    }
     if (row.item.kind === 'task_wait' && row.item.taskId && latest.get(row.item.taskId) !== row.item.id) continue;
     if (now - row.received > 120000 || !$('auto-announce-toggle').checked) {
       row.ended = true;
@@ -3099,6 +3102,12 @@ function connectSse() {
       const imgHint = Array.isArray(item.images) && item.images.length
         ? `（同时已在页面贴出 ${item.images.length} 张关键截图：${item.images.map((i) => i.label).join('、')}，可顺口提醒用户看图）`
         : '';
+      // Supersede older progress heartbeats for the same task so heartbeats never pile up or outlive completion.
+      if (item.taskId) {
+        state.pendingAnnouncements = state.pendingAnnouncements.filter(
+          (queued) => !(queued.kind === 'task_progress' && queued.taskId === item.taskId),
+        );
+      }
       state.pendingAnnouncements.push({ ...item, detail: `${item.detail}${imgHint}` });
       if (state.pendingAnnouncements.length > (state.activeProvider === 'openai-live' ? 40 : 5)) state.pendingAnnouncements.shift();
       state.pendingAnnounce = true;

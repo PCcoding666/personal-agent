@@ -210,15 +210,57 @@ export function clipOpenAiCommentary(raw, maxTokens = 440) {
   return out.trimEnd() + suffix;
 }
 
+export function condenseForVoice(raw, maxChars = 260) {
+  let text = String(raw || '').replace(/\r\n/g, '\n').trim();
+  if (!text) return '';
+  const hasFormattingNoise = /(?:^|\n)\s*(?:#{1,6}\s|[-*•]\s|\d+\.\s|\|)|`|\*\*|https?:\/\/\S{24,}/m.test(text);
+  if (!hasFormattingNoise && text.length <= maxChars) return text;
+  // 去掉不适合口播的 Markdown 语法与超长裸链接，保留关键数字、时间、价格与店名
+  text = text
+    .replace(/\[([^\]]{1,60})\]\(https?:\/\/[^)]+\)/g, '$1')
+    .replace(/https?:\/\/[^\s<>()\[\]，。；、！？“”【】]+/gi, '（链接见任务卡）')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/(?:^|\n)\s*#{1,6}\s*/g, '\n')
+    .replace(/(?:^|\n)\s*[-*•>]\s+/g, '；')
+    .replace(/\n+/g, '；')
+    .replace(/[；;]{2,}/g, '；')
+    .replace(/^[；;\s]+|[；;\s]+$/g, '')
+    .trim();
+  if (text.length <= maxChars) return text;
+  const slice = text.slice(0, maxChars);
+  const lastStop = Math.max(slice.lastIndexOf('。'), slice.lastIndexOf('；'), slice.lastIndexOf('！'), slice.lastIndexOf('？'));
+  const head = lastStop >= Math.floor(maxChars * 0.55) ? slice.slice(0, lastStop + 1) : slice.trimEnd();
+  return head.replace(/[；;]+$/, '') + '。完整细节请看任务卡。';
+}
+
+export function formatOpenAiAnnouncement(item, task) {
+  const prefix = task && !task.localOnly ? '「' + task.goal + '」' : item.taskId ? '「' + item.taskId + '」' : '';
+  const state = item.taskState;
+  let stateTag = '';
+  if (state === 'waiting_approval') stateTag = '[状态：待高风险审批，尚未执行，不可口头放行] ';
+  else if (state === 'waiting_user' || (item.kind === 'task_wait' && state !== 'done')) stateTag = '[状态：已暂停等待用户处理，尚未完成] ';
+  else if (state === 'failed') stateTag = '[状态：执行失败，未完成，严禁声称已完成] ';
+  else if (item.kind === 'task_progress' || state === 'running') stateTag = '[状态：后台执行中，尚未完成，仅汇报阶段进展] ';
+  else if (state === 'queued') stateTag = '[状态：排队中，尚未开始] ';
+  else if (state === 'cancelled' || item.kind === 'task_cancelled') stateTag = '[状态：已取消，未完成] ';
+  const detail = condenseForVoice(item.detail, state === 'done' || !state ? 260 : 200);
+  return clipOpenAiCommentary(`${stateTag}${prefix}${item.title}：${detail}`);
+}
+
 export function geminiNoticeText(item) {
   const state = item.taskState;
-  const detail = String(item.detail || '').trim();
+  const detail = condenseForVoice(item.detail, 220);
   if (item.kind === 'task_cancelled') return state === 'cancelled' ? '任务已取消。' : '已请求取消，结果请看任务卡。';
   if (item.title === '旁路进度查询') return detail.slice(0, 240);
-  if (state === 'queued') return '任务已排队。';
-  if (state === 'running') return /阶段结果|已执行/.test(detail) ? detail.slice(0, 160) : '任务正在执行。';
-  if (state === 'waiting_approval') return '任务已暂停，需要你确认。请查看任务卡。';
-  if (item.kind === 'task_wait' || state === 'waiting_user') return '任务已暂停。' + (detail || '请查看任务卡。').slice(0, 200);
-  if (state === 'failed') return '任务没有完成。' + detail.slice(0, 140);
-  return detail.length > 280 ? detail.slice(0, 260) + '。完整结果请看任务卡。' : detail;
+  if (state === 'queued') return '任务已排队，尚未开始。';
+  if (item.kind === 'task_progress' || state === 'running') {
+    return /阶段结果|已执行|已用/.test(detail)
+      ? '后台仍在执行，尚未完成。' + detail.slice(0, 150)
+      : '任务正在执行中，尚未完成。';
+  }
+  if (state === 'waiting_approval') return '任务已暂停，需要你在页面核对后手动确认审批，不能口头放行。';
+  if (item.kind === 'task_wait' || state === 'waiting_user') return '任务已暂停，尚未完成。' + (detail || '请查看任务卡。').slice(0, 200);
+  if (state === 'failed') return '任务执行失败，没有完成。' + detail.slice(0, 140);
+  return detail.length > 260 ? detail.slice(0, 240) + '。完整结果请看任务卡。' : detail;
 }

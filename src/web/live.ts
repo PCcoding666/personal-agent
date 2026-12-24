@@ -25,7 +25,7 @@ import {
   readSafeEvidencePng,
   type VisualEvidenceItem,
 } from './mobile-evidence.ts';
-import { isTaskStatusQuery, isSendStatusQuery, isWeChatSendRequest, isLookupReply, isResumeConfirmation, looksLikeTaskRefinement, LiveSidecarRouter, type SidecarDecision, type SidecarDraft } from './live-sidecar.ts';
+import { isTaskStatusQuery, isSendStatusQuery, isWeChatSendRequest, isLookupReply, isResumeConfirmation, isApprovalConfirmation, looksLikeTaskRefinement, LiveSidecarRouter, type SidecarDecision, type SidecarDraft } from './live-sidecar.ts';
 import { acceptLocalWebSocket, rejectUpgrade } from './live-ws.ts';
 
 const execFileAsync = promisify(execFile);
@@ -206,10 +206,26 @@ function phoneStage(logs:readonly string[]):string {
   return '正在准备手机查询。';
 }
 
+export function effectiveLiveTaskState(state: string | undefined, waitingFor?: string): string | undefined {
+  if (state === 'waiting_user' && typeof waitingFor === 'string' && waitingFor.startsWith('approval:')) {
+    return 'waiting_approval';
+  }
+  return state;
+}
+
 function describeLiveTask(t:LiveTaskItem):string {
-  const state:Record<string,string>={running:'执行中',queued:'排队中',waiting_user:'已暂停，等待处理',done:'已结束',failed:'执行失败',cancelled:'已取消'};
+  const effState = effectiveLiveTaskState(t.state, t.waitingFor) ?? t.state;
+  const state:Record<string,string>={
+    running:'执行中',
+    queued:'排队中',
+    waiting_user:'已暂停，等待处理',
+    waiting_approval:'已暂停，等待高风险写入审批（不可口头放行）',
+    done:'已结束',
+    failed:'执行失败（未完成）',
+    cancelled:'已取消',
+  };
   const timing=t.timing ? '排队 '+t.timing.queueSec+' 秒，执行 '+t.timing.runSec+' 秒' : '已用 '+t.elapsedSec+' 秒';
-  return '「'+t.goal+'」'+(state[t.state]??t.state)+'，'+timing+'。'+(t.result || (t.progress===t.state?'':t.progress));
+  return '「'+t.goal+'」'+(state[effState]??effState)+'，'+timing+'。'+(t.result || (t.progress===t.state?'':t.progress));
 }
 
 export interface LiveSessionSummary {
@@ -259,7 +275,7 @@ export interface LiveEventPayload {
   at: string;
   taskState?: string;
   localOnly?: boolean;
-  kind: 'task_started' | 'task_wait' | 'task_done' | 'task_cancelled' | 'pa_message' | 'health_alert';
+  kind: 'task_started' | 'task_progress' | 'task_wait' | 'task_done' | 'task_cancelled' | 'pa_message' | 'health_alert';
   sessionId?: string;
   taskId?: string;
   requestId?: string;
@@ -324,6 +340,7 @@ export interface LivePageOptions {
   inspectScreen?: () => Promise<SmartScreenResult>;
   createUpstreamWs?: (url: string, headers: Record<string, string>) => UpstreamWsLike;
   now?: () => Date;
+  heartbeatIntervalMs?: number;
 }
 
 interface BailianCreds {
@@ -423,19 +440,21 @@ export function geminiStatusTools(tasks: LiveTaskItem[]): Array<Record<string, u
   const tools = buildGeminiToolsPayload();
   const status = tools.find(t => t.name === 'get_task_status')!;
   const lines = tasks.slice(0, 6).map(t => {
-    const waiting = t.state === 'waiting_user' ? (
+    const effState = effectiveLiveTaskState(t.state, t.waitingFor) ?? t.state;
+    const waiting = effState === 'waiting_approval' ? '等待高风险写入审批（不可口头放行）'
+      : effState === 'waiting_user' ? (
       /群名|群聊|聊天标题/.test(t.progress) ? '需要确认群聊或群名' :
       /验证/.test(t.progress) ? '等待本人验证' :
       /解锁/.test(t.progress) ? '等待解锁' :
       /排队/.test(t.progress) ? '等待重新排队' :
       /重复操作|没有新信息/.test(t.progress) ? '页面无进展，已停止操作' : '等待本人补充信息'
-    ) : '';
-    const stage = t.state === 'running' && /^(?:正在本机核对微信群名|已核实群名)/.test(t.progress)
+    ) : effState === 'failed' ? '执行失败（未完成）' : '';
+    const stage = effState === 'running' && /^(?:正在本机核对微信群名|已核实群名)/.test(t.progress)
       ? (t.progress.startsWith('已核实群名') ? '群名已核实，正在核对消息' : '正在核对微信群名') : '';
-    return [t.id, t.state, waiting || stage].filter(Boolean).join(' ');
+    return [t.id, effState, waiting || stage].filter(Boolean).join(' ');
   });
   status.description += '\n最近一次后台快照 ' + lines.join('，') +
-    '。状态追问必须调用本工具确认。waiting_user 已暂停，禁止让用户继续等待。未收到恢复工具成功回执前不得宣称恢复。';
+    '。状态追问必须调用本工具确认。waiting_user 与 waiting_approval 均已暂停，failed 为未完成，严禁声称已完成或让用户继续盲等。未收到恢复工具成功回执前不得宣称恢复。';
   return tools;
 }
 
@@ -669,6 +688,9 @@ export class LiveWorkbench {
   private recentModelTool = new Map<string, { at: number; sessionId?: string; query: string }>();
   private screenCache = new Map<string, { png: Buffer; at: string }>();
   private lastDispatchedBySession = new Map<string, { at: number; goal: string; requestId: string }>();
+  private inFlightDispatches = new Map<string, Promise<unknown>>();
+  private lastHeartbeatByTask = new Map<string, { at: number; progress: string }>();
+  private heartbeatIntervalMs: number;
   private requestToSession = new Map<string, string>();
   private pollTimer?: NodeJS.Timeout;
   private assets: Record<string, { type: string; body: string }>;
@@ -691,6 +713,9 @@ export class LiveWorkbench {
       this.inspectScreenFn = () => this.defaultInspectScreen();
     }
     this.now = opts.now ?? app.now;
+    this.heartbeatIntervalMs = typeof opts.heartbeatIntervalMs === 'number' && opts.heartbeatIntervalMs >= 100
+      ? opts.heartbeatIntervalMs
+      : 25_000;
     this.app.store.db.exec(`
       CREATE TABLE IF NOT EXISTS live_messages(
         id TEXT PRIMARY KEY,
@@ -792,12 +817,24 @@ export class LiveWorkbench {
       return true;
     }
 
+    const safeUpstreamSend = (raw: string): boolean => {
+      if (closed || !upstream || upstream.readyState !== 1) return false;
+      try {
+        upstream.send(raw);
+        return true;
+      } catch {
+        client.sendText(JSON.stringify({ event_type: 'pa.ws.closed', code: 1006, reason: 'upstream_send_error' }));
+        cleanup();
+        return false;
+      }
+    };
+
     upstream.addEventListener('open', () => {
       upstreamOpen = true;
       this.recordSdpAudit({ at: this.now().toISOString(), provider: 'gemini-live', model: 'ws-proxy', region: 'global', sessionId: sid, status: 101, durationMs: Date.now() - started, ok: true });
       client.sendText(JSON.stringify({ event_type: 'pa.ws.open' }));
       while (queued.length && upstream && upstream.readyState === 1) {
-        upstream.send(queued.shift()!);
+        if (!safeUpstreamSend(queued.shift()!)) break;
       }
     });
 
@@ -822,6 +859,10 @@ export class LiveWorkbench {
       const msg = String(ev?.message || ev?.error?.message || 'Google WebSocket 连接失败（请检查本机代理 7890）');
       this.recordSdpAudit({ at: this.now().toISOString(), provider: 'gemini-live', model: 'ws-proxy', region: 'global', sessionId: sid, status: 502, durationMs: Date.now() - started, ok: false, error: msg.slice(0, 180) });
       client.sendText(JSON.stringify({ event_type: 'error', error: { message: msg, code: 'upstream_ws_error' } }));
+      if (!upstreamOpen || upstream?.readyState !== 1) {
+        client.sendText(JSON.stringify({ event_type: 'pa.ws.closed', code: 1006, reason: 'upstream_ws_error' }));
+        cleanup();
+      }
     });
 
     upstream.addEventListener('close', (ev: any) => {
@@ -835,7 +876,7 @@ export class LiveWorkbench {
     const forwardUpstream = (jsonStr: string) => {
       if (closed) return;
       if (upstreamOpen && upstream && upstream.readyState === 1) {
-        upstream.send(jsonStr);
+        safeUpstreamSend(jsonStr);
       } else if (queued.length < 32) {
         queued.push(jsonStr);
       }
@@ -960,6 +1001,18 @@ export class LiveWorkbench {
       return true;
     }
 
+    const safeUpstreamSend = (raw: string): boolean => {
+      if (closed || !upstream || upstream.readyState !== 1) return false;
+      try {
+        upstream.send(raw);
+        return true;
+      } catch {
+        client.sendText(JSON.stringify({ type: 'pa.ws.closed', code: 1006, reason: 'upstream_send_error' }));
+        cleanup();
+        return false;
+      }
+    };
+
     upstream.addEventListener('open', () => {
       if (closed) return;
       upstreamOpen = true;
@@ -968,7 +1021,7 @@ export class LiveWorkbench {
       while (queued.length && upstream && upstream.readyState === 1) {
         const packet = queued.shift()!;
         if (packet.audio !== undefined) pacer.push(packet.raw, packet.audio, packet.at);
-        else upstream.send(packet.raw);
+        else if (!safeUpstreamSend(packet.raw)) break;
       }
     });
 
@@ -1000,6 +1053,10 @@ export class LiveWorkbench {
       const msg = String(ev?.message || ev?.error?.message || 'OpenAI Live WebSocket 连接失败（请检查本机代理 7890）');
       this.recordSdpAudit({ at: this.now().toISOString(), provider: 'openai-live', model: 'ws-proxy', region: 'global', sessionId: sid, status: 502, durationMs: Date.now() - started, ok: false, error: msg.slice(0, 180) });
       client.sendText(JSON.stringify({ type: 'error', error: { message: msg, code: 'upstream_ws_error' } }));
+      if (!upstreamOpen || upstream?.readyState !== 1) {
+        client.sendText(JSON.stringify({ type: 'pa.ws.closed', code: 1006, reason: 'upstream_ws_error' }));
+        cleanup();
+      }
     });
 
     upstream.addEventListener('close', (ev: any) => {
@@ -1014,7 +1071,7 @@ export class LiveWorkbench {
       if (closed) return;
       if (upstreamOpen && upstream && upstream.readyState === 1) {
         if (audio !== undefined) pacer.push(jsonStr, audio);
-        else upstream.send(jsonStr);
+        else safeUpstreamSend(jsonStr);
       } else if (queued.length < 32) {
         queued.push({ raw: jsonStr, audio, at: performance.now() });
       }
@@ -1518,10 +1575,20 @@ export class LiveWorkbench {
     const images = this.resolveTaskImages(msg.taskId, msg.requestId, msg.data?.previewImage);
     const sessionId = this.resolveTaskSessionId(msg.taskId, msg.requestId);
     const relatedTask = msg.taskId ? this.app.store.getTask(msg.taskId) : undefined;
-    const title = isWait
-      ? (relatedTask?.checkpoint as {waitReason?:string}|undefined)?.waitReason === 'call_user'
-        ? 'PA 等你补充查询条件' : 'PA 需要人工确认或介入'
-      : 'PA 后台任务回复';
+    const rawState = relatedTask?.state;
+    const effTaskState = msg.type === 'approval_card'
+      ? 'waiting_approval'
+      : effectiveLiveTaskState(rawState, relatedTask?.waitingFor ?? undefined);
+    const isApprovalWait = effTaskState === 'waiting_approval';
+    const isFailed = effTaskState === 'failed';
+    const title = isApprovalWait
+      ? 'PA 需要高风险写入审批'
+      : isWait
+        ? (relatedTask?.checkpoint as {waitReason?:string}|undefined)?.waitReason === 'call_user'
+          ? 'PA 等你补充查询条件' : 'PA 需要人工确认或介入'
+        : isFailed
+          ? 'PA 后台任务执行失败'
+          : 'PA 后台任务回复';
     const detail = text.slice(0, 1600);
     if (sessionId) {
       this.appendSessionMessage(sessionId, {
@@ -1536,14 +1603,14 @@ export class LiveWorkbench {
       sessionId,
       kind: 'pa_outbound',
       summary: `${title}：${detail.slice(0, 160)}`,
-      status: isWait ? 'waiting_user' : 'ok',
+      status: isApprovalWait ? 'waiting_approval' : isWait ? 'waiting_user' : isFailed ? 'failed' : 'ok',
       taskId: msg.taskId,
       requestId: msg.requestId,
-      payload: { title, detail: detail.slice(0, 600), imagesCount: images.length },
+      payload: { title, taskState: effTaskState, detail: detail.slice(0, 600), imagesCount: images.length },
     });
     this.emitEvent({
       kind: isWait ? 'task_wait' : 'pa_message',
-      taskState: msg.taskId ? this.app.store.getTask(msg.taskId)?.state : undefined,
+      taskState: effTaskState,
       ...(sessionId ? { sessionId } : {}),
       taskId: msg.taskId,
       requestId: msg.requestId,
@@ -1553,6 +1620,9 @@ export class LiveWorkbench {
       ...(msg.nearbyCard ? { nearbyCard: msg.nearbyCard } : {}),
       announce: true,
     });
+    if (msg.taskId && effTaskState !== 'running') {
+      this.lastHeartbeatByTask.delete(msg.taskId);
+    }
     this.broadcastTasks();
     this.broadcastSessionsDirty();
   }
@@ -1600,7 +1670,47 @@ export class LiveWorkbench {
     }
   }
 
+  private emitProgressHeartbeats(): void {
+    const nowMs = this.now().getTime();
+    const allTasks = this.listTasksSnapshot();
+    const runningIds = new Set<string>();
+    for (const t of allTasks) {
+      if (t.state !== 'running') continue;
+      runningIds.add(t.id);
+      if (t.localOnly || /微信|com\.tencent\.mm|wechat/iu.test(t.goal)) continue;
+      if (t.elapsedSec * 1000 < this.heartbeatIntervalMs) continue;
+      const prev = this.lastHeartbeatByTask.get(t.id);
+      if (prev && nowMs - prev.at < this.heartbeatIntervalMs) continue;
+      const stage = (t.progress && t.progress !== t.state ? t.progress : '正在处理中').slice(0, 120);
+      this.lastHeartbeatByTask.set(t.id, { at: nowMs, progress: stage });
+      const detail = `「${t.goal}」仍在执行中（已用 ${t.elapsedSec} 秒）：${stage}`;
+      this.recordTrace({
+        sessionId: t.sessionId,
+        kind: 'task_progress',
+        summary: `阶段心跳：${detail.slice(0, 160)}`,
+        status: 'running',
+        taskId: t.id,
+        requestId: t.requestId,
+        payload: { elapsedSec: t.elapsedSec, progress: stage },
+      });
+      this.emitEvent({
+        kind: 'task_progress',
+        taskState: 'running',
+        ...(t.sessionId ? { sessionId: t.sessionId } : {}),
+        taskId: t.id,
+        requestId: t.requestId,
+        title: '后台任务阶段进展',
+        detail,
+        announce: true,
+      });
+    }
+    for (const id of [...this.lastHeartbeatByTask.keys()]) {
+      if (!runningIds.has(id)) this.lastHeartbeatByTask.delete(id);
+    }
+  }
+
   private broadcastTasksIfChanged(): void {
+    this.emitProgressHeartbeats();
     for (const client of this.sseClients) {
       const tasksJson = JSON.stringify(this.listTasksSnapshot(client.sessionId));
       const busyJson = JSON.stringify(this.computeGlobalBusy(client.sessionId));
@@ -1745,7 +1855,7 @@ export class LiveWorkbench {
     }
     if (activeTasks.length) {
       lines.push('当前正在进行的 PA 后台任务：');
-      for (const t of activeTasks) lines.push(`- (${t.id} / ${t.kind}) ${t.title} [${t.state}]`);
+      for (const t of activeTasks) lines.push(`- (${t.id} / ${t.kind}) ${t.title} [${effectiveLiveTaskState(t.state, t.waitingFor) ?? t.state}]`);
     }
     return {
       recentSessions,
@@ -1830,8 +1940,13 @@ export class LiveWorkbench {
       }
       return { ok: true, turnId, decision: { action: 'none', source: 'ignored', durationMs: 0 }, draft: sidecar.getDraft() ?? null };
     }
+    const pendingDispatch = this.inFlightDispatches.get(sessionId ?? '__global__');
+    if (pendingDispatch) {
+      await Promise.race([pendingDispatch.catch(() => undefined), new Promise((r) => setTimeout(r, 1500))]);
+    }
     const active = this.listTasksSnapshot(sessionId).filter((t) => ACTIVE_TASK_STATES.has(t.state));
-    const activeSummary = active.map((t) => `${t.id}: ${this.resolveTaskRawGoal(t.id, t.goal)} [${t.state}${t.waitingFor ? `/${t.waitingFor}` : ''}]`).join('；');
+    const hasPendingApproval = active.some((t) => effectiveLiveTaskState(t.state, t.waitingFor) === 'waiting_approval');
+    const activeSummary = active.map((t) => `${t.id}: ${this.resolveTaskRawGoal(t.id, t.goal)} [${effectiveLiveTaskState(t.state, t.waitingFor) ?? t.state}${t.waitingFor ? `/${t.waitingFor}` : ''}]`).join('；');
     const choices = active.filter(t=>t.needsChoice);
     const resumable = active.filter(t => t.state === 'waiting_user' && t.canResume && !t.needsChoice);
     const waitingTaskItem = choices.length && isLookupReply(cleaned)
@@ -1848,6 +1963,7 @@ export class LiveWorkbench {
 
     const decision = await sidecar.classify(cleaned, {
       hasActiveTask: active.length > 0,
+      hasPendingApproval,
       activeTaskSummary: activeSummary,
       ...(waitingTaskItem ? { waitingTask: { id: waitingTaskItem.id, goal: waitingTaskItem.goal, waitingFor: waitingTaskItem.waitingFor, needsChoice:waitingTaskItem.needsChoice } } : {}),
       ...(soleRunning && soleRunningGoal ? { soleRunningTask: { id: soleRunning.id, goal: soleRunningGoal, target: soleRunningTarget } } : {}),
@@ -2024,7 +2140,7 @@ export class LiveWorkbench {
       this.emitEvent({
         kind: 'pa_message',
         ...(sessionId ? { sessionId } : {}),
-        ...(top ? {taskId:top.id, taskState:top.state, localOnly:top.localOnly} : {}),
+        ...(top ? { taskId: top.id, taskState: effectiveLiveTaskState(top.state, top.waitingFor), localOnly: top.localOnly } : {}),
         title: '旁路进度查询',
         detail: summary,
         ...(top?.images?.length ? { images: top.images } : {}),
@@ -2118,7 +2234,7 @@ export class LiveWorkbench {
         } else if (waiting.length > 1) {
           return {ok:false, error:'有多项查询等待选择，请在对应任务卡补充条件。'};
         }
-      } else if (name === 'dispatch_task' && isResumeConfirmation(query) && !explicitApp && !ACTION_INTENT_RE.test(query)) {
+      } else if (name === 'dispatch_task' && (isResumeConfirmation(query) || isApprovalConfirmation(query)) && !explicitApp && !ACTION_INTENT_RE.test(query)) {
         const resumable = validSid
           ? this.listTasksSnapshot(validSid).filter(t => t.state === 'waiting_user' && t.canResume && !t.needsChoice)
           : [];
@@ -2210,6 +2326,13 @@ export class LiveWorkbench {
       const allowParallel = args.allowParallel === true;
       let reviseTaskId = typeof args.reviseTaskId === 'string' ? args.reviseTaskId.trim() : '';
 
+      // 等待同会话上一笔刚发起的异步 ingest 完成入库（最多 1500ms），杜绝连续 revise -> revise 竞态留双单
+      const dedupeKey = validSid ?? '__global__';
+      const pendingDispatch = this.inFlightDispatches.get(dedupeKey);
+      if (pendingDispatch) {
+        await Promise.race([pendingDispatch.catch(() => undefined), new Promise((r) => setTimeout(r, 1500))]);
+      }
+
       // 防同会话短时间重复派单：
       // - 模型侧连续 8s 重复调 dispatch_task 默认拦截（除非传 replaceActive 或 allowParallel）
       // - 旁路侧仅拦截高度相似的重复目标，允许用户中途快速插入或拆单派发独立新任务（如美团+天气+高德）
@@ -2226,7 +2349,6 @@ export class LiveWorkbench {
         }
       }
       const nowMs = this.now().getTime();
-      const dedupeKey = validSid ?? '__global__';
       const lastDispatched = this.lastDispatchedBySession.get(dedupeKey);
       const shouldDedupe = !replaceActive
         && lastDispatched
@@ -2243,9 +2365,14 @@ export class LiveWorkbench {
 
       let replacedTaskId: string | undefined;
       if (replaceActive && active.length > 0) {
-        const targetTask = (reviseTaskId ? active.find((t) => t.id === reviseTaskId) : undefined) ?? active[0];
-        replacedTaskId = targetTask.id;
-        await this.app.control.command(ownerId, { type: 'cancel', taskId: targetTask.id, cmdId: randomUUID() });
+        // 优先替换明确指定或正在运行/排队的任务，绝不误取消并存的 waiting_approval 审批单或 waiting_user 任务
+        const targetTask = (reviseTaskId ? active.find((t) => t.id === reviseTaskId) : undefined)
+          ?? runningOrQueued[0]
+          ?? active.find((t) => effectiveLiveTaskState(t.state, t.waitingFor) !== 'waiting_approval');
+        if (targetTask) {
+          replacedTaskId = targetTask.id;
+          await this.app.control.command(ownerId, { type: 'cancel', taskId: targetTask.id, cmdId: randomUUID() });
+        }
       }
 
       const requestId = newRequestId();
@@ -2316,7 +2443,7 @@ export class LiveWorkbench {
             }
           : undefined;
       // 真实非阻塞派发：使用 lab:<sessionId> 复用 ControlService 的按事件会话隔离能力
-      void this.app.control.ingest({
+      const ingestPromise = this.app.control.ingest({
         source,
         externalId: randomUUID(),
         ownerId,
@@ -2338,7 +2465,12 @@ export class LiveWorkbench {
           announce: true,
         });
         this.broadcastTasks();
+      }).finally(() => {
+        if (this.inFlightDispatches.get(dedupeKey) === ingestPromise) {
+          this.inFlightDispatches.delete(dedupeKey);
+        }
       });
+      this.inFlightDispatches.set(dedupeKey, ingestPromise);
       const channelDesc = wechatSend
         ? 'mobile两阶段发信:微信'
         : fastApp
@@ -2390,6 +2522,7 @@ export class LiveWorkbench {
               title: real.title,
               kind: real.kind,
               state: real.state,
+              effectiveState: effectiveLiveTaskState(real.state, real.waitingFor ?? undefined),
               progress: this.listTasksSnapshot(validSid).find(t => t.id === real.id)?.progress,
               outcome: real.outcome ?? undefined,
               waitingFor: real.waitingFor ?? undefined,
@@ -2439,10 +2572,14 @@ export class LiveWorkbench {
     if (name === 'cancel_task') {
       let requestedId = typeof args.taskId === 'string' ? args.taskId.trim() : '';
       if (!requestedId) {
+        const pickCancelTarget = (list: Array<{ id: string; state: string; waitingFor?: string | null }>) =>
+          list.find((t) => t.state === 'running' || t.state === 'queued')
+          ?? list.find((t) => effectiveLiveTaskState(t.state, t.waitingFor ?? undefined) === 'waiting_user')
+          ?? list[0];
         const scopedActive = validSid
-          ? this.listTasksSnapshot(validSid).find((t) => ACTIVE_TASK_STATES.has(t.state))
+          ? pickCancelTarget(this.listTasksSnapshot(validSid).filter((t) => ACTIVE_TASK_STATES.has(t.state)))
           : undefined;
-        const latestActive = validSid ? scopedActive : this.app.store.activeTasks(ownerId)[0];
+        const latestActive = validSid ? scopedActive : pickCancelTarget(this.app.store.activeTasks(ownerId));
         if (latestActive) requestedId = latestActive.id;
       }
       if (!requestedId) return finalize({ ok: false, error: '当前没有运行中的真实后台任务' });

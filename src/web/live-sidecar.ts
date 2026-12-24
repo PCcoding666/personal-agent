@@ -52,6 +52,13 @@ const FAST_RESUME_RE = /(?:解锁好了|解好了|解完了|验证好了|验证�
 const SHORT_CONFIRM_RESUME_RE = /^(?:解锁好了|解好了|解完了|验证好了|验证完了|验证码好了|验证码过了|滑块过了|登录好了|登好了|操作好了|弄好了|搞定了|处理好了|已完成|完成了|已验证|ok了|继续|继续原任务|可以继续|继续吧|继续查|接着查|好了|正确的|正确|对的|是的|没错|确认|确认了|没问题|可以发了|继续发|继续发送|发吧)[。！!，,\s]*$/iu;
 const FAST_CANCEL_RE = /(?:取消|停止|别查了|别跑了|别弄了|算了别).{0,8}(?:刚才|那个|这个)?(?:任务|排队|点餐|搜索|操作)?/u;
 const FAST_STATUS_RE = /(?:现在是什么情况|状态好了吗|跑完了吗|查完了吗|做好了吗|完成了吗|进度(?:怎么样|如何|到哪|怎样|呢)|现在到哪一步|好了没有)/u;
+const APPROVAL_CONFIRM_RE = /^(?:同意|批准|通过|确认执行|同意执行|批准执行|可以取号|可以下单|可以发送|可以打|就这样发)[。！!，,\s]*$/iu;
+
+export function isApprovalConfirmation(input: string): boolean {
+  const text = input.trim();
+  if (!text || FAST_NEW_QUERY_RE.test(text) || isWeChatSendRequest(text)) return false;
+  return APPROVAL_CONFIRM_RE.test(text);
+}
 
 export function isResumeConfirmation(input: string): boolean {
   const text = input.trim();
@@ -68,7 +75,7 @@ const REFINEMENT_APP_MAP: Array<[RegExp, string]> = [
   [/抖音|小红书|哔哩哔哩|b站|微博|头条/u, 'content'],
   [/天气|气温|降雨/u, 'weather'],
 ];
-const REFINEMENT_CUE_RE = /(?:既要.{1,16}也要|不仅要|还要看|也要看|顺便(?:帮我)?看|补充一下|补充|再加上|加上|改成|换成|不要只看|同时看|同时对比|分别(?:看|的)?(?:耗时|时间|费用|经费|价格|多少钱)|(?:耗时|时间).{0,6}(?:费用|经费|价格)|(?:费用|经费|价格).{0,6}(?:耗时|时间)|(?:打车|公共交通|地铁).{0,10}(?:打车|公共交通|地铁)|差评|低分评价|招牌菜)/u;
+const REFINEMENT_CUE_RE = /(?:既要.{1,16}也要|不仅要|还要看|也要看|顺便(?:帮我)?看|补充一下|补充|再加上|加上|改成|换成|改查|算了(?:换|改|只)|只要|只看|不用看|别看|不要只看|同时看|同时对比|分别(?:看|的)?(?:耗时|时间|费用|经费|价格|多少钱)|(?:耗时|时间).{0,6}(?:费用|经费|价格)|(?:费用|经费|价格).{0,6}(?:耗时|时间)|(?:打车|公共交通|地铁).{0,10}(?:打车|公共交通|地铁)|差评|低分评价|招牌菜)/u;
 
 /** 识别用户对正在运行/排队中的活跃任务的补充修正（避免重复建第二条同类任务）。 */
 export function looksLikeTaskRefinement(input: string, activeGoal: string): boolean {
@@ -193,6 +200,7 @@ export class LiveSidecarRouter {
     rawText: string,
     opts: {
       hasActiveTask: boolean;
+      hasPendingApproval?: boolean;
       activeTaskSummary: string;
       waitingTask?: SidecarWaitingTask;
       soleRunningTask?: { id: string; goal: string; target?: SidecarDraft['target'] };
@@ -256,8 +264,13 @@ export class LiveSidecarRouter {
     if (NOISE_ONLY_RE.test(text)) {
       return { action: 'none', source: 'ignored', reason: 'filler_noise', durationMs: Date.now() - started };
     }
-    if (!opts.waitingTask && !this.draft && this.utterances.length === 0 && isResumeConfirmation(text) && !FAST_ACTION_RE.test(text)) {
-      return { action: 'none', source: 'ignored', reason: 'unmatched_confirmation', durationMs: Date.now() - started };
+    if (!opts.waitingTask && !this.draft && !FAST_ACTION_RE.test(text)) {
+      if (opts.hasPendingApproval && (isResumeConfirmation(text) || isApprovalConfirmation(text))) {
+        return { action: 'none', source: 'ignored', reason: 'approval_requires_manual_confirm', durationMs: Date.now() - started };
+      }
+      if (isResumeConfirmation(text)) {
+        return { action: 'none', source: 'ignored', reason: 'unmatched_confirmation', durationMs: Date.now() - started };
+      }
     }
 
     // 1. 确定性快轨（0ms，绝不看模型脸色）
