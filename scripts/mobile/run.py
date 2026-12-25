@@ -1115,6 +1115,8 @@ def build_generic_goal(req, *, vision=False, ocr=False, switch_apps=(), commit_m
         + '启动时的安全提醒、更新提示、身份验证失效之类的提醒，能点“取消”“以后再说”或关闭的就关掉继续；只有确实需要本人登录且无法跳过时，才调用 request_human_takeover 暂停让本人处理。'
         + '没有编号的图标或画出来的内容，可以用 tap_point 按屏幕坐标（与界面元素的 bounds 相同）点击。'
         + '只有 editable=true 的输入框才能输入；出发地、目的地、日期等选择框要先点开，再在打开的页面里搜索或选择。'
+        + ('查路线或打车估价时，若地图对车站、机场或商圈弹出「选择目的地 / 选择下车点 / 在这下车 / 确认上车点」选址弹窗，或者点击「打车」Tab 后未直接出现「特惠快车 / 预估」报价（常为无文字地图选址浮层），不要盲点无文字控件，直接用 tap_text("在这下车") 或点击默认进站口即可查看耗时与预估价（这只是选址查价，不算叫车或导航；严禁点击「立即呼叫 / 呼叫快车 / 开始导航」）。'
+           '查路线耗时或对比“怎么去最快/多久/多少钱”时：若起点已自动填入“我的位置”或当前定位附近的默认上车点，直接使用该默认起点，禁止反复点击起点框重选定位；只需在路线总览页顶部的「公共交通」与「打车」Tab 之间切换核对预计总耗时与预估费用即可立即汇总（除非用户明确点名自驾/驾车，否则无需切驾车页；除非用户明确追问换乘站细节，否则严禁点进单个地铁/公交方案详情页逐屏翻看）。' if not commit_mode else '')
         + '搜索入口随推荐内容轮播，连续两次失效或进入无关商品时，返回后换用分类、筛选等当前可见入口。'
         + '查看榜单、热搜、排行榜或分类列表时，先核对顶部当前选中的标签页是否符合题目要求（例如总榜/热搜榜而非个性化“我的”标签），若不是请先切到正确标签再读。'
         + list_instruction
@@ -2476,6 +2478,12 @@ def main():
                 and req.get('_lookup') and not (root / 'private-evidence').exists()):
             # Never turn a policy refusal into a resumable request.
             result['summary'] = req['_lookup'].evidence() + result['summary']
+        elif (result['status'] == 'error' and not isinstance(exc, DeviceBusy)
+              and req.get('_lookup') and not (root / 'private-evidence').exists()):
+            partial = req['_lookup'].evidence()
+            if partial:
+                result['partialResult'] = partial
+                result['summary'] = f"{partial}（后续页面读取中断：{result['summary']}）"[:1200]
         if isinstance(exc, TimeoutError) and req.get('_lookup') and not req.get('_handedOver'):
             reason = lookup_timeout_reason(req, time.monotonic() - started)
             if req.get('_wechatLocal') and not (root / 'private-evidence').exists():

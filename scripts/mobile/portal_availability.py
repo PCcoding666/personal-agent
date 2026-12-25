@@ -283,12 +283,12 @@ async def read_ui(driver, trace, expected_package=None, allow_unlock_wait=False,
                     raise PortalReadFailure('/state_full', 'stale') from None
                 await asyncio.sleep(1)
                 continue
-            validate_tree(data)
             try:
+                validate_tree(data)
                 if allow_unlock_wait:
                     validate_visible_tree(data)
                 break
-            except TransitionalTree:
+            except (TransitionalTree, ValueError):
                 transitional += 1
                 if transitional == 2 or attempt == ADB_STALE_READS:
                     raise
