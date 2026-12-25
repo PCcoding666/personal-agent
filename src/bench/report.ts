@@ -16,7 +16,7 @@ export interface RunView {
 
 export function loadRunView(dir: string): RunView {
   const manifest = readManifest(dir);
-  const attempts = readAttempts(dir);
+  const attempts = readAttempts(dir, true);
   const grades = effectiveGrades(dir, attempts);
   return { dir, manifest, attempts, grades, scored: scoredAttempts(attempts), label: manifest.model };
 }

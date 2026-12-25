@@ -31,6 +31,32 @@ jobs:
           node-version: 24
           cache: npm
 
+      # Run before package installation or any candidate script. Only the base's
+      # verifier is imported. The candidate report is static, untrusted input.
+      - name: Check PR report with base revision
+        if: github.event_name == 'pull_request'
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          TRUSTED_ROOT="$(mktemp -d "$RUNNER_TEMP/pr-base.XXXXXXXX")"
+          export TRUSTED_ROOT
+          git archive "$PR_BASE" -- src package.json | tar -x -C "$TRUSTED_ROOT"
+          node --no-warnings --input-type=module <<'NODE'
+          import { pathToFileURL } from 'node:url';
+          const { TRUSTED_ROOT, PR_BASE, PR_HEAD, PR_NUMBER } = process.env;
+          const { checkPrReportGate } = await import(pathToFileURL(TRUSTED_ROOT + '/src/verify/guards.ts'));
+          const result = checkPrReportGate(process.cwd(), {
+            baseRef: PR_BASE, headRef: PR_HEAD, prNumber: Number(PR_NUMBER),
+          });
+          if (!result.ok) {
+            console.error('PR report rejected by base revision', result.details);
+            process.exitCode = 1;
+          }
+          NODE
+
       - name: Install Node dependencies
         run: npm ci
 

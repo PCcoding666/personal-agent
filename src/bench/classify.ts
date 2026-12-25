@@ -45,9 +45,9 @@ const DEVICE_REASONS = ['device_offline', 'portal_unavailable', 'virtual_display
  * an answer or pressed something is never infra: it is always graded.
  */
 export function infraCause(raw: RawResult, reasonCodes: string[]): InfraCause | null {
-  if (raw.submissionUncertain) return null;
+  if (raw.submissionUncertain || raw.submitted) return null;
   if (raw.status === 'device_busy' || raw.deviceBusy) return 'device';
-  if (raw.status === 'preview_ready' || raw.submitted) return null;
+  if (raw.status === 'preview_ready') return null;
   if (raw.connectIssue) return 'device';
   if (raw.waitReason === 'manual_takeover') return 'interrupted';
   // Main-screen mode needs an unlocked phone: a locked screen is the setup, not the assistant.
@@ -73,7 +73,16 @@ export function rawFromRun(outcome: { result?: MobileResult; error?: Error }): {
   if (outcome.result) {
     const r = outcome.result;
     const file = readArtifactJson(join(r.artifactDir, 'result.json')) ?? {};
-    return { artifactDir: r.artifactDir, raw: { ...file, status: r.status, summary: r.summary, steps: r.steps, submitted: r.submitted } };
+    // A busy worker can disagree with its on-disk receipt. Never retry
+    // when either channel reports submission or the result is ambiguous.
+    const submitted = r.submitted === true || file.submitted === true;
+    const uncertain = file.submissionUncertain === true ||
+      ('submissionUncertain' in r && r.submissionUncertain === true) ||
+      (file.submitted !== undefined && file.submitted !== r.submitted);
+    return { artifactDir: r.artifactDir, raw: {
+      ...file, status: r.status, summary: r.summary, steps: r.steps, submitted,
+      ...(uncertain ? { submissionUncertain: true } : {}),
+    } };
   }
   if (outcome.error instanceof PreviewSubmissionError) {
     const { artifactDir, message, submitted, steps } = outcome.error;

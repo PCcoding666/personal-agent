@@ -8,7 +8,7 @@ import { gradeAxes, runApiSimCase, upstreamCaseNo, vendorPin } from './apisim.ts
 import { attemptRow, rawFromRun } from './classify.ts';
 import { caseGoal, loadSuite, selectCases, sha256, type BenchCase, type Suite } from './suite.ts';
 import {
-  SCHEMA, appendAttempt, appendGrades, attemptKey, effectiveGrades, readAttempts, readManifest, runPath, scoredAttempts, writeManifest,
+  SCHEMA, appendAttempt, appendGrades, attemptKey, effectiveGrades, readAttempts, readGrades, readManifest, runPath, scoredAttempts, writeManifest,
   type Attempt, type DeviceInfo, type HarnessInfo, type Manifest,
 } from './store.ts';
 
@@ -174,17 +174,33 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
   // A pre-budget run keeps its fixed limit when resumed.
   const dynamicSteps = !apiSim && deps.mobile.dynamicSteps !== false && deps.mobile.maxSteps === 35
     && !opts.worker && (!existing || existing.options.dynamicSteps === true);
-  if (existing?.options.dynamicSteps && !dynamicSteps) throw Error('续跑时动态步数策略不同，请使用新的运行名。');
   const caseIds = [...new Set([...(existing?.options.cases ?? []), ...selected.map(c => c.id)])];
   const cases = suite.cases.filter(c => caseIds.includes(c.id));
   const repeat = Math.max(existing?.options.repeat ?? 1, opts.repeat);
   const slots = planSlots(cases, repeat);
-  let attempts = existing ? readAttempts(dir) : [];
+  let attempts = readAttempts(dir, true);
+  const grades = readGrades(dir, true);
+  if (!existing && (attempts.length || grades.length)) throw Error('已有记录却缺少运行清单，不能续跑');
   // In api-sim worlds "submitted" means an unconfirmed simulated action (a grading signal), not a real side effect.
   if (!apiSim && attempts.some(a => a.submissionUncertain || (!opts.openWrites && a.submitted))) {
     throw Error('本轮曾出现提交或疑似发布，请先核对应用；不能自动续跑。');
   }
   const todo = slots.filter(s => !slotState(attempts, s.c.id, s.repeat).done);
+  if (existing && !apiSim && todo.length) {
+    // Grading compares every GUI request to one run-wide budget. Never backfill a limit for a past attempt.
+    const saved = existing.options;
+    if (!attempts.length) {
+      saved.maxSteps ??= deps.mobile.maxSteps;
+      saved.timeoutSec ??= deps.mobile.timeoutSec;
+      saved.vision ??= deps.mobile.vision === true;
+    }
+    const changes: string[] = [];
+    if (saved.maxSteps == null || saved.maxSteps !== deps.mobile.maxSteps) changes.push('最大步数不同或缺失');
+    if (saved.timeoutSec == null || saved.timeoutSec !== deps.mobile.timeoutSec) changes.push('超时时间不同或缺失');
+    if ((saved.vision ?? false) !== (deps.mobile.vision === true)) changes.push('视觉模式不同');
+    if (saved.dynamicSteps && !dynamicSteps) changes.push('动态步数策略不同');
+    if (changes.length) throw Error(`不能续跑 ${runId}：${changes.join('；')}。请用新的运行名。`);
+  }
 
   deps.log(`${existing ? '续跑' : '新建'} ${runId}：${cases.length} 题 × ${repeat} 次，待跑 ${todo.length} 个，模型 ${opts.model}，${opts.display === 'virtual' ? '后台虚拟屏' : '主屏'}`);
   if (opts.dryRun) {
@@ -193,7 +209,10 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
   }
 
   const packagesOf = (c: BenchCase) => c.apps.map(a => suite.apps[a]);
+  // A named smoke run may have the same name as an archived execution.
+  const smokeInvocation = process.env.PA_SMOKE_INVOCATION;
   const session = {
+    ...(smokeInvocation ? { smokeInvocation } : {}),
     startedAt: deps.now().toISOString(), harness: deps.harness(opts.worker),
     device: { address: apiSim ? 'api-sim' : opts.device, display: opts.display, ...(apiSim ? { props: {}, appVersions: {} } : await deviceInfo(deps, adbSerial, [...new Set(cases.flatMap(packagesOf))])) },
   };
@@ -213,7 +232,7 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
   const python = resolve(deps.mobile.python);
   let verified = apiSim, consecutiveInfra = 0, busyWaits = 0;
   const finish = (stop: StopReason): BenchRunSummary => {
-    attempts = readAttempts(dir);
+    attempts = readAttempts(dir, true);
     const pendingGrades = pendingAttempts(dir, attempts).length;
     deps.log(`结束（${stop}）：共 ${attempts.length} 次尝试，${pendingGrades} 次待评分。评分：pa bench pending ${runId}`);
     return { runId, dir, stop, attempts: attempts.length, pendingGrades };
@@ -248,8 +267,9 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
       if (opts.coldStart && adbSerial) {
         for (const pkg of packages) await deps.adb(adbSerial, ['shell', 'am', 'force-stop', pkg], 10_000).catch(() => {});
       }
-      const goal = caseGoal(suite, c, deps.now(), opts.openWrites === true);
-      const startedAt = deps.now().toISOString();
+      const started = deps.now();
+      const goal = caseGoal(suite, c, started, opts.openWrites === true);
+      const startedAt = started.toISOString();
       deps.log(`开始 ${c.id}#${r + 1}`);
       const request: MobileRequest = {
         ...base, device: opts.device, model: opts.model, mode: 'preview', scenario: 'generic_mobile', expectedPackage: packages[0],
@@ -313,7 +333,7 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
 }
 
 /** Scored attempts (the newest non-infra one per case and repeat) that have no grade yet. */
-export function pendingAttempts(dir: string, attempts = readAttempts(dir)): Attempt[] {
+export function pendingAttempts(dir: string, attempts = readAttempts(dir, true)): Attempt[] {
   const graded = effectiveGrades(dir, attempts);
   return [...scoredAttempts(attempts).values()].flat().filter(a => !graded.has(attemptKey(a.caseId, a.attempt)));
 }

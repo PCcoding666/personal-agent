@@ -72,7 +72,7 @@ export function completeGrade(dir: string, input: any, grader: { kind: GraderKin
   const caseId = String(input.caseId ?? input.id ?? '');
   let attempt = input.attempt;
   if (!attempt) {
-    const scored = scoredAttempts(readAttempts(dir)).get(caseId) ?? [];
+    const scored = scoredAttempts(readAttempts(dir, true)).get(caseId) ?? [];
     if (scored.length !== 1) throw Error(`${caseId}：有 ${scored.length} 次计分尝试，请用 attempt 指明评哪一次`);
     attempt = scored[0].attempt;
   }
@@ -129,6 +129,7 @@ export async function benchCommand(args: string[], config: AppConfig): Promise<v
     if (on.has('--json')) console.log(JSON.stringify(res, null, 2));
     else {
       for (const r of res.results) console.log(`${r.caseId}/${r.attempt} ${r.verdict} · ${r.reason}`);
+      if (res.reviewBlocks.length) console.log('已有评分未通过或证据已失效，需复核 ' + res.reviewBlocks.join(', '));
       console.log(`待跑 ${res.missing.join(', ') || '无'}，无规则 ${res.unsupported.join(', ') || '无'}，写入 ${res.written}，未核验渠道送达`);
     }
     if (!res.ok) process.exitCode = 1;
@@ -203,7 +204,7 @@ export async function benchCommand(args: string[], config: AppConfig): Promise<v
       const dir = join(root, name);
       if (!existsSync(join(dir, 'manifest.json'))) continue;
       const m = readManifest(dir);
-      const attempts = readAttempts(dir);
+      const attempts = readAttempts(dir, true);
       const graded = effectiveGrades(dir, attempts).size;
       console.log(`${name}\t${m.model}${m.variant !== 'default' ? ` · ${m.variant}` : ''}\t${m.options.cases.length} 题\t${attempts.length} 次尝试\t${graded} 条评分\t待评 ${pendingAttempts(dir, attempts).length}\t${m.createdAt.slice(0, 10)}`);
     }

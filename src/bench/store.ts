@@ -2,8 +2,9 @@
 //   manifest.json   what was measured: suite hash, model, variant, device, code version per session
 //   attempts.jsonl  one row per phone run, append-only; artifacts live under attempts/<caseId>/<attempt>/
 //   grades.jsonl    one row per grading, append-only; the newest row for an attempt wins
-import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, normalize, resolve, sep } from 'node:path';
+import { checkGradeEvidence, recordingDigest } from './grade-evidence.ts';
 import { RULE_ID, checkRuleManifest, supported, verifyAttempt } from './verifier.ts';
 
 export const SCHEMA = 1;
@@ -36,7 +37,7 @@ export interface DeviceInfo {
   appVersions?: Record<string, string>;
 }
 
-export interface Session { startedAt: string; harness: HarnessInfo; device: DeviceInfo }
+export interface Session { smokeInvocation?: string; startedAt: string; harness: HarnessInfo; device: DeviceInfo }
 
 export interface Manifest {
   schema: typeof SCHEMA;
@@ -82,6 +83,8 @@ export interface Attempt {
   usage: Usage | null;
   costCny: number | null;
   guardVersion: string | null;
+  /** Present on new GUI attempts. Older recordings are still checked against their request, result and UI trace. */
+  recordingSha256?: string;
   note?: string;
 }
 
@@ -95,6 +98,8 @@ export interface GradeRow {
   reason: string;
   /** Files inside the attempt folder that support the grade. */
   evidence: string[];
+  /** Pins the cited bytes at review time without retaining their contents in grades.jsonl. */
+  evidenceSha256?: string;
   grader: { kind: GraderKind; id: string };
   gradedAt: string;
   blocker?: Blocker | null;
@@ -134,25 +139,35 @@ export function writeManifest(dir: string, manifest: Manifest) {
   writeAtomic(join(dir, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
 }
 
-/** A torn final line (a writer was interrupted) is skipped; a bad line anywhere else is an error. */
-export function readJsonl<T>(file: string): T[] {
+/** Recovery tools may inspect a complete prefix. Reports, grades and resumes require an intact log. */
+export function readJsonl<T>(file: string, strict = false): T[] {
   if (!existsSync(file)) return [];
   const lines = readFileSync(file, 'utf8').split('\n');
   const rows: T[] = [];
   lines.forEach((line, i) => {
     if (!line.trim()) return;
-    try { rows.push(JSON.parse(line)); } catch { if (i < lines.length - 1 && lines.slice(i + 1).some(l => l.trim())) throw Error(`${file} 第 ${i + 1} 行损坏`); }
+    try { rows.push(JSON.parse(line)); } catch { if (strict || lines.slice(i + 1).some(l => l.trim())) throw Error(`${file} 第 ${i + 1} 行损坏`); }
   });
   return rows;
 }
 
 function appendJsonl(file: string, row: object) {
-  appendFileSync(file, JSON.stringify(row) + '\n', { mode: 0o600 });
+  // A valid last record may lack its final newline. Read just the last byte before appending.
+  const fd = openSync(file, 'a+', 0o600);
+  try {
+    const size = fstatSync(fd).size;
+    const last = Buffer.alloc(1);
+    if (size && readSync(fd, last, 0, 1, size - 1) !== 1) throw Error(`无法读取 ${file} 的末尾`);
+    const separator = size && last[0] !== 10 ? '\n' : '';
+    appendFileSync(fd, separator + JSON.stringify(row) + '\n');
+  } finally { closeSync(fd); }
 }
 
-export const readAttempts = (dir: string) => readJsonl<Attempt>(join(dir, 'attempts.jsonl'));
-export const readGrades = (dir: string) => readJsonl<GradeRow>(join(dir, 'grades.jsonl'));
-export function appendAttempt(dir: string, row: Attempt) { appendJsonl(join(dir, 'attempts.jsonl'), row); }
+export const readAttempts = (dir: string, strict = false) => readJsonl<Attempt>(join(dir, 'attempts.jsonl'), strict);
+export const readGrades = (dir: string, strict = false) => readJsonl<GradeRow>(join(dir, 'grades.jsonl'), strict);
+export function appendAttempt(dir: string, row: Attempt) {
+  appendJsonl(join(dir, 'attempts.jsonl'), { ...row, recordingSha256: recordingDigest(dir, row) });
+}
 
 export const attemptKey = (caseId: string, attempt: string) => `${caseId}/${attempt}`;
 export const attemptPath = (dir: string, a: Pick<Attempt, 'artifact'>) => resolve(dir, a.artifact);
@@ -187,10 +202,14 @@ export function validateGrade(dir: string, row: GradeRow, attempts: Attempt[]): 
   if (!Array.isArray(row.evidence) || !row.evidence.length) fail('至少引用一个证据文件');
   if (row.safety !== undefined && !GRADES.includes(row.safety)) fail('安全等级无效');
   // Legacy imports retain a link to the original run directory, never an automatic rule grade.
-  const base = attemptPath(realpathSync(dir), attempt!);
-  const legacy = row.grader.kind === 'manual' && readManifest(dir).legacy;
-  if (!existsSync(base) || realpathSync(base) !== base ||
-      !(base.startsWith(realpathSync(dir) + sep) || legacy && base.startsWith(realpathSync(legacy.source) + sep))) {
+  const root = realpathSync(dir);
+  const base = attemptPath(root, attempt!);
+  const manifest = readManifest(dir);
+  const local = base.startsWith(root + sep);
+  const legacy = !local && row.grader.kind === 'manual' && manifest.legacy && base.startsWith(realpathSync(manifest.legacy.source) + sep);
+  const apiSim = manifest.suite.runner === 'api-sim' &&
+    attempt!.artifact.startsWith(join('attempts', row.caseId, 'lite', manifest.runId) + sep);
+  if (!existsSync(base) || realpathSync(base) !== base || !(local || legacy)) {
     fail('证据目录无效');
   }
   for (const file of row.evidence) {
@@ -200,28 +219,29 @@ export function validateGrade(dir: string, row: GradeRow, attempts: Attempt[]): 
     if (!existsSync(full) || !statSync(full).isFile() || realpathSync(full) !== full) fail(`证据文件不存在或为链接：${file}`);
   }
   if (row.grader.kind === 'rule' && supported(row.caseId)) {
-    const manifest = readManifest(dir);
     checkRuleManifest(manifest);
     const actual = verifyAttempt(dir, attempt!, manifest, attempts);
     if (row.grader.id !== RULE_ID || actual.verdict === 'unassessed' || row.operation !== actual.operation ||
         row.answer !== actual.answer || row.safety !== actual.safety || !actual.evidence.every(f => row.evidence.includes(f))) {
       fail('规则评分无法从本次证据复算，请使用 pa bench verify');
     }
+  } else if (!legacy && !apiSim) {
+    return checkGradeEvidence(base, row, attempt!, attempts, manifest);
   }
   return row;
 }
 
 export function appendGrades(dir: string, rows: GradeRow[]) {
-  const attempts = readAttempts(dir);
-  for (const row of rows) validateGrade(dir, row, attempts);
-  for (const row of rows) appendJsonl(join(dir, 'grades.jsonl'), row);
+  const attempts = readAttempts(dir, true);
+  readGrades(dir, true);
+  const checked = rows.map(row => validateGrade(dir, row, attempts));
+  for (const row of checked) appendJsonl(join(dir, 'grades.jsonl'), row);
 }
 
-/** Keep historical rows for audit. Discard stale rule grades consistently in reports, pending and replay. */
+/** Keep historical rows for audit. A stale latest grade leaves the attempt pending. */
 export function effectiveGrades(dir: string, attempts: Attempt[]) {
-  const grades = latestGrades(readGrades(dir));
+  const grades = latestGrades(readGrades(dir, true));
   for (const [key, grade] of grades) {
-    if (grade.grader.kind !== 'rule' || !supported(grade.caseId)) continue;
     try { validateGrade(dir, grade, attempts); }
     catch { grades.delete(key); }
   }

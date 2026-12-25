@@ -30,6 +30,7 @@ if (request.mode !== 'doctor') {
   result.status = 'preview_ready';
   result.summary = process.env.OFFLINE_QUOTE;
   result.steps = 1;
+  if (process.env.OFFLINE_RESULT) Object.assign(result, JSON.parse(process.env.OFFLINE_RESULT));
 }
 save('result.json', JSON.stringify(result));
 console.log('PA_RESULT ' + JSON.stringify(result));

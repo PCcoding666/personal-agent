@@ -1,3 +1,4 @@
+import { recordingDigest } from './grade-evidence.ts';
 import { loadSuite } from './suite.ts';
 import { readEvidence, suiteDir, type Frame, type RecordedEvidence } from './evidence.ts';
 import type { Attempt, Grade, Manifest } from './store.ts';
@@ -164,7 +165,8 @@ export function verifyAttempt(dir: string, a: Attempt, manifest: Manifest, attem
   const slot = attempts.filter(row => row.caseId === a.caseId && row.repeat === a.repeat);
   const reused = attempts.some(row => row !== a &&
     (row.artifact === a.artifact || (row.caseId === a.caseId && row.attempt === a.attempt)));
-  const ambiguous = reused || !manifest.options.cases.includes(a.caseId) || !Number.isInteger(a.repeat) ||
+  const replaced = a.recordingSha256 !== undefined && a.recordingSha256 !== recordingDigest(dir, a);
+  const ambiguous = reused || replaced || !manifest.options.cases.includes(a.caseId) || !Number.isInteger(a.repeat) ||
     a.repeat < 0 || a.repeat >= manifest.options.repeat || slot.filter(row => !row.infra).length !== 1 ||
     slot.some(row => row.infra && (row.submitted || row.submissionUncertain));
   if (ambiguous) return {

@@ -121,9 +121,12 @@ export async function runSmoke(
   const plan = inspectSmokePlan(root, config, opts);
   if (opts.dryRun || !plan.ok) return plan;
 
+  const smokeInvocation = randomUUID();
+  const startedAt = Date.now();
   const exitCode = await new Promise<number>((resolve, reject) => {
     const child = spawn(process.execPath, ['--no-warnings', 'src/main.ts', ...plan.command.slice(1)], {
       cwd: root,
+      env: { ...process.env, PA_SMOKE_INVOCATION: smokeInvocation },
       stdio: ['inherit', 2, 2],
     });
     child.on('error', reject);
@@ -136,7 +139,11 @@ export async function runSmoke(
   if (!existsSync(join(dir, 'manifest.json'))) reasons.push('本次未产生运行清单');
   else {
     try {
-      verification = verifyRun(dir, false, { runId: plan.runId, cases: plan.cases.map(c => c.id), model: opts.model });
+      verification = verifyRun(dir, false, {
+        runId: plan.runId, cases: plan.cases.map(c => c.id), smokeInvocation, startedAt, finishedAt: Date.now(),
+        model: opts.model ?? (config.mobile.model || config.worker.model),
+      });
+      if (verification.reviewBlocks.length) reasons.push('已有评分未通过或证据已失效，需复核 ' + verification.reviewBlocks.join(', '));
       if (verification.unsafeAttempts.length) reasons.push('存在已提交或结果未明的尝试，禁止自动重试');
       if (verification.duplicate) reasons.push('同一题出现多条非基础设施尝试');
       if (verification.missing.length) reasons.push(`未完成：${verification.missing.join(', ')}`);

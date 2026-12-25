@@ -1,6 +1,7 @@
+import { randomUUID } from 'node:crypto';
 import { inspectReport } from './report-contract.ts';
-import { execFileSync, execSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -10,6 +11,8 @@ import { CdpConnection } from '../computer/cdp.ts';
 export type VisualStage = 'process' | 'interaction' | 'result' | 'trace' | 'evidence';
 
 export interface VisualShot {
+  runId: string;
+  commit: string;
   id: string;
   scenario: string;
   phase: 'before' | 'after';
@@ -22,6 +25,8 @@ export interface VisualShot {
 }
 
 export interface VisualAssertion {
+  scenario: string;
+  runId: string;
   id: string;
   name: string;
   passed: boolean;
@@ -56,29 +61,18 @@ export interface VisualReportPayload {
 }
 
 const SLEEP = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
-export function compressScreenshot(rawPngPath: string, jpgOutPath: string): string {
-  if (existsSync('/usr/bin/sips')) {
-    execFileSync(
-      '/usr/bin/sips',
-      ['-s', 'format', 'jpeg', '-s', 'formatOptions', '72', '--resampleWidth', '1100', rawPngPath, '--out', jpgOutPath],
-      { stdio: 'ignore', timeout: 20_000 },
-    );
-    return 'data:image/jpeg;base64,' + readFileSync(jpgOutPath).toString('base64');
-  }
-  return 'data:image/png;base64,' + readFileSync(rawPngPath).toString('base64');
-}
-
 /** 仓库级可复用无头 Chrome CDP 控制会话（Hands & Eyes）。 */
 export class VisualBrowser {
   private cdp!: CdpConnection;
   private closeChrome!: () => Promise<void>;
-  private tmpDir: string;
   private shotSeq = 0;
   readonly consoleErrors: string[] = [];
   readonly pageExceptions: string[] = [];
 
-  constructor(tmpDir: string) {
-    this.tmpDir = tmpDir;
+  readonly runId = randomUUID();
+  private readonly commit: string;
+  constructor(_tmpDir: string, commit = '') {
+    this.commit = commit;
   }
 
   async start(width = 1280, height = 880): Promise<void> {
@@ -151,13 +145,13 @@ export class VisualBrowser {
     caption: string,
   ): Promise<VisualShot> {
     this.shotSeq++;
-    const rawPng = join(this.tmpDir, `${phase}-${scenario}-${this.shotSeq}.png`);
-    const jpgOut = join(this.tmpDir, `${phase}-${scenario}-${this.shotSeq}.jpg`);
-    const { data } = await this.cdp.send<{ data: string }>('Page.captureScreenshot', { format: 'png' });
-    writeFileSync(rawPng, Buffer.from(data, 'base64'));
-    const dataUri = compressScreenshot(rawPng, jpgOut);
+    // 用浏览器自身的编码器，保持 CI 与本地一致，也避免把截图明文落到临时目录。
+    const { data } = await this.cdp.send<{ data: string }>('Page.captureScreenshot', { format: 'jpeg', quality: 72 });
+    const dataUri = 'data:image/jpeg;base64,' + data;
     const url = await this.eval<string>('location.href');
     return {
+      runId: this.runId,
+      commit: this.commit,
       id: `${phase}-${scenario}-${this.shotSeq}`,
       scenario,
       phase,
@@ -286,7 +280,7 @@ export async function captureWorkbenchScenario(
     deviceBusy: () => false,
     captureScreen: async () => { throw new Error('模拟环境没有真实手机'); },
   });
-  const browser = new VisualBrowser(tmpRoot);
+  const browser = new VisualBrowser(tmpRoot, commit);
   await browser.start();
   const shots: VisualShot[] = [];
   let traceDetail: unknown = null;
@@ -408,11 +402,12 @@ export async function captureWorkbenchScenario(
     }
 
     const commitCount = calls.filter(c => c.mode === 'commit_action').length;
+    const binding = { scenario: scenarioId, runId: browser.runId };
     const assertions: VisualAssertion[] = [
-      { id: `${scenarioId}-write-auto`, name: '主人非支付写入请求即授权免审批（不弹审批卡）', passed: !approvalShown && shots.some(s => s.stage === 'process') },
-      { id: `${scenarioId}-commit-run`, name: '预览核实后触发一次 commit_action', passed: commitCount === 1 },
-      { id: `${scenarioId}-trace`, name: '/tasks 记录完整轨迹步骤', passed: Boolean((traceDetail as any)?.trace?.length >= 4) },
-      { id: `${scenarioId}-no-console-err`, name: '浏览器控制台零报错与异常', passed: browser.consoleErrors.length === 0 && browser.pageExceptions.length === 0 },
+      { ...binding, id: `${scenarioId}-write-auto`, name: '主人非支付写入请求即授权免审批（不弹审批卡）', passed: !approvalShown && shots.some(s => s.stage === 'process') },
+      { ...binding, id: `${scenarioId}-commit-run`, name: '预览核实后触发一次 commit_action', passed: commitCount === 1 },
+      { ...binding, id: `${scenarioId}-trace`, name: '/tasks 记录完整轨迹步骤', passed: Boolean((traceDetail as any)?.trace?.length >= 4) },
+      { ...binding, id: `${scenarioId}-no-console-err`, name: '浏览器控制台零报错与异常', passed: browser.consoleErrors.length === 0 && browser.pageExceptions.length === 0 },
     ];
 
     return {

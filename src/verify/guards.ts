@@ -576,7 +576,7 @@ export function checkFeatureMap(root: string): GuardCheckResult {
 /** PR 门禁：若变更代码或 CI，必须随 PR 提交自包含前后对比 HTML 报告且其内嵌断言全部通过。 */
 export function checkPrReportGate(
   root: string,
-  opts: { baseRef?: string; headRef?: string; changedFiles?: string[] } = {},
+  opts: { baseRef?: string; headRef?: string; changedFiles?: string[]; prNumber?: number } = {},
 ): GuardCheckResult {
   const head = opts.headRef ?? 'HEAD';
   let baseline: string | undefined;
@@ -607,8 +607,12 @@ export function checkPrReportGate(
   }
 
   const details: string[] = [];
-  const scenarios = new Set<string>(), ids = new Set<string>();
+  const bindings = new Map<string, Set<string>>();
   for (const rel of reports) {
+    if (opts.prNumber !== undefined && !rel.startsWith('docs/pr-reports/pr-' + opts.prNumber + '-')) {
+      details.push(rel + ' 与本次 PR 编号不符');
+      continue;
+    }
     const abs = join(root, rel);
     if (!existsSync(abs)) {
       details.push(`PR 报告文件不存在：${rel}`);
@@ -632,14 +636,24 @@ export function checkPrReportGate(
 
     const report = inspectReport(html);
     details.push(...report.errors.map(e => `${rel} ${e}`));
-    for (const id of report.ids) ids.add(id);
-    for (const scenario of report.scenarios) scenarios.add(scenario);
+    for (const [scenario, ids] of report.bindings) {
+      if (bindings.has(scenario)) details.push(rel + ' 与其他报告重复声明场景 ' + scenario);
+      else bindings.set(scenario, ids);
+    }
     if (baseline && !report.errors.length) {
       try {
         const before = git('rev-parse', '--verify', report.before + '^{commit}').trim();
         const after = git('rev-parse', '--verify', report.after + '^{commit}').trim();
         if (before !== baseline || before === after) details.push(`${rel} 报告基线与本次变更不符`);
+        git('merge-base', '--is-ancestor', baseline, after);
         git('merge-base', '--is-ancestor', after, head);
+        // Git records committer time to whole seconds. The payload is created
+        // after testing the candidate and before archiving it on this PR.
+        const committed = (rev: string) => Number(git('log', '-1', '--format=%ct', rev).trim()) * 1000;
+        if (!(committed(baseline) <= report.firstBeforeAt &&
+              committed(after) <= report.firstAfterAt && report.generatedAt < committed(head) + 1000)) {
+          details.push(rel + ' 基线或候选采集早于各自的提交，或报告生成时间晚于归档');
+        }
         git('diff', '--quiet', after, head, '--', '.', ':(exclude)docs/pr-reports/**');
       } catch {
         details.push(`${rel} 未找到被测提交或归档后代码已有变更，请重新实测`);
@@ -661,8 +675,9 @@ export function checkPrReportGate(
           if (!Array.isArray(c.paths) || !c.paths.length || !Array.isArray(c.assertions) || !c.assertions.length ||
               ![...c.paths, ...c.assertions, c.scenario].every(x => typeof x === 'string' && x.trim())) throw Error();
           if (!c.paths.some((path: string) => changed!.includes(path))) continue;
-          if (!scenarios.has(c.scenario)) details.push(`缺少规定场景 ${c.scenario}`);
-          for (const id of c.assertions) if (!ids.has(id)) details.push(`缺少规定断言 ${id}`);
+          const ids = bindings.get(c.scenario);
+          if (!ids) details.push(`缺少规定场景 ${c.scenario}`);
+          for (const id of c.assertions) if (!ids?.has(id)) details.push(`缺少规定断言 ${id}`);
         }
       }
     } catch { details.push(`无法读取有效的 ${policy}`); }

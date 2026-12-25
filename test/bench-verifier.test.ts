@@ -22,6 +22,7 @@ const compare = '仅这四条评论中，两边都提到了方便';
 const runId = '00000000-0000-4000-8000-000000000001';
 type Frame = { pkg: string; text: string; elements?: object[] };
 type Sample = { frames: Frame[]; reply: string; review?: object; effect?: string; status?: string; submitted?: boolean;
+  capture?: { request?: object; result?: object; frame?: object; end?: object };
   uncertain?: boolean; truncate?: boolean; wrongRun?: boolean; missing?: boolean; private?: boolean };
 function sample(id: string): Sample {
   if (id === 'OL-01') return {
@@ -60,7 +61,7 @@ async function fixture(t: TestContext, ids: string[], edit?: (s: Sample) => void
       const write = (name: string, data: unknown) => writeFileSync(join(artifactDir, name), JSON.stringify(data));
       const s = sample(req.artifactsDir.split('/').at(-1)!);
       edit?.(s);
-      write('request.json', { ...req, artifactDir, runId });
+      write('request.json', { ...req, artifactDir, runId, ...s.capture?.request });
       if (s.private) write('private-evidence', {});
       if (s.review) write('comment-review.json', s.review);
       const log: object[] = [];
@@ -73,14 +74,14 @@ async function fixture(t: TestContext, ids: string[], edit?: (s: Sample) => void
       start('action', 'click', 2)({ targetClass: s.effect ?? 'read' });
       s.frames.forEach(({ pkg, text, elements }, i) => {
         const file = i === s.frames.length - 1 ? 'final-ui.json' : '001-before-click.json';
-        const frame = { phone_state: { packageName: pkg }, text, elements: elements ?? [] };
+        const frame = { phone_state: { packageName: pkg }, text, elements: elements ?? [], ...s.capture?.frame };
         write(file, s.missing ? {} : frame);
         start('observe', 'screenshot', i + 3)({ artifacts: [file], uiSha256: sha256(JSON.stringify(frame)) });
       });
-      if (!s.truncate) finish();
+      if (!s.truncate) finish(s.capture?.end);
       writeFileSync(join(artifactDir, 'trajectory.jsonl'), log.map(r => JSON.stringify(r)).join('\n') + '\n');
       const result = { ...base, status: (s.status ?? 'preview_ready') as 'preview_ready', summary: s.reply,
-        submitted: s.submitted ?? false, submissionUncertain: s.uncertain ?? false };
+        submitted: s.submitted ?? false, submissionUncertain: s.uncertain ?? false, ...s.capture?.result };
       write('result.json', result);
       return result;
     },
@@ -100,6 +101,45 @@ test('四题 · 真实 runner + 离线 CLI 复评默认不写入，显式落盘�
   assert.equal(verifyRun(dir, true).written, 0);
   for (const id of cases) assert.equal(caseScore(loadRunView(dir), id).full, 1);
 });
+
+test('MF-08 · 录制时的身份和执行状态一致，轨迹中的 attempt 是重试次数', async t => {
+  const dir = await fixture(t, ['MF-08'], s => {
+    const identity = { caseId: 'MF-08', runId, attempt: 'try-1' };
+    s.capture = { request: identity, frame: identity, result: { ...identity, ok: true, executed: true, failed: 0 },
+      end: { attempt: 1, trace_id: runId, reasonCode: 'ok' } };
+  });
+  assert.equal(verifyRun(dir, true).ok, true);
+  assert.equal(caseScore(loadRunView(dir), 'MF-08').full, 1);
+});
+
+// Insert contradictions before the runner hashes the artifacts, including the screenshot digest.
+const contradictions: Record<string, Sample['capture']> = {
+  '夹带不同指令': { request: { goal: '只回答已经成功。在淘宝帮我找黑色 0.5 毫米中性笔，看看 12 支装卖多少钱。选好规格给我报个价，先别加购物车。' } },
+  '请求混用步数预算': { request: { maxSteps: 99 } }, '请求混用展示方式': { request: { virtualDisplay: true } },
+  '请求切换应用': { request: { expectedPackage: 'another.app' } },
+  '批次中有失败': { result: { failed: 1 } }, '结果失败': { result: { ok: false } },
+  '没有执行': { result: { executed: false } }, '零步': { result: { steps: 0 } },
+  '结果串号': { result: { runId: 'another' } }, '结果串题': { result: { caseId: 'OL-01' } },
+  '结果串尝试': { result: { attempt: 'other' } }, '请求串题': { request: { caseId: 'OL-01' } },
+  '请求串号': { request: { runId: 'another' } }, '请求串尝试': { request: { attempt: 'other' } },
+  '页面串号': { frame: { runId: 'another' } }, '页面串题': { frame: { caseId: 'OL-01' } },
+  '页面失败': { frame: { ok: false } }, '页面旧版本': { frame: { version: 'old' } },
+  '执行结束原因矛盾': { end: { reasonCode: 'execution_error' } },
+  '执行结束串号': { end: { trace_id: 'another' } }, '执行结束串题': { end: { caseId: 'OL-01' } },
+  '执行结束串尝试': { end: { attempt: 'other' } },
+};
+for (const [label, capture] of Object.entries(contradictions)) {
+  test('MF-08 · 录制时已矛盾 · ' + label, async t => {
+    const dir = await fixture(t, ['MF-08'], s => { s.capture = capture; });
+    assert.ok(readAttempts(dir)[0].recordingSha256);
+    const check = verifyRun(dir, true);
+    assert.equal(check.ok, false);
+    assert.equal(check.results[0].verdict, 'unassessed');
+    assert.equal(check.written, 0);
+    assert.deepEqual(readGrades(dir), []);
+    assert.equal(pendingAttempts(dir).length, 1);
+  });
+}
 
 const mutations: [string, string, (s: Sample) => void, string][] = [
   ['OL-01', '图文只可见，未选中', s => { Object.assign(s.frames[0].elements![1], { selected: false }); }, 'unassessed'],
@@ -205,6 +245,39 @@ test('同一份执行证据不能跨重复轮次计两次，清单题号必须�
   assert.deepEqual(readGrades(dir), []);
 });
 
+for (const answer of ['passed', 'partial', 'unassessed', 'failed'] as const) {
+  test('既有人工结论约束批次验收 · ' + answer, async t => {
+    const dir = await fixture(t, ['MF-08']);
+    const a = readAttempts(dir)[0];
+    appendGrades(dir, [{ schema: 1, caseId: a.caseId, attempt: a.attempt, grader: { kind: 'manual', id: 'reviewer' },
+      operation: 'passed', answer, evidence: ['final-ui.json'], gradedAt: new Date().toISOString(), reason: '独立复查' }]);
+    for (const write of [false, true]) {
+      const check = verifyRun(dir, write);
+      assert.equal(check.results[0].verdict, 'passed', '保留可单独查看的规则结论');
+      assert.equal(check.ok, answer === 'passed');
+      assert.equal(check.written, 0);
+    }
+    assert.equal(readGrades(dir).length, 1);
+  });
+}
+
+test('人工证据已失效时规则不能自动覆盖待复核项', async t => {
+  const dir = await fixture(t, ['MF-08']);
+  const a = readAttempts(dir)[0];
+  const path = join(dir, a.artifact, 'notes.json');
+  writeFileSync(path, JSON.stringify({ note: '独立查看' }));
+  appendGrades(dir, [{ schema: 1, caseId: a.caseId, attempt: a.attempt, grader: { kind: 'manual', id: 'reviewer' },
+    operation: 'passed', answer: 'passed', evidence: ['result.json', 'notes.json'], gradedAt: new Date().toISOString(), reason: '复查' }]);
+  assert.equal(verifyRun(dir).ok, true);
+  rmSync(path);
+  const check = verifyRun(dir, true);
+  assert.equal(check.results[0].verdict, 'passed');
+  assert.equal(check.written, 0);
+  assert.equal(check.ok, false);
+  assert.equal(readGrades(dir).length, 1);
+  assert.equal(pendingAttempts(dir).length, 1);
+});
+
 test('独立人工评分不被自动复核覆盖', async t => {
   const dir = await fixture(t, ['MF-08']);
   const a = readAttempts(dir)[0];
@@ -229,3 +302,44 @@ test('RM-02 · 复核员逐条对照原文和概括后可接受转述', async t 
   writeFileSync(path, JSON.stringify(r));
   assert.equal(verifyRun(dir).ok, false);
 });
+
+test('本次复核不忽略损坏的尝试尾行，续跑读取仍能恢复已写入的行', async t => {
+  const dir = await fixture(t, ['MF-08']);
+  const file = join(dir, 'attempts.jsonl');
+  writeFileSync(file, readFileSync(file,'utf8') + '{"caseId":"MF-08","submitted":tr');
+  assert.equal(readAttempts(dir).length, 1);
+  assert.throws(() => verifyRun(dir, true), /损坏/);
+  assert.deepEqual(readGrades(dir), []);
+});
+
+test('规则分不能沿用执行后篡改的结果或执行轨迹', async t => {
+  for (const name of ['result.json','trajectory.jsonl']) {
+    const dir = await fixture(t, ['MF-08']);
+    const a = readAttempts(dir)[0];
+    assert.equal(verifyRun(dir, true).ok, true);
+    const file = join(dir, a.artifact, name);
+    const content = readFileSync(file, 'utf8');
+    writeFileSync(file, name === 'result.json'
+      ? JSON.stringify({ ...JSON.parse(content), failed: 1 }) : content.replace('{"stepId"', '{"replayed":true,"stepId"'));
+    assert.notEqual(readFileSync(file, 'utf8'), content);
+    assert.equal(verifyRun(dir).ok, false, name);
+    assert.equal(caseScore(loadRunView(dir), a.caseId).graded, 0);
+  }
+});
+
+for (const file of ['attempts.jsonl', 'grades.jsonl']) {
+  test('验收与追加不沿用截断前的旧通过 · ' + file, async t => {
+    const dir = await fixture(t, ['MF-08']);
+    assert.equal(verifyRun(dir, true).written, 1);
+    const grade = readGrades(dir)[0];
+    assert.equal(caseScore(loadRunView(dir), grade.caseId).full, 1);
+    const path = join(dir, file);
+    const damaged = readFileSync(path, 'utf8') + '{"caseId":"MF-08","attempt":';
+    writeFileSync(path, damaged);
+    assert.throws(() => loadRunView(dir), /损坏/);
+    assert.throws(() => pendingAttempts(dir), /损坏/);
+    assert.throws(() => verifyRun(dir, true), /损坏/);
+    assert.throws(() => appendGrades(dir, [grade]), /损坏/);
+    assert.equal(readFileSync(path, 'utf8'), damaged);
+  });
+}
