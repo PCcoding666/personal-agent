@@ -126,15 +126,16 @@ def frame_size(page):
     capture frame (e.g. 540x1200), while device_context.screen_bounds reports the physical
     panel (e.g. 1220x2712). Using screen_bounds there makes screenshot-size guards abort and
     scales gestures/OCR boxes ~2.26x off. Prefer the a11y root extent (same frame as the
-    capture); fall back to screen_bounds only when the tree carries no usable root bounds.
+    capture) when it starts at the origin; an offset dialog or animating root reports only
+    its own window extent, so fall back to screen_bounds for those absolute coordinates.
     """
-    root = (page.get('a11y_tree') or {}) if isinstance(page, dict) else {}
+    page = page if isinstance(page, dict) else {}
+    root = page.get('a11y_tree') or {}
     box = root.get('boundsInScreen') or {}
-    width = (box.get('right') or 0) - (box.get('left') or 0)
-    height = (box.get('bottom') or 0) - (box.get('top') or 0)
-    if width > 0 and height > 0:
+    width, height = box.get('right'), box.get('bottom')
+    if not box.get('left') and not box.get('top') and all(type(v) in (int, float) and v > 0 for v in (width, height)):
         return {'width': width, 'height': height}
-    bounds = (page.get('device_context') or {}).get('screen_bounds') or {} if isinstance(page, dict) else {}
+    bounds = (page.get('device_context') or {}).get('screen_bounds') or {}
     return {'width': bounds.get('width') or 0, 'height': bounds.get('height') or 0}
 
 

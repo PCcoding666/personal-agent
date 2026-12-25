@@ -178,3 +178,29 @@ test('pa mobile health 的输出', () => {
   assert.equal(describeHealth({ portal: 'unreachable', portalReason: 'TIMEOUT', adb: 'not_configured' }),
     'Portal：连不上（TIMEOUT）\n网络调试：未配置 mobile.adbSerial');
 });
+
+test('工作台快速检查同时读取 HTTP 和 ADB，失败不重拨，USB 不发 HTTP',async()=>{
+  const calls:{cmd:string;timeout:number}[]=[];
+  const h=await probePhone(mobile,{
+    quick:true,
+    run:async(cmd,_args,timeout)=>{
+      calls.push({cmd,timeout});
+      return cmd==='adb'?{ok:false,stdout:''}:{ok:true,stdout:''};
+    },
+    reconnect:async()=>assert.fail('重试检查不应重拨'),
+  });
+  assert.deepEqual(h,{portal:'ok',adb:'unreachable'});
+  assert.equal(calls.length,2);
+  assert.equal(calls.filter(c=>c.cmd==='adb').length,1);
+  assert.ok(calls.every(c=>c.timeout<=5000));
+  const usb=await probePhone({...mobile,device:'test-device'},{
+    quick:true,
+    run:async(cmd,args)=>{
+      assert.equal(cmd,'adb');
+      assert.equal(args[1],'test-device');
+      return {ok:true,stdout:phoneOutput()};
+    },
+  });
+  assert.equal(usb.adb,'ok');
+  assert.equal(usb.accessibility,'on');
+});

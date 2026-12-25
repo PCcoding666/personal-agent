@@ -1326,6 +1326,8 @@ async def execute(req, trace=None):
             with trace.span('device_connect', 'connect'):
                 device, virtual = await choose_transport(req, virtual)
                 latch.ensure()
+                if req.get('requireVirtualDisplay') and not virtual:
+                    raise DeviceConnectionError('virtual_display_unavailable', '后台虚拟屏不可用，未操作手机主屏。请恢复连接后重试。')
                 if virtual:
                     await clear_target_display(device)
                     target_display_cleared = True
@@ -1357,6 +1359,9 @@ async def execute(req, trace=None):
                 # A run killed mid-task leaves the Portal reading a display that no longer exists.
                 await clear_target_display(serial)
                 target_display_cleared = True
+            elif req.get('requireVirtualDisplay'):
+                lock.close()
+                raise DeviceConnectionError('virtual_display_unavailable', '后台虚拟屏的 ADB 连接已断开，未操作手机主屏。请恢复连接后重试。')
             else:
                 virtual = False
                 span.finish('error', 'device_offline')
@@ -2500,6 +2505,8 @@ async def run_with_fallback(req, trace):
     except PortalReadFailure as exc:
         if not (req.get('_hiddenDisplay') and exc.phase == 'stale'):
             raise
+        if req.get('requireVirtualDisplay'):
+            raise DeviceConnectionError('virtual_display_unavailable', '后台虚拟屏的应用没有响应，未切到手机主屏。请稍后重试。') from exc
         active_adb = req.get('_activeAdb') or req.get('adbSerial')
         package = req.get('_package') or req.get('expectedPackage') or (MEITUAN if read_only_lookup(req) else None)
         frozen = await app_frozen(active_adb, package, since) if active_adb and package else None

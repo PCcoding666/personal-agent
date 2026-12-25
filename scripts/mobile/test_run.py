@@ -371,6 +371,14 @@ class HiddenDisplayRunTests(unittest.IsolatedAsyncioTestCase):
                'adbSerial': '100.86.1.119:5555'}
         req.update(extra); return req
 
+    async def test_retry_cannot_take_over_the_main_screen_after_adb_loss(self):
+        from pathlib import Path
+        with TemporaryDirectory() as root, patch.object(Path, 'home', return_value=Path(root)), \
+                patch('run.adb_reachable', AsyncMock(return_value=False)), patch('portal_connection.portal_driver') as portal:
+            with self.assertRaisesRegex(run.DeviceConnectionError, '未操作手机主屏'):
+                await run.execute(self.request(root, requireVirtualDisplay=True), run.Trajectory(root))
+        portal.assert_not_called()
+
     async def test_unreachable_network_adb_falls_back_to_the_portal(self):
         from pathlib import Path
         with TemporaryDirectory() as root, patch.object(Path, 'home', return_value=Path(root)), \
@@ -720,6 +728,14 @@ class RealScreenshotTests(unittest.IsolatedAsyncioTestCase):
 
 
 class HiddenDisplayFallbackTests(unittest.IsolatedAsyncioTestCase):
+    async def test_hidden_only_retry_does_not_use_main_screen_on_stale_app(self):
+        from portal_availability import PortalReadFailure
+        req = {'scenario': 'nearby_restaurants', 'virtualDisplay': True, 'requireVirtualDisplay': True, '_hiddenDisplay': True}
+        with patch('run.execute', AsyncMock(side_effect=PortalReadFailure('/state_full', 'stale'))) as execute:
+            with self.assertRaisesRegex(run.DeviceConnectionError, '未切到手机主屏'):
+                await run.run_with_fallback(req, None)
+        execute.assert_awaited_once()
+
     async def test_unresponsive_app_on_hidden_display_reruns_on_the_main_screen(self):
         from portal_availability import PortalReadFailure
         calls = []

@@ -5,10 +5,8 @@ import { existsSync, readdirSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import type { WorkerTools } from '../../core/plugin.ts';
 import type { Task, WorkerOutcome } from '../../core/types.ts';
-import { runMobile, formatMobileResult, normalizeQueueTarget, normalizeBookingTarget, validAndroidPackage, validAppName, validQueueSnapshot, noWaitAnswer, publicWaimaTarget, requestsPrivateViewOnly, isValidWriteAction, writeActionLabel, PRIVATE_MOBILE_EVIDENCE, PRIVATE_MOBILE_WAIT, type MobileOptions, type MobileRequest, type MobileResult, type MobileWaitContext, type MobileWriteAction, type QueueSnapshot, type QueueTarget } from '../../mobile/runtime.ts';
+import { SCENARIO_PACKAGE, runMobile, formatMobileResult, normalizeQueueTarget, normalizeBookingTarget, validAndroidPackage, validAppName, validQueueSnapshot, noWaitAnswer, publicWaimaTarget, requestsPrivateViewOnly, isValidWriteAction, writeActionLabel, PRIVATE_MOBILE_EVIDENCE, PRIVATE_MOBILE_WAIT, type MobileOptions, type MobileRequest, type MobileResult, type MobileWaitContext, type MobileWriteAction, type QueueSnapshot, type QueueTarget } from '../../mobile/runtime.ts';
 
-const SCENARIO_PACKAGE:Record<string,string>={nearby_restaurants:'com.sankuai.meituan',meituan_booking:'com.sankuai.meituan',meituan_queue:'com.sankuai.meituan',meituan_waima:'com.sankuai.meituan',
-  dianping_booking:'com.dianping.v1',taobao_water:'com.taobao.taobao',event_registration:'com.android.chrome'};
 import {LIVE_LOOKUP_SECONDS, singleAppLookup} from '../../mobile/live-budget.ts';
 export {LIVE_LOOKUP_SECONDS};
 const GUEST_APP_DENIED='这个邀请码不能使用该应用。需要的话请联系邀请你的人开通。';
@@ -165,7 +163,9 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
     );
     const screen = useMainScreen
       ? { virtualDisplay: false, ...(cp.mainScreenResume === true ? { mainScreenResume: true as const } : {}) }
-      : {};
+      : cp.followUpOf && opts.virtualDisplay && scenario === 'nearby_restaurants'
+        ? { requireVirtualDisplay: true }
+        : {};
     const liveLookup = !!tools.observeLiveLookup && !tools.guestTask && !writeAction && singleAppLookup(plan);
     const visionMode = cp.args?.visionMode === 'on_demand' || (cp.args?.visionMode !== 'always' && !writeAction && singleAppLookup(plan))
       ? { visionMode: 'on_demand' as const }

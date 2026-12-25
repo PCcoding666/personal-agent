@@ -337,12 +337,15 @@ export function applyRuntimeHealthGuard(
   }
   const goal = String(args.goal ?? event.text).trim() || event.text;
   const short = goal.replace(/\s+/g, ' ').slice(0, 24);
+  // 只在工作台记下系统自动改道前的只读手机任务，不把它作为网页工具的参数。
+  const fallback = event.source.startsWith('lab:') ? { mobileFallback: { title: decision.title, args } } : {};
   if (computerOk) {
     return {
       action: 'new_task',
       kind: 'computer_task',
       title: `云电脑：${short}`,
       args: { goal },
+      ...fallback,
       ack: `手机当前不可用（${reason}），已为你改用云电脑浏览器查询。`,
     };
   }
@@ -351,6 +354,7 @@ export function applyRuntimeHealthGuard(
     kind: 'public_lookup',
     title: `查询：${short}`,
     args: { query: goal },
+    ...fallback,
     ack: `手机当前不可用（${reason}），先为你改用公开网页检索。`,
   };
 }
