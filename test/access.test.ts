@@ -249,7 +249,8 @@ async function mobileFixture(config:Record<string,unknown>={approval:{auto:true}
  const calls:any[]=[];
  const run=async(r:any)=>{calls.push(r);
   if(runOverride)return runOverride(r);
-  if(r.mode==='take_ticket')return {status:'ticket_taken',summary:'美团已取号',artifactDir:'/fixture',steps:1,device:'fixture',model:'fixture',submitted:true};
+  if(r.mode==='take_ticket')return {status:'ticket_taken',summary:'美团已取号',artifactDir:'/fixture',steps:1,device:'fixture',model:'fixture',submitted:true,
+   ticket:{taken:true,restaurant:'陶陶居',partySize:4,number:'A23',ahead:3,shopVisible:true}};
   return {status:'preview_ready',summary:'已查询等位',artifactDir:'/fixture',steps:1,device:'fixture',model:'fixture',submitted:false,
    queue:{ready:true,status:'available',submitted:false,restaurant:'陶陶居',partySize:4,tableType:'中桌',peopleRange:[3,4],ahead:3,eta:null}};};
  const app=await setup(config,[builtinWorkerPlugin({defaultCwd:'/tmp',handoffDir:'/tmp',mobile:{enabled:true,device:'fixture-serial',run}} as any)]);
@@ -292,6 +293,7 @@ test('访客的排队任务只查询不取号；owner 的同样指示照旧取�
   await f.say(own,'帮我在陶陶居取个号','ticket-owner-001');
   const last:any=f.app.store.db.prepare("SELECT result FROM tasks ORDER BY rowid DESC LIMIT 1").get();
   assert.ok(!String(last.result??'').includes('访客'),'owner 的任务不受访客限制影响');
+  assert.match(last.result,/陶陶居.*4人.*A23/,'只有实际回执才能出现在用户的取号结果里');
   assert.deepEqual(f.calls.map(c=>c.mode),['preview','take_ticket'],'owner 的取号照旧执行');
  }finally{await f.close();}
 });

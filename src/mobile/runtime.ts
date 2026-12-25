@@ -105,7 +105,17 @@ export function publicWaimaTarget(target:unknown):MobileRequest['orderTarget']{
   return {product,quantity,privateDelivery:privateDelivery?true:undefined};
 }
 export interface QueueTarget { restaurant: string; partySize: number }
-export interface TicketSnapshot { taken: boolean; number: string | null; ahead: number | null; restaurant: string; partySize: number }
+export interface TicketSnapshot { taken: boolean; number: string | null; ahead: number | null; restaurant: string; partySize: number; shopVisible?: boolean }
+
+/** Both the subprocess and injected mobile runners must return the approved receipt. */
+export function validTicketReceipt(result: MobileResult, target?: QueueTarget): result is MobileResult & { ticket: TicketSnapshot & { number: string; shopVisible: true } } {
+  const receipt = result.ticket;
+  return !!target && result.status === 'ticket_taken' && result.submitted === true
+    && receipt?.taken === true && receipt.shopVisible === true
+    && receipt.restaurant === target.restaurant && receipt.partySize === target.partySize
+    && typeof receipt.number === 'string' && /^[A-Z]{0,2}[0-9]{1,4}$/.test(receipt.number)
+    && (receipt.ahead === null || (Number.isSafeInteger(receipt.ahead) && receipt.ahead >= 0));
+}
 export function normalizeBookingTarget(target:MobileRequest['bookingTarget'],goal:string,createdAt:string):MobileRequest['bookingTarget'] {
   if(!target)return target;
   const value={...target};
@@ -316,11 +326,16 @@ export async function runMobile(request: MobileRequest, progress?: (text: string
         const raw = JSON.parse(line.slice(10));
         const ticketRun=request.mode==='take_ticket';
         const commitRun=request.mode==='commit_action';
-        if (request.mode === 'preview' && (raw.submissionUncertain === true || (raw.submitted === true && !request.evalOpenWrites))) {
+        const queueReceipt = request.scenario === 'meituan_queue' && raw.ticket != null;
+        if (request.mode === 'preview' && (queueReceipt || raw.submissionUncertain === true || (raw.submitted === true && !request.evalOpenWrites))) {
           return reject(new PreviewSubmissionError(artifactDir, raw.submitted === true, raw.steps));
         }
+        // A busy device is retryable only when the runner has no receipt evidence.
+        if (queueReceipt && raw.deviceBusy === true) {
+          throw new Error('取号回执与执行状态不符，请核对美团排队记录，禁止自动重试。');
+        }
         if (!['preview_ready', 'incomplete', 'blocked', 'error', 'ready', 'waiting_user', ...(ticketRun?['ticket_taken']:[]), ...(commitRun?['action_completed']:[])].includes(raw.status) || typeof raw.submitted !== 'boolean' || (raw.submitted && !ticketRun && !commitRun && !request.evalOpenWrites) || typeof raw.summary !== 'string' || !Number.isInteger(raw.steps) || raw.steps < 0) throw new Error('执行端结果格式无效');
-        if (raw.status==='ticket_taken' && !(raw.submitted && raw.ticket?.taken===true && typeof raw.ticket.number==='string' && raw.ticket.restaurant===request.queueTarget!.restaurant && raw.ticket.partySize===request.queueTarget!.partySize)) throw new Error('取号结果缺少号码或门店证据，结果不明，请查看美团短信或App');
+        if (raw.status==='ticket_taken' && !validTicketReceipt(raw, request.queueTarget)) throw new Error('取号结果缺少号码或门店证据，结果不明，请查看美团短信或App');
         const privateWait=raw.waitReason==='private_input'||raw.waitReason==='private_review';
         const privateFilled=raw.privateOutcome==='filled'&&raw.status==='preview_ready'&&!raw.submitted;
         const summary=privateFilled?PRIVATE_MOBILE_FILLED:privateWait||onPrivateScreen?PRIVATE_MOBILE_WAIT:redact(raw.summary);

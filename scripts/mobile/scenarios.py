@@ -111,12 +111,14 @@ def app_matches(apps, name):
     return {}
 
 
-def visible_nodes(nodes):
+def visible_nodes(nodes, *, static_only=False):
     for node in nodes:
         if node.get('visible') is False or node.get('visibleToUser') is False or node.get('isVisibleToUser') is False or node.get('hidden') is True or node.get('offscreen') is True:
             continue
+        if static_only and (editable(node) or node.get('paPrivate')):
+            continue
         yield node
-        yield from visible_nodes(node.get('children') or [])
+        yield from visible_nodes(node.get('children') or [], static_only=static_only)
 
 
 def frame_size(page):
@@ -744,23 +746,101 @@ def _canonical(value):
     return re.sub(r'\s+','',str(value)).replace('（','(').replace('）',')')
 
 
+_TICKET_ACTIVE = re.compile(
+    r'(?:^|[\s,:!。])(?:您已?|已)?(?:取号成功|成功取号|排队成功|排队中|正在排队|等位中)'
+    r'(?=$|[\s,!。:]|您的号|[A-Z]\d)')
+_TICKET_INVALID = re.compile(
+    r'过号|过期|失效|作废|失败|已取消|取消成功|已结束|已完成|已就餐|已入座|未成功|未取号|'
+    r'未排队|未在排队|不在排队|暂停排队|取消取号|昨日|昨天|前天|历史(?:排队|取号|记录)|搜索建议|搜索历史')
+_TICKET_NUMBER = re.compile(
+    r'(?:(?:^|[\s,!。:])(?:'
+    r'(?:您的?(?:排队)?号(?:码)?|排队号(?:码)?|排号|号码)[:\s]*([A-Z]{0,2}[0-9]{1,4})(?:\s*号)?'
+    r'|取号成功[:\s]*([A-Z]{1,2}[0-9]{1,4})(?:\s*号)?)'
+    r'|(?:^|[\n,!。])([A-Z]{1,2}[0-9]{1,4})\s*号)'
+    r'(?!\s*(?:个?人|位|桌|分钟))(?=$|[\s,。!])')
+_TABLE_RANGE = re.compile(r'(\d+)\s*[-–~～至]\s*(\d+)\s*(?:人|位)')
+
+
+def _ticket_nodes(ui):
+    for node in visible_nodes(ui.elements, static_only=True):
+        if re.search(r'search|:id/default_text$', str(node.get('resourceId') or ''), re.I):
+            continue
+        if node.get('bounds'):
+            try:
+                x,y,r,b=map(int,node['bounds'].split(','))
+                if not (0 <= x < r <= getattr(ui,'screen_width',float('inf')) and
+                        0 <= y < b <= getattr(ui,'screen_height',float('inf'))):
+                    continue
+            except (ValueError, TypeError, AttributeError):
+                continue
+        yield node
+
+
+def _ticket_labels(ui):
+    """Only visible, static screen text can identify a shop or prove a receipt."""
+    return [unicodedata.normalize('NFKC', value) for node in _ticket_nodes(ui)
+            for key in ('text','contentDescription') if (value := str(node.get(key) or '').strip())]
+
+
+def _ticket_shop(ui, labels, restaurant):
+    package = (getattr(ui, 'phone_state', None) or {}).get('packageName')
+    names = {_canonical(label) for label in labels}
+    target = _canonical(unicodedata.normalize('NFKC', restaurant))
+    return bool(target and target in names and package in (None, 'com.sankuai.meituan')
+                and not any(re.fullmatch(r'.{1,60}店\)?', name)
+                            for name in names - {target, '切换门店', '查看门店', '进入门店'}))
+
+
+def _ticket_sizes(text):
+    # A table range such as 1–4人 is not a confirmation for four people.
+    text = _TABLE_RANGE.sub('', text)
+    return {int(m[1] or m[2]) for m in re.finditer(
+        r'人数\s*:?\s*(\d{1,2})(?!\d)|(?<!\d)(\d{1,2})\s*(?:个?人|位)', text)}
+
+
+def _ticket_numbers(text):
+    # The counter currently being served is not the user's ticket, even across nodes.
+    text = re.sub(r'(?:当前号码|叫号|叫到)[:\s]*[A-Z]{0,2}\d+\s*号?', '', text)
+    return {m[1] or m[2] or m[3] for m in _TICKET_NUMBER.finditer(text)}
+
+
+def _ticket_party_matches(text, party):
+    if type(party) is not int or not 1 <= party <= 30:
+        return False
+    sizes = _ticket_sizes(text)
+    ranges = _TABLE_RANGE.findall(text)
+    return (not sizes or sizes == {party}) and all(int(lo) <= party <= int(hi) for lo, hi in ranges)
+
+
 def _clickable_with_label(ui, allowed):
     hits=[]
-    for n in visible_nodes(ui.elements):
+    for n in _ticket_nodes(ui):
         label=own_label(n).strip()
-        if label in allowed and n.get('enabled',True) is not False and not editable(n):
+        if (label in allowed and n.get('enabled') is not False and n.get('clickable') is not False
+                and n.get('isClickable') is not False and n.get('labelKnown') is not False
+                and not n.get('tapBlockers') and not str(n.get('guardLabel') or '').replace(label, '').strip()):
             hits.append(n)
     return hits
 
 
 def _ticket_page_guard(ui, target):
-    text=' '.join(own_label(n) for n in visible_nodes(ui.elements))
-    barrier=queue_barrier_reason(text,ui.elements)
+    from policy import DEPOSIT_OR_FEE_BLOCK, labels as control_labels
+    from preview_guard import compact
+    all_text=' '.join(control_labels(n) for n in ui.elements)
+    barrier=queue_barrier_reason(all_text,ui.elements)
     if barrier: raise ValueError(barrier+': 页面要求人工验证、手机号或付费，停止取号')
-    if re.search(DISTANCE_LIMIT,text): raise ValueError('美团当前不允许取号（距离限制、未开放或已结束），停止取号')
+    normalized = compact(all_text)
+    if (DEPOSIT_OR_FEE_BLOCK.search(normalized) or re.search(r'支付|付款|买单|下单|提交订单', normalized)
+            or re.search(r'\bpay\b', all_text, re.I)):
+        raise ValueError('payment_required: 页面涉及付款或订单，停止取号')
+    if re.search(DISTANCE_LIMIT,all_text): raise ValueError('美团当前不允许取号（距离限制、未开放或已结束），停止取号')
+    labels = _ticket_labels(ui)
+    text = '\n'.join(label for label in labels if label != '过号规则')
     restaurant=(target or {}).get('restaurant') or ''
-    if not restaurant or not any(_canonical(own_label(n))==_canonical(restaurant) for n in visible_nodes(ui.elements)):
+    if not _ticket_shop(ui, labels, restaurant):
         raise ValueError('当前页面未显示目标门店全称，不能取号')
+    if _ticket_numbers(text) or _TICKET_INVALID.search(text) or _TICKET_ACTIVE.search(text):
+        raise ValueError('页面已有号码或取号状态不明，不允许取号或再次确认')
     return text
 
 
@@ -784,9 +864,21 @@ def check_ticket_navigation(node, ui, target=None):
 
 def ticket_button(ui, target):
     """The single ticket button on the approved shop's queue page, or ValueError."""
-    _ticket_page_guard(ui,target)
+    text = _ticket_page_guard(ui,target)
     hits=_clickable_with_label(ui,TICKET_LABELS-{'确认取号'})
     if len(hits)!=1: raise ValueError(f'页面上取号按钮不唯一或不存在（找到{len(hits)}个），不能取号')
+    # Mixed table options need an explicit selection. An unselected matching
+    # range cannot override a different selected table.
+    selected = []
+    for node in _ticket_nodes(ui):
+        if any(node.get(k) is True for k in ('selected', 'checked', 'isSelected', 'isChecked')):
+            label = unicodedata.normalize('NFKC', own_label(node))
+            if _ticket_sizes(label) or _TABLE_RANGE.search(label):
+                selected.append(label)
+    if selected:
+        text = '\n'.join(selected + [line for line in text.splitlines() if '人数' in line])
+    if not (_ticket_sizes(text) or _TABLE_RANGE.search(text)) or not _ticket_party_matches(text, target.get('partySize')):
+        raise ValueError('页面未核实目标人数，不允许取号')
     return hits[0]
 
 
@@ -794,7 +886,8 @@ def confirm_button(ui, target):
     """A confirmation dialog after the first ticket press; must name the approved party size."""
     text=_ticket_page_guard(ui,target)
     party=(target or {}).get('partySize')
-    if '取号' not in text or not re.search(rf'(?<!\d){party}\s*(?:人|位)',text):
+    if (not re.search(r'(?:确认|确定|是否)取号|取号确认', text)
+            or _ticket_sizes(text) != {party} or not _ticket_party_matches(text, party)):
         raise ValueError('确认弹窗没有显示取号及目标人数，不能确认')
     hits=_clickable_with_label(ui,CONFIRM_LABELS)
     if len(hits)!=1: raise ValueError(f'确认按钮不唯一或不存在（找到{len(hits)}个），不能确认')
@@ -802,15 +895,18 @@ def confirm_button(ui, target):
 
 
 def ticket_evidence(ui, target):
-    """Read the number shown after taking a ticket. Never infers a number that is not on screen."""
-    labels=[own_label(n).strip() for n in visible_nodes(ui.elements) if own_label(n).strip()]
-    text='\n'.join(labels)
+    """Read one active receipt. The caller must also prove a new, acknowledged press."""
+    labels=_ticket_labels(ui)
+    text='\n'.join(label for label in labels if label not in {'过号规则', '取消取号'})
     restaurant=(target or {}).get('restaurant') or ''
     result=dict(taken=False,number=None,ahead=None,restaurant=restaurant,partySize=(target or {}).get('partySize'),
-                shopVisible=any(_canonical(l)==_canonical(restaurant) for l in labels))
-    number=re.search(r'(?:排队号|排号|号码|您的号|取号成功)[:：\s]*([A-Z]{0,2}\d{1,4})',text) or re.search(r'(?<![A-Za-z0-9])([A-Z]{1,2}\d{1,4})\s*号',text)
+                shopVisible=_ticket_shop(ui, labels, restaurant))
+    numbers=_ticket_numbers(text)
     ahead=re.search(r'(?:前面|还需等待|等待|前方)\s*(\d+)\s*桌',text)
-    if number: result['number']=number.group(1)
+    if len(numbers)==1: result['number']=numbers.pop()
     if ahead: result['ahead']=int(ahead.group(1))
-    result['taken']=bool(result['number'] and result['shopVisible'] and re.search(r'取号成功|排队中|您的号|排队号|我的排队|过号',text))
+    party=result['partySize']
+    result['taken']=bool(result['number'] and result['shopVisible'] and _ticket_party_matches(text, party)
+                         and _TICKET_ACTIVE.search(text)
+                         and not _TICKET_INVALID.search(text) and not queue_barrier_reason(text,ui.elements))
     return result

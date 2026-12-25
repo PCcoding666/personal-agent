@@ -40,6 +40,12 @@ class TicketButtonTests(unittest.TestCase):
         page=ui('海底捞火锅(南山茂业店)',node('取号',1,enabled=False))
         with self.assertRaises(ValueError): s.ticket_button(page,TARGET)
 
+    def test_static_ticket_label_is_not_a_button_and_free_notifications_are_not_payment(self):
+        page=ui(TARGET['restaurant'], '4人', dict(node('取号', 2), clickable=False))
+        with self.assertRaises(ValueError): s.ticket_button(page,TARGET)
+        page=ui(TARGET['restaurant'], '4人', '叫号时发送短信提醒', '过号规则', '立即取号')
+        self.assertEqual(s.ticket_button(page,TARGET)['text'], '立即取号')
+
     def test_confirm_requires_party_size_on_dialog(self):
         ok=ui('海底捞火锅(南山茂业店)','确认取号？','用餐人数 4人','确认','再想想')
         self.assertEqual(s.confirm_button(ok,TARGET)['text'],'确认')
@@ -61,6 +67,48 @@ class TicketNavigationTests(unittest.TestCase):
 
 
 class TicketEvidenceTests(unittest.TestCase):
+    def test_qualified_alternate_receipts_do_not_confuse_size_or_wait_with_number(self):
+        for receipt, number in ((('取号成功', '4人', 'B20号'), 'B20'),
+                                (('排队中', '您的号：B08'), 'B08'),
+                                (('排队成功', '排队号码', '021', '用餐人数 4位'), '021'),
+                                (('取号成功！您的排队号：A23', '取消排队'), 'A23'),
+                                (('取号成功', '您的号：B08', '取消取号', '过号规则', '切换门店'), 'B08')):
+            with self.subTest(receipt=receipt):
+                ev=s.ticket_evidence(ui(TARGET['restaurant'], *receipt), TARGET)
+                self.assertTrue(ev['taken'])
+                self.assertEqual(ev['number'], number)
+
+    def test_rejects_contradictions_and_numbers_not_bound_to_a_receipt(self):
+        for row in (('取号成功', '昨日已过号', '排队号 A23'), ('取号失败', '排队号 A23'),
+                    ('取号成功', '排队已取消', 'A23号'), ('取号成功', '6人', 'B20号'),
+                    ('取号成功', '用餐人数：6', 'B20号'), ('我的排队', '排队号 A23'),
+                    ('未取号成功', 'A23号'), ('排队中', '排队号 A12345'), ('取号成功', '4人'),
+                    ('取号成功', '当前叫号 A23号'), ('排队中', '您的号 A23', '您的号：B08'),
+                    ('海底捞火锅(其他店)', '取号成功', 'A23号'),
+                    ('排队中', node('排队号 A23', 8, editable=True)),
+                    (node('取号成功', 8, editable=True), 'A23号'),
+                    ('取号成功', node('A23号', 8, offscreen=True))):
+            with self.subTest(row=row):
+                self.assertFalse(s.ticket_evidence(ui(TARGET['restaurant'], *row), TARGET)['taken'])
+        edit=node(TARGET['restaurant'], 0, className='EditText')
+        self.assertFalse(s.ticket_evidence(ui(edit, '取号成功', 'A23号'), TARGET)['taken'])
+
+    def test_ticket_and_confirmation_reject_old_or_contradictory_state(self):
+        for row in (('我的排队', '排队号 A23'), ('取号失败', 'A23号'), ('用餐人数6人',),
+                    ('用餐人数4人', '取号需付款 5 元')):
+            with self.subTest(row=row), self.assertRaises(ValueError):
+                s.ticket_button(ui(TARGET['restaurant'], *row, '立即取号'), TARGET)
+        for row in (('确认取号？', '1-4人'), ('确认取号？', '4人', '6人'), ('取消取号？', '4人')):
+            with self.subTest(row=row), self.assertRaises(ValueError):
+                s.confirm_button(ui(TARGET['restaurant'], *row, '确定'), TARGET)
+
+    def test_numeric_context_and_unverified_status_are_not_receipts(self):
+        for row in (('取号成功', '4 人'), ('取号成功', '4', '人'), ('取号成功', '前面 3 桌'),
+                    ('取号成功', '当前号码：A23'), ('取号成功了吗？', '排队号 A23'),
+                    ('取号成功', '5-8人', 'B08号'), ('您没有取号成功', '排队号 A23')):
+            with self.subTest(row=row):
+                self.assertFalse(s.ticket_evidence(ui(TARGET['restaurant'], *row), TARGET)['taken'])
+
     def test_reads_visible_number(self):
         ev=s.ticket_evidence(ui('海底捞火锅(南山茂业店)','取号成功','A23号','前面12桌'),TARGET)
         self.assertTrue(ev['taken']); self.assertEqual(ev['number'],'A23'); self.assertEqual(ev['ahead'],12)

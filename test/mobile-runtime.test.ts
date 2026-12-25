@@ -131,6 +131,29 @@ test('queue cannot start without an explicit valid shop target', async () => {
   await assert.rejects(runMobile({enabled:true,device:'fixture',python:'/unused',model:'fixture',apiBase:'https://example.invalid',apiKeyEnv:'NO_KEY',maxSteps:3,timeoutSec:10,artifactsDir:'/unused',goal:'查等位',mode:'preview',scenario:'meituan_queue'} as any),/门店/);
 });
 
+test('queue receipt cannot be discarded by a conflicting device-busy result', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pa-queue-busy-'));
+  const exe = join(root, 'fixture');
+  const request = { enabled:true, device:'fixture', python:exe, model:'fixture', apiBase:'https://example.invalid',
+    apiKeyEnv:'NO_KEY', maxSteps:3, timeoutSec:10, artifactsDir:root, goal:'fixture',
+    scenario:'meituan_queue' as const, queueTarget:{restaurant:'甲店', partySize:4} };
+  const fixture = (extra: object) => {
+    const raw = {status:'error', deviceBusy:true, steps:0, submitted:false, summary:'busy', ...extra};
+    writeFileSync(exe, `#!${process.execPath}
+process.stdin.resume();
+console.log('PA_RESULT ' + JSON.stringify(${JSON.stringify(raw)}));
+`, { mode:0o700 });
+  };
+  try {
+    fixture({});
+    assert.equal((await runMobile({...request, mode:'take_ticket'})).status, 'device_busy');
+    fixture({ticket:{...request.queueTarget, taken:true, number:'A23', ahead:null}});
+    for (const mode of ['take_ticket','preview'] as const) {
+      await assert.rejects(runMobile({...request, mode}), /核对/);
+    }
+  } finally { rmSync(root, { recursive:true, force:true }); }
+});
+
 test('queue CLI accepts free goal plus explicit shop and party flags', async () => {
   const runtime=await import('../src/mobile/runtime.ts');
   const parse=(runtime as any).parseQueueArgs;

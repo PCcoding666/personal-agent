@@ -5,7 +5,7 @@ import { existsSync, readdirSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import type { WorkerTools } from '../../core/plugin.ts';
 import type { Task, WorkerOutcome } from '../../core/types.ts';
-import { runMobile, formatMobileResult, normalizeQueueTarget, normalizeBookingTarget, validAndroidPackage, validAppName, validQueueSnapshot, noWaitAnswer, publicWaimaTarget, requestsPrivateViewOnly, isValidWriteAction, writeActionLabel, PRIVATE_MOBILE_EVIDENCE, PRIVATE_MOBILE_WAIT, type MobileOptions, type MobileRequest, type MobileResult, type MobileWaitContext, type MobileWriteAction, type QueueSnapshot, type QueueTarget } from '../../mobile/runtime.ts';
+import { runMobile, formatMobileResult, normalizeQueueTarget, normalizeBookingTarget, validAndroidPackage, validAppName, validQueueSnapshot, validTicketReceipt, noWaitAnswer, publicWaimaTarget, requestsPrivateViewOnly, isValidWriteAction, writeActionLabel, PRIVATE_MOBILE_EVIDENCE, PRIVATE_MOBILE_WAIT, type MobileOptions, type MobileRequest, type MobileResult, type MobileWaitContext, type MobileWriteAction, type QueueSnapshot, type QueueTarget } from '../../mobile/runtime.ts';
 
 const SCENARIO_PACKAGE:Record<string,string>={nearby_restaurants:'com.sankuai.meituan',meituan_booking:'com.sankuai.meituan',meituan_queue:'com.sankuai.meituan',meituan_waima:'com.sankuai.meituan',
   dianping_booking:'com.dianping.v1',taobao_water:'com.taobao.taobao',event_registration:'com.android.chrome'};
@@ -150,6 +150,9 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
     const screen = cp.screenResumeAttempt && scenario==='nearby_restaurants' ? {virtualDisplay:false} : {};
     const result = await (opts.run ?? ((r) => runMobile(r, tools.log)))({ ...opts, ...plan, ...privateRun, ...screen, traceId: cp.traceId, requestId });
     tools.reportHealth?.('phone', true);
+    if (queueTarget && (result.status === 'ticket_taken' || result.ticket != null || result.submitted !== false)) {
+      return { status:'failed', outcome:'unknown', traceStatus:'incomplete', error:'只读查询出现取号信号，请核对美团排队记录，不会自动重试。' };
+    }
     if (result.status==='device_busy') {
       tools.actions.retryUnstarted(action.id);
       return {status:'waiting_device',checkpoint:cp};
@@ -224,6 +227,9 @@ export async function mobileTask(task: Task, cp: any, tools: WorkerTools, opts: 
 /** Consent is the user's explicit takeTicket request itself: preview-verified, single-shot, and an unknown result is never auto-retried (no separate confirmation card). */
 async function ticketPhase(cp: any, tools: WorkerTools, opts: MobileOptions, goal: string, queueTarget: QueueTarget, requestId?: string): Promise<WorkerOutcome> {
   const q=cp.queuePreview as QueueSnapshot;
+  if (!validQueueSnapshot(q,queueTarget) || q.ticketAvailability==='distance_limited') {
+    return { status:'failed', traceStatus:'incomplete', error:'取号前未能核实目标门店和人数，未操作。' };
+  }
   const plan = { goal, device: opts.device, mode: 'take_ticket' as const, scenario: 'meituan_queue' as const, queueTarget, tableType: q.tableType, peopleRange: q.peopleRange };
   const describe=`${q.restaurant}｜${q.partySize}人｜${q.tableType}（${q.peopleRange?.join('-')}人）｜刚才查到前面${q.ahead}桌，预计等待${q.eta ?? '未知'}`;
   tools.log(`取号：${describe}`);
@@ -233,15 +239,23 @@ async function ticketPhase(cp: any, tools: WorkerTools, opts: MobileOptions, goa
   tools.actions.markUnknown(action.id);
   try {
     const result = await (opts.run ?? ((r) => runMobile(r, tools.log)))({ ...opts, ...plan, privateContext:tools.mobilePrivateContext, signal:tools.mobileSignal, ...(tools.guestTask?{allowedPackages:tools.guestApps??[]}:{}), traceId: cp.traceId, requestId });
-    if (result.status==='device_busy') {
+    if (result.status==='device_busy' && result.submitted===false && result.steps===0 && !result.ticket) {
       tools.actions.retryUnstarted(action.id);
       return {status:'waiting_device',checkpoint:cp};
     }
     result.scenario='meituan_queue';
+    if (validTicketReceipt(result, queueTarget)) {
+      const t = result.ticket;
+      // Only render the checked receipt, even if the runner's free text quotes a prior number.
+      const summary = `美团已取号：${t.restaurant}（${t.partySize}人），号码${t.number}${t.ahead === null ? '' : `，前面${t.ahead}桌`}。以美团短信或App中的排队记录为准。`;
+      tools.actions.commit(action.id, summary);
+      return { status: 'done', summary };
+    }
+    // A contradictory result must stay unknown. Never retry it as an unstarted action.
+    if (result.submitted!==false || result.status==='ticket_taken' || result.status==='device_busy' || result.ticket?.taken) {
+      return {status:'failed', outcome:'unknown', traceStatus:'incomplete', error:'取号结果不明，请查看美团短信或 App 里的排队记录。不会自动重试或取消。'};
+    }
     const summary = formatMobileResult(result, false);
-    if (result.status === 'ticket_taken') { tools.actions.commit(action.id, summary); return { status: 'done', summary }; }
-    // Pressed without a readable number: stays unknown so nothing ever retries it.
-    if (result.submitted) return {status:'failed', outcome:'unknown', traceStatus:'incomplete', error:summary};
     tools.actions.fail(action.id, summary);
     return { status: 'failed', error: summary, traceStatus: result.status==='blocked'?'blocked':'incomplete' };
   } catch (e) {

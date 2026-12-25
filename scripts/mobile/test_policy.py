@@ -178,6 +178,33 @@ class ReadOnlyTransactionTests(unittest.TestCase):
 
 
 class GenericOverlayAndWritePolicyTests(unittest.TestCase):
+    def test_transaction_intent_overrides_length_and_misleading_search_ids(self):
+        for text in ('立即支付并提交订单', '支付并确认本次订单', '点击确认提交本次订单',
+                     '点击立即支\u200b 付并确认订单 ¥42', 'Confirm payment and place order',
+                     '同意条款并支付商品费用', '支付订单并自动领取优惠券'):
+            with self.subTest(text=text):
+                self.assertTrue(policy.protected_text(text))
+                button = dict(text=text, resourceId='shop:id/search_btn', className='Button')
+                self.assertTrue(policy.protected_control(button))
+                self.assertIsNone(policy.rebind_similar_target(button, [dict(button, bounds='2,2,8,8')]))
+
+    def test_transaction_labels_remain_scoped_to_their_control(self):
+        pay = dict(text='立即支付并提交订单', bounds='10,50,100,90')
+        page = [dict(bounds='0,0,100,500', guardLabel='搜索 立即支付并提交订单',
+                     children=[dict(text='搜索', bounds='10,10,100,40'), pay])]
+        self.assertTrue(policy.protected_under(page, 20, 60))
+        self.assertFalse(policy.protected_under(page, 20, 15))
+        flat = [dict(page[0], clickable=False, children=[]), *page[0]['children']]
+        self.assertFalse(policy.protected_under(flat, 20, 15))
+        self.assertTrue(policy.protected_control(dict(text='确认', guardLabel=pay['text'])))
+        self.assertTrue(policy.protected_control(dict(clickable=False, children=[dict(text='立即支付', bounds='1,1,9,9')])))
+        self.assertTrue(policy.protected_control(dict(clickable=True, children=[
+            dict(text='会员专享八折优惠'), dict(text='立即支付并提交订单')])))
+        for n in (dict(text=pay['text'], editable=True), dict(text='搜索支付记录'),
+                  dict(text='查看付款方式和订单详情'), dict(text='手机支架 2万人已付款')):
+            with self.subTest(node=n):
+                self.assertFalse(policy.protected_control(n))
+
     def test_classify_interrupt_overlay_distinguishes_promo_dismiss_and_hard_login_wall(self):
         promo_ui = SimpleNamespace(
             phone_state={'packageName': 'ctrip.android.view', 'activityName': 'MainActivity'},

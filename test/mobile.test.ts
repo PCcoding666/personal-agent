@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { setup, dm } from './helpers.ts';
 import { builtinWorkerPlugin } from '../src/plugins/workers/builtin.ts';
+import { mobileTask } from '../src/plugins/workers/mobile.ts';
 import { KeywordRouter, parseDecision } from '../src/router/router.ts';
 
 test('验证码保存为等待人工，明确完成后继续同一只读任务并单独记录等待',async()=>{
@@ -99,12 +100,63 @@ test('queue worker preserves target and never reports a number obtained', async 
 const SHOP='海底捞(后海店)';
 const preview=(extra:any={})=>({status:'preview_ready',summary:'只读查询',artifactDir:'/fixture',steps:1,device:'fixture',model:'fixture',submitted:false,scenario:'meituan_queue',queue:{ready:true,status:'available',restaurant:SHOP,partySize:4,tableType:'小桌',peopleRange:[1,4],ahead:5,eta:'30分钟',submitted:false,...extra}});
 
+test('取号回执必须与本次按键、门店和人数一致，不能提交旧号码或重试', async () => {
+  const target = { restaurant: SHOP, partySize: 4 };
+  const ticket = { ...target, taken: true, number: 'B08', ahead: 1, shopVisible: true };
+  const receipt = { status: 'ticket_taken', submitted: true, ticket, summary: '已取号，号码A23', steps: 2 };
+  for (const change of [
+    { submitted: false }, { ticket: null }, { ticket: { ...ticket, taken: false } },
+    { ticket: { ...ticket, restaurant: '乙店' } }, { ticket: { ...ticket, partySize: 6 } },
+    { ticket: { ...ticket, shopVisible: false } }, { ticket: { ...ticket, shopVisible: undefined } }, { ticket: { ...ticket, ahead: -1 } },
+    { ticket: { ...ticket, number: '' } }, { ticket: { ...ticket, number: '6人' } },
+    { ticket: { ...ticket, number: 'A12345' } }, { status: 'incomplete' }, { status: 'device_busy' }, {},
+  ]) {
+    const cp = { args: { scenario: 'meituan_queue', takeTicket: true, queueTarget: target }, queuePreview: preview().queue };
+    let calls = 0;
+    const action = { id: 'one', state: 'prepared', result: '' };
+    const tools = { log: () => {}, actions: {
+      prepare: () => action,
+      markUnknown: () => { action.state = 'unknown'; },
+      commit: (_id: string, summary: string) => { action.state = 'committed'; action.result = summary; },
+      retryUnstarted: () => { action.state = 'prepared'; },
+    }};
+    const opts = { enabled: true, device: 'fixture', run: async () => { calls++; return { ...receipt, ...change }; } };
+    const invoke = () => mobileTask({} as any, cp, tools as any, opts as any);
+    const result = await invoke();
+    if (Object.keys(change).length) {
+      assert.equal(result.status, 'failed', JSON.stringify(change));
+      assert.equal(action.state, 'unknown');
+      assert.doesNotMatch(JSON.stringify(result), /已取号|A23/);
+      assert.equal((await invoke()).status, 'failed');
+    } else {
+      assert.equal(result.status, 'done');
+      assert.match(action.result, /B08/);
+      assert.doesNotMatch(action.result, /A23/);
+    }
+    assert.equal(calls, 1);
+  }
+});
+
+test('等位预览不能把旧取号回执转述为本次成功', async () => {
+  const target = { restaurant: SHOP, partySize: 4 };
+  const receipt = { status: 'ticket_taken', submitted: true, ticket: { ...target, taken: true, number: 'A23', ahead: 2 },
+    summary: '已取号，号码A23', steps: 2 };
+  const cp = { args: { scenario: 'meituan_queue', queueTarget: target } };
+  const tools = { autoApprove: () => true, actions: {
+    prepare: () => ({ id: 'one', state: 'prepared' }), markUnknown: () => {}, fail: () => {},
+  }};
+  const opts = { enabled: true, device: 'fixture', run: async () => receipt };
+  const result = await mobileTask({} as any, cp, tools as any, opts as any);
+  assert.equal(result.status, 'failed');
+  assert.doesNotMatch(JSON.stringify(result), /已取号|A23/);
+});
+
 test('取号请求先只读核对，然后直接取号，不再单独确认', async () => {
   const calls:any[]=[];
   const app=await setup({approval:{auto:true}},[builtinWorkerPlugin({defaultCwd:'/tmp',handoffDir:'/tmp/pa-handoffs',mobile:{enabled:true,device:'fixture',run:async(req:any)=>{
     calls.push(req);
     if(req.mode==='preview') return preview();
-    return {status:'ticket_taken',summary:`已在美团为${SHOP}取号（4人），号码A23。`,artifactDir:'/fixture',steps:3,device:'fixture',model:'fixture',submitted:true,scenario:'meituan_queue',ticket:{taken:true,number:'A23',ahead:5,restaurant:SHOP,partySize:4}};
+    return {status:'ticket_taken',summary:`已在美团为${SHOP}取号（4人），号码A23。`,artifactDir:'/fixture',steps:3,device:'fixture',model:'fixture',submitted:true,scenario:'meituan_queue',ticket:{taken:true,number:'A23',ahead:5,restaurant:SHOP,partySize:4,shopVisible:true}};
   }}} as any)]);
   try {
     await app.control.ingest(dm(`美团帮我取个号，门店：${SHOP}，4个人`));
