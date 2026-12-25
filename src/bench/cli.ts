@@ -25,7 +25,7 @@ export const BENCH_HELP = `用法：
       --open-writes 评测放行：允许题目自身的写入（发送/关注/加购/下单不付款/改设置），仍禁止实际付款、叫车、抢票、注销。
       api-sim suite（runner=api-sim，如 benchmarks/life/miu-23）无需设备：--judge/--sim 覆盖裁判与用户模拟器模型
       （上游默认 gpt-6.2-sol，换模型则与公开榜不可比），--effort 思考强度。评分自动写入（rule/llm grader）。
-  pa bench verify <运行> [--json] [--write]  离线复核四道只读题，--write 仅补写有结论且未评的尝试
+  pa bench verify <运行> [--json] [--write]  离线复核题集只读规则题，--write 仅补写有结论且未评的尝试
   pa bench pending <运行> [--json]          列出待评分的尝试：题面、验收条件、实际回复、证据目录
   pa bench grade <运行> --file 评分.json     批量写入评分（JSON 数组或 JSONL）
   pa bench grade <运行> <题号> --operation passed --answer failed --reason 理由 --evidence final-ui.json,result.json

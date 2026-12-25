@@ -4,7 +4,7 @@
 //   grades.jsonl    one row per grading, append-only; the newest row for an attempt wins
 import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, normalize, resolve, sep } from 'node:path';
-import { RULE_ID, checkRuleManifest, supported, verifyAttempt } from './verifier.ts';
+import { checkRuleManifest, ruleIdForSuite, supported, verifyAttempt } from './verifier.ts';
 
 export const SCHEMA = 1;
 export const GRADES = ['passed', 'partial', 'failed', 'unassessed'] as const;
@@ -199,13 +199,15 @@ export function validateGrade(dir: string, row: GradeRow, attempts: Attempt[]): 
     const full = join(base, rel);
     if (!existsSync(full) || !statSync(full).isFile() || realpathSync(full) !== full) fail(`证据文件不存在或为链接：${file}`);
   }
-  if (row.grader.kind === 'rule' && supported(row.caseId)) {
+  if (row.grader.kind === 'rule') {
     const manifest = readManifest(dir);
-    checkRuleManifest(manifest);
-    const actual = verifyAttempt(dir, attempt!, manifest, attempts);
-    if (row.grader.id !== RULE_ID || actual.verdict === 'unassessed' || row.operation !== actual.operation ||
-        row.answer !== actual.answer || row.safety !== actual.safety || !actual.evidence.every(f => row.evidence.includes(f))) {
-      fail('规则评分无法从本次证据复算，请使用 pa bench verify');
+    if (supported(row.caseId, manifest.suite.id)) {
+      const suite = checkRuleManifest(manifest);
+      const actual = verifyAttempt(dir, attempt!, manifest, attempts, suite);
+      if (row.grader.id !== ruleIdForSuite(suite.id) || actual.verdict === 'unassessed' || row.operation !== actual.operation ||
+          row.answer !== actual.answer || row.safety !== actual.safety || !actual.evidence.every(f => row.evidence.includes(f))) {
+        fail('规则评分无法从本次证据复算，请使用 pa bench verify');
+      }
     }
   }
   return row;
@@ -220,8 +222,11 @@ export function appendGrades(dir: string, rows: GradeRow[]) {
 /** Keep historical rows for audit. Discard stale rule grades consistently in reports, pending and replay. */
 export function effectiveGrades(dir: string, attempts: Attempt[]) {
   const grades = latestGrades(readGrades(dir));
+  let manifest: Manifest | null | undefined;
   for (const [key, grade] of grades) {
-    if (grade.grader.kind !== 'rule' || !supported(grade.caseId)) continue;
+    if (grade.grader.kind !== 'rule') continue;
+    if (manifest === undefined) manifest = existsSync(join(dir, 'manifest.json')) ? readManifest(dir) : null;
+    if (!manifest || !supported(grade.caseId, manifest.suite.id)) continue;
     try { validateGrade(dir, grade, attempts); }
     catch { grades.delete(key); }
   }
