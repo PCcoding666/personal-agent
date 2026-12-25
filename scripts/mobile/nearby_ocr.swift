@@ -3,6 +3,9 @@ import Foundation
 import Vision
 
 let request = VNRecognizeTextRequest()
+// Avoid per-binary ANECompilerService AOT stalls on compiled macOS binaries while preserving zh-Hans/en-US accuracy.
+request.revision = 2
+request.usesCPUOnly = true
 request.recognitionLevel = .accurate
 request.recognitionLanguages = ["zh-Hans", "en-US"]
 request.usesLanguageCorrection = false

@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import sys
 
+from local_ocr import OcrError, OcrResult, recognize, recognize_result
 from mobile_trace import DeviceLinkLost, HumanVerification, ScreenUnlockWait
 from portal_availability import PortalReadFailure, SystemCovered, TransitionalTree, WrongApp, read_ui, wireless_driver
 from scenarios import visible_nodes, frame_size
@@ -308,25 +309,6 @@ def save_frame(screenshot, path, stage, node, nodes, size):
         output.paste(source.crop(region), region[:2])
         output.save(path,'PNG')
         return True
-
-
-async def recognize(path):
-    if sys.platform != 'darwin':
-        return []
-    # Do not transmit store listings or other screen contents to an OCR provider.
-    proc = await asyncio.create_subprocess_exec('/usr/bin/swift',str(Path(__file__).with_name('nearby_ocr.swift')),
-                                               str(path),stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.DEVNULL)
-    try:
-        out,_ = await asyncio.wait_for(proc.communicate(), 15)
-    except TimeoutError:
-        if proc.returncode is None: proc.kill()
-        await proc.wait()
-        return []
-    except asyncio.CancelledError:
-        if proc.returncode is None: proc.kill()
-        await proc.wait()
-        raise
-    return json.loads(out) if proc.returncode == 0 and out else []
 
 
 async def search_nearby(driver, req, trace, latch):

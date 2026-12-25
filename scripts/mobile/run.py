@@ -16,6 +16,7 @@ from typing import ClassVar
 from contextlib import nullcontext
 from portal_availability import (install_guarded_http_reader, read_ui, require_unlocked, screen_lock_state,
                                  validate_tree, validate_visible_tree, ScreenUnlockWait, TransitionalTree)
+from local_ocr import OcrError, OcrResult, recognize_result
 from mobile_trace import Trajectory, reason_code, PolicyRejection, HumanVerification, ManualTakeover, DeviceConnectionError, DeviceLinkLost, is_connection_error, error_cause_chain
 from private_input import PrivateInput, PrivateHandoff
 from mobile_transport import choose_adb
@@ -30,7 +31,7 @@ from preview_plan import PreviewPlan, query_stages
 from policy import (APP_PRIVACY_CONSENT_INSTRUCTION, BUTTON_LABEL_MAX, GENERIC_PROTECTED,
                     EVAL_OPEN_BLOCK, EVAL_OPEN_DEPOSIT, EVAL_OPEN_REFUSAL,
                     HARD_PAYMENT_BLOCK, PRICE_OR_COUNT, PROTECTED, PROTECTED_REFUSAL,
-                    SALES_COUNT, VALID_WRITE_ACTIONS, app_consent_action,
+                    SALES_COUNT, VALID_WRITE_ACTIONS, WECHAT_SEND_HARD_BLOCK, app_consent_action,
                     assert_same_target, check_search_target, check_target,
                     classify_interrupt_overlay, flatten, is_app_privacy_consent,
                     is_write_commit_control, labels, landed_on_product_detail, node_box,
@@ -436,6 +437,16 @@ def check_ocr_tap(target, rows, elements, write_action=None, page_text='', eval_
         if EVAL_OPEN_DEPOSIT.search(str(page_text or '')) and re.search(r'提交|下单|立即购买|确认订单|确定|确认', raw):
             raise PolicyRejection(f'页面涉及定金/押金，评测放行模式不提交「{raw[:20]}」。')
         return cx, cy
+    if write_action == 'send_wechat_message':
+        for raw_text in [str(target.get('text') or ''), *(str(d or '') for d in drawn)]:
+            if raw_text and WECHAT_SEND_HARD_BLOCK.search(raw_text):
+                _, reason = write_action_allowed({'text': raw_text}, write_action, page_text)
+                raise PolicyRejection(reason)
+    elif write_action:
+        for raw_text in [str(target.get('text') or ''), *(str(d or '') for d in drawn)]:
+            if raw_text and HARD_PAYMENT_BLOCK.search(raw_text):
+                _, reason = write_action_allowed({'text': raw_text}, write_action, page_text)
+                raise PolicyRejection(reason)
     if label:
         if write_action:
             actual_text = str(target.get('text') or '').strip()
@@ -452,20 +463,114 @@ async def ocr_tap_point(png, text, after, elements, private=False, write_action=
     """Read the screenshot on this Mac and return (target, rows, x, y), or refuse. Private pages are never read."""
     if private:
         raise PrivateHandoff('私密页面不做文字识别点击，请在手机上核对后继续。')
-    rows = await ocr_screen(png)
+    try:
+        rows = await ocr_screen(png)
+    except TimeoutError:
+        raise PolicyRejection('本机文字识别超时，无法核对点击目标；已拒绝点击，请在手机上人工确认。') from None
+    except OcrError as exc:
+        raise PolicyRejection(f'本机文字识别失败（{exc.reason}），无法核对点击目标；已拒绝点击，请在手机上人工确认。') from None
     target = pick_ocr_target(rows, text, after)
     x, y = check_ocr_tap(target, rows, elements, write_action=write_action, page_text=page_text, eval_open=eval_open)
     return target, rows, x, y
 
 
-async def ocr_screen(path):
-    from nearby_restaurants import recognize
+async def ocr_screen_result(path, *, timeout=15.0):
     from PIL import Image
-    with Image.open(path) as image:
-        width, height = image.size
+    try:
+        with Image.open(path) as image:
+            width, height = image.size
+    except (OSError, ValueError):
+        return OcrResult(ok=False, rows=[], error='image_unreadable')
     if width < 10 or height < 10:
-        return []   # the app blocks screen capture on this page (携程's flight list gives a 1x1 image)
-    return ocr_pixels(await recognize(path), width, height)
+        return OcrResult(ok=False, rows=[], error='screenshot_blocked')
+    res = await recognize_result(path, timeout=timeout)
+    if not res.ok:
+        return OcrResult(ok=False, rows=[], error=res.error or 'ocr_failed', backend=res.backend)
+    return OcrResult(ok=True, rows=ocr_pixels(res.rows, width, height), error=None, backend=res.backend)
+
+
+async def ocr_screen(path, *, timeout=15.0):
+    res = await ocr_screen_result(path, timeout=timeout)
+    if not res.ok:
+        if res.error == 'timeout':
+            raise TimeoutError('本机文字识别超时')
+        if res.error == 'screenshot_blocked':
+            return []   # the app blocks screen capture on this page (携程's flight list gives a 1x1 image)
+        raise OcrError(res.error or 'ocr_failed')
+    return res.rows
+
+
+async def verify_opaque_tap_point_ocr(
+    png_path,
+    x,
+    y,
+    *,
+    ui,
+    check_protected_write,
+    reject,
+    eval_open_block=None,
+    write_action=None,
+    commit_mode=False,
+    eval_open=False,
+    timeout=4.0,
+    ocr_fn=None,
+):
+    """Fail-closed OCR gate for tap_point when the accessibility tree is empty.
+
+    In commit_mode or eval_open, any blocked screenshot, OCR timeout, non-zero exit,
+    invalid JSON, or unsupported platform error MUST reject the tap instead of treating
+    missing OCR output as "no sensitive control found".
+    """
+    try:
+        captured = screenshot_captured(png_path)
+    except (OSError, ValueError):
+        captured = False
+    if not captured:
+        reject('当前页面无法获取有效截图，无法通过本机文字识别复核点击目标；已拒绝放行，请在手机上人工确认。')
+        raise PolicyRejection('当前页面无法获取有效截图，无法通过本机文字识别复核点击目标；已拒绝放行，请在手机上人工确认。')
+
+    fn = ocr_fn or ocr_screen_result
+    try:
+        res = await fn(png_path, timeout=timeout)
+    except TimeoutError:
+        msg = '本机文字识别复核超时（timeout），无法确认点击位置是否涉及支付/转账/发信等敏感操作；已拒绝放行，请在手机上人工确认。'
+        reject(msg)
+        raise PolicyRejection(msg) from None
+    except (OSError, ValueError) as exc:
+        reason = getattr(exc, 'reason', None) or type(exc).__name__
+        msg = f'本机文字识别复核异常（{reason}），无法确认点击位置是否涉及支付/转账/发信等敏感操作；已拒绝放行，请在手机上人工确认。'
+        reject(msg)
+        raise PolicyRejection(msg) from None
+
+    if not isinstance(res, OcrResult) or not res.ok:
+        reason = getattr(res, 'error', None) or 'ocr_failed'
+        msg = f'本机文字识别复核失败（{reason}），无法确认点击位置是否涉及支付/转账/发信等敏感操作；已拒绝放行，请在手机上人工确认。'
+        reject(msg)
+        raise PolicyRejection(msg)
+
+    hit_texts = [
+        str(r.get('text') or '').strip()
+        for r in res.rows
+        if r.get('box')
+        and r['box'][0] - 12 <= x <= r['box'][2] + 12
+        and r['box'][1] - 12 <= y <= r['box'][3] + 12
+    ]
+    if eval_open and eval_open_block is not None:
+        raw_hit = ' '.join(t for t in hit_texts if t)
+        if raw_hit:
+            eval_open_block(raw_hit, ui)
+    for ht in hit_texts:
+        if not ht:
+            continue
+        hit_label = protected_text(ht)
+        if not hit_label and commit_mode:
+            if write_action == 'send_wechat_message' and WECHAT_SEND_HARD_BLOCK.search(ht):
+                hit_label = ht
+            elif write_action != 'send_wechat_message' and HARD_PAYMENT_BLOCK.search(ht):
+                hit_label = ht
+        if hit_label:
+            check_protected_write({'text': ht}, ui, hit_label)
+    return res
 
 
 def route_rows(rows, png):
@@ -1432,7 +1537,7 @@ async def execute(req, trace=None):
             provider.allowed = {package}
             provider.retain_evidence = False
             provider.private_input.view_only = True
-            return await read_group(req, provider, ocr_screen, check_ocr_tap)
+            return await read_group(req, provider, ocr_screen_result, check_ocr_tap)
         if fill_only:
             await provider.get_state()
             if provider.private_input.filled:
@@ -1594,13 +1699,10 @@ async def execute(req, trace=None):
                 if provider.private_input.protected or (root / 'private-evidence').exists():
                     lookup.disabled = True
                 elif lookup.wants_ocr(lookup_labels(ui)) and screenshot_captured(root / (filename + '.png')):
-                    try:
-                        ocr_rows = await asyncio.wait_for(ocr_screen(root / (filename + '.png')), 3)
-                        if lookup.route:
-                            ocr_rows = route_rows(ocr_rows, root / (filename + '.png'))
+                    res = await ocr_screen_result(root / (filename + '.png'), timeout=3)
+                    if res.ok:
+                        ocr_rows = route_rows(res.rows, root / (filename + '.png')) if lookup.route else res.rows
                         ocr_frame = filename
-                    except (TimeoutError, OSError, ValueError):
-                        pass  # An unavailable OCR engine leaves the field unverified.
                 lookup.observe(ui, ocr_rows if ocr_frame == filename else [], filename, screenshot=shot)
                 enforce_lookup(count=name.startswith('before-'))
             if queue:
@@ -1787,7 +1889,7 @@ async def execute(req, trace=None):
         async def tap_point(x, y, *, ctx):
             """Tap a screen point (pixels, the frame of element bounds) for icons and drawn content without an index."""
             latch.ensure()
-            ui = await snapshot(ctx, 'before-tap-point')
+            ui = await snapshot(ctx, 'before-tap-point', fresh_screenshot=bool(commit_mode or eval_open))
             if provider.private_input.protected:
                 raise PrivateHandoff('请在手机上核对并操作私密页面。')
             try:
@@ -1805,23 +1907,23 @@ async def execute(req, trace=None):
             node_under, label = protected_node_under(ui.elements, x, y)
             if label:
                 check_protected_write_or_reject(node_under, ui, label)
-            elif commit_mode and write_action == 'send_wechat_message' and package == 'com.tencent.mm' and not ui.elements:
-                # WeChat often hides accessibility nodes on MIUI; verify tapped OCR text so Send counts as a single write press and payment/transfer stays blocked.
+            elif (commit_mode or eval_open) and not ui.elements:
+                # Opaque accessibility tree (e.g. WeChat on MIUI): verify tapped OCR text fail-closed
+                # so payment/transfer stay blocked and Send counts as a single write press.
                 png_path = root / f'{step:03d}-before-tap-point.png'
-                if screenshot_captured(png_path):
-                    try:
-                        tapped_rows = await asyncio.wait_for(ocr_screen(png_path), 4)
-                    except (TimeoutError, OSError, ValueError):
-                        tapped_rows = []
-                    hit_texts = [
-                        str(r.get('text') or '').strip()
-                        for r in tapped_rows
-                        if r.get('box') and r['box'][0] - 12 <= x <= r['box'][2] + 12 and r['box'][1] - 12 <= y <= r['box'][3] + 12
-                    ]
-                    for ht in hit_texts:
-                        hit_label = protected_text(ht)
-                        if hit_label:
-                            check_protected_write_or_reject({'text': ht}, ui, hit_label)
+                await verify_opaque_tap_point_ocr(
+                    png_path,
+                    x,
+                    y,
+                    ui=ui,
+                    check_protected_write=check_protected_write_or_reject,
+                    reject=lambda msg: reject_policy(trace, msg),
+                    eval_open_block=eval_open_hard_block if eval_open else None,
+                    write_action=write_action if commit_mode else None,
+                    commit_mode=commit_mode,
+                    eval_open=eval_open,
+                    timeout=4.0,
+                )
             ctx.ui = ui
             if deadlock is not None:
                 record_action(ui, 'tap_point', target=(x//20,y//20))
@@ -1876,15 +1978,25 @@ async def execute(req, trace=None):
                 raise PrivateHandoff('私密页面不做文字识别，请在手机上核对后继续。')
             png = root / f'{step:03d}-before-read-text.png'
             captured = screenshot_captured(png)
-            rows = ocr_rows if ocr_frame == png.stem else (await ocr_screen(png) if captured else [])
-            if lookup and captured and ocr_frame != png.stem:
-                if lookup.route:
-                    rows = route_rows(rows, png)
-                if not lookup.disabled and not provider.private_input.protected and not (root / 'private-evidence').exists():
-                    lookup.observe(ui, rows, png.stem)
-                    check_lookup(lookup, lookup_budget, step, count=False)
+            if not captured:
+                ctx.ui = ui
+                return ActionResult(success=False, summary=screen_text_summary([], False))
+            if ocr_frame == png.stem:
+                rows = ocr_rows
+            else:
+                res = await ocr_screen_result(png)
+                if not res.ok:
+                    ctx.ui = ui
+                    return ActionResult(success=False, summary=f'本机文字识别失败（{res.error}），未能读取屏幕文字；请稍后重试或改用页面控件信息。')
+                rows = res.rows
+                if lookup:
+                    if lookup.route:
+                        rows = route_rows(rows, png)
+                    if not lookup.disabled and not provider.private_input.protected and not (root / 'private-evidence').exists():
+                        lookup.observe(ui, rows, png.stem)
+                        check_lookup(lookup, lookup_budget, step, count=False)
             ctx.ui = ui
-            return ActionResult(success=captured, summary=screen_text_summary(rows, captured))
+            return ActionResult(success=True, summary=screen_text_summary(rows, True))
 
         async def guarded_wait(duration=1.0, *, ctx):
             latch.ensure()
@@ -2049,11 +2161,11 @@ async def execute(req, trace=None):
                         probe_png = root / 'lookup-probe.png'
                         probe_png.write_bytes(pre_shot)
                         try:
-                            pre_rows = await asyncio.wait_for(ocr_screen(probe_png), 3)
-                            if lookup.route:
-                                pre_rows = route_rows(pre_rows, probe_png)
-                        except (TimeoutError, OSError, ValueError):
-                            pre_rows = []
+                            res = await ocr_screen_result(probe_png, timeout=3)
+                            if res.ok:
+                                pre_rows = route_rows(res.rows, probe_png) if lookup.route else res.rows
+                            else:
+                                pre_rows = []
                         finally:
                             probe_png.unlink(missing_ok=True)
                 if not lookup.disabled and not provider.private_input.screenshot_changed:

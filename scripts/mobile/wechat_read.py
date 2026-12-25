@@ -302,7 +302,15 @@ async def read_group(req, provider, ocr, check_tap):
                 tmp.flush()
                 # Vision cold-start can exceed six seconds on the wider screen.
                 # Bound the read separately from the existing whole-task budget.
-                rows = await asyncio.wait_for(ocr(Path(tmp.name)), timeout=12)
+                result = await asyncio.wait_for(ocr(Path(tmp.name)), timeout=12)
+                if hasattr(result, 'ok') and hasattr(result, 'rows'):
+                    if not result.ok:
+                        if getattr(result, 'error', None) == 'timeout':
+                            raise TimeoutError('ocr timeout')
+                        raise ValueError(getattr(result, 'error', None) or 'ocr failed')
+                    rows = result.rows
+                else:
+                    rows = result
         except TimeoutError:
             raise NeedsInput('本机微信文字识别超时，未返回消息。请回复“重新查询”。') from None
         except (OSError, ValueError):
