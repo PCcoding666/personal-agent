@@ -46,7 +46,21 @@ export interface AppConfig {
     openclawDir?: string;
     openclawAccount?: string;
   };
-  phone: { baseUrl: string; backend?: 'voice-bot' | 'ai-caller'; dialer?: string; device?: string; voice?: string; pollSec: number; maxMinutes: number }; // 电话工具接口（voice-bot 或 ai-caller 蓝牙 HFP）
+  phone: {
+    baseUrl: string;
+    backend?: 'voice-bot' | 'ai-caller' | 'portal-call';
+    deviceType?: 'android' | 'iphone';
+    dialer?: string;
+    device?: string;
+    voice?: string;
+    portalUrl?: string;
+    portalToken?: string;
+    portalTokenFile?: string;
+    portalTokenEnv?: string;
+    silent?: boolean;
+    pollSec: number;
+    maxMinutes: number;
+  }; // 电话工具接口（voice-bot、ai-caller 蓝牙 HFP 或 portal-call 安卓单 APK）
   mobile: MobileOptions;
   computer: ComputerOptions; // 云电脑：云端 Linux 桌面，经 SSH 隧道访问（部署脚本 deploy/computer/deploy.sh）
   approvalTtlMinutes: number;
