@@ -586,7 +586,10 @@ test('no-App-name natural spoken queries hit 0ms deterministic fast-route safely
   assert.equal(resolveFastMobileApp('去白云机场要多久', 'auto')?.name, '高德地图');
   assert.equal(resolveFastMobileApp('从这里到深圳北站坐什么车最快', 'auto')?.name, '高德地图');
   assert.equal(resolveFastMobileApp('去广州南站打车多少钱', 'auto')?.name, '高德地图');
-  // Write/order intent stays blocked from fast-path
+  assert.equal(resolveFastMobileApp('去白云机场打车大概多少钱', 'auto')?.name, '高德地图');
+  assert.equal(resolveFastMobileApp('到广州南站打车要多少钱', 'auto')?.name, '高德地图');
+  // Non-taxi or write/order intents stay out of Amap fast-path
+  assert.equal(resolveFastMobileApp('去白云机场买伴手礼大概多少钱', 'auto'), undefined);
   assert.equal(resolveFastMobileApp('去白云机场帮我打车下单', 'auto'), undefined);
   assert.equal(resolveFastMobileApp('帮我在美团给陶陶居取一个2人号', 'auto'), undefined);
 

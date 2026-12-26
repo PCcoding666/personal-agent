@@ -20,9 +20,23 @@ fakeIpRange.addSubnet('198.18.0.0', 15, 'ipv4');
 const publicDnsResolver = new Resolver();
 publicDnsResolver.setServers(['223.5.5.5', '119.29.29.29']);
 
+const PRIVATE_HOST_SUFFIX_RE = /(?:^|\.)(?:localhost|local|internal|lan|home\.arpa|localdomain)$/i;
+
 function assertSafePublicHttpsUrl(url: URL): void {
-  if (url.protocol !== 'https:' || url.username || url.password || url.port || !url.hostname.includes('.') || isIP(url.hostname)) {
+  if (url.protocol !== 'https:' || url.username || url.password || url.port || !url.hostname.includes('.') || isIP(url.hostname) || PRIVATE_HOST_SUFFIX_RE.test(url.hostname)) {
     throw new PublicLookupError('需要公开 HTTPS 网页', 'public_invalid_url');
+  }
+}
+
+/** 校验服务端（如百炼 search_info）返回的公开来源链接，允许 http/https 但严禁私网、IP 字面量、凭据或自定义端口。 */
+export function isSafePublicProviderUrl(rawUrl: string): boolean {
+  try {
+    const url = new URL(rawUrl);
+    if ((url.protocol !== 'https:' && url.protocol !== 'http:') || url.username || url.password || url.port) return false;
+    if (!url.hostname.includes('.') || isIP(url.hostname) || PRIVATE_HOST_SUFFIX_RE.test(url.hostname)) return false;
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -73,22 +87,35 @@ async function readPage(url: URL, signal: AbortSignal, hops = 0): Promise<string
   });
 }
 
-/** 校验模型联网检索给出的公开 HTTPS 来源链接是否真实可达（含 SSRF 网段拦截与最多 3 跳安全重定向）。 */
-export async function verifyPublicUrl(rawUrl: string, signal: AbortSignal = AbortSignal.timeout(6_000), hops = 0): Promise<boolean> {
+export interface PublicUrlCheckResult {
+  ok: boolean;
+  url: string;
+  httpStatus?: number;
+  reason: string;
+}
+
+/** 校验模型联网检索给出的公开 HTTPS 来源链接是否真实可达，返回结构化诊断结果（含 SSRF 网段拦截与最多 3 跳安全重定向）。 */
+export async function verifyPublicUrlDetailed(
+  rawUrl: string,
+  signal: AbortSignal = AbortSignal.timeout(6_000),
+  hops = 0,
+): Promise<PublicUrlCheckResult> {
   let url: URL;
   try {
     url = new URL(rawUrl);
     assertSafePublicHttpsUrl(url);
   } catch {
-    return false;
+    return { ok: false, url: rawUrl, reason: 'invalid_url' };
   }
   let address: string;
   try {
     address = await resolvePublicIpv4(url.hostname);
-  } catch {
-    return false;
+  } catch (error) {
+    const reason = error instanceof PublicLookupError ? error.reason
+      : ((error as NodeJS.ErrnoException | undefined)?.code ?? 'dns_error');
+    return { ok: false, url: rawUrl, reason };
   }
-  return new Promise<boolean>((resolve) => {
+  return new Promise<PublicUrlCheckResult>((resolve) => {
     const req = get({
       hostname: address,
       servername: url.hostname,
@@ -104,16 +131,37 @@ export async function verifyPublicUrl(rawUrl: string, signal: AbortSignal = Abor
       const code = res.statusCode ?? 0;
       const loc = res.headers.location;
       res.destroy();
-      if ([301, 302, 303, 307, 308].includes(code) && loc && hops < MAX_REDIRECTS) {
+      if ([301, 302, 303, 307, 308].includes(code) && loc) {
+        if (hops >= MAX_REDIRECTS) {
+          resolve({ ok: false, url: rawUrl, httpStatus: code, reason: 'too_many_redirects' });
+          return;
+        }
         let nextUrl: URL;
-        try { nextUrl = new URL(loc, url); } catch { resolve(false); return; }
-        verifyPublicUrl(nextUrl.href, signal, hops + 1).then(resolve, () => resolve(false));
+        try { nextUrl = new URL(loc, url); } catch { resolve({ ok: false, url: rawUrl, httpStatus: code, reason: 'invalid_redirect' }); return; }
+        verifyPublicUrlDetailed(nextUrl.href, signal, hops + 1).then(
+          next => resolve(next.ok ? { ...next, url: rawUrl } : { ok: false, url: rawUrl, httpStatus: next.httpStatus ?? code, reason: next.reason }),
+          () => resolve({ ok: false, url: rawUrl, httpStatus: code, reason: 'redirect_error' }),
+        );
         return;
       }
-      resolve(code >= 200 && code < 300);
+      if (code >= 200 && code < 300) {
+        resolve({ ok: true, url: rawUrl, httpStatus: code, reason: 'ok' });
+      } else {
+        resolve({ ok: false, url: rawUrl, httpStatus: code, reason: `http_${code}` });
+      }
     });
-    req.on('error', () => resolve(false));
+    req.on('error', (error: NodeJS.ErrnoException) => {
+      const reason = error?.name === 'TimeoutError' || error?.name === 'AbortError' || signal.aborted
+        ? 'timeout'
+        : (error?.code || 'network_error');
+      resolve({ ok: false, url: rawUrl, reason });
+    });
   });
+}
+
+/** 校验模型联网检索给出的公开 HTTPS 来源链接是否真实可达（含 SSRF 网段拦截与最多 3 跳安全重定向）。 */
+export async function verifyPublicUrl(rawUrl: string, signal: AbortSignal = AbortSignal.timeout(6_000), hops = 0): Promise<boolean> {
+  return (await verifyPublicUrlDetailed(rawUrl, signal, hops)).ok;
 }
 
 function visibleText(html: string): string {

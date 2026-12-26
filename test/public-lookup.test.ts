@@ -199,76 +199,195 @@ test('public lookup keeps the failed page, provider tools and evidence on the re
   }
 });
 
-test('Token Plan 端点走 chat/completions(enable_search) 而非 /responses，自动将 kimi 切到千问联网并拦截私网伪造来源', async t => {
+test('Token Plan 端点走原生 DashScope 生成接口(enable_source)而非 /responses 或 /chat/completions，支持 search_info 与 SSRF 拦截', async t => {
   const { OpenAICompatibleModel } = await import('../src/plugins/models/index.ts');
-  const { discoverPublicPages, verifyPublicUrl } = await import('../src/plugins/models/public-pages.ts');
+  const { discoverPublicPages, isSafePublicProviderUrl, verifyPublicUrl } = await import('../src/plugins/models/public-pages.ts');
 
   // 子路径私网与带凭证 URL 在归一化后依然被 SSRF 守卫拒绝
   await assert.rejects(discoverPublicPages('https://127.0.0.1/shop/buy-mac/m5-max', question, '2026-12-24'));
   await assert.rejects(discoverPublicPages('https://user:secret@example.com/shop/buy-mac', question, '2026-12-24'));
   assert.equal(await verifyPublicUrl('https://127.0.0.1/secret'), false);
   assert.equal(await verifyPublicUrl('http://example.com/insecure'), false);
+  // 服务端 search_info 来源校验：允许公开 http/https，严禁私网/IP/localhost/凭据/自定义端口
+  assert.equal(isSafePublicProviderUrl('http://www.sohu.com/a/1082836540_122066679'), true);
+  assert.equal(isSafePublicProviderUrl('https://www.baiyunairport.com/traffic'), true);
+  assert.equal(isSafePublicProviderUrl('http://127.0.0.1/secret'), false);
+  assert.equal(isSafePublicProviderUrl('https://10.0.0.1/internal'), false);
+  assert.equal(isSafePublicProviderUrl('https://localhost/admin'), false);
+  assert.equal(isSafePublicProviderUrl('https://foo.local/secret'), false);
+  assert.equal(isSafePublicProviderUrl('https://user:pass@example.com/a'), false);
+  assert.equal(isSafePublicProviderUrl('https://example.com:8443/a'), false);
 
-  const seenBodies: any[] = [];
+  const seenRequests: Array<{ url: string; headers: Record<string, string>; body: any }> = [];
   let replyPayload: any;
+  let replyStatus = 200;
+  let replyHandler: ((url: string, body: any) => Response) | undefined;
   t.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
     assert.doesNotMatch(url, /\/responses$/, 'Token Plan 严禁调用会挂起超时的 /responses 接口');
-    assert.match(url, /\/chat\/completions$/);
     const body = JSON.parse(String(init?.body ?? '{}'));
-    seenBodies.push(body);
-    return Response.json(replyPayload);
+    const headers = Object.fromEntries(new Headers(init?.headers).entries());
+    seenRequests.push({ url, headers, body });
+    if (url.endsWith('/chat/completions')) {
+      return Response.json({ choices: [{ message: { content: '{"homepage":""}' } }] });
+    }
+    assert.match(url, /\/api\/v1\/services\/aigc\/multimodal-generation\/generation$/);
+    if (replyHandler) return replyHandler(url, body);
+    return Response.json(replyPayload, { status: replyStatus });
   });
 
-  const model = new OpenAICompatibleModel('dashscope', 'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1', 'sk-test-token-plan');
+  const secretKey = 'sk-sp-test-token-plan-secret-999999';
+  const model = new OpenAICompatibleModel('dashscope', 'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1', secretKey);
 
-  // 1. 服务方返回已验证来源 + kimi 自动切换为 qwen4-max 执行联网搜索
+  // 1. 原生接口返回 output.search_info.search_results（含 http 公开源 + 混合私网脏源过滤）+ kimi 自动切换 qwen4-max
   replyPayload = {
-    choices: [{
-      message: {
-        content: JSON.stringify({
-          complete: true,
-          summary: '16 英寸 M5 Max 128GB/2TB 官方售价 RMB 53,012，官网链接 https://www.apple.com.cn/shop/buy-mac/macbook-pro',
-        }),
+    usage: { input_tokens: 6386, output_tokens: 210, plugins: { search: { count: 1, strategy: 'turbo' } } },
+    output: {
+      search_info: {
+        search_results: [
+          { url: 'http://127.0.0.1/evil-ssrf', title: 'evil' },
+          { url: 'http://www.sohu.com/a/1082836540_122066679', title: '白云机场交通攻略' },
+          { url: 'https://www.apple.com.cn/shop/buy-mac/macbook-pro', title: 'Apple' },
+        ],
       },
-    }],
-    search_info: {
-      search_results: [{ url: 'https://www.apple.com.cn/shop/buy-mac/macbook-pro' }],
+      choices: [{
+        message: {
+          content: [{
+            text: JSON.stringify({
+              complete: true,
+              summary: '16 英寸 M5 Max 128GB/2TB 官方售价 RMB 53,012，官网链接（https://www.apple.com.cn/shop/buy-mac/macbook-pro）。',
+            }),
+          }],
+        },
+      }],
     },
   };
   const ok = await model.publicLookup('kimi-k3.1-pro', '128G 的m5 max价格？', '2026-12-24', '', undefined, { fallbackModel: '' });
   assert.equal(ok.complete, true);
-  assert.deepEqual(ok.sources, ['https://www.apple.com.cn/shop/buy-mac/macbook-pro']);
-  assert.equal(seenBodies.at(-1)?.model, 'qwen4-max');
-  assert.equal(seenBodies.at(-1)?.enable_search, true);
-  assert.equal(seenBodies.at(-1)?.enable_thinking, false);
+  assert.deepEqual(ok.sources, ['http://www.sohu.com/a/1082836540_122066679', 'https://www.apple.com.cn/shop/buy-mac/macbook-pro']);
+  assert.equal(ok.sources.includes('http://127.0.0.1/evil-ssrf'), false);
+  const lastReq = seenRequests.at(-1)!;
+  assert.equal(lastReq.headers['x-dashscope-sse'], 'disable');
+  assert.equal(lastReq.body.model, 'qwen4-max');
+  assert.equal(lastReq.body.parameters?.enable_search, true);
+  assert.equal(lastReq.body.parameters?.enable_thinking, false);
+  assert.equal(lastReq.body.parameters?.result_format, 'message');
+  assert.equal(lastReq.body.parameters?.search_options?.enable_source, true);
+  assert.equal(lastReq.body.parameters?.search_options?.forced_search, true);
+  // 验证经 publicLookupTask 端到端通过（全角括号内 URL 正常核验）
+  const taskOk = await publicLookupTask('128G 的m5 max价格？', async () => ok, '2026-12-24');
+  assert.equal(taskOk.status, 'done');
 
-  // 2. 若模型仅给出私网/不可达伪造链接且无 search_info，必须拒绝放行而非伪造核实通过
+  // 1b. 模型正文中写了 https 版本链接而 search_info 返回 ≥8 条（含对应 http 版本），仍能核验并对齐正文链接而不被截断
   replyPayload = {
-    choices: [{
-      message: {
-        content: JSON.stringify({
-          complete: true,
-          summary: '伪造内网来源 https://127.0.0.1/fake-price',
-        }),
+    usage: { input_tokens: 6100, output_tokens: 180 },
+    output: {
+      search_info: {
+        search_results: [
+          { url: 'http://www.sohu.com/a/1082836540_122066679', title: '白云机场打车攻略' },
+          { url: 'https://example.org/p2', title: '2' },
+          { url: 'https://example.org/p3', title: '3' },
+          { url: 'https://example.org/p4', title: '4' },
+          { url: 'https://example.org/p5', title: '5' },
+          { url: 'https://example.org/p6', title: '6' },
+          { url: 'https://example.org/p7', title: '7' },
+          { url: 'https://example.org/p8', title: '8' },
+          { url: 'https://example.org/p9', title: '9' },
+        ],
       },
-    }],
+      choices: [{
+        message: {
+          content: [{
+            text: JSON.stringify({
+              complete: true,
+              summary: '广州白云机场打车到市区约 94-160 元，参考（https://www.sohu.com/a/1082836540_122066679）。',
+            }),
+          }],
+        },
+      }],
+    },
+  };
+  const schemeMatched = await model.publicLookup('deepseek-v4.1-flash-1214', '去白云机场打车大概多少钱', '2026-12-27', '', undefined, { fallbackModel: '' });
+  assert.equal(seenRequests.at(-1)?.body.model, 'qwen4-max');
+  assert.match(schemeMatched.text, /http:\/\/www\.sohu\.com\/a\/1082836540_122066679/);
+  assert.doesNotMatch(schemeMatched.text, /子链接未响应/);
+  const schemeTask = await publicLookupTask('去白云机场打车大概多少钱', async () => schemeMatched, '2026-12-27');
+  assert.equal(schemeTask.status, 'done');
+
+  replyPayload = {
+    usage: { input_tokens: 5900, output_tokens: 150 },
+    output: {
+      search_info: {
+        search_results: [
+          { url: 'http://www.sohu.com/a/1082836540_122066679', title: '白云机场打车攻略' },
+        ],
+      },
+      choices: [{
+        message: {
+          content: [{
+            text: JSON.stringify({
+              complete: true,
+              summary: '广州白云机场打车到珠江新城约 100-150 元（未附正文 URL）。',
+            }),
+          }],
+        },
+      }],
+    },
+  };
+  const attached = await model.publicLookup('qwen4-max', '去白云机场打车大概多少钱', '2026-12-27', '', undefined, { fallbackModel: '' });
+  assert.match(attached.text, /参考来源：\nhttp:\/\/www\.sohu\.com\/a\/1082836540_122066679/);
+  const attachedTask = await publicLookupTask('去白云机场打车大概多少钱', async () => attached, '2026-12-27');
+  assert.equal(attachedTask.status, 'done');
+
+  // 2. 若模型仅给出私网/不可达伪造链接且无 search_info，必须拒绝放行并在 trace 中记录脱敏诊断（含失败原因、不含密钥）
+  replyPayload = {
+    usage: { input_tokens: 6100, output_tokens: 60 },
+    output: {
+      search_info: { search_results: [] },
+      choices: [{
+        message: {
+          content: [{
+            text: JSON.stringify({
+              complete: true,
+              summary: `伪造内网来源 https://127.0.0.1/fake-price?key=${secretKey}`,
+            }),
+          }],
+        },
+      }],
+    },
+  };
+  const traceEvents: any[] = [];
+  const captureTrace = {
+    start: (name: string, evidence: any) => { traceEvents.push({ kind: 'start', name, evidence }); return `${name}-${traceEvents.length}`; },
+    end: (step: string, status: string, reason: string, evidence?: any) => { traceEvents.push({ kind: 'end', step, status, reason, evidence }); },
+    report: (name: string, status: string, evidence: any) => { traceEvents.push({ kind: 'report', name, status, evidence }); },
   };
   await assert.rejects(
-    () => model.publicLookup('qwen4-max', '128G 的m5 max价格？', '2026-12-24', '', undefined, { fallbackModel: '' }),
+    () => model.publicLookup('qwen4-max', '128G 的m5 max价格？', '2026-12-24', '', captureTrace, { fallbackModel: '' }),
     /未返回可核对的网页来源/,
   );
+  const providerReport = traceEvents.find(e => e.kind === 'report' && e.name === 'public_provider_search');
+  assert.equal(providerReport?.status, 'incomplete');
+  assert.match(String(providerReport?.evidence?.summary ?? ''), /127\.0\.0\.1\/fake-price.*invalid_url/);
+  const responseEnd = traceEvents.find(e => e.kind === 'end' && String(e.step).startsWith('public_response_check'));
+  assert.equal(responseEnd?.reason, 'public_missing_sources');
+  assert.match(String(responseEnd?.evidence?.summary ?? ''), /provider_urls=0; checked=1/);
+  assert.doesNotMatch(JSON.stringify(traceEvents), /sk-sp-test-token-plan-secret-999999/);
 
-  // 3. 若底层模型静默忽略 enable_search（无 search_info 且 prompt_tokens < 600），即使编造官网根链接也必须拒绝采信
+  // 3. 若底层模型静默忽略 enable_search（无 search_info 且 input_tokens < 600），即使编造官网根链接也必须拒绝采信
   replyPayload = {
-    usage: { prompt_tokens: 88, completion_tokens: 40 },
-    choices: [{
-      message: {
-        content: JSON.stringify({
-          complete: true,
-          summary: '离线记忆猜测售价约 5 万元，参考 https://www.apple.com.cn/shop/buy-mac/macbook-pro',
-        }),
-      },
-    }],
+    usage: { input_tokens: 88, output_tokens: 40 },
+    output: {
+      choices: [{
+        message: {
+          content: [{
+            text: JSON.stringify({
+              complete: true,
+              summary: '离线记忆猜测售价约 5 万元，参考 https://www.apple.com.cn/shop/buy-mac/macbook-pro',
+            }),
+          }],
+        },
+      }],
+    },
   };
   await assert.rejects(
     () => model.publicLookup('qwen4-max', '128G 的m5 max价格？', '2026-12-24', '', undefined, { fallbackModel: '' }),
@@ -277,12 +396,14 @@ test('Token Plan 端点走 chat/completions(enable_search) 而非 /responses，�
 
   // 4. 若模型误输出伪 tool_call JSON 数组，必须拒收而非透传给用户
   replyPayload = {
-    usage: { prompt_tokens: 5800, completion_tokens: 50 },
-    choices: [{
-      message: {
-        content: '[{"tool":"web_search","query":"东方树叶500ml 价格"}]',
-      },
-    }],
+    usage: { input_tokens: 5800, output_tokens: 50 },
+    output: {
+      choices: [{
+        message: {
+          content: [{ text: '[{"tool":"web_search","query":"东方树叶500ml 价格"}]' }],
+        },
+      }],
+    },
   };
   await assert.rejects(
     () => model.publicLookup('qwen4-max', '东方树叶500ml卖多少钱一瓶？', '2026-12-24', '', undefined, { fallbackModel: '' }),
@@ -291,16 +412,82 @@ test('Token Plan 端点走 chat/completions(enable_search) 而非 /responses，�
 
   // 5. summary 内偶发未转义双引号破坏 JSON 时，容错提取正文且不向用户泄露 JSON 外壳
   replyPayload = {
-    usage: { prompt_tokens: 6400, completion_tokens: 80 },
-    search_info: { search_results: [{ url: 'https://www.weather.com.cn/weather/101280101.shtml' }] },
-    choices: [{
-      message: {
-        content: '{"complete":true,"summary":"广州市气象台已预警"25日起降温"，今日7~17℃。来源：https://www.weather.com.cn/weather/101280101.shtml"}',
-      },
-    }],
+    usage: { input_tokens: 6400, output_tokens: 80 },
+    output: {
+      search_info: { search_results: [{ url: 'https://www.weather.com.cn/weather/101280101.shtml' }] },
+      choices: [{
+        message: {
+          content: [{
+            text: '{"complete":true,"summary":"广州市气象台已预警"25日起降温"，今日7~17℃。来源：https://www.weather.com.cn/weather/101280101.shtml"}',
+          }],
+        },
+      }],
+    },
   };
   const recovered = await model.publicLookup('qwen4-max', '今天广州天气怎么样？', '2026-12-25', '', undefined, { fallbackModel: '' });
   assert.equal(recovered.complete, true);
   assert.doesNotMatch(recovered.text, /^\{"complete"/);
   assert.match(recovered.text, /今日7~17℃/);
+
+  // 6. Token Plan 主模型返回 HTTP 429 或 public_missing_sources 时自动降级到备用模型 qwen3.8-flash 重试一次
+  const fallbackModels: string[] = [];
+  replyHandler = (_url, body) => {
+    fallbackModels.push(body.model);
+    if (body.model === 'qwen4-max') {
+      return Response.json({
+        usage: { input_tokens: 6200, output_tokens: 40 },
+        output: {
+          search_info: { search_results: [] },
+          choices: [{ message: { content: [{ text: JSON.stringify({ complete: true, summary: '无来源纯文本结论' }) }] } }],
+        },
+      });
+    }
+    return Response.json({
+      usage: { input_tokens: 6100, output_tokens: 120 },
+      output: {
+        search_info: { search_results: [{ url: 'https://www.weather.com.cn/weather/101280101.shtml' }] },
+        choices: [{ message: { content: [{ text: JSON.stringify({ complete: true, summary: '备用模型检索成功，来源：https://www.weather.com.cn/weather/101280101.shtml' }) }] } }],
+      },
+    });
+  };
+  const fbOk = await model.publicLookup('qwen4-max', '明天广州会下雨吗', '2026-12-27', '', undefined, { fallbackModel: 'qwen3.8-flash' });
+  assert.deepEqual(fallbackModels, ['qwen4-max', 'qwen3.8-flash']);
+  assert.equal(fbOk.complete, true);
+  assert.deepEqual(fbOk.sources, ['https://www.weather.com.cn/weather/101280101.shtml']);
+
+  // 7. 异常 HTTP 状态码（如 500）透传错误
+  replyHandler = () => Response.json({ code: 'InternalError', message: 'server busy' }, { status: 500 });
+  await assert.rejects(
+    () => model.publicLookup('qwen4-max', '明天广州会下雨吗', '2026-12-27', '', undefined, { fallbackModel: '' }),
+    /HTTP 500/,
+  );
+});
+
+test('公开检索 URL 提取严格截断中文全角括号/书名号与尾部孤立英文标点', async () => {
+  const { extractPublicUrls, replacePublicUrls } = await import('../src/plugins/workers/public-lookup.ts');
+  const text = '（来源：https://www.baiyunairport.com）参考 https://www.sina.com.cn（新浪新闻），见「https://www.gz.gov.cn」与《https://www.gz.gov.cn/traffic/》，详情见 https://example.com/guide. 完毕。';
+  assert.deepEqual(extractPublicUrls(text), [
+    'https://www.baiyunairport.com',
+    'https://www.sina.com.cn',
+    'https://www.gz.gov.cn',
+    'https://www.gz.gov.cn/traffic/',
+    'https://example.com/guide',
+  ]);
+  const preserved = replacePublicUrls('详情见（https://www.baiyunairport.com）或 https://example.com/guide.', u => `[${u}]`);
+  assert.equal(preserved, '详情见（[https://www.baiyunairport.com]）或 [https://example.com/guide].');
+
+  // 端到端验证 publicLookupTask 不会因中文全角括号把合法来源误判为未核实链接
+  const outcome = await publicLookupTask(
+    '去白云机场打车大概多少钱',
+    async () => ({
+      complete: true,
+      text: '白云机场打车到市区约 100-160 元（来源：https://www.baiyunairport.com）。',
+      sources: ['https://www.baiyunairport.com'],
+    }),
+    '2026-12-27',
+  );
+  assert.equal(outcome.status, 'done');
+  if (outcome.status === 'done') {
+    assert.match(outcome.summary, /（来源：https:\/\/www\.baiyunairport\.com）。/);
+  }
 });
