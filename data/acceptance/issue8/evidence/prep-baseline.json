@@ -1,0 +1,95 @@
+{
+  "at": "2026-12-26T11:17:49.443Z",
+  "worktree": "/Users/chengpeng/orca/workspaces/personal-agent/issue8-真机验收",
+  "head": "f022f3bafabe1b89876ae1f84cafa67e1a29a75c",
+  "model": {
+    "registry": "~/.codex/models_cache.json",
+    "slug": "gpt-6.3-astra",
+    "persistentSource": "supported_reasoning_levels[].effort=persistent",
+    "fastServiceTier": {
+      "id": "priority",
+      "name": "Fast"
+    },
+    "serviceTierId": "priority",
+    "reasoningEffort": "persistent",
+    "globalConfigNote": "~/.codex/config.toml model=gpt-6.3-astra service_tier=priority model_reasoning_effort=ultra (not modified; adapter overrides persistent+priority per invocation)",
+    "adapter": {
+      "ok": true,
+      "model": "gpt-6.3-astra",
+      "reasoningEffort": "persistent",
+      "serviceTier": {
+        "id": "priority",
+        "name": "Fast"
+      },
+      "codexCli": "codex-cli 0.180.0-alpha.5.1"
+    },
+    "probeAudit": [
+      {
+        "id": "d02fc174849e41f69e04d106a7bef13e",
+        "time": 1798283513.4796102,
+        "requestedModel": "gpt-6.3-astra",
+        "reasoningEffort": "persistent",
+        "serviceTier": {
+          "id": "priority",
+          "name": "Fast"
+        },
+        "transport": "official_codex_cli",
+        "codexCli": "codex-cli 0.180.0-alpha.5.1",
+        "functionCount": 1,
+        "imageCount": 0,
+        "nonMobileToolItems": 0,
+        "usage": {
+          "input_tokens": 11978,
+          "cached_input_tokens": 0,
+          "cache_write_input_tokens": 0,
+          "output_tokens": 55,
+          "reasoning_output_tokens": 26
+        },
+        "action": "answer",
+        "ok": true,
+        "elapsedSec": 9.76
+      }
+    ]
+  },
+  "isolatedService": {
+    "url": "http://127.0.0.1:8789",
+    "pid": 86504,
+    "router": "离线规则版",
+    "runners": [],
+    "weixin": {
+      "bound": false
+    },
+    "tasks": 0,
+    "approvals": 0
+  },
+  "port8788": {
+    "pid": 21476,
+    "unchanged": true
+  },
+  "hashes": {
+    "~/.codex/config.toml": "357c67205e45f6b62dc420960c16cc6180e411319c292e515c62eba73c42b66b",
+    "~/.codex/models_cache.json": "d16e2c8dff68eda846a358956b4991b33fe0d3193959328800d00c5dfa7e9e7a",
+    "~/MyProject/personal-agent/config/config.json": "004a7c02750f2467e74dfd436780fbbf1efe053d12fb8d0d2e7e29dca117a14c"
+  },
+  "tailscale": {
+    "self": [
+      "100.72.103.47",
+      "fd7a:115c:a1e0::4b33:6730"
+    ],
+    "phonePeer": {
+      "HostName": "Redmi Note 14 Pro+",
+      "IPs": [
+        "100.86.1.119",
+        "fd7a:115c:a1e0::f833:179"
+      ],
+      "Online": false,
+      "LastSeen": "2026-12-25T04:51:59.1Z"
+    }
+  },
+  "automated": {
+    "npmTestTargeted": "83/83 pass (see TEST_PLAN.md)",
+    "pythonTargeted": "93/93 + test_run 78/78 pass (see TEST_PLAN.md)",
+    "typecheck": "pass",
+    "guards": "pass"
+  }
+}
