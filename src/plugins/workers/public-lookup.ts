@@ -60,6 +60,47 @@ export function readPublicReport(text: string, sources: string[]): PublicSearchR
   return { text: report.summary.trim(), complete: report.complete, sources };
 }
 
+// 匹配正文中的公开 URL，在空白、ASCII 边界符及中文全角标点/括号处截断，避免把「）」等并入 URL。
+export const PUBLIC_URL_RE = /https?:\/\/[^\s<>()\[\]{}"'，。；、！？：（）「」『』《》“”‘’【】]+/gi;
+
+const TRAILING_URL_PUNCT_RE = /[.,;:!?]+$/;
+
+export function trimUrlBoundary(raw: string): { url: string; trailing: string } {
+  const match = raw.match(TRAILING_URL_PUNCT_RE);
+  if (!match) return { url: raw, trailing: '' };
+  return { url: raw.slice(0, raw.length - match[0].length), trailing: match[0] };
+}
+
+export function extractPublicUrls(text: string): string[] {
+  const urls: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of text.match(PUBLIC_URL_RE) ?? []) {
+    const { url } = trimUrlBoundary(raw.trim());
+    if (url && !seen.has(url)) {
+      seen.add(url);
+      urls.push(url);
+    }
+  }
+  return urls;
+}
+
+export function replacePublicUrls(text: string, replacer: (url: string) => string): string {
+  return text.replace(PUBLIC_URL_RE, raw => {
+    const { url, trailing } = trimUrlBoundary(raw);
+    return replacer(url) + trailing;
+  });
+}
+
+export function urlKey(value: string): string {
+  try {
+    const url = new URL(value);
+    url.hash = '';
+    return url.toString();
+  } catch {
+    return '';
+  }
+}
+
 export type PublicLookup = (query: string, date: string, homepage?: string, trace?: PublicLookupTrace) => Promise<PublicSearchResult>;
 
 export async function publicLookupTask(query: unknown, lookup: PublicLookup | undefined, date: string, homepage?: string, trace?: PublicLookupTrace): Promise<WorkerOutcome> {
@@ -77,7 +118,7 @@ export async function publicLookupTask(query: unknown, lookup: PublicLookup | un
   const step = trace?.start('public_result_check', { urls: result.sources });
   let verifiedLink = false;
   let unverifiedLink = false;
-  const summary = result.text.replace(/https?:\/\/[^\s<>()\[\]，。；、！？“”【】]+/gi, url => {
+  const summary = replacePublicUrls(result.text, url => {
     if (sourceKeys.has(urlKey(url))) {
       verifiedLink = true;
       return url;
@@ -94,14 +135,4 @@ export async function publicLookupTask(query: unknown, lookup: PublicLookup | un
   }
   if (!verifiedLink) return { status: 'failed', traceStatus: 'incomplete', error: '本次检索没有获得与结论对应的可核实来源。' };
   return complete ? { status: 'done', summary } : { status: 'failed', traceStatus: 'incomplete', error: summary };
-}
-
-function urlKey(value: string): string {
-  try {
-    const url = new URL(value);
-    url.hash = '';
-    return url.toString();
-  } catch {
-    return '';
-  }
 }
