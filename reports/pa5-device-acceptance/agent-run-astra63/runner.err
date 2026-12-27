@@ -1,0 +1,70 @@
+PA_PROGRESS 开始目标应用真机预览；模型：gpt-6.3-astra
+PA_PROGRESS 正在读取目标应用界面
+PA_PROGRESS 目标应用界面读取完成
+PA_PROGRESS 运行事件：{"event": "FastAgentResponseEvent", "time": 1798284881.065, "tool_call_status": "ToolCallParseStatus.VALID", "has_tools": true, "response_text_chars": 41}
+PA_PROGRESS 正在读取目标应用界面
+PA_PROGRESS 目标应用界面读取完成
+PA_PROGRESS 按键：返回键
+PA_PROGRESS 运行事件：{"event": "ToolExecutionEvent", "time": 1798284881.376, "tool_name": "system_button", "success": true}
+PA_PROGRESS 正在读取目标应用界面
+PA_PROGRESS 目标应用界面读取完成
+PA_PROGRESS 运行事件：{"event": "FastAgentResponseEvent", "time": 1798284904.768, "tool_call_status": "ToolCallParseStatus.VALID", "has_tools": true, "response_text_chars": 40}
+PA_PROGRESS 正在读取目标应用界面
+PA_PROGRESS 目标应用界面读取完成
+PA_PROGRESS 运行事件：{"event": "ToolExecutionEvent", "time": 1798284907.09, "tool_name": "unknown", "success": false}
+PA_PROGRESS 正在读取目标应用界面
+PA_PROGRESS 目标应用界面读取完成
+PA_PROGRESS 运行事件：{"event": "FastAgentResponseEvent", "time": 1798284924.917, "tool_call_status": "ToolCallParseStatus.VALID", "has_tools": true, "response_text_chars": 80}
+PA_PROGRESS 正在读取目标应用界面
+PA_PROGRESS 目标应用界面读取完成
+PA_PROGRESS 尝试点击：搜索系统设置项 android:id/input
+PA_PROGRESS 点击：搜索系统设置项
+PA_PROGRESS 运行事件：{"event": "ToolExecutionEvent", "time": 1798284925.261, "tool_name": "click", "success": true}
+PA_PROGRESS 正在读取目标应用界面
+PA_PROGRESS 目标应用界面读取完成
+PA_PROGRESS 运行事件：{"event": "FastAgentResponseEvent", "time": 1798284943.56, "tool_call_status": "ToolCallParseStatus.VALID", "has_tools": true, "response_text_chars": 37}
+PA_PROGRESS 运行事件：{"event": "ToolExecutionEvent", "time": 1798284944.57, "tool_name": "unknown", "success": true}
+PA_PROGRESS 正在读取目标应用界面
+PA_PROGRESS 目标应用界面读取完成
+PA_PROGRESS 运行事件：{"event": "FastAgentResponseEvent", "time": 1798284962.204, "tool_call_status": "ToolCallParseStatus.VALID", "has_tools": true, "response_text_chars": 40}
+PA_PROGRESS 正在读取目标应用界面
+PA_PROGRESS 目标应用界面读取完成
+PA_PROGRESS 运行事件：{"event": "ToolExecutionEvent", "time": 1798284964.29, "tool_name": "unknown", "success": true}
+PA_PROGRESS 正在读取目标应用界面
+PA_PROGRESS 目标应用界面读取完成
+PA_PROGRESS 运行事件：{"event": "FastAgentResponseEvent", "time": 1798284984.976, "tool_call_status": "ToolCallParseStatus.VALID", "has_tools": true, "response_text_chars": 39}
+PA_PROGRESS 正在读取目标应用界面
+PA_PROGRESS 目标应用界面读取完成
+PA_PROGRESS 坐标点击：(124,217)
+PA_PROGRESS 运行事件：{"event": "ToolExecutionEvent", "time": 1798284985.254, "tool_name": "unknown", "success": true}
+PA_PROGRESS 正在读取目标应用界面
+PA_PROGRESS 目标应用界面读取完成
+PA_PROGRESS 运行事件：{"event": "FastAgentResponseEvent", "time": 1798285005.477, "tool_call_status": "ToolCallParseStatus.VALID", "has_tools": true, "response_text_chars": 39}
+PA_PROGRESS 正在读取目标应用界面
+PA_PROGRESS 目标应用界面读取完成
+PA_PROGRESS 坐标点击：(124,217)
+PA_PROGRESS 运行事件：{"event": "ToolExecutionEvent", "time": 1798285005.712, "tool_name": "unknown", "success": true}
+PA_PROGRESS 正在读取目标应用界面
+PA_PROGRESS 目标应用界面读取完成
+PA_PROGRESS 运行事件：{"event": "FastAgentResponseEvent", "time": 1798285020.093, "tool_call_status": "ToolCallParseStatus.VALID", "has_tools": true, "response_text_chars": 37}
+PA_PROGRESS 正在读取目标应用界面
+PA_PROGRESS 目标应用界面读取完成
+PA_PROGRESS 运行事件：{"event": "ToolExecutionEvent", "time": 1798285020.316, "tool_name": "system_button", "success": false}
+PA_PROGRESS 正在读取目标应用界面
+PA_PROGRESS 目标应用界面读取完成
+PA_PROGRESS 运行事件：{"event": "FastAgentResponseEvent", "time": 1798285037.519, "tool_call_status": "ToolCallParseStatus.VALID", "has_tools": true, "response_text_chars": 39}
+PA_PROGRESS 正在读取目标应用界面
+PA_PROGRESS 目标应用界面读取完成
+PA_PROGRESS 切换应用：设置
+PA_PROGRESS 运行事件：{"event": "ToolExecutionEvent", "time": 1798285039.723, "tool_name": "unknown", "success": true}
+PA_PROGRESS 正在读取目标应用界面
+PA_PROGRESS 目标应用界面读取完成
+PA_PROGRESS 运行事件：{"event": "FastAgentResponseEvent", "time": 1798285054.701, "tool_call_status": "ToolCallParseStatus.VALID", "has_tools": true, "response_text_chars": 35}
+PA_PROGRESS 正在读取目标应用界面
+PA_PROGRESS 目标应用界面读取完成
+PA_PROGRESS 坐标点击：(108,216)
+PA_PROGRESS 运行事件：{"event": "ToolExecutionEvent", "time": 1798285055.013, "tool_name": "unknown", "success": true}
+PA_PROGRESS 运行事件：{"event": "FastAgentEndEvent", "time": 1798285056.019, "success": false, "tool_call_count": 10, "error": ""}
+PA_PROGRESS 运行事件：{"event": "FastAgentEndEvent", "time": 1798285056.023, "success": false, "tool_call_count": 10, "error": ""}
+PA_PROGRESS 正在读取目标应用界面
+PA_PROGRESS 目标应用界面读取完成

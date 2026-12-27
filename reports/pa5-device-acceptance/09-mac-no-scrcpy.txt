@@ -1,0 +1,7 @@
+== macOS scrcpy processes (pgrep -x scrcpy) ==
+(none)
+== adb forward --list ==
+
+(end)
+== macOS scrcpy-like process comms ==
+(end)

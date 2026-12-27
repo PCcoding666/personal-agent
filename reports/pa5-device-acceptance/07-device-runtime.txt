@@ -1,0 +1,14 @@
+Display 4630947033390710914 (HWC display 0): port=130 pnpId=QCM displayName=""
+Display 11529215049188585916 (Virtual display): displayName="scrcpy"
+--- ps
+shell        11385     1 portal_pa_shell
+shell        11412 11385 app_process
+shell        11436 11412 app_process
+--- target_display provider
+Row: 0 result={"status":"error","error":"Unknown endpoint: \/target_display"}
+--- perms
+      android.permission.WRITE_SECURE_SETTINGS: granted=true
+      android.permission.WRITE_SECURE_SETTINGS: granted=false, userId=999
+        android.permission.POST_NOTIFICATIONS: granted=true, flags=[ USER_SENSITIVE_WHEN_GRANTED|USER_SENSITIVE_WHEN_DENIED]
+        android.permission.CALL_PHONE: granted=false, flags=[ USER_SENSITIVE_WHEN_GRANTED|USER_SENSITIVE_WHEN_DENIED]
+        android.permission.POST_NOTIFICATIONS: granted=false, flags=[ USER_SENSITIVE_WHEN_GRANTED|USER_SENSITIVE_WHEN_DENIED]

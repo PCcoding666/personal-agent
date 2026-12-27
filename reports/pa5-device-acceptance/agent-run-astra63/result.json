@@ -1,0 +1,16 @@
+{
+  "status": "incomplete",
+  "summary": "Reached max step count of 10 steps",
+  "steps": 10,
+  "usage": {
+    "modelCalls": 10,
+    "inputTokens": 224531,
+    "cachedInputTokens": 11520,
+    "outputTokens": 2160
+  },
+  "artifactDir": "/Users/chengpeng/orca/workspaces/personal-agent/pa5-真机验收/reports/pa5-device-acceptance/agent-run-astra63",
+  "device": "http://192.168.31.192:8080",
+  "model": "gpt-6.3-astra",
+  "submitted": false,
+  "elapsedSec": 196.23
+}

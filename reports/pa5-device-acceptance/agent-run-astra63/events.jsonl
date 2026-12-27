@@ -1,0 +1,22 @@
+{"event": "FastAgentResponseEvent", "time": 1798284881.065, "tool_call_status": "ToolCallParseStatus.VALID", "has_tools": true, "response_text_chars": 41}
+{"event": "ToolExecutionEvent", "time": 1798284881.376, "tool_name": "system_button", "success": true}
+{"event": "FastAgentResponseEvent", "time": 1798284904.768, "tool_call_status": "ToolCallParseStatus.VALID", "has_tools": true, "response_text_chars": 40}
+{"event": "ToolExecutionEvent", "time": 1798284907.09, "tool_name": "unknown", "success": false}
+{"event": "FastAgentResponseEvent", "time": 1798284924.917, "tool_call_status": "ToolCallParseStatus.VALID", "has_tools": true, "response_text_chars": 80}
+{"event": "ToolExecutionEvent", "time": 1798284925.261, "tool_name": "click", "success": true}
+{"event": "FastAgentResponseEvent", "time": 1798284943.56, "tool_call_status": "ToolCallParseStatus.VALID", "has_tools": true, "response_text_chars": 37}
+{"event": "ToolExecutionEvent", "time": 1798284944.57, "tool_name": "unknown", "success": true}
+{"event": "FastAgentResponseEvent", "time": 1798284962.204, "tool_call_status": "ToolCallParseStatus.VALID", "has_tools": true, "response_text_chars": 40}
+{"event": "ToolExecutionEvent", "time": 1798284964.29, "tool_name": "unknown", "success": true}
+{"event": "FastAgentResponseEvent", "time": 1798284984.976, "tool_call_status": "ToolCallParseStatus.VALID", "has_tools": true, "response_text_chars": 39}
+{"event": "ToolExecutionEvent", "time": 1798284985.254, "tool_name": "unknown", "success": true}
+{"event": "FastAgentResponseEvent", "time": 1798285005.477, "tool_call_status": "ToolCallParseStatus.VALID", "has_tools": true, "response_text_chars": 39}
+{"event": "ToolExecutionEvent", "time": 1798285005.712, "tool_name": "unknown", "success": true}
+{"event": "FastAgentResponseEvent", "time": 1798285020.093, "tool_call_status": "ToolCallParseStatus.VALID", "has_tools": true, "response_text_chars": 37}
+{"event": "ToolExecutionEvent", "time": 1798285020.316, "tool_name": "system_button", "success": false}
+{"event": "FastAgentResponseEvent", "time": 1798285037.519, "tool_call_status": "ToolCallParseStatus.VALID", "has_tools": true, "response_text_chars": 39}
+{"event": "ToolExecutionEvent", "time": 1798285039.723, "tool_name": "unknown", "success": true}
+{"event": "FastAgentResponseEvent", "time": 1798285054.701, "tool_call_status": "ToolCallParseStatus.VALID", "has_tools": true, "response_text_chars": 35}
+{"event": "ToolExecutionEvent", "time": 1798285055.013, "tool_name": "unknown", "success": true}
+{"event": "FastAgentEndEvent", "time": 1798285056.019, "success": false, "tool_call_count": 10, "error": ""}
+{"event": "FastAgentEndEvent", "time": 1798285056.023, "success": false, "tool_call_count": 10, "error": ""}

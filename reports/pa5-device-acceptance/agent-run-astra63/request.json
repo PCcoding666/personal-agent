@@ -1,0 +1,22 @@
+{
+  "device": "http://192.168.31.192:8080",
+  "tokenFile": "/Users/chengpeng/MyProject/personal-agent/data/mobile/portal-token",
+  "scenario": "generic_mobile",
+  "goal": "在手机「设置」里只读查看「蓝牙」信息：点击设置页顶部的搜索框，输入中文“蓝牙”，读取搜索结果并回答蓝牙当前是否开启以及页面列出的相关项。不要点击任何开关，不要修改或保存任何设置，只读查看后报告。",
+  "mode": "preview",
+  "currentApp": true,
+  "expectedPackage": "com.android.settings",
+  "appName": "设置",
+  "model": "gpt-6.3-astra",
+  "apiBase": "http://127.0.0.1:8891/v1",
+  "apiKeyEnv": "PA_ASTRA_BENCH_KEY",
+  "vision": true,
+  "maxSteps": 10,
+  "timeoutSec": 300,
+  "artifactsDir": "/Users/chengpeng/orca/workspaces/personal-agent/pa5-真机验收/reports/pa5-device-acceptance",
+  "artifactDir": "/Users/chengpeng/orca/workspaces/personal-agent/pa5-真机验收/reports/pa5-device-acceptance/agent-run-astra63",
+  "runId": "c6206d88-a92e-48b3-a863-f0f14269d15c",
+  "requestId": "req_84ba66236410",
+  "virtualDisplay": false,
+  "requireVirtualDisplay": false
+}

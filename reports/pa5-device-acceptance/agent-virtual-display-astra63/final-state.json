@@ -1,0 +1,3845 @@
+{
+  "a11y_tree": {
+    "resourceId": "",
+    "className": "android.widget.FrameLayout",
+    "packageName": "com.android.settings",
+    "text": "",
+    "contentDescription": "",
+    "hint": "",
+    "stateDescription": "",
+    "tooltipText": "",
+    "paneTitle": "",
+    "error": "",
+    "boundsInScreen": {
+      "left": 0,
+      "top": 0,
+      "right": 610,
+      "bottom": 1356
+    },
+    "boundsInParent": {
+      "left": 0,
+      "top": 0,
+      "right": 610,
+      "bottom": 1356
+    },
+    "isClickable": false,
+    "isLongClickable": false,
+    "isContextClickable": false,
+    "isFocusable": false,
+    "isFocused": false,
+    "isAccessibilityFocused": false,
+    "isSelected": false,
+    "isCheckable": false,
+    "isChecked": false,
+    "isEnabled": true,
+    "isVisibleToUser": true,
+    "isEditable": false,
+    "isPassword": false,
+    "isShowingHintText": false,
+    "isScrollable": false,
+    "isDismissable": false,
+    "isMultiLine": false,
+    "isImportantForAccessibility": true,
+    "isScreenReaderFocusable": false,
+    "isHeading": false,
+    "isTextSelectable": false,
+    "inputType": 0,
+    "liveRegion": 0,
+    "windowId": 9937,
+    "drawingOrder": 0,
+    "maxTextLength": -1,
+    "movementGranularities": 0,
+    "childCount": 5,
+    "actionCount": 4,
+    "actionList": [
+      {
+        "id": 4,
+        "label": "",
+        "name": "SELECT"
+      },
+      {
+        "id": 8,
+        "label": "",
+        "name": "CLEAR_SELECTION"
+      },
+      {
+        "id": 64,
+        "label": "",
+        "name": "UNKNOWN_64"
+      },
+      {
+        "id": 16908342,
+        "label": "",
+        "name": "UNKNOWN_16908342"
+      }
+    ],
+    "children": [
+      {
+        "resourceId": "com.android.settings:id/search_result_ll",
+        "className": "android.widget.LinearLayout",
+        "packageName": "com.android.settings",
+        "text": "",
+        "contentDescription": "",
+        "hint": "",
+        "stateDescription": "",
+        "tooltipText": "",
+        "paneTitle": "",
+        "error": "",
+        "boundsInScreen": {
+          "left": 0,
+          "top": 0,
+          "right": 610,
+          "bottom": 1356
+        },
+        "boundsInParent": {
+          "left": 0,
+          "top": 0,
+          "right": 610,
+          "bottom": 1356
+        },
+        "isClickable": false,
+        "isLongClickable": false,
+        "isContextClickable": false,
+        "isFocusable": false,
+        "isFocused": false,
+        "isAccessibilityFocused": false,
+        "isSelected": false,
+        "isCheckable": false,
+        "isChecked": false,
+        "isEnabled": true,
+        "isVisibleToUser": true,
+        "isEditable": false,
+        "isPassword": false,
+        "isShowingHintText": false,
+        "isScrollable": false,
+        "isDismissable": false,
+        "isMultiLine": false,
+        "isImportantForAccessibility": true,
+        "isScreenReaderFocusable": false,
+        "isHeading": false,
+        "isTextSelectable": false,
+        "inputType": 0,
+        "liveRegion": 0,
+        "windowId": 9937,
+        "drawingOrder": 1,
+        "maxTextLength": -1,
+        "movementGranularities": 0,
+        "childCount": 1,
+        "actionCount": 4,
+        "actionList": [
+          {
+            "id": 4,
+            "label": "",
+            "name": "SELECT"
+          },
+          {
+            "id": 8,
+            "label": "",
+            "name": "CLEAR_SELECTION"
+          },
+          {
+            "id": 64,
+            "label": "",
+            "name": "UNKNOWN_64"
+          },
+          {
+            "id": 16908342,
+            "label": "",
+            "name": "UNKNOWN_16908342"
+          }
+        ],
+        "children": [
+          {
+            "resourceId": "com.android.settings:id/search_result",
+            "className": "androidx.recyclerview.widget.RecyclerView",
+            "packageName": "com.android.settings",
+            "text": "",
+            "contentDescription": "",
+            "hint": "",
+            "stateDescription": "",
+            "tooltipText": "",
+            "paneTitle": "",
+            "error": "",
+            "boundsInScreen": {
+              "left": 0,
+              "top": 84,
+              "right": 610,
+              "bottom": 1356
+            },
+            "boundsInParent": {
+              "left": 0,
+              "top": 0,
+              "right": 610,
+              "bottom": 1272
+            },
+            "isClickable": false,
+            "isLongClickable": false,
+            "isContextClickable": false,
+            "isFocusable": true,
+            "isFocused": false,
+            "isAccessibilityFocused": false,
+            "isSelected": false,
+            "isCheckable": false,
+            "isChecked": false,
+            "isEnabled": true,
+            "isVisibleToUser": true,
+            "isEditable": false,
+            "isPassword": false,
+            "isShowingHintText": false,
+            "isScrollable": true,
+            "isDismissable": false,
+            "isMultiLine": false,
+            "isImportantForAccessibility": true,
+            "isScreenReaderFocusable": false,
+            "isHeading": false,
+            "isTextSelectable": false,
+            "inputType": 0,
+            "liveRegion": 0,
+            "windowId": 9937,
+            "drawingOrder": 2,
+            "maxTextLength": -1,
+            "movementGranularities": 0,
+            "childCount": 11,
+            "actionCount": 7,
+            "collectionInfo": {
+              "rowCount": 44,
+              "columnCount": 1,
+              "isHierarchical": false,
+              "selectionMode": 0
+            },
+            "extras": {
+              "androidx.view.accessibility.AccessibilityNodeInfoCompat.BOOLEAN_PROPERTY_KEY": 67108864
+            },
+            "actionList": [
+              {
+                "id": 1,
+                "label": "",
+                "name": "FOCUS"
+              },
+              {
+                "id": 4,
+                "label": "",
+                "name": "SELECT"
+              },
+              {
+                "id": 8,
+                "label": "",
+                "name": "CLEAR_SELECTION"
+              },
+              {
+                "id": 64,
+                "label": "",
+                "name": "UNKNOWN_64"
+              },
+              {
+                "id": 4096,
+                "label": "",
+                "name": "SCROLL_FORWARD"
+              },
+              {
+                "id": 16908342,
+                "label": "",
+                "name": "UNKNOWN_16908342"
+              },
+              {
+                "id": 16908343,
+                "label": "",
+                "name": "UNKNOWN_16908343"
+              }
+            ],
+            "children": [
+              {
+                "resourceId": "",
+                "className": "android.widget.LinearLayout",
+                "packageName": "com.android.settings",
+                "text": "",
+                "contentDescription": "",
+                "hint": "",
+                "stateDescription": "",
+                "tooltipText": "",
+                "paneTitle": "",
+                "error": "",
+                "boundsInScreen": {
+                  "left": 18,
+                  "top": 111,
+                  "right": 592,
+                  "bottom": 225
+                },
+                "boundsInParent": {
+                  "left": 0,
+                  "top": 0,
+                  "right": 574,
+                  "bottom": 114
+                },
+                "isClickable": true,
+                "isLongClickable": false,
+                "isContextClickable": false,
+                "isFocusable": true,
+                "isFocused": false,
+                "isAccessibilityFocused": false,
+                "isSelected": false,
+                "isCheckable": false,
+                "isChecked": false,
+                "isEnabled": true,
+                "isVisibleToUser": true,
+                "isEditable": false,
+                "isPassword": false,
+                "isShowingHintText": false,
+                "isScrollable": false,
+                "isDismissable": false,
+                "isMultiLine": false,
+                "isImportantForAccessibility": true,
+                "isScreenReaderFocusable": false,
+                "isHeading": false,
+                "isTextSelectable": false,
+                "inputType": 0,
+                "liveRegion": 0,
+                "windowId": 9937,
+                "drawingOrder": 1,
+                "maxTextLength": -1,
+                "movementGranularities": 0,
+                "childCount": 2,
+                "actionCount": 6,
+                "collectionItemInfo": {
+                  "rowIndex": 0,
+                  "rowSpan": 1,
+                  "columnIndex": 0,
+                  "columnSpan": 1,
+                  "isHeading": false,
+                  "isSelected": false
+                },
+                "actionList": [
+                  {
+                    "id": 1,
+                    "label": "",
+                    "name": "FOCUS"
+                  },
+                  {
+                    "id": 4,
+                    "label": "",
+                    "name": "SELECT"
+                  },
+                  {
+                    "id": 8,
+                    "label": "",
+                    "name": "CLEAR_SELECTION"
+                  },
+                  {
+                    "id": 16,
+                    "label": "",
+                    "name": "CLICK"
+                  },
+                  {
+                    "id": 64,
+                    "label": "",
+                    "name": "UNKNOWN_64"
+                  },
+                  {
+                    "id": 16908342,
+                    "label": "",
+                    "name": "UNKNOWN_16908342"
+                  }
+                ],
+                "children": [
+                  {
+                    "resourceId": "com.android.settings:id/settings_search_item_name",
+                    "className": "android.widget.TextView",
+                    "packageName": "com.android.settings",
+                    "text": "蓝牙",
+                    "contentDescription": "",
+                    "hint": "",
+                    "stateDescription": "",
+                    "tooltipText": "",
+                    "paneTitle": "",
+                    "error": "",
+                    "boundsInScreen": {
+                      "left": 102,
+                      "top": 121,
+                      "right": 178,
+                      "bottom": 172
+                    },
+                    "boundsInParent": {
+                      "left": 0,
+                      "top": 0,
+                      "right": 76,
+                      "bottom": 51
+                    },
+                    "isClickable": false,
+                    "isLongClickable": false,
+                    "isContextClickable": false,
+                    "isFocusable": false,
+                    "isFocused": false,
+                    "isAccessibilityFocused": false,
+                    "isSelected": false,
+                    "isCheckable": false,
+                    "isChecked": false,
+                    "isEnabled": true,
+                    "isVisibleToUser": true,
+                    "isEditable": false,
+                    "isPassword": false,
+                    "isShowingHintText": false,
+                    "isScrollable": false,
+                    "isDismissable": false,
+                    "isMultiLine": true,
+                    "isImportantForAccessibility": true,
+                    "isScreenReaderFocusable": false,
+                    "isHeading": false,
+                    "isTextSelectable": false,
+                    "textSelectionStart": -1,
+                    "textSelectionEnd": -1,
+                    "inputType": 0,
+                    "liveRegion": 0,
+                    "windowId": 9937,
+                    "drawingOrder": 1,
+                    "maxTextLength": -1,
+                    "movementGranularities": 31,
+                    "childCount": 0,
+                    "actionCount": 7,
+                    "actionList": [
+                      {
+                        "id": 4,
+                        "label": "",
+                        "name": "SELECT"
+                      },
+                      {
+                        "id": 8,
+                        "label": "",
+                        "name": "CLEAR_SELECTION"
+                      },
+                      {
+                        "id": 64,
+                        "label": "",
+                        "name": "UNKNOWN_64"
+                      },
+                      {
+                        "id": 256,
+                        "label": "",
+                        "name": "UNKNOWN_256"
+                      },
+                      {
+                        "id": 512,
+                        "label": "",
+                        "name": "UNKNOWN_512"
+                      },
+                      {
+                        "id": 131072,
+                        "label": "",
+                        "name": "UNKNOWN_131072"
+                      },
+                      {
+                        "id": 16908342,
+                        "label": "",
+                        "name": "UNKNOWN_16908342"
+                      }
+                    ],
+                    "children": []
+                  },
+                  {
+                    "resourceId": "com.android.settings:id/settings_search_item_path",
+                    "className": "android.widget.TextView",
+                    "packageName": "com.android.settings",
+                    "text": "蓝牙",
+                    "contentDescription": "",
+                    "hint": "",
+                    "stateDescription": "",
+                    "tooltipText": "",
+                    "paneTitle": "",
+                    "error": "",
+                    "boundsInScreen": {
+                      "left": 102,
+                      "top": 172,
+                      "right": 168,
+                      "bottom": 215
+                    },
+                    "boundsInParent": {
+                      "left": 0,
+                      "top": 0,
+                      "right": 66,
+                      "bottom": 43
+                    },
+                    "isClickable": false,
+                    "isLongClickable": false,
+                    "isContextClickable": false,
+                    "isFocusable": false,
+                    "isFocused": false,
+                    "isAccessibilityFocused": false,
+                    "isSelected": false,
+                    "isCheckable": false,
+                    "isChecked": false,
+                    "isEnabled": true,
+                    "isVisibleToUser": true,
+                    "isEditable": false,
+                    "isPassword": false,
+                    "isShowingHintText": false,
+                    "isScrollable": false,
+                    "isDismissable": false,
+                    "isMultiLine": true,
+                    "isImportantForAccessibility": true,
+                    "isScreenReaderFocusable": false,
+                    "isHeading": false,
+                    "isTextSelectable": false,
+                    "textSelectionStart": -1,
+                    "textSelectionEnd": -1,
+                    "inputType": 0,
+                    "liveRegion": 0,
+                    "windowId": 9937,
+                    "drawingOrder": 2,
+                    "maxTextLength": -1,
+                    "movementGranularities": 31,
+                    "childCount": 0,
+                    "actionCount": 7,
+                    "actionList": [
+                      {
+                        "id": 4,
+                        "label": "",
+                        "name": "SELECT"
+                      },
+                      {
+                        "id": 8,
+                        "label": "",
+                        "name": "CLEAR_SELECTION"
+                      },
+                      {
+                        "id": 64,
+                        "label": "",
+                        "name": "UNKNOWN_64"
+                      },
+                      {
+                        "id": 256,
+                        "label": "",
+                        "name": "UNKNOWN_256"
+                      },
+                      {
+                        "id": 512,
+                        "label": "",
+                        "name": "UNKNOWN_512"
+                      },
+                      {
+                        "id": 131072,
+                        "label": "",
+                        "name": "UNKNOWN_131072"
+                      },
+                      {
+                        "id": 16908342,
+                        "label": "",
+                        "name": "UNKNOWN_16908342"
+                      }
+                    ],
+                    "children": []
+                  }
+                ]
+              },
+              {
+                "resourceId": "",
+                "className": "android.widget.LinearLayout",
+                "packageName": "com.android.settings",
+                "text": "",
+                "contentDescription": "",
+                "hint": "",
+                "stateDescription": "",
+                "tooltipText": "",
+                "paneTitle": "",
+                "error": "",
+                "boundsInScreen": {
+                  "left": 18,
+                  "top": 225,
+                  "right": 592,
+                  "bottom": 339
+                },
+                "boundsInParent": {
+                  "left": 0,
+                  "top": 0,
+                  "right": 574,
+                  "bottom": 114
+                },
+                "isClickable": true,
+                "isLongClickable": false,
+                "isContextClickable": false,
+                "isFocusable": true,
+                "isFocused": false,
+                "isAccessibilityFocused": false,
+                "isSelected": false,
+                "isCheckable": false,
+                "isChecked": false,
+                "isEnabled": true,
+                "isVisibleToUser": true,
+                "isEditable": false,
+                "isPassword": false,
+                "isShowingHintText": false,
+                "isScrollable": false,
+                "isDismissable": false,
+                "isMultiLine": false,
+                "isImportantForAccessibility": true,
+                "isScreenReaderFocusable": false,
+                "isHeading": false,
+                "isTextSelectable": false,
+                "inputType": 0,
+                "liveRegion": 0,
+                "windowId": 9937,
+                "drawingOrder": 2,
+                "maxTextLength": -1,
+                "movementGranularities": 0,
+                "childCount": 2,
+                "actionCount": 6,
+                "collectionItemInfo": {
+                  "rowIndex": 1,
+                  "rowSpan": 1,
+                  "columnIndex": 0,
+                  "columnSpan": 1,
+                  "isHeading": false,
+                  "isSelected": false
+                },
+                "actionList": [
+                  {
+                    "id": 1,
+                    "label": "",
+                    "name": "FOCUS"
+                  },
+                  {
+                    "id": 4,
+                    "label": "",
+                    "name": "SELECT"
+                  },
+                  {
+                    "id": 8,
+                    "label": "",
+                    "name": "CLEAR_SELECTION"
+                  },
+                  {
+                    "id": 16,
+                    "label": "",
+                    "name": "CLICK"
+                  },
+                  {
+                    "id": 64,
+                    "label": "",
+                    "name": "UNKNOWN_64"
+                  },
+                  {
+                    "id": 16908342,
+                    "label": "",
+                    "name": "UNKNOWN_16908342"
+                  }
+                ],
+                "children": [
+                  {
+                    "resourceId": "com.android.settings:id/settings_search_item_name",
+                    "className": "android.widget.TextView",
+                    "packageName": "com.android.settings",
+                    "text": "蓝牙",
+                    "contentDescription": "",
+                    "hint": "",
+                    "stateDescription": "",
+                    "tooltipText": "",
+                    "paneTitle": "",
+                    "error": "",
+                    "boundsInScreen": {
+                      "left": 102,
+                      "top": 235,
+                      "right": 178,
+                      "bottom": 286
+                    },
+                    "boundsInParent": {
+                      "left": 0,
+                      "top": 0,
+                      "right": 76,
+                      "bottom": 51
+                    },
+                    "isClickable": false,
+                    "isLongClickable": false,
+                    "isContextClickable": false,
+                    "isFocusable": false,
+                    "isFocused": false,
+                    "isAccessibilityFocused": false,
+                    "isSelected": false,
+                    "isCheckable": false,
+                    "isChecked": false,
+                    "isEnabled": true,
+                    "isVisibleToUser": true,
+                    "isEditable": false,
+                    "isPassword": false,
+                    "isShowingHintText": false,
+                    "isScrollable": false,
+                    "isDismissable": false,
+                    "isMultiLine": true,
+                    "isImportantForAccessibility": true,
+                    "isScreenReaderFocusable": false,
+                    "isHeading": false,
+                    "isTextSelectable": false,
+                    "textSelectionStart": -1,
+                    "textSelectionEnd": -1,
+                    "inputType": 0,
+                    "liveRegion": 0,
+                    "windowId": 9937,
+                    "drawingOrder": 1,
+                    "maxTextLength": -1,
+                    "movementGranularities": 31,
+                    "childCount": 0,
+                    "actionCount": 7,
+                    "actionList": [
+                      {
+                        "id": 4,
+                        "label": "",
+                        "name": "SELECT"
+                      },
+                      {
+                        "id": 8,
+                        "label": "",
+                        "name": "CLEAR_SELECTION"
+                      },
+                      {
+                        "id": 64,
+                        "label": "",
+                        "name": "UNKNOWN_64"
+                      },
+                      {
+                        "id": 256,
+                        "label": "",
+                        "name": "UNKNOWN_256"
+                      },
+                      {
+                        "id": 512,
+                        "label": "",
+                        "name": "UNKNOWN_512"
+                      },
+                      {
+                        "id": 131072,
+                        "label": "",
+                        "name": "UNKNOWN_131072"
+                      },
+                      {
+                        "id": 16908342,
+                        "label": "",
+                        "name": "UNKNOWN_16908342"
+                      }
+                    ],
+                    "children": []
+                  },
+                  {
+                    "resourceId": "com.android.settings:id/settings_search_item_path",
+                    "className": "android.widget.TextView",
+                    "packageName": "com.android.settings",
+                    "text": "蓝牙/蓝牙",
+                    "contentDescription": "",
+                    "hint": "",
+                    "stateDescription": "",
+                    "tooltipText": "",
+                    "paneTitle": "",
+                    "error": "",
+                    "boundsInScreen": {
+                      "left": 102,
+                      "top": 286,
+                      "right": 218,
+                      "bottom": 329
+                    },
+                    "boundsInParent": {
+                      "left": 0,
+                      "top": 0,
+                      "right": 116,
+                      "bottom": 43
+                    },
+                    "isClickable": false,
+                    "isLongClickable": false,
+                    "isContextClickable": false,
+                    "isFocusable": false,
+                    "isFocused": false,
+                    "isAccessibilityFocused": false,
+                    "isSelected": false,
+                    "isCheckable": false,
+                    "isChecked": false,
+                    "isEnabled": true,
+                    "isVisibleToUser": true,
+                    "isEditable": false,
+                    "isPassword": false,
+                    "isShowingHintText": false,
+                    "isScrollable": false,
+                    "isDismissable": false,
+                    "isMultiLine": true,
+                    "isImportantForAccessibility": true,
+                    "isScreenReaderFocusable": false,
+                    "isHeading": false,
+                    "isTextSelectable": false,
+                    "textSelectionStart": -1,
+                    "textSelectionEnd": -1,
+                    "inputType": 0,
+                    "liveRegion": 0,
+                    "windowId": 9937,
+                    "drawingOrder": 2,
+                    "maxTextLength": -1,
+                    "movementGranularities": 31,
+                    "childCount": 0,
+                    "actionCount": 7,
+                    "actionList": [
+                      {
+                        "id": 4,
+                        "label": "",
+                        "name": "SELECT"
+                      },
+                      {
+                        "id": 8,
+                        "label": "",
+                        "name": "CLEAR_SELECTION"
+                      },
+                      {
+                        "id": 64,
+                        "label": "",
+                        "name": "UNKNOWN_64"
+                      },
+                      {
+                        "id": 256,
+                        "label": "",
+                        "name": "UNKNOWN_256"
+                      },
+                      {
+                        "id": 512,
+                        "label": "",
+                        "name": "UNKNOWN_512"
+                      },
+                      {
+                        "id": 131072,
+                        "label": "",
+                        "name": "UNKNOWN_131072"
+                      },
+                      {
+                        "id": 16908342,
+                        "label": "",
+                        "name": "UNKNOWN_16908342"
+                      }
+                    ],
+                    "children": []
+                  }
+                ]
+              },
+              {
+                "resourceId": "",
+                "className": "android.widget.LinearLayout",
+                "packageName": "com.android.settings",
+                "text": "",
+                "contentDescription": "",
+                "hint": "",
+                "stateDescription": "",
+                "tooltipText": "",
+                "paneTitle": "",
+                "error": "",
+                "boundsInScreen": {
+                  "left": 18,
+                  "top": 339,
+                  "right": 592,
+                  "bottom": 453
+                },
+                "boundsInParent": {
+                  "left": 0,
+                  "top": 0,
+                  "right": 574,
+                  "bottom": 114
+                },
+                "isClickable": true,
+                "isLongClickable": false,
+                "isContextClickable": false,
+                "isFocusable": true,
+                "isFocused": false,
+                "isAccessibilityFocused": false,
+                "isSelected": false,
+                "isCheckable": false,
+                "isChecked": false,
+                "isEnabled": true,
+                "isVisibleToUser": true,
+                "isEditable": false,
+                "isPassword": false,
+                "isShowingHintText": false,
+                "isScrollable": false,
+                "isDismissable": false,
+                "isMultiLine": false,
+                "isImportantForAccessibility": true,
+                "isScreenReaderFocusable": false,
+                "isHeading": false,
+                "isTextSelectable": false,
+                "inputType": 0,
+                "liveRegion": 0,
+                "windowId": 9937,
+                "drawingOrder": 3,
+                "maxTextLength": -1,
+                "movementGranularities": 0,
+                "childCount": 2,
+                "actionCount": 6,
+                "collectionItemInfo": {
+                  "rowIndex": 2,
+                  "rowSpan": 1,
+                  "columnIndex": 0,
+                  "columnSpan": 1,
+                  "isHeading": false,
+                  "isSelected": false
+                },
+                "actionList": [
+                  {
+                    "id": 1,
+                    "label": "",
+                    "name": "FOCUS"
+                  },
+                  {
+                    "id": 4,
+                    "label": "",
+                    "name": "SELECT"
+                  },
+                  {
+                    "id": 8,
+                    "label": "",
+                    "name": "CLEAR_SELECTION"
+                  },
+                  {
+                    "id": 16,
+                    "label": "",
+                    "name": "CLICK"
+                  },
+                  {
+                    "id": 64,
+                    "label": "",
+                    "name": "UNKNOWN_64"
+                  },
+                  {
+                    "id": 16908342,
+                    "label": "",
+                    "name": "UNKNOWN_16908342"
+                  }
+                ],
+                "children": [
+                  {
+                    "resourceId": "com.android.settings:id/settings_search_item_name",
+                    "className": "android.widget.TextView",
+                    "packageName": "com.android.settings",
+                    "text": "蓝牙设备黑名单",
+                    "contentDescription": "",
+                    "hint": "",
+                    "stateDescription": "",
+                    "tooltipText": "",
+                    "paneTitle": "",
+                    "error": "",
+                    "boundsInScreen": {
+                      "left": 102,
+                      "top": 349,
+                      "right": 308,
+                      "bottom": 400
+                    },
+                    "boundsInParent": {
+                      "left": 0,
+                      "top": 0,
+                      "right": 206,
+                      "bottom": 51
+                    },
+                    "isClickable": false,
+                    "isLongClickable": false,
+                    "isContextClickable": false,
+                    "isFocusable": false,
+                    "isFocused": false,
+                    "isAccessibilityFocused": false,
+                    "isSelected": false,
+                    "isCheckable": false,
+                    "isChecked": false,
+                    "isEnabled": true,
+                    "isVisibleToUser": true,
+                    "isEditable": false,
+                    "isPassword": false,
+                    "isShowingHintText": false,
+                    "isScrollable": false,
+                    "isDismissable": false,
+                    "isMultiLine": true,
+                    "isImportantForAccessibility": true,
+                    "isScreenReaderFocusable": false,
+                    "isHeading": false,
+                    "isTextSelectable": false,
+                    "textSelectionStart": -1,
+                    "textSelectionEnd": -1,
+                    "inputType": 0,
+                    "liveRegion": 0,
+                    "windowId": 9937,
+                    "drawingOrder": 1,
+                    "maxTextLength": -1,
+                    "movementGranularities": 31,
+                    "childCount": 0,
+                    "actionCount": 7,
+                    "actionList": [
+                      {
+                        "id": 4,
+                        "label": "",
+                        "name": "SELECT"
+                      },
+                      {
+                        "id": 8,
+                        "label": "",
+                        "name": "CLEAR_SELECTION"
+                      },
+                      {
+                        "id": 64,
+                        "label": "",
+                        "name": "UNKNOWN_64"
+                      },
+                      {
+                        "id": 256,
+                        "label": "",
+                        "name": "UNKNOWN_256"
+                      },
+                      {
+                        "id": 512,
+                        "label": "",
+                        "name": "UNKNOWN_512"
+                      },
+                      {
+                        "id": 131072,
+                        "label": "",
+                        "name": "UNKNOWN_131072"
+                      },
+                      {
+                        "id": 16908342,
+                        "label": "",
+                        "name": "UNKNOWN_16908342"
+                      }
+                    ],
+                    "children": []
+                  },
+                  {
+                    "resourceId": "com.android.settings:id/settings_search_item_path",
+                    "className": "android.widget.TextView",
+                    "packageName": "com.android.settings",
+                    "text": "蓝牙/高级设置/蓝牙设备黑名单",
+                    "contentDescription": "",
+                    "hint": "",
+                    "stateDescription": "",
+                    "tooltipText": "",
+                    "paneTitle": "",
+                    "error": "",
+                    "boundsInScreen": {
+                      "left": 102,
+                      "top": 400,
+                      "right": 415,
+                      "bottom": 443
+                    },
+                    "boundsInParent": {
+                      "left": 0,
+                      "top": 0,
+                      "right": 313,
+                      "bottom": 43
+                    },
+                    "isClickable": false,
+                    "isLongClickable": false,
+                    "isContextClickable": false,
+                    "isFocusable": false,
+                    "isFocused": false,
+                    "isAccessibilityFocused": false,
+                    "isSelected": false,
+                    "isCheckable": false,
+                    "isChecked": false,
+                    "isEnabled": true,
+                    "isVisibleToUser": true,
+                    "isEditable": false,
+                    "isPassword": false,
+                    "isShowingHintText": false,
+                    "isScrollable": false,
+                    "isDismissable": false,
+                    "isMultiLine": true,
+                    "isImportantForAccessibility": true,
+                    "isScreenReaderFocusable": false,
+                    "isHeading": false,
+                    "isTextSelectable": false,
+                    "textSelectionStart": -1,
+                    "textSelectionEnd": -1,
+                    "inputType": 0,
+                    "liveRegion": 0,
+                    "windowId": 9937,
+                    "drawingOrder": 2,
+                    "maxTextLength": -1,
+                    "movementGranularities": 31,
+                    "childCount": 0,
+                    "actionCount": 7,
+                    "actionList": [
+                      {
+                        "id": 4,
+                        "label": "",
+                        "name": "SELECT"
+                      },
+                      {
+                        "id": 8,
+                        "label": "",
+                        "name": "CLEAR_SELECTION"
+                      },
+                      {
+                        "id": 64,
+                        "label": "",
+                        "name": "UNKNOWN_64"
+                      },
+                      {
+                        "id": 256,
+                        "label": "",
+                        "name": "UNKNOWN_256"
+                      },
+                      {
+                        "id": 512,
+                        "label": "",
+                        "name": "UNKNOWN_512"
+                      },
+                      {
+                        "id": 131072,
+                        "label": "",
+                        "name": "UNKNOWN_131072"
+                      },
+                      {
+                        "id": 16908342,
+                        "label": "",
+                        "name": "UNKNOWN_16908342"
+                      }
+                    ],
+                    "children": []
+                  }
+                ]
+              },
+              {
+                "resourceId": "",
+                "className": "android.widget.LinearLayout",
+                "packageName": "com.android.settings",
+                "text": "",
+                "contentDescription": "",
+                "hint": "",
+                "stateDescription": "",
+                "tooltipText": "",
+                "paneTitle": "",
+                "error": "",
+                "boundsInScreen": {
+                  "left": 18,
+                  "top": 453,
+                  "right": 592,
+                  "bottom": 567
+                },
+                "boundsInParent": {
+                  "left": 0,
+                  "top": 0,
+                  "right": 574,
+                  "bottom": 114
+                },
+                "isClickable": true,
+                "isLongClickable": false,
+                "isContextClickable": false,
+                "isFocusable": true,
+                "isFocused": false,
+                "isAccessibilityFocused": false,
+                "isSelected": false,
+                "isCheckable": false,
+                "isChecked": false,
+                "isEnabled": true,
+                "isVisibleToUser": true,
+                "isEditable": false,
+                "isPassword": false,
+                "isShowingHintText": false,
+                "isScrollable": false,
+                "isDismissable": false,
+                "isMultiLine": false,
+                "isImportantForAccessibility": true,
+                "isScreenReaderFocusable": false,
+                "isHeading": false,
+                "isTextSelectable": false,
+                "inputType": 0,
+                "liveRegion": 0,
+                "windowId": 9937,
+                "drawingOrder": 4,
+                "maxTextLength": -1,
+                "movementGranularities": 0,
+                "childCount": 2,
+                "actionCount": 6,
+                "collectionItemInfo": {
+                  "rowIndex": 3,
+                  "rowSpan": 1,
+                  "columnIndex": 0,
+                  "columnSpan": 1,
+                  "isHeading": false,
+                  "isSelected": false
+                },
+                "actionList": [
+                  {
+                    "id": 1,
+                    "label": "",
+                    "name": "FOCUS"
+                  },
+                  {
+                    "id": 4,
+                    "label": "",
+                    "name": "SELECT"
+                  },
+                  {
+                    "id": 8,
+                    "label": "",
+                    "name": "CLEAR_SELECTION"
+                  },
+                  {
+                    "id": 16,
+                    "label": "",
+                    "name": "CLICK"
+                  },
+                  {
+                    "id": 64,
+                    "label": "",
+                    "name": "UNKNOWN_64"
+                  },
+                  {
+                    "id": 16908342,
+                    "label": "",
+                    "name": "UNKNOWN_16908342"
+                  }
+                ],
+                "children": [
+                  {
+                    "resourceId": "com.android.settings:id/settings_search_item_name",
+                    "className": "android.widget.TextView",
+                    "packageName": "com.android.settings",
+                    "text": "显示没有名称的蓝牙设备",
+                    "contentDescription": "",
+                    "hint": "",
+                    "stateDescription": "",
+                    "tooltipText": "",
+                    "paneTitle": "",
+                    "error": "",
+                    "boundsInScreen": {
+                      "left": 102,
+                      "top": 463,
+                      "right": 412,
+                      "bottom": 514
+                    },
+                    "boundsInParent": {
+                      "left": 0,
+                      "top": 0,
+                      "right": 310,
+                      "bottom": 51
+                    },
+                    "isClickable": false,
+                    "isLongClickable": false,
+                    "isContextClickable": false,
+                    "isFocusable": false,
+                    "isFocused": false,
+                    "isAccessibilityFocused": false,
+                    "isSelected": false,
+                    "isCheckable": false,
+                    "isChecked": false,
+                    "isEnabled": true,
+                    "isVisibleToUser": true,
+                    "isEditable": false,
+                    "isPassword": false,
+                    "isShowingHintText": false,
+                    "isScrollable": false,
+                    "isDismissable": false,
+                    "isMultiLine": true,
+                    "isImportantForAccessibility": true,
+                    "isScreenReaderFocusable": false,
+                    "isHeading": false,
+                    "isTextSelectable": false,
+                    "textSelectionStart": -1,
+                    "textSelectionEnd": -1,
+                    "inputType": 0,
+                    "liveRegion": 0,
+                    "windowId": 9937,
+                    "drawingOrder": 1,
+                    "maxTextLength": -1,
+                    "movementGranularities": 31,
+                    "childCount": 0,
+                    "actionCount": 7,
+                    "actionList": [
+                      {
+                        "id": 4,
+                        "label": "",
+                        "name": "SELECT"
+                      },
+                      {
+                        "id": 8,
+                        "label": "",
+                        "name": "CLEAR_SELECTION"
+                      },
+                      {
+                        "id": 64,
+                        "label": "",
+                        "name": "UNKNOWN_64"
+                      },
+                      {
+                        "id": 256,
+                        "label": "",
+                        "name": "UNKNOWN_256"
+                      },
+                      {
+                        "id": 512,
+                        "label": "",
+                        "name": "UNKNOWN_512"
+                      },
+                      {
+                        "id": 131072,
+                        "label": "",
+                        "name": "UNKNOWN_131072"
+                      },
+                      {
+                        "id": 16908342,
+                        "label": "",
+                        "name": "UNKNOWN_16908342"
+                      }
+                    ],
+                    "children": []
+                  },
+                  {
+                    "resourceId": "com.android.settings:id/settings_search_item_path",
+                    "className": "android.widget.TextView",
+                    "packageName": "com.android.settings",
+                    "text": "蓝牙/高级设置/显示没有名称的蓝牙设备",
+                    "contentDescription": "",
+                    "hint": "",
+                    "stateDescription": "",
+                    "tooltipText": "",
+                    "paneTitle": "",
+                    "error": "",
+                    "boundsInScreen": {
+                      "left": 102,
+                      "top": 514,
+                      "right": 499,
+                      "bottom": 557
+                    },
+                    "boundsInParent": {
+                      "left": 0,
+                      "top": 0,
+                      "right": 397,
+                      "bottom": 43
+                    },
+                    "isClickable": false,
+                    "isLongClickable": false,
+                    "isContextClickable": false,
+                    "isFocusable": false,
+                    "isFocused": false,
+                    "isAccessibilityFocused": false,
+                    "isSelected": false,
+                    "isCheckable": false,
+                    "isChecked": false,
+                    "isEnabled": true,
+                    "isVisibleToUser": true,
+                    "isEditable": false,
+                    "isPassword": false,
+                    "isShowingHintText": false,
+                    "isScrollable": false,
+                    "isDismissable": false,
+                    "isMultiLine": true,
+                    "isImportantForAccessibility": true,
+                    "isScreenReaderFocusable": false,
+                    "isHeading": false,
+                    "isTextSelectable": false,
+                    "textSelectionStart": -1,
+                    "textSelectionEnd": -1,
+                    "inputType": 0,
+                    "liveRegion": 0,
+                    "windowId": 9937,
+                    "drawingOrder": 2,
+                    "maxTextLength": -1,
+                    "movementGranularities": 31,
+                    "childCount": 0,
+                    "actionCount": 7,
+                    "actionList": [
+                      {
+                        "id": 4,
+                        "label": "",
+                        "name": "SELECT"
+                      },
+                      {
+                        "id": 8,
+                        "label": "",
+                        "name": "CLEAR_SELECTION"
+                      },
+                      {
+                        "id": 64,
+                        "label": "",
+                        "name": "UNKNOWN_64"
+                      },
+                      {
+                        "id": 256,
+                        "label": "",
+                        "name": "UNKNOWN_256"
+                      },
+                      {
+                        "id": 512,
+                        "label": "",
+                        "name": "UNKNOWN_512"
+                      },
+                      {
+                        "id": 131072,
+                        "label": "",
+                        "name": "UNKNOWN_131072"
+                      },
+                      {
+                        "id": 16908342,
+                        "label": "",
+                        "name": "UNKNOWN_16908342"
+                      }
+                    ],
+                    "children": []
+                  }
+                ]
+              },
+              {
+                "resourceId": "",
+                "className": "android.widget.LinearLayout",
+                "packageName": "com.android.settings",
+                "text": "",
+                "contentDescription": "",
+                "hint": "",
+                "stateDescription": "",
+                "tooltipText": "",
+                "paneTitle": "",
+                "error": "",
+                "boundsInScreen": {
+                  "left": 18,
+                  "top": 567,
+                  "right": 592,
+                  "bottom": 681
+                },
+                "boundsInParent": {
+                  "left": 0,
+                  "top": 0,
+                  "right": 574,
+                  "bottom": 114
+                },
+                "isClickable": true,
+                "isLongClickable": false,
+                "isContextClickable": false,
+                "isFocusable": true,
+                "isFocused": false,
+                "isAccessibilityFocused": false,
+                "isSelected": false,
+                "isCheckable": false,
+                "isChecked": false,
+                "isEnabled": true,
+                "isVisibleToUser": true,
+                "isEditable": false,
+                "isPassword": false,
+                "isShowingHintText": false,
+                "isScrollable": false,
+                "isDismissable": false,
+                "isMultiLine": false,
+                "isImportantForAccessibility": true,
+                "isScreenReaderFocusable": false,
+                "isHeading": false,
+                "isTextSelectable": false,
+                "inputType": 0,
+                "liveRegion": 0,
+                "windowId": 9937,
+                "drawingOrder": 5,
+                "maxTextLength": -1,
+                "movementGranularities": 0,
+                "childCount": 2,
+                "actionCount": 6,
+                "collectionItemInfo": {
+                  "rowIndex": 4,
+                  "rowSpan": 1,
+                  "columnIndex": 0,
+                  "columnSpan": 1,
+                  "isHeading": false,
+                  "isSelected": false
+                },
+                "actionList": [
+                  {
+                    "id": 1,
+                    "label": "",
+                    "name": "FOCUS"
+                  },
+                  {
+                    "id": 4,
+                    "label": "",
+                    "name": "SELECT"
+                  },
+                  {
+                    "id": 8,
+                    "label": "",
+                    "name": "CLEAR_SELECTION"
+                  },
+                  {
+                    "id": 16,
+                    "label": "",
+                    "name": "CLICK"
+                  },
+                  {
+                    "id": 64,
+                    "label": "",
+                    "name": "UNKNOWN_64"
+                  },
+                  {
+                    "id": 16908342,
+                    "label": "",
+                    "name": "UNKNOWN_16908342"
+                  }
+                ],
+                "children": [
+                  {
+                    "resourceId": "com.android.settings:id/settings_search_item_name",
+                    "className": "android.widget.TextView",
+                    "packageName": "com.android.settings",
+                    "text": "“控制中心”蓝牙关闭时",
+                    "contentDescription": "",
+                    "hint": "",
+                    "stateDescription": "",
+                    "tooltipText": "",
+                    "paneTitle": "",
+                    "error": "",
+                    "boundsInScreen": {
+                      "left": 102,
+                      "top": 577,
+                      "right": 380,
+                      "bottom": 628
+                    },
+                    "boundsInParent": {
+                      "left": 0,
+                      "top": 0,
+                      "right": 278,
+                      "bottom": 51
+                    },
+                    "isClickable": false,
+                    "isLongClickable": false,
+                    "isContextClickable": false,
+                    "isFocusable": false,
+                    "isFocused": false,
+                    "isAccessibilityFocused": false,
+                    "isSelected": false,
+                    "isCheckable": false,
+                    "isChecked": false,
+                    "isEnabled": true,
+                    "isVisibleToUser": true,
+                    "isEditable": false,
+                    "isPassword": false,
+                    "isShowingHintText": false,
+                    "isScrollable": false,
+                    "isDismissable": false,
+                    "isMultiLine": true,
+                    "isImportantForAccessibility": true,
+                    "isScreenReaderFocusable": false,
+                    "isHeading": false,
+                    "isTextSelectable": false,
+                    "textSelectionStart": -1,
+                    "textSelectionEnd": -1,
+                    "inputType": 0,
+                    "liveRegion": 0,
+                    "windowId": 9937,
+                    "drawingOrder": 1,
+                    "maxTextLength": -1,
+                    "movementGranularities": 31,
+                    "childCount": 0,
+                    "actionCount": 7,
+                    "actionList": [
+                      {
+                        "id": 4,
+                        "label": "",
+                        "name": "SELECT"
+                      },
+                      {
+                        "id": 8,
+                        "label": "",
+                        "name": "CLEAR_SELECTION"
+                      },
+                      {
+                        "id": 64,
+                        "label": "",
+                        "name": "UNKNOWN_64"
+                      },
+                      {
+                        "id": 256,
+                        "label": "",
+                        "name": "UNKNOWN_256"
+                      },
+                      {
+                        "id": 512,
+                        "label": "",
+                        "name": "UNKNOWN_512"
+                      },
+                      {
+                        "id": 131072,
+                        "label": "",
+                        "name": "UNKNOWN_131072"
+                      },
+                      {
+                        "id": 16908342,
+                        "label": "",
+                        "name": "UNKNOWN_16908342"
+                      }
+                    ],
+                    "children": []
+                  },
+                  {
+                    "resourceId": "com.android.settings:id/settings_search_item_path",
+                    "className": "android.widget.TextView",
+                    "packageName": "com.android.settings",
+                    "text": "蓝牙/高级设置/“控制中心”蓝牙关闭时",
+                    "contentDescription": "",
+                    "hint": "",
+                    "stateDescription": "",
+                    "tooltipText": "",
+                    "paneTitle": "",
+                    "error": "",
+                    "boundsInScreen": {
+                      "left": 102,
+                      "top": 628,
+                      "right": 473,
+                      "bottom": 671
+                    },
+                    "boundsInParent": {
+                      "left": 0,
+                      "top": 0,
+                      "right": 371,
+                      "bottom": 43
+                    },
+                    "isClickable": false,
+                    "isLongClickable": false,
+                    "isContextClickable": false,
+                    "isFocusable": false,
+                    "isFocused": false,
+                    "isAccessibilityFocused": false,
+                    "isSelected": false,
+                    "isCheckable": false,
+                    "isChecked": false,
+                    "isEnabled": true,
+                    "isVisibleToUser": true,
+                    "isEditable": false,
+                    "isPassword": false,
+                    "isShowingHintText": false,
+                    "isScrollable": false,
+                    "isDismissable": false,
+                    "isMultiLine": true,
+                    "isImportantForAccessibility": true,
+                    "isScreenReaderFocusable": false,
+                    "isHeading": false,
+                    "isTextSelectable": false,
+                    "textSelectionStart": -1,
+                    "textSelectionEnd": -1,
+                    "inputType": 0,
+                    "liveRegion": 0,
+                    "windowId": 9937,
+                    "drawingOrder": 2,
+                    "maxTextLength": -1,
+                    "movementGranularities": 31,
+                    "childCount": 0,
+                    "actionCount": 7,
+                    "actionList": [
+                      {
+                        "id": 4,
+                        "label": "",
+                        "name": "SELECT"
+                      },
+                      {
+                        "id": 8,
+                        "label": "",
+                        "name": "CLEAR_SELECTION"
+                      },
+                      {
+                        "id": 64,
+                        "label": "",
+                        "name": "UNKNOWN_64"
+                      },
+                      {
+                        "id": 256,
+                        "label": "",
+                        "name": "UNKNOWN_256"
+                      },
+                      {
+                        "id": 512,
+                        "label": "",
+                        "name": "UNKNOWN_512"
+                      },
+                      {
+                        "id": 131072,
+                        "label": "",
+                        "name": "UNKNOWN_131072"
+                      },
+                      {
+                        "id": 16908342,
+                        "label": "",
+                        "name": "UNKNOWN_16908342"
+                      }
+                    ],
+                    "children": []
+                  }
+                ]
+              },
+              {
+                "resourceId": "",
+                "className": "android.widget.LinearLayout",
+                "packageName": "com.android.settings",
+                "text": "",
+                "contentDescription": "",
+                "hint": "",
+                "stateDescription": "",
+                "tooltipText": "",
+                "paneTitle": "",
+                "error": "",
+                "boundsInScreen": {
+                  "left": 18,
+                  "top": 700,
+                  "right": 592,
+                  "bottom": 814
+                },
+                "boundsInParent": {
+                  "left": 0,
+                  "top": 0,
+                  "right": 574,
+                  "bottom": 114
+                },
+                "isClickable": true,
+                "isLongClickable": false,
+                "isContextClickable": false,
+                "isFocusable": true,
+                "isFocused": false,
+                "isAccessibilityFocused": false,
+                "isSelected": false,
+                "isCheckable": false,
+                "isChecked": false,
+                "isEnabled": true,
+                "isVisibleToUser": true,
+                "isEditable": false,
+                "isPassword": false,
+                "isShowingHintText": false,
+                "isScrollable": false,
+                "isDismissable": false,
+                "isMultiLine": false,
+                "isImportantForAccessibility": true,
+                "isScreenReaderFocusable": false,
+                "isHeading": false,
+                "isTextSelectable": false,
+                "inputType": 0,
+                "liveRegion": 0,
+                "windowId": 9937,
+                "drawingOrder": 6,
+                "maxTextLength": -1,
+                "movementGranularities": 0,
+                "childCount": 2,
+                "actionCount": 6,
+                "collectionItemInfo": {
+                  "rowIndex": 6,
+                  "rowSpan": 1,
+                  "columnIndex": 0,
+                  "columnSpan": 1,
+                  "isHeading": false,
+                  "isSelected": false
+                },
+                "actionList": [
+                  {
+                    "id": 1,
+                    "label": "",
+                    "name": "FOCUS"
+                  },
+                  {
+                    "id": 4,
+                    "label": "",
+                    "name": "SELECT"
+                  },
+                  {
+                    "id": 8,
+                    "label": "",
+                    "name": "CLEAR_SELECTION"
+                  },
+                  {
+                    "id": 16,
+                    "label": "",
+                    "name": "CLICK"
+                  },
+                  {
+                    "id": 64,
+                    "label": "",
+                    "name": "UNKNOWN_64"
+                  },
+                  {
+                    "id": 16908342,
+                    "label": "",
+                    "name": "UNKNOWN_16908342"
+                  }
+                ],
+                "children": [
+                  {
+                    "resourceId": "com.android.settings:id/settings_search_item_name",
+                    "className": "android.widget.TextView",
+                    "packageName": "com.android.settings",
+                    "text": "蓝牙",
+                    "contentDescription": "",
+                    "hint": "",
+                    "stateDescription": "",
+                    "tooltipText": "",
+                    "paneTitle": "",
+                    "error": "",
+                    "boundsInScreen": {
+                      "left": 102,
+                      "top": 710,
+                      "right": 178,
+                      "bottom": 761
+                    },
+                    "boundsInParent": {
+                      "left": 0,
+                      "top": 0,
+                      "right": 76,
+                      "bottom": 51
+                    },
+                    "isClickable": false,
+                    "isLongClickable": false,
+                    "isContextClickable": false,
+                    "isFocusable": false,
+                    "isFocused": false,
+                    "isAccessibilityFocused": false,
+                    "isSelected": false,
+                    "isCheckable": false,
+                    "isChecked": false,
+                    "isEnabled": true,
+                    "isVisibleToUser": true,
+                    "isEditable": false,
+                    "isPassword": false,
+                    "isShowingHintText": false,
+                    "isScrollable": false,
+                    "isDismissable": false,
+                    "isMultiLine": true,
+                    "isImportantForAccessibility": true,
+                    "isScreenReaderFocusable": false,
+                    "isHeading": false,
+                    "isTextSelectable": false,
+                    "textSelectionStart": -1,
+                    "textSelectionEnd": -1,
+                    "inputType": 0,
+                    "liveRegion": 0,
+                    "windowId": 9937,
+                    "drawingOrder": 1,
+                    "maxTextLength": -1,
+                    "movementGranularities": 31,
+                    "childCount": 0,
+                    "actionCount": 7,
+                    "actionList": [
+                      {
+                        "id": 4,
+                        "label": "",
+                        "name": "SELECT"
+                      },
+                      {
+                        "id": 8,
+                        "label": "",
+                        "name": "CLEAR_SELECTION"
+                      },
+                      {
+                        "id": 64,
+                        "label": "",
+                        "name": "UNKNOWN_64"
+                      },
+                      {
+                        "id": 256,
+                        "label": "",
+                        "name": "UNKNOWN_256"
+                      },
+                      {
+                        "id": 512,
+                        "label": "",
+                        "name": "UNKNOWN_512"
+                      },
+                      {
+                        "id": 131072,
+                        "label": "",
+                        "name": "UNKNOWN_131072"
+                      },
+                      {
+                        "id": 16908342,
+                        "label": "",
+                        "name": "UNKNOWN_16908342"
+                      }
+                    ],
+                    "children": []
+                  },
+                  {
+                    "resourceId": "com.android.settings:id/settings_search_item_path",
+                    "className": "android.widget.TextView",
+                    "packageName": "com.android.settings",
+                    "text": "通知与状态栏/图标显示自定义/蓝牙",
+                    "contentDescription": "",
+                    "hint": "",
+                    "stateDescription": "",
+                    "tooltipText": "",
+                    "paneTitle": "",
+                    "error": "",
+                    "boundsInScreen": {
+                      "left": 102,
+                      "top": 761,
+                      "right": 457,
+                      "bottom": 804
+                    },
+                    "boundsInParent": {
+                      "left": 0,
+                      "top": 0,
+                      "right": 355,
+                      "bottom": 43
+                    },
+                    "isClickable": false,
+                    "isLongClickable": false,
+                    "isContextClickable": false,
+                    "isFocusable": false,
+                    "isFocused": false,
+                    "isAccessibilityFocused": false,
+                    "isSelected": false,
+                    "isCheckable": false,
+                    "isChecked": false,
+                    "isEnabled": true,
+                    "isVisibleToUser": true,
+                    "isEditable": false,
+                    "isPassword": false,
+                    "isShowingHintText": false,
+                    "isScrollable": false,
+                    "isDismissable": false,
+                    "isMultiLine": true,
+                    "isImportantForAccessibility": true,
+                    "isScreenReaderFocusable": false,
+                    "isHeading": false,
+                    "isTextSelectable": false,
+                    "textSelectionStart": -1,
+                    "textSelectionEnd": -1,
+                    "inputType": 0,
+                    "liveRegion": 0,
+                    "windowId": 9937,
+                    "drawingOrder": 2,
+                    "maxTextLength": -1,
+                    "movementGranularities": 31,
+                    "childCount": 0,
+                    "actionCount": 7,
+                    "actionList": [
+                      {
+                        "id": 4,
+                        "label": "",
+                        "name": "SELECT"
+                      },
+                      {
+                        "id": 8,
+                        "label": "",
+                        "name": "CLEAR_SELECTION"
+                      },
+                      {
+                        "id": 64,
+                        "label": "",
+                        "name": "UNKNOWN_64"
+                      },
+                      {
+                        "id": 256,
+                        "label": "",
+                        "name": "UNKNOWN_256"
+                      },
+                      {
+                        "id": 512,
+                        "label": "",
+                        "name": "UNKNOWN_512"
+                      },
+                      {
+                        "id": 131072,
+                        "label": "",
+                        "name": "UNKNOWN_131072"
+                      },
+                      {
+                        "id": 16908342,
+                        "label": "",
+                        "name": "UNKNOWN_16908342"
+                      }
+                    ],
+                    "children": []
+                  }
+                ]
+              },
+              {
+                "resourceId": "",
+                "className": "android.widget.LinearLayout",
+                "packageName": "com.android.settings",
+                "text": "",
+                "contentDescription": "",
+                "hint": "",
+                "stateDescription": "",
+                "tooltipText": "",
+                "paneTitle": "",
+                "error": "",
+                "boundsInScreen": {
+                  "left": 18,
+                  "top": 833,
+                  "right": 592,
+                  "bottom": 947
+                },
+                "boundsInParent": {
+                  "left": 0,
+                  "top": 0,
+                  "right": 574,
+                  "bottom": 114
+                },
+                "isClickable": true,
+                "isLongClickable": false,
+                "isContextClickable": false,
+                "isFocusable": true,
+                "isFocused": false,
+                "isAccessibilityFocused": false,
+                "isSelected": false,
+                "isCheckable": false,
+                "isChecked": false,
+                "isEnabled": true,
+                "isVisibleToUser": true,
+                "isEditable": false,
+                "isPassword": false,
+                "isShowingHintText": false,
+                "isScrollable": false,
+                "isDismissable": false,
+                "isMultiLine": false,
+                "isImportantForAccessibility": true,
+                "isScreenReaderFocusable": false,
+                "isHeading": false,
+                "isTextSelectable": false,
+                "inputType": 0,
+                "liveRegion": 0,
+                "windowId": 9937,
+                "drawingOrder": 7,
+                "maxTextLength": -1,
+                "movementGranularities": 0,
+                "childCount": 2,
+                "actionCount": 6,
+                "collectionItemInfo": {
+                  "rowIndex": 8,
+                  "rowSpan": 1,
+                  "columnIndex": 0,
+                  "columnSpan": 1,
+                  "isHeading": false,
+                  "isSelected": false
+                },
+                "actionList": [
+                  {
+                    "id": 1,
+                    "label": "",
+                    "name": "FOCUS"
+                  },
+                  {
+                    "id": 4,
+                    "label": "",
+                    "name": "SELECT"
+                  },
+                  {
+                    "id": 8,
+                    "label": "",
+                    "name": "CLEAR_SELECTION"
+                  },
+                  {
+                    "id": 16,
+                    "label": "",
+                    "name": "CLICK"
+                  },
+                  {
+                    "id": 64,
+                    "label": "",
+                    "name": "UNKNOWN_64"
+                  },
+                  {
+                    "id": 16908342,
+                    "label": "",
+                    "name": "UNKNOWN_16908342"
+                  }
+                ],
+                "children": [
+                  {
+                    "resourceId": "com.android.settings:id/settings_search_item_name",
+                    "className": "android.widget.TextView",
+                    "packageName": "com.android.settings",
+                    "text": "蓝牙设备解锁",
+                    "contentDescription": "",
+                    "hint": "",
+                    "stateDescription": "",
+                    "tooltipText": "",
+                    "paneTitle": "",
+                    "error": "",
+                    "boundsInScreen": {
+                      "left": 102,
+                      "top": 843,
+                      "right": 282,
+                      "bottom": 894
+                    },
+                    "boundsInParent": {
+                      "left": 0,
+                      "top": 0,
+                      "right": 180,
+                      "bottom": 51
+                    },
+                    "isClickable": false,
+                    "isLongClickable": false,
+                    "isContextClickable": false,
+                    "isFocusable": false,
+                    "isFocused": false,
+                    "isAccessibilityFocused": false,
+                    "isSelected": false,
+                    "isCheckable": false,
+                    "isChecked": false,
+                    "isEnabled": true,
+                    "isVisibleToUser": true,
+                    "isEditable": false,
+                    "isPassword": false,
+                    "isShowingHintText": false,
+                    "isScrollable": false,
+                    "isDismissable": false,
+                    "isMultiLine": true,
+                    "isImportantForAccessibility": true,
+                    "isScreenReaderFocusable": false,
+                    "isHeading": false,
+                    "isTextSelectable": false,
+                    "textSelectionStart": -1,
+                    "textSelectionEnd": -1,
+                    "inputType": 0,
+                    "liveRegion": 0,
+                    "windowId": 9937,
+                    "drawingOrder": 1,
+                    "maxTextLength": -1,
+                    "movementGranularities": 31,
+                    "childCount": 0,
+                    "actionCount": 7,
+                    "actionList": [
+                      {
+                        "id": 4,
+                        "label": "",
+                        "name": "SELECT"
+                      },
+                      {
+                        "id": 8,
+                        "label": "",
+                        "name": "CLEAR_SELECTION"
+                      },
+                      {
+                        "id": 64,
+                        "label": "",
+                        "name": "UNKNOWN_64"
+                      },
+                      {
+                        "id": 256,
+                        "label": "",
+                        "name": "UNKNOWN_256"
+                      },
+                      {
+                        "id": 512,
+                        "label": "",
+                        "name": "UNKNOWN_512"
+                      },
+                      {
+                        "id": 131072,
+                        "label": "",
+                        "name": "UNKNOWN_131072"
+                      },
+                      {
+                        "id": 16908342,
+                        "label": "",
+                        "name": "UNKNOWN_16908342"
+                      }
+                    ],
+                    "children": []
+                  },
+                  {
+                    "resourceId": "com.android.settings:id/settings_search_item_path",
+                    "className": "android.widget.TextView",
+                    "packageName": "com.android.settings",
+                    "text": "指纹、面部与密码/蓝牙设备解锁",
+                    "contentDescription": "",
+                    "hint": "",
+                    "stateDescription": "",
+                    "tooltipText": "",
+                    "paneTitle": "",
+                    "error": "",
+                    "boundsInScreen": {
+                      "left": 102,
+                      "top": 894,
+                      "right": 428,
+                      "bottom": 937
+                    },
+                    "boundsInParent": {
+                      "left": 0,
+                      "top": 0,
+                      "right": 326,
+                      "bottom": 43
+                    },
+                    "isClickable": false,
+                    "isLongClickable": false,
+                    "isContextClickable": false,
+                    "isFocusable": false,
+                    "isFocused": false,
+                    "isAccessibilityFocused": false,
+                    "isSelected": false,
+                    "isCheckable": false,
+                    "isChecked": false,
+                    "isEnabled": true,
+                    "isVisibleToUser": true,
+                    "isEditable": false,
+                    "isPassword": false,
+                    "isShowingHintText": false,
+                    "isScrollable": false,
+                    "isDismissable": false,
+                    "isMultiLine": true,
+                    "isImportantForAccessibility": true,
+                    "isScreenReaderFocusable": false,
+                    "isHeading": false,
+                    "isTextSelectable": false,
+                    "textSelectionStart": -1,
+                    "textSelectionEnd": -1,
+                    "inputType": 0,
+                    "liveRegion": 0,
+                    "windowId": 9937,
+                    "drawingOrder": 2,
+                    "maxTextLength": -1,
+                    "movementGranularities": 31,
+                    "childCount": 0,
+                    "actionCount": 7,
+                    "actionList": [
+                      {
+                        "id": 4,
+                        "label": "",
+                        "name": "SELECT"
+                      },
+                      {
+                        "id": 8,
+                        "label": "",
+                        "name": "CLEAR_SELECTION"
+                      },
+                      {
+                        "id": 64,
+                        "label": "",
+                        "name": "UNKNOWN_64"
+                      },
+                      {
+                        "id": 256,
+                        "label": "",
+                        "name": "UNKNOWN_256"
+                      },
+                      {
+                        "id": 512,
+                        "label": "",
+                        "name": "UNKNOWN_512"
+                      },
+                      {
+                        "id": 131072,
+                        "label": "",
+                        "name": "UNKNOWN_131072"
+                      },
+                      {
+                        "id": 16908342,
+                        "label": "",
+                        "name": "UNKNOWN_16908342"
+                      }
+                    ],
+                    "children": []
+                  }
+                ]
+              },
+              {
+                "resourceId": "",
+                "className": "android.widget.LinearLayout",
+                "packageName": "com.android.settings",
+                "text": "",
+                "contentDescription": "",
+                "hint": "",
+                "stateDescription": "",
+                "tooltipText": "",
+                "paneTitle": "",
+                "error": "",
+                "boundsInScreen": {
+                  "left": 18,
+                  "top": 966,
+                  "right": 592,
+                  "bottom": 1080
+                },
+                "boundsInParent": {
+                  "left": 0,
+                  "top": 0,
+                  "right": 574,
+                  "bottom": 114
+                },
+                "isClickable": true,
+                "isLongClickable": false,
+                "isContextClickable": false,
+                "isFocusable": true,
+                "isFocused": false,
+                "isAccessibilityFocused": false,
+                "isSelected": false,
+                "isCheckable": false,
+                "isChecked": false,
+                "isEnabled": true,
+                "isVisibleToUser": true,
+                "isEditable": false,
+                "isPassword": false,
+                "isShowingHintText": false,
+                "isScrollable": false,
+                "isDismissable": false,
+                "isMultiLine": false,
+                "isImportantForAccessibility": true,
+                "isScreenReaderFocusable": false,
+                "isHeading": false,
+                "isTextSelectable": false,
+                "inputType": 0,
+                "liveRegion": 0,
+                "windowId": 9937,
+                "drawingOrder": 8,
+                "maxTextLength": -1,
+                "movementGranularities": 0,
+                "childCount": 2,
+                "actionCount": 6,
+                "collectionItemInfo": {
+                  "rowIndex": 10,
+                  "rowSpan": 1,
+                  "columnIndex": 0,
+                  "columnSpan": 1,
+                  "isHeading": false,
+                  "isSelected": false
+                },
+                "actionList": [
+                  {
+                    "id": 1,
+                    "label": "",
+                    "name": "FOCUS"
+                  },
+                  {
+                    "id": 4,
+                    "label": "",
+                    "name": "SELECT"
+                  },
+                  {
+                    "id": 8,
+                    "label": "",
+                    "name": "CLEAR_SELECTION"
+                  },
+                  {
+                    "id": 16,
+                    "label": "",
+                    "name": "CLICK"
+                  },
+                  {
+                    "id": 64,
+                    "label": "",
+                    "name": "UNKNOWN_64"
+                  },
+                  {
+                    "id": 16908342,
+                    "label": "",
+                    "name": "UNKNOWN_16908342"
+                  }
+                ],
+                "children": [
+                  {
+                    "resourceId": "com.android.settings:id/settings_search_item_name",
+                    "className": "android.widget.TextView",
+                    "packageName": "com.android.settings",
+                    "text": "蓝牙扫描",
+                    "contentDescription": "",
+                    "hint": "",
+                    "stateDescription": "",
+                    "tooltipText": "",
+                    "paneTitle": "",
+                    "error": "",
+                    "boundsInScreen": {
+                      "left": 102,
+                      "top": 976,
+                      "right": 230,
+                      "bottom": 1027
+                    },
+                    "boundsInParent": {
+                      "left": 0,
+                      "top": 0,
+                      "right": 128,
+                      "bottom": 51
+                    },
+                    "isClickable": false,
+                    "isLongClickable": false,
+                    "isContextClickable": false,
+                    "isFocusable": false,
+                    "isFocused": false,
+                    "isAccessibilityFocused": false,
+                    "isSelected": false,
+                    "isCheckable": false,
+                    "isChecked": false,
+                    "isEnabled": true,
+                    "isVisibleToUser": true,
+                    "isEditable": false,
+                    "isPassword": false,
+                    "isShowingHintText": false,
+                    "isScrollable": false,
+                    "isDismissable": false,
+                    "isMultiLine": true,
+                    "isImportantForAccessibility": true,
+                    "isScreenReaderFocusable": false,
+                    "isHeading": false,
+                    "isTextSelectable": false,
+                    "textSelectionStart": -1,
+                    "textSelectionEnd": -1,
+                    "inputType": 0,
+                    "liveRegion": 0,
+                    "windowId": 9937,
+                    "drawingOrder": 1,
+                    "maxTextLength": -1,
+                    "movementGranularities": 31,
+                    "childCount": 0,
+                    "actionCount": 7,
+                    "actionList": [
+                      {
+                        "id": 4,
+                        "label": "",
+                        "name": "SELECT"
+                      },
+                      {
+                        "id": 8,
+                        "label": "",
+                        "name": "CLEAR_SELECTION"
+                      },
+                      {
+                        "id": 64,
+                        "label": "",
+                        "name": "UNKNOWN_64"
+                      },
+                      {
+                        "id": 256,
+                        "label": "",
+                        "name": "UNKNOWN_256"
+                      },
+                      {
+                        "id": 512,
+                        "label": "",
+                        "name": "UNKNOWN_512"
+                      },
+                      {
+                        "id": 131072,
+                        "label": "",
+                        "name": "UNKNOWN_131072"
+                      },
+                      {
+                        "id": 16908342,
+                        "label": "",
+                        "name": "UNKNOWN_16908342"
+                      }
+                    ],
+                    "children": []
+                  },
+                  {
+                    "resourceId": "com.android.settings:id/settings_search_item_path",
+                    "className": "android.widget.TextView",
+                    "packageName": "com.android.settings",
+                    "text": "隐私与安全/位置/定位服务/位置信息服务",
+                    "contentDescription": "",
+                    "hint": "",
+                    "stateDescription": "",
+                    "tooltipText": "",
+                    "paneTitle": "",
+                    "error": "",
+                    "boundsInScreen": {
+                      "left": 102,
+                      "top": 1027,
+                      "right": 507,
+                      "bottom": 1070
+                    },
+                    "boundsInParent": {
+                      "left": 0,
+                      "top": 0,
+                      "right": 405,
+                      "bottom": 43
+                    },
+                    "isClickable": false,
+                    "isLongClickable": false,
+                    "isContextClickable": false,
+                    "isFocusable": false,
+                    "isFocused": false,
+                    "isAccessibilityFocused": false,
+                    "isSelected": false,
+                    "isCheckable": false,
+                    "isChecked": false,
+                    "isEnabled": true,
+                    "isVisibleToUser": true,
+                    "isEditable": false,
+                    "isPassword": false,
+                    "isShowingHintText": false,
+                    "isScrollable": false,
+                    "isDismissable": false,
+                    "isMultiLine": true,
+                    "isImportantForAccessibility": true,
+                    "isScreenReaderFocusable": false,
+                    "isHeading": false,
+                    "isTextSelectable": false,
+                    "textSelectionStart": -1,
+                    "textSelectionEnd": -1,
+                    "inputType": 0,
+                    "liveRegion": 0,
+                    "windowId": 9937,
+                    "drawingOrder": 2,
+                    "maxTextLength": -1,
+                    "movementGranularities": 31,
+                    "childCount": 0,
+                    "actionCount": 7,
+                    "actionList": [
+                      {
+                        "id": 4,
+                        "label": "",
+                        "name": "SELECT"
+                      },
+                      {
+                        "id": 8,
+                        "label": "",
+                        "name": "CLEAR_SELECTION"
+                      },
+                      {
+                        "id": 64,
+                        "label": "",
+                        "name": "UNKNOWN_64"
+                      },
+                      {
+                        "id": 256,
+                        "label": "",
+                        "name": "UNKNOWN_256"
+                      },
+                      {
+                        "id": 512,
+                        "label": "",
+                        "name": "UNKNOWN_512"
+                      },
+                      {
+                        "id": 131072,
+                        "label": "",
+                        "name": "UNKNOWN_131072"
+                      },
+                      {
+                        "id": 16908342,
+                        "label": "",
+                        "name": "UNKNOWN_16908342"
+                      }
+                    ],
+                    "children": []
+                  }
+                ]
+              },
+              {
+                "resourceId": "",
+                "className": "android.widget.LinearLayout",
+                "packageName": "com.android.settings",
+                "text": "",
+                "contentDescription": "",
+                "hint": "",
+                "stateDescription": "",
+                "tooltipText": "",
+                "paneTitle": "",
+                "error": "",
+                "boundsInScreen": {
+                  "left": 18,
+                  "top": 1099,
+                  "right": 592,
+                  "bottom": 1213
+                },
+                "boundsInParent": {
+                  "left": 0,
+                  "top": 0,
+                  "right": 574,
+                  "bottom": 114
+                },
+                "isClickable": true,
+                "isLongClickable": false,
+                "isContextClickable": false,
+                "isFocusable": true,
+                "isFocused": false,
+                "isAccessibilityFocused": false,
+                "isSelected": false,
+                "isCheckable": false,
+                "isChecked": false,
+                "isEnabled": true,
+                "isVisibleToUser": true,
+                "isEditable": false,
+                "isPassword": false,
+                "isShowingHintText": false,
+                "isScrollable": false,
+                "isDismissable": false,
+                "isMultiLine": false,
+                "isImportantForAccessibility": true,
+                "isScreenReaderFocusable": false,
+                "isHeading": false,
+                "isTextSelectable": false,
+                "inputType": 0,
+                "liveRegion": 0,
+                "windowId": 9937,
+                "drawingOrder": 9,
+                "maxTextLength": -1,
+                "movementGranularities": 0,
+                "childCount": 2,
+                "actionCount": 6,
+                "collectionItemInfo": {
+                  "rowIndex": 12,
+                  "rowSpan": 1,
+                  "columnIndex": 0,
+                  "columnSpan": 1,
+                  "isHeading": false,
+                  "isSelected": false
+                },
+                "actionList": [
+                  {
+                    "id": 1,
+                    "label": "",
+                    "name": "FOCUS"
+                  },
+                  {
+                    "id": 4,
+                    "label": "",
+                    "name": "SELECT"
+                  },
+                  {
+                    "id": 8,
+                    "label": "",
+                    "name": "CLEAR_SELECTION"
+                  },
+                  {
+                    "id": 16,
+                    "label": "",
+                    "name": "CLICK"
+                  },
+                  {
+                    "id": 64,
+                    "label": "",
+                    "name": "UNKNOWN_64"
+                  },
+                  {
+                    "id": 16908342,
+                    "label": "",
+                    "name": "UNKNOWN_16908342"
+                  }
+                ],
+                "children": [
+                  {
+                    "resourceId": "com.android.settings:id/settings_search_item_name",
+                    "className": "android.widget.TextView",
+                    "packageName": "com.android.settings",
+                    "text": "蓝牙网络共享",
+                    "contentDescription": "",
+                    "hint": "",
+                    "stateDescription": "",
+                    "tooltipText": "",
+                    "paneTitle": "",
+                    "error": "",
+                    "boundsInScreen": {
+                      "left": 102,
+                      "top": 1109,
+                      "right": 282,
+                      "bottom": 1160
+                    },
+                    "boundsInParent": {
+                      "left": 0,
+                      "top": 0,
+                      "right": 180,
+                      "bottom": 51
+                    },
+                    "isClickable": false,
+                    "isLongClickable": false,
+                    "isContextClickable": false,
+                    "isFocusable": false,
+                    "isFocused": false,
+                    "isAccessibilityFocused": false,
+                    "isSelected": false,
+                    "isCheckable": false,
+                    "isChecked": false,
+                    "isEnabled": true,
+                    "isVisibleToUser": true,
+                    "isEditable": false,
+                    "isPassword": false,
+                    "isShowingHintText": false,
+                    "isScrollable": false,
+                    "isDismissable": false,
+                    "isMultiLine": true,
+                    "isImportantForAccessibility": true,
+                    "isScreenReaderFocusable": false,
+                    "isHeading": false,
+                    "isTextSelectable": false,
+                    "textSelectionStart": -1,
+                    "textSelectionEnd": -1,
+                    "inputType": 0,
+                    "liveRegion": 0,
+                    "windowId": 9937,
+                    "drawingOrder": 1,
+                    "maxTextLength": -1,
+                    "movementGranularities": 31,
+                    "childCount": 0,
+                    "actionCount": 7,
+                    "actionList": [
+                      {
+                        "id": 4,
+                        "label": "",
+                        "name": "SELECT"
+                      },
+                      {
+                        "id": 8,
+                        "label": "",
+                        "name": "CLEAR_SELECTION"
+                      },
+                      {
+                        "id": 64,
+                        "label": "",
+                        "name": "UNKNOWN_64"
+                      },
+                      {
+                        "id": 256,
+                        "label": "",
+                        "name": "UNKNOWN_256"
+                      },
+                      {
+                        "id": 512,
+                        "label": "",
+                        "name": "UNKNOWN_512"
+                      },
+                      {
+                        "id": 131072,
+                        "label": "",
+                        "name": "UNKNOWN_131072"
+                      },
+                      {
+                        "id": 16908342,
+                        "label": "",
+                        "name": "UNKNOWN_16908342"
+                      }
+                    ],
+                    "children": []
+                  },
+                  {
+                    "resourceId": "com.android.settings:id/settings_search_item_path",
+                    "className": "android.widget.TextView",
+                    "packageName": "com.android.settings",
+                    "text": "个人热点/蓝牙网络共享",
+                    "contentDescription": "",
+                    "hint": "",
+                    "stateDescription": "",
+                    "tooltipText": "",
+                    "paneTitle": "",
+                    "error": "",
+                    "boundsInScreen": {
+                      "left": 102,
+                      "top": 1160,
+                      "right": 344,
+                      "bottom": 1203
+                    },
+                    "boundsInParent": {
+                      "left": 0,
+                      "top": 0,
+                      "right": 242,
+                      "bottom": 43
+                    },
+                    "isClickable": false,
+                    "isLongClickable": false,
+                    "isContextClickable": false,
+                    "isFocusable": false,
+                    "isFocused": false,
+                    "isAccessibilityFocused": false,
+                    "isSelected": false,
+                    "isCheckable": false,
+                    "isChecked": false,
+                    "isEnabled": true,
+                    "isVisibleToUser": true,
+                    "isEditable": false,
+                    "isPassword": false,
+                    "isShowingHintText": false,
+                    "isScrollable": false,
+                    "isDismissable": false,
+                    "isMultiLine": true,
+                    "isImportantForAccessibility": true,
+                    "isScreenReaderFocusable": false,
+                    "isHeading": false,
+                    "isTextSelectable": false,
+                    "textSelectionStart": -1,
+                    "textSelectionEnd": -1,
+                    "inputType": 0,
+                    "liveRegion": 0,
+                    "windowId": 9937,
+                    "drawingOrder": 2,
+                    "maxTextLength": -1,
+                    "movementGranularities": 31,
+                    "childCount": 0,
+                    "actionCount": 7,
+                    "actionList": [
+                      {
+                        "id": 4,
+                        "label": "",
+                        "name": "SELECT"
+                      },
+                      {
+                        "id": 8,
+                        "label": "",
+                        "name": "CLEAR_SELECTION"
+                      },
+                      {
+                        "id": 64,
+                        "label": "",
+                        "name": "UNKNOWN_64"
+                      },
+                      {
+                        "id": 256,
+                        "label": "",
+                        "name": "UNKNOWN_256"
+                      },
+                      {
+                        "id": 512,
+                        "label": "",
+                        "name": "UNKNOWN_512"
+                      },
+                      {
+                        "id": 131072,
+                        "label": "",
+                        "name": "UNKNOWN_131072"
+                      },
+                      {
+                        "id": 16908342,
+                        "label": "",
+                        "name": "UNKNOWN_16908342"
+                      }
+                    ],
+                    "children": []
+                  }
+                ]
+              },
+              {
+                "resourceId": "",
+                "className": "android.widget.LinearLayout",
+                "packageName": "com.android.settings",
+                "text": "",
+                "contentDescription": "",
+                "hint": "",
+                "stateDescription": "",
+                "tooltipText": "",
+                "paneTitle": "",
+                "error": "",
+                "boundsInScreen": {
+                  "left": 18,
+                  "top": 1232,
+                  "right": 592,
+                  "bottom": 1354
+                },
+                "boundsInParent": {
+                  "left": 0,
+                  "top": 0,
+                  "right": 574,
+                  "bottom": 122
+                },
+                "isClickable": true,
+                "isLongClickable": false,
+                "isContextClickable": false,
+                "isFocusable": true,
+                "isFocused": false,
+                "isAccessibilityFocused": false,
+                "isSelected": false,
+                "isCheckable": false,
+                "isChecked": false,
+                "isEnabled": true,
+                "isVisibleToUser": true,
+                "isEditable": false,
+                "isPassword": false,
+                "isShowingHintText": false,
+                "isScrollable": false,
+                "isDismissable": false,
+                "isMultiLine": false,
+                "isImportantForAccessibility": true,
+                "isScreenReaderFocusable": false,
+                "isHeading": false,
+                "isTextSelectable": false,
+                "inputType": 0,
+                "liveRegion": 0,
+                "windowId": 9937,
+                "drawingOrder": 10,
+                "maxTextLength": -1,
+                "movementGranularities": 0,
+                "childCount": 2,
+                "actionCount": 6,
+                "collectionItemInfo": {
+                  "rowIndex": 14,
+                  "rowSpan": 1,
+                  "columnIndex": 0,
+                  "columnSpan": 1,
+                  "isHeading": false,
+                  "isSelected": false
+                },
+                "actionList": [
+                  {
+                    "id": 1,
+                    "label": "",
+                    "name": "FOCUS"
+                  },
+                  {
+                    "id": 4,
+                    "label": "",
+                    "name": "SELECT"
+                  },
+                  {
+                    "id": 8,
+                    "label": "",
+                    "name": "CLEAR_SELECTION"
+                  },
+                  {
+                    "id": 16,
+                    "label": "",
+                    "name": "CLICK"
+                  },
+                  {
+                    "id": 64,
+                    "label": "",
+                    "name": "UNKNOWN_64"
+                  },
+                  {
+                    "id": 16908342,
+                    "label": "",
+                    "name": "UNKNOWN_16908342"
+                  }
+                ],
+                "children": [
+                  {
+                    "resourceId": "com.android.settings:id/settings_search_item_name",
+                    "className": "android.widget.TextView",
+                    "packageName": "com.android.settings",
+                    "text": "蓝牙 HCI 信息收集日志过滤",
+                    "contentDescription": "",
+                    "hint": "",
+                    "stateDescription": "",
+                    "tooltipText": "",
+                    "paneTitle": "",
+                    "error": "",
+                    "boundsInScreen": {
+                      "left": 102,
+                      "top": 1232,
+                      "right": 446,
+                      "bottom": 1283
+                    },
+                    "boundsInParent": {
+                      "left": 0,
+                      "top": 0,
+                      "right": 344,
+                      "bottom": 51
+                    },
+                    "isClickable": false,
+                    "isLongClickable": false,
+                    "isContextClickable": false,
+                    "isFocusable": false,
+                    "isFocused": false,
+                    "isAccessibilityFocused": false,
+                    "isSelected": false,
+                    "isCheckable": false,
+                    "isChecked": false,
+                    "isEnabled": true,
+                    "isVisibleToUser": true,
+                    "isEditable": false,
+                    "isPassword": false,
+                    "isShowingHintText": false,
+                    "isScrollable": false,
+                    "isDismissable": false,
+                    "isMultiLine": true,
+                    "isImportantForAccessibility": true,
+                    "isScreenReaderFocusable": false,
+                    "isHeading": false,
+                    "isTextSelectable": false,
+                    "textSelectionStart": -1,
+                    "textSelectionEnd": -1,
+                    "inputType": 0,
+                    "liveRegion": 0,
+                    "windowId": 9937,
+                    "drawingOrder": 1,
+                    "maxTextLength": -1,
+                    "movementGranularities": 31,
+                    "childCount": 0,
+                    "actionCount": 7,
+                    "actionList": [
+                      {
+                        "id": 4,
+                        "label": "",
+                        "name": "SELECT"
+                      },
+                      {
+                        "id": 8,
+                        "label": "",
+                        "name": "CLEAR_SELECTION"
+                      },
+                      {
+                        "id": 64,
+                        "label": "",
+                        "name": "UNKNOWN_64"
+                      },
+                      {
+                        "id": 256,
+                        "label": "",
+                        "name": "UNKNOWN_256"
+                      },
+                      {
+                        "id": 512,
+                        "label": "",
+                        "name": "UNKNOWN_512"
+                      },
+                      {
+                        "id": 131072,
+                        "label": "",
+                        "name": "UNKNOWN_131072"
+                      },
+                      {
+                        "id": 16908342,
+                        "label": "",
+                        "name": "UNKNOWN_16908342"
+                      }
+                    ],
+                    "children": []
+                  },
+                  {
+                    "resourceId": "com.android.settings:id/settings_search_item_path",
+                    "className": "android.widget.TextView",
+                    "packageName": "com.android.settings",
+                    "text": "更多设置/开发者选项/蓝牙 HCI 信息收集日志过滤",
+                    "contentDescription": "",
+                    "hint": "",
+                    "stateDescription": "",
+                    "tooltipText": "",
+                    "paneTitle": "",
+                    "error": "",
+                    "boundsInScreen": {
+                      "left": 102,
+                      "top": 1283,
+                      "right": 518,
+                      "bottom": 1354
+                    },
+                    "boundsInParent": {
+                      "left": 0,
+                      "top": 0,
+                      "right": 416,
+                      "bottom": 71
+                    },
+                    "isClickable": false,
+                    "isLongClickable": false,
+                    "isContextClickable": false,
+                    "isFocusable": false,
+                    "isFocused": false,
+                    "isAccessibilityFocused": false,
+                    "isSelected": false,
+                    "isCheckable": false,
+                    "isChecked": false,
+                    "isEnabled": true,
+                    "isVisibleToUser": true,
+                    "isEditable": false,
+                    "isPassword": false,
+                    "isShowingHintText": false,
+                    "isScrollable": false,
+                    "isDismissable": false,
+                    "isMultiLine": true,
+                    "isImportantForAccessibility": true,
+                    "isScreenReaderFocusable": false,
+                    "isHeading": false,
+                    "isTextSelectable": false,
+                    "textSelectionStart": -1,
+                    "textSelectionEnd": -1,
+                    "inputType": 0,
+                    "liveRegion": 0,
+                    "windowId": 9937,
+                    "drawingOrder": 2,
+                    "maxTextLength": -1,
+                    "movementGranularities": 31,
+                    "childCount": 0,
+                    "actionCount": 7,
+                    "actionList": [
+                      {
+                        "id": 4,
+                        "label": "",
+                        "name": "SELECT"
+                      },
+                      {
+                        "id": 8,
+                        "label": "",
+                        "name": "CLEAR_SELECTION"
+                      },
+                      {
+                        "id": 64,
+                        "label": "",
+                        "name": "UNKNOWN_64"
+                      },
+                      {
+                        "id": 256,
+                        "label": "",
+                        "name": "UNKNOWN_256"
+                      },
+                      {
+                        "id": 512,
+                        "label": "",
+                        "name": "UNKNOWN_512"
+                      },
+                      {
+                        "id": 131072,
+                        "label": "",
+                        "name": "UNKNOWN_131072"
+                      },
+                      {
+                        "id": 16908342,
+                        "label": "",
+                        "name": "UNKNOWN_16908342"
+                      }
+                    ],
+                    "children": []
+                  }
+                ]
+              },
+              {
+                "resourceId": "",
+                "className": "android.widget.LinearLayout",
+                "packageName": "com.android.settings",
+                "text": "",
+                "contentDescription": "",
+                "hint": "",
+                "stateDescription": "",
+                "tooltipText": "",
+                "paneTitle": "",
+                "error": "",
+                "boundsInScreen": {
+                  "left": 18,
+                  "top": 1354,
+                  "right": 592,
+                  "bottom": 1356
+                },
+                "boundsInParent": {
+                  "left": 0,
+                  "top": 0,
+                  "right": 574,
+                  "bottom": 156
+                },
+                "isClickable": true,
+                "isLongClickable": false,
+                "isContextClickable": false,
+                "isFocusable": true,
+                "isFocused": false,
+                "isAccessibilityFocused": false,
+                "isSelected": false,
+                "isCheckable": false,
+                "isChecked": false,
+                "isEnabled": true,
+                "isVisibleToUser": true,
+                "isEditable": false,
+                "isPassword": false,
+                "isShowingHintText": false,
+                "isScrollable": false,
+                "isDismissable": false,
+                "isMultiLine": false,
+                "isImportantForAccessibility": true,
+                "isScreenReaderFocusable": false,
+                "isHeading": false,
+                "isTextSelectable": false,
+                "inputType": 0,
+                "liveRegion": 0,
+                "windowId": 9937,
+                "drawingOrder": 11,
+                "maxTextLength": -1,
+                "movementGranularities": 0,
+                "childCount": 2,
+                "actionCount": 6,
+                "collectionItemInfo": {
+                  "rowIndex": 15,
+                  "rowSpan": 1,
+                  "columnIndex": 0,
+                  "columnSpan": 1,
+                  "isHeading": false,
+                  "isSelected": false
+                },
+                "actionList": [
+                  {
+                    "id": 1,
+                    "label": "",
+                    "name": "FOCUS"
+                  },
+                  {
+                    "id": 4,
+                    "label": "",
+                    "name": "SELECT"
+                  },
+                  {
+                    "id": 8,
+                    "label": "",
+                    "name": "CLEAR_SELECTION"
+                  },
+                  {
+                    "id": 16,
+                    "label": "",
+                    "name": "CLICK"
+                  },
+                  {
+                    "id": 64,
+                    "label": "",
+                    "name": "UNKNOWN_64"
+                  },
+                  {
+                    "id": 16908342,
+                    "label": "",
+                    "name": "UNKNOWN_16908342"
+                  }
+                ],
+                "children": [
+                  {
+                    "resourceId": "com.android.settings:id/settings_search_item_name",
+                    "className": "android.widget.TextView",
+                    "packageName": "com.android.settings",
+                    "text": "蓝牙 HCI 信息收集日志过滤 PBAP",
+                    "contentDescription": "",
+                    "hint": "",
+                    "stateDescription": "",
+                    "tooltipText": "",
+                    "paneTitle": "",
+                    "error": "",
+                    "boundsInScreen": {
+                      "left": 102,
+                      "top": 1354,
+                      "right": 518,
+                      "bottom": 1356
+                    },
+                    "boundsInParent": {
+                      "left": 0,
+                      "top": 0,
+                      "right": 416,
+                      "bottom": 85
+                    },
+                    "isClickable": false,
+                    "isLongClickable": false,
+                    "isContextClickable": false,
+                    "isFocusable": false,
+                    "isFocused": false,
+                    "isAccessibilityFocused": false,
+                    "isSelected": false,
+                    "isCheckable": false,
+                    "isChecked": false,
+                    "isEnabled": true,
+                    "isVisibleToUser": true,
+                    "isEditable": false,
+                    "isPassword": false,
+                    "isShowingHintText": false,
+                    "isScrollable": false,
+                    "isDismissable": false,
+                    "isMultiLine": true,
+                    "isImportantForAccessibility": true,
+                    "isScreenReaderFocusable": false,
+                    "isHeading": false,
+                    "isTextSelectable": false,
+                    "textSelectionStart": -1,
+                    "textSelectionEnd": -1,
+                    "inputType": 0,
+                    "liveRegion": 0,
+                    "windowId": 9937,
+                    "drawingOrder": 1,
+                    "maxTextLength": -1,
+                    "movementGranularities": 31,
+                    "childCount": 0,
+                    "actionCount": 7,
+                    "actionList": [
+                      {
+                        "id": 4,
+                        "label": "",
+                        "name": "SELECT"
+                      },
+                      {
+                        "id": 8,
+                        "label": "",
+                        "name": "CLEAR_SELECTION"
+                      },
+                      {
+                        "id": 64,
+                        "label": "",
+                        "name": "UNKNOWN_64"
+                      },
+                      {
+                        "id": 256,
+                        "label": "",
+                        "name": "UNKNOWN_256"
+                      },
+                      {
+                        "id": 512,
+                        "label": "",
+                        "name": "UNKNOWN_512"
+                      },
+                      {
+                        "id": 131072,
+                        "label": "",
+                        "name": "UNKNOWN_131072"
+                      },
+                      {
+                        "id": 16908342,
+                        "label": "",
+                        "name": "UNKNOWN_16908342"
+                      }
+                    ],
+                    "children": []
+                  },
+                  {
+                    "resourceId": "com.android.settings:id/settings_search_item_path",
+                    "className": "android.widget.TextView",
+                    "packageName": "com.android.settings",
+                    "text": "更多设置/开发者选项/蓝牙 HCI 信息收集日志过滤 PBAP",
+                    "contentDescription": "",
+                    "hint": "",
+                    "stateDescription": "",
+                    "tooltipText": "",
+                    "paneTitle": "",
+                    "error": "",
+                    "boundsInScreen": {
+                      "left": 102,
+                      "top": 1439,
+                      "right": 518,
+                      "bottom": 1356
+                    },
+                    "boundsInParent": {
+                      "left": 0,
+                      "top": 0,
+                      "right": 416,
+                      "bottom": 71
+                    },
+                    "isClickable": false,
+                    "isLongClickable": false,
+                    "isContextClickable": false,
+                    "isFocusable": false,
+                    "isFocused": false,
+                    "isAccessibilityFocused": false,
+                    "isSelected": false,
+                    "isCheckable": false,
+                    "isChecked": false,
+                    "isEnabled": true,
+                    "isVisibleToUser": false,
+                    "isEditable": false,
+                    "isPassword": false,
+                    "isShowingHintText": false,
+                    "isScrollable": false,
+                    "isDismissable": false,
+                    "isMultiLine": true,
+                    "isImportantForAccessibility": true,
+                    "isScreenReaderFocusable": false,
+                    "isHeading": false,
+                    "isTextSelectable": false,
+                    "textSelectionStart": -1,
+                    "textSelectionEnd": -1,
+                    "inputType": 0,
+                    "liveRegion": 0,
+                    "windowId": 9937,
+                    "drawingOrder": 2,
+                    "maxTextLength": -1,
+                    "movementGranularities": 31,
+                    "childCount": 0,
+                    "actionCount": 7,
+                    "actionList": [
+                      {
+                        "id": 4,
+                        "label": "",
+                        "name": "SELECT"
+                      },
+                      {
+                        "id": 8,
+                        "label": "",
+                        "name": "CLEAR_SELECTION"
+                      },
+                      {
+                        "id": 64,
+                        "label": "",
+                        "name": "UNKNOWN_64"
+                      },
+                      {
+                        "id": 256,
+                        "label": "",
+                        "name": "UNKNOWN_256"
+                      },
+                      {
+                        "id": 512,
+                        "label": "",
+                        "name": "UNKNOWN_512"
+                      },
+                      {
+                        "id": 131072,
+                        "label": "",
+                        "name": "UNKNOWN_131072"
+                      },
+                      {
+                        "id": 16908342,
+                        "label": "",
+                        "name": "UNKNOWN_16908342"
+                      }
+                    ],
+                    "children": []
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "resourceId": "android:id/input",
+        "className": "android.widget.EditText",
+        "packageName": "com.android.settings",
+        "text": "蓝牙",
+        "contentDescription": "",
+        "hint": "",
+        "stateDescription": "",
+        "tooltipText": "",
+        "paneTitle": "",
+        "error": "",
+        "boundsInScreen": {
+          "left": 84,
+          "top": 6,
+          "right": 492,
+          "bottom": 72
+        },
+        "boundsInParent": {
+          "left": 0,
+          "top": 0,
+          "right": 408,
+          "bottom": 66
+        },
+        "isClickable": true,
+        "isLongClickable": true,
+        "isContextClickable": false,
+        "isFocusable": true,
+        "isFocused": true,
+        "isAccessibilityFocused": false,
+        "isSelected": false,
+        "isCheckable": false,
+        "isChecked": false,
+        "isEnabled": true,
+        "isVisibleToUser": true,
+        "isEditable": true,
+        "isPassword": false,
+        "isShowingHintText": false,
+        "isScrollable": false,
+        "isDismissable": false,
+        "isMultiLine": false,
+        "isImportantForAccessibility": true,
+        "isScreenReaderFocusable": false,
+        "isHeading": false,
+        "isTextSelectable": true,
+        "textSelectionStart": 2,
+        "textSelectionEnd": 2,
+        "inputType": 1,
+        "liveRegion": 0,
+        "windowId": 9937,
+        "drawingOrder": 4,
+        "maxTextLength": 5000,
+        "movementGranularities": 31,
+        "childCount": 1,
+        "actionCount": 12,
+        "actionList": [
+          {
+            "id": 2,
+            "label": "",
+            "name": "CLEAR_FOCUS"
+          },
+          {
+            "id": 4,
+            "label": "",
+            "name": "SELECT"
+          },
+          {
+            "id": 8,
+            "label": "",
+            "name": "CLEAR_SELECTION"
+          },
+          {
+            "id": 16,
+            "label": "",
+            "name": "CLICK"
+          },
+          {
+            "id": 32,
+            "label": "",
+            "name": "LONG_CLICK"
+          },
+          {
+            "id": 64,
+            "label": "",
+            "name": "UNKNOWN_64"
+          },
+          {
+            "id": 256,
+            "label": "",
+            "name": "UNKNOWN_256"
+          },
+          {
+            "id": 512,
+            "label": "",
+            "name": "UNKNOWN_512"
+          },
+          {
+            "id": 131072,
+            "label": "",
+            "name": "UNKNOWN_131072"
+          },
+          {
+            "id": 2097152,
+            "label": "",
+            "name": "SET_TEXT"
+          },
+          {
+            "id": 16908342,
+            "label": "",
+            "name": "UNKNOWN_16908342"
+          },
+          {
+            "id": 16908372,
+            "label": "Enter",
+            "name": "UNKNOWN_16908372"
+          }
+        ],
+        "children": [
+          {
+            "resourceId": "",
+            "className": "android.widget.Button",
+            "packageName": "com.android.settings",
+            "text": "",
+            "contentDescription": "清空",
+            "hint": "",
+            "stateDescription": "",
+            "tooltipText": "",
+            "paneTitle": "",
+            "error": "",
+            "boundsInScreen": {
+              "left": 398,
+              "top": 6,
+              "right": 492,
+              "bottom": 72
+            },
+            "boundsInParent": {
+              "left": 314,
+              "top": 0,
+              "right": 408,
+              "bottom": 66
+            },
+            "isClickable": true,
+            "isLongClickable": false,
+            "isContextClickable": false,
+            "isFocusable": true,
+            "isFocused": false,
+            "isAccessibilityFocused": false,
+            "isSelected": false,
+            "isCheckable": false,
+            "isChecked": false,
+            "isEnabled": true,
+            "isVisibleToUser": true,
+            "isEditable": false,
+            "isPassword": false,
+            "isShowingHintText": false,
+            "isScrollable": false,
+            "isDismissable": false,
+            "isMultiLine": false,
+            "isImportantForAccessibility": false,
+            "isScreenReaderFocusable": false,
+            "isHeading": false,
+            "isTextSelectable": false,
+            "inputType": 0,
+            "liveRegion": 0,
+            "windowId": 9937,
+            "drawingOrder": 0,
+            "maxTextLength": -1,
+            "movementGranularities": 0,
+            "childCount": 0,
+            "actionCount": 3,
+            "extras": {
+              "androidx.view.accessibility.AccessibilityNodeInfoCompat.SPANS_START_KEY": "[]"
+            },
+            "actionList": [
+              {
+                "id": 1,
+                "label": "",
+                "name": "FOCUS"
+              },
+              {
+                "id": 16,
+                "label": "",
+                "name": "CLICK"
+              },
+              {
+                "id": 64,
+                "label": "",
+                "name": "UNKNOWN_64"
+              }
+            ],
+            "children": []
+          }
+        ]
+      },
+      {
+        "resourceId": "com.android.settings:id/search_text_cancel",
+        "className": "android.widget.TextView",
+        "packageName": "com.android.settings",
+        "text": "取消",
+        "contentDescription": "",
+        "hint": "",
+        "stateDescription": "",
+        "tooltipText": "",
+        "paneTitle": "",
+        "error": "",
+        "boundsInScreen": {
+          "left": 507,
+          "top": 6,
+          "right": 589,
+          "bottom": 72
+        },
+        "boundsInParent": {
+          "left": 0,
+          "top": 0,
+          "right": 82,
+          "bottom": 66
+        },
+        "isClickable": true,
+        "isLongClickable": false,
+        "isContextClickable": false,
+        "isFocusable": true,
+        "isFocused": false,
+        "isAccessibilityFocused": false,
+        "isSelected": false,
+        "isCheckable": false,
+        "isChecked": false,
+        "isEnabled": true,
+        "isVisibleToUser": true,
+        "isEditable": false,
+        "isPassword": false,
+        "isShowingHintText": false,
+        "isScrollable": false,
+        "isDismissable": false,
+        "isMultiLine": true,
+        "isImportantForAccessibility": true,
+        "isScreenReaderFocusable": false,
+        "isHeading": false,
+        "isTextSelectable": false,
+        "textSelectionStart": -1,
+        "textSelectionEnd": -1,
+        "inputType": 0,
+        "liveRegion": 0,
+        "windowId": 9937,
+        "drawingOrder": 3,
+        "maxTextLength": -1,
+        "movementGranularities": 31,
+        "childCount": 0,
+        "actionCount": 9,
+        "actionList": [
+          {
+            "id": 1,
+            "label": "",
+            "name": "FOCUS"
+          },
+          {
+            "id": 4,
+            "label": "",
+            "name": "SELECT"
+          },
+          {
+            "id": 8,
+            "label": "",
+            "name": "CLEAR_SELECTION"
+          },
+          {
+            "id": 16,
+            "label": "",
+            "name": "CLICK"
+          },
+          {
+            "id": 64,
+            "label": "",
+            "name": "UNKNOWN_64"
+          },
+          {
+            "id": 256,
+            "label": "",
+            "name": "UNKNOWN_256"
+          },
+          {
+            "id": 512,
+            "label": "",
+            "name": "UNKNOWN_512"
+          },
+          {
+            "id": 131072,
+            "label": "",
+            "name": "UNKNOWN_131072"
+          },
+          {
+            "id": 16908342,
+            "label": "",
+            "name": "UNKNOWN_16908342"
+          }
+        ],
+        "children": []
+      },
+      {
+        "resourceId": "",
+        "className": "android.widget.LinearLayout",
+        "packageName": "com.android.settings",
+        "text": "",
+        "contentDescription": "",
+        "hint": "",
+        "stateDescription": "",
+        "tooltipText": "",
+        "paneTitle": "",
+        "error": "",
+        "boundsInScreen": {
+          "left": 0,
+          "top": 1356,
+          "right": 0,
+          "bottom": 1356
+        },
+        "boundsInParent": {
+          "left": 0,
+          "top": 0,
+          "right": 0,
+          "bottom": 0
+        },
+        "isClickable": true,
+        "isLongClickable": false,
+        "isContextClickable": false,
+        "isFocusable": true,
+        "isFocused": false,
+        "isAccessibilityFocused": false,
+        "isSelected": false,
+        "isCheckable": false,
+        "isChecked": false,
+        "isEnabled": true,
+        "isVisibleToUser": false,
+        "isEditable": false,
+        "isPassword": false,
+        "isShowingHintText": false,
+        "isScrollable": false,
+        "isDismissable": false,
+        "isMultiLine": false,
+        "isImportantForAccessibility": true,
+        "isScreenReaderFocusable": false,
+        "isHeading": false,
+        "isTextSelectable": false,
+        "inputType": 0,
+        "liveRegion": 0,
+        "windowId": 9937,
+        "drawingOrder": 0,
+        "maxTextLength": -1,
+        "movementGranularities": 0,
+        "childCount": 0,
+        "actionCount": 6,
+        "actionList": [
+          {
+            "id": 1,
+            "label": "",
+            "name": "FOCUS"
+          },
+          {
+            "id": 4,
+            "label": "",
+            "name": "SELECT"
+          },
+          {
+            "id": 8,
+            "label": "",
+            "name": "CLEAR_SELECTION"
+          },
+          {
+            "id": 16,
+            "label": "",
+            "name": "CLICK"
+          },
+          {
+            "id": 64,
+            "label": "",
+            "name": "UNKNOWN_64"
+          },
+          {
+            "id": 16908342,
+            "label": "",
+            "name": "UNKNOWN_16908342"
+          }
+        ],
+        "children": []
+      },
+      {
+        "resourceId": "",
+        "className": "android.widget.LinearLayout",
+        "packageName": "com.android.settings",
+        "text": "",
+        "contentDescription": "",
+        "hint": "",
+        "stateDescription": "",
+        "tooltipText": "",
+        "paneTitle": "",
+        "error": "",
+        "boundsInScreen": {
+          "left": 0,
+          "top": 1356,
+          "right": 0,
+          "bottom": 1356
+        },
+        "boundsInParent": {
+          "left": 0,
+          "top": 0,
+          "right": 0,
+          "bottom": 0
+        },
+        "isClickable": true,
+        "isLongClickable": false,
+        "isContextClickable": false,
+        "isFocusable": true,
+        "isFocused": false,
+        "isAccessibilityFocused": false,
+        "isSelected": false,
+        "isCheckable": false,
+        "isChecked": false,
+        "isEnabled": true,
+        "isVisibleToUser": false,
+        "isEditable": false,
+        "isPassword": false,
+        "isShowingHintText": false,
+        "isScrollable": false,
+        "isDismissable": false,
+        "isMultiLine": false,
+        "isImportantForAccessibility": true,
+        "isScreenReaderFocusable": false,
+        "isHeading": false,
+        "isTextSelectable": false,
+        "inputType": 0,
+        "liveRegion": 0,
+        "windowId": 9937,
+        "drawingOrder": 0,
+        "maxTextLength": -1,
+        "movementGranularities": 0,
+        "childCount": 0,
+        "actionCount": 6,
+        "actionList": [
+          {
+            "id": 1,
+            "label": "",
+            "name": "FOCUS"
+          },
+          {
+            "id": 4,
+            "label": "",
+            "name": "SELECT"
+          },
+          {
+            "id": 8,
+            "label": "",
+            "name": "CLEAR_SELECTION"
+          },
+          {
+            "id": 16,
+            "label": "",
+            "name": "CLICK"
+          },
+          {
+            "id": 64,
+            "label": "",
+            "name": "UNKNOWN_64"
+          },
+          {
+            "id": 16908342,
+            "label": "",
+            "name": "UNKNOWN_16908342"
+          }
+        ],
+        "children": []
+      }
+    ]
+  },
+  "phone_state": {
+    "currentApp": "设置",
+    "packageName": "com.android.settings",
+    "activityName": "",
+    "keyboardVisible": false,
+    "isEditable": true,
+    "focusedElement": {
+      "text": "蓝牙",
+      "className": "android.widget.EditText",
+      "resourceId": "android:id/input"
+    }
+  },
+  "device_context": {
+    "screen_bounds": {
+      "width": 1220,
+      "height": 2712
+    },
+    "filtering_params": {
+      "min_element_size": 5,
+      "overlay_offset": 0
+    },
+    "display_metrics": {
+      "density": 3,
+      "densityDpi": 480,
+      "scaledDensity": 3,
+      "widthPixels": 1220,
+      "heightPixels": 2534
+    }
+  }
+}
