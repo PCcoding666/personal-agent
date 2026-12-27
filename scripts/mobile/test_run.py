@@ -1769,3 +1769,57 @@ class CrossAppAndTwoPhaseRunTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn('com.sankuai.meituan', screen.retire_tasks.await_args.args[0])
             screen.close.assert_awaited_once()
 
+
+class StartupSpeedupTests(unittest.TestCase):
+    def test_needs_screenshot_probe_skips_virtual_display_even_for_cross_app(self):
+        self.assertFalse(run.needs_screenshot_probe(generic=True, virtual_screen=object(), live_display=False))
+        self.assertFalse(run.needs_screenshot_probe(generic=True, virtual_screen=object(), live_display=True))
+        self.assertFalse(run.needs_screenshot_probe(generic=False, virtual_screen=None, live_display=False))
+        self.assertTrue(run.needs_screenshot_probe(generic=True, virtual_screen=None, live_display=False))
+
+    def test_warm_standby_answers_ping_executes_single_run_and_exits(self):
+        import io
+        import json
+
+        fake_in = io.StringIO(
+            json.dumps({'type': 'ping', 'id': 'p1'}) + '\n'
+            + json.dumps({'type': 'run', 'request': {'goal': 'first-only'}}) + '\n'
+            + json.dumps({'type': 'run', 'request': {'goal': 'must-never-run'}}) + '\n'
+        )
+        fake_out = io.StringIO()
+        seen = []
+
+        def fake_run_request(req):
+            seen.append(req)
+            return 0
+
+        with patch('run.prewarm_runtime_imports') as prewarm, \
+                patch('run.run_request', side_effect=fake_run_request), \
+                patch('portal_connection.bypass_proxy_for_loopback'), \
+                patch('sys.stdin', fake_in), \
+                patch('sys.stdout', fake_out):
+            code = run.run_warm_standby()
+
+        self.assertEqual(code, 0)
+        prewarm.assert_called_once()
+        self.assertEqual(seen, [{'goal': 'first-only'}])
+        lines = [l for l in fake_out.getvalue().splitlines() if l.strip()]
+        self.assertTrue(lines[0].startswith('PA_WARM_READY '))
+        self.assertTrue(lines[1].startswith('PA_WARM_PONG '))
+        self.assertEqual(json.loads(lines[1].split(' ', 1)[1]).get('id'), 'p1')
+
+    def test_warm_standby_rejects_malformed_command_without_running(self):
+        import io
+        fake_in = io.StringIO('not-valid-json\n')
+        fake_out = io.StringIO()
+        with patch('run.prewarm_runtime_imports'), \
+                patch('run.run_request') as run_req, \
+                patch('portal_connection.bypass_proxy_for_loopback'), \
+                patch('sys.stdin', fake_in), \
+                patch('sys.stdout', fake_out):
+            code = run.run_warm_standby()
+        self.assertEqual(code, 2)
+        run_req.assert_not_called()
+        self.assertIn('PA_WARM_ERROR ', fake_out.getvalue())
+
+

@@ -1,12 +1,13 @@
 import { nearbySummary, validNearbyQuery, validNearbyCandidates, type NearbyCandidate } from './nearby.ts';
 import { parseJsonlRows, readArtifactJson, readArtifactText } from './artifacts.ts';
 import { lastMacWake, MAC_SLEPT } from './mac-power.ts';
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import { resolve, join, dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { isRequestId, newRequestId } from '../control/trace.ts';
 import { StringDecoder } from 'node:string_decoder';
+import { getMobileWarmPool, isWarmStandbyEligible, killProcessGroup } from './warm-worker.ts';
 
 export const SCENARIO_PACKAGE:Record<string,string>={nearby_restaurants:'com.sankuai.meituan',meituan_booking:'com.sankuai.meituan',meituan_queue:'com.sankuai.meituan',meituan_waima:'com.sankuai.meituan',
   dianping_booking:'com.dianping.v1',taobao_water:'com.taobao.taobao',event_registration:'com.android.chrome'};
@@ -40,6 +41,9 @@ export interface MobileOptions {
   /** Every 3 minutes the service checks the phone (Portal, network adb, accessibility, battery whitelist) and messages
    * the owner when something breaks or recovers. On by default for a wireless Portal; false turns it off. */
   healthCheck?: boolean;
+  /** Maintain a single-use prewarmed Python standby worker to skip repeated 2,400+ module imports on read-only runs.
+   * Private form fills and high-risk writes always bypass the warm pool. */
+  warmWorker?: boolean;
   controlFile?: string;
   run?: (request: MobileRequest) => Promise<MobileResult>;
 }
@@ -173,6 +177,7 @@ export interface MobileWaitContext {
 
 export interface MobileResult {
   transport?: 'usb' | 'network_adb' | 'portal';
+  startupMode?: 'warm_standby' | 'cold_spawn' | 'fallback_cold';
   handedOver?: boolean;
   status: 'preview_ready' | 'action_completed' | 'incomplete' | 'blocked' | 'error' | 'ready' | 'waiting_user' | 'ticket_taken' | 'device_busy';
   summary: string;
@@ -261,165 +266,206 @@ export async function runMobile(request: MobileRequest, progress?: (text: string
     holdFile,cancelFile,brokerPath:resolve('data/private-bin/pa-profile')};
   const payload={...publicPayload,privateContext:protectedContext};
   writeFileSync(join(artifactDir, 'request.json'), JSON.stringify(publicPayload, null, 2), { mode: 0o600 });
+  const warmPool = getMobileWarmPool();
+  const warmSpec = { python: request.python, apiKeyEnv: request.apiKeyEnv };
+  const eligibility = isWarmStandbyEligible(request);
+  let preclaimedChild: ChildProcess | undefined;
+  let startupMode: 'warm_standby' | 'cold_spawn' | 'fallback_cold' = 'cold_spawn';
+  if (eligibility.eligible && (request.warmWorker === true || warmPool.hasSlot(warmSpec))) {
+    const claimed = await warmPool.claim(warmSpec, {
+      autoReplenish: request.warmWorker === true ? true : undefined,
+    });
+    if (claimed.usedWarm && claimed.child && claimed.child.exitCode === null && !claimed.child.killed && claimed.child.stdin?.writable) {
+      preclaimedChild = claimed.child;
+      startupMode = 'warm_standby';
+    } else if (claimed.fallbackReason) {
+      progress?.(claimed.fallbackReason);
+      startupMode = 'fallback_cold';
+    }
+  }
+  if (request.signal?.aborted) {
+    if (preclaimedChild) killProcessGroup(preclaimedChild, 'SIGKILL');
+    throw new Error('手机任务已取消');
+  }
   return new Promise((accept, reject) => {
     const processGroup=process.platform!=='win32';
-    const child = spawn(resolve(request.python), [resolve('scripts/mobile/run.py')], { stdio: ['pipe', 'pipe', 'pipe'],
+    const spawnCold=()=>spawn(resolve(request.python), [resolve('scripts/mobile/run.py')], { stdio: ['pipe', 'pipe', 'pipe'],
       detached:processGroup,env: { ...process.env, PYTHONUNBUFFERED: '1' } });
-    const killRunner=(signal:NodeJS.Signals)=>{
-      if(child.pid===undefined)return;
-      try{if(processGroup)process.kill(-child.pid,signal);else child.kill(signal);}
-      catch(error){if((error as NodeJS.ErrnoException).code!=='ESRCH')child.kill(signal);}
+    let child: ChildProcess = preclaimedChild ?? spawnCold();
+    let usedWarmHandoff = Boolean(preclaimedChild);
+    const killRunner=(sig:NodeJS.Signals)=>{
+      killProcessGroup(child, sig);
     };
-    child.once('exit',()=>{if(processGroup)killRunner('SIGKILL');});
-    let out = '', err = '', pendingProgress = '', timedOut = false, holdActive = false, evidenceHidden = false;
-    const errDecoder = new StringDecoder('utf8');
-    let cancelTimer:ReturnType<typeof setTimeout>|undefined;
-    const cancel=()=>{
-      try{writeFileSync(cancelFile,'{}',{mode:0o600,flag:'wx'});}
-      catch(error){if((error as NodeJS.ErrnoException).code!=='EEXIST')killRunner('SIGTERM');}
-      cancelTimer=setTimeout(()=>killRunner('SIGKILL'),8000);
-    };
-    signal?.addEventListener('abort',cancel,{once:true});
-    const startedAt = Date.now();
-    child.stdout.on('data', (b) => { out = (out + b).slice(-1_000_000); });
-    const privateMarker = join(artifactDir, PRIVATE_MOBILE_EVIDENCE);
-    // Read only this attempt's atomic, structured checkpoint. Never recover text
-    // from arbitrary subprocess output, logs, a prior attempt or a protected run.
-    const canStage = request.liveLookup && request.scenario === 'generic_mobile' && request.mode === 'preview' &&
-      !request.preparingWrite && !request.writeAction && !request.privateFormOnly &&
-      !request.currentApp && !request.allowedPackages && !request.switchApps?.length && !request.switchAppNames?.length;
-    // Allow cleanup after the runner's own deadline. Slow teardown must not
-    // occupy a second lookup's slot for the normal runner's full grace period.
-    const baseTimeoutSec = dynamicSteps && request.timeoutSec === 600 ? 1200 : request.timeoutSec;
-    const timer = setTimeout(() => { timedOut = true; killRunner('SIGKILL'); }, (baseTimeoutSec + (canStage ? 8 : 20)) * 1000);
-    const stage = () => {
-      if (!canStage || evidenceHidden || holdActive || signal?.aborted || existsSync(holdFile) || existsSync(privateMarker)) return;
-      const row = readArtifactJson(join(artifactDir, 'lookup-progress.json'));
-      if (row?.runId !== publicPayload.runId || !Number.isSafeInteger(row.steps) || row.steps < 0 ||
-          typeof row.partialResult !== 'string' || !row.partialResult.trim()) return;
-      return {partialResult:redact(row.partialResult).slice(0,640), steps:row.steps as number};
-    };
-    if (canStage) observeLiveLookup?.(()=>stage()?.partialResult ?? '');
-    child.stderr.on('data', (b) => {
-      if (holdActive || existsSync(holdFile)) {
-        if (!holdActive) {
-          try{writeFileSync(privateMarker,'',{mode:0o600,flag:'wx'});}catch{}
+    const attachAndSend = (target: ChildProcess, warm: boolean) => {
+      target.once('exit',()=>{if(processGroup)killProcessGroup(target,'SIGKILL');});
+      let out = '', err = '', pendingProgress = '', timedOut = false, holdActive = false, evidenceHidden = false;
+      const errDecoder = new StringDecoder('utf8');
+      let cancelTimer:ReturnType<typeof setTimeout>|undefined;
+      const cancel=()=>{
+        try{writeFileSync(cancelFile,'{}',{mode:0o600,flag:'wx'});}
+        catch(error){if((error as NodeJS.ErrnoException).code!=='EEXIST')killRunner('SIGTERM');}
+        cancelTimer=setTimeout(()=>killRunner('SIGKILL'),8000);
+      };
+      signal?.addEventListener('abort',cancel,{once:true});
+      const startedAt = Date.now();
+      target.stdout!.on('data', (b) => { out = (out + b).slice(-1_000_000); });
+      const privateMarker = join(artifactDir, PRIVATE_MOBILE_EVIDENCE);
+      // Read only this attempt's atomic, structured checkpoint. Never recover text
+      // from arbitrary subprocess output, logs, a prior attempt or a protected run.
+      const canStage = request.liveLookup && request.scenario === 'generic_mobile' && request.mode === 'preview' &&
+        !request.preparingWrite && !request.writeAction && !request.privateFormOnly &&
+        !request.currentApp && !request.allowedPackages && !request.switchApps?.length && !request.switchAppNames?.length;
+      // Allow cleanup after the runner's own deadline. Slow teardown must not
+      // occupy a second lookup's slot for the normal runner's full grace period.
+      const baseTimeoutSec = dynamicSteps && request.timeoutSec === 600 ? 1200 : request.timeoutSec;
+      const timer = setTimeout(() => { timedOut = true; killRunner('SIGKILL'); }, (baseTimeoutSec + (canStage ? 8 : 20)) * 1000);
+      const stage = () => {
+        if (!canStage || evidenceHidden || holdActive || signal?.aborted || existsSync(holdFile) || existsSync(privateMarker)) return;
+        const row = readArtifactJson(join(artifactDir, 'lookup-progress.json'));
+        if (row?.runId !== publicPayload.runId || !Number.isSafeInteger(row.steps) || row.steps < 0 ||
+            typeof row.partialResult !== 'string' || !row.partialResult.trim()) return;
+        return {partialResult:redact(row.partialResult).slice(0,640), steps:row.steps as number};
+      };
+      if (canStage) observeLiveLookup?.(()=>stage()?.partialResult ?? '');
+      target.stderr!.on('data', (b) => {
+        if (holdActive || existsSync(holdFile)) {
+          if (!holdActive) {
+            try{writeFileSync(privateMarker,'',{mode:0o600,flag:'wx'});}catch{}
+          }
+          holdActive = true;
+          evidenceHidden = true;
+          pendingProgress = '';
+          return;
         }
-        holdActive = true;
-        evidenceHidden = true;
-        pendingProgress = '';
-        return;
-      }
-      if (evidenceHidden || existsSync(privateMarker)) {
-        evidenceHidden = true;
-        pendingProgress = '';
-        return;
-      }
-      const s = typeof b === 'string' ? b : errDecoder.write(b);
-      err = (err + s).slice(-100_000);
-      // Keep bounded diagnostics available while the phone appears idle.
-      writeFileSync(join(artifactDir, 'runner.log'), redact(err), { mode: 0o600 });
-      pendingProgress += s;
-      const lines = pendingProgress.split('\n');
-      pendingProgress = lines.pop()!.slice(-100_000);
-      for (const line of lines) if (line.startsWith('PA_PROGRESS ')) progress?.(redact(line.slice(12)));
-    });
-    child.on('error', (e) => {
-      clearTimeout(timer);clearTimeout(cancelTimer);signal?.removeEventListener('abort',cancel);
-      summarizeMobileTrace(artifactDir, 'spawn_error'); reject(new Error(`手机执行端无法启动：${redact(e.message)}。请先运行安装步骤。`));
-    });
-    child.stdin.on('error', () => {});
-    child.on('close', (code) => {
-      clearTimeout(timer);clearTimeout(cancelTimer);signal?.removeEventListener('abort',cancel);
-      if (!evidenceHidden && !existsSync(holdFile) && !existsSync(privateMarker)) {
-        const tail = errDecoder.end();
-        if (tail) err = (err + tail).slice(-100_000);
-      }
-      // Upstream libraries can log provider errors. Never persist environment secrets.
-      writeFileSync(join(artifactDir, 'runner.log'), redact(err), { mode: 0o600 });
-      const hasResult=out.split('\n').some(s=>s.startsWith('PA_RESULT '));
-      const trajectory=summarizeMobileTrace(artifactDir, timedOut ? 'timeout_killed' : hasResult ? 'completed' : 'exited_without_result');
-      if(signal?.aborted)return reject(new Error('手机任务已取消'));
-      const slowest=trajectory.slowest.find((s:any)=>!['run','orchestration'].includes(s.phase));
-      if (slowest) progress?.(`轨迹最慢阶段：${slowest.phase}/${slowest.name} ${Math.round(slowest.durationMs)}毫秒；错误阶段${trajectory.failed.length}，规则拒绝${trajectory.policyBlocked.length}，未结束${trajectory.unfinished.length}`);
-      // The timer counts awake time only, so a sleep usually shows up here as a late timeout.
-      if (timedOut) {
-        const partial = stage();
-        if (partial) return accept({
-          ...partial, status:'waiting_user', waitReason:'call_user', submitted:false, artifactDir,
-          device:request.device, model:request.model, scenario:request.scenario, requestId,
-          summary:partial.partialResult+'本轮超时。请补充还要核对的条件，或回复“仅看已有结果”。',
-        });
-      }
-      if (timedOut) return reject(new Error(`${(lastMacWake() ?? 0) > startedAt ? MAC_SLEPT : ''}手机任务超时，执行结果不明，请先查看手机再决定下一步。证据：${artifactDir}`));
-      const onPrivateScreen=holdActive||existsSync(holdFile);
+        if (evidenceHidden || existsSync(privateMarker)) {
+          evidenceHidden = true;
+          pendingProgress = '';
+          return;
+        }
+        const s = typeof b === 'string' ? b : errDecoder.write(b);
+        err = (err + s).slice(-100_000);
+        // Keep bounded diagnostics available while the phone appears idle.
+        writeFileSync(join(artifactDir, 'runner.log'), redact(err), { mode: 0o600 });
+        pendingProgress += s;
+        const lines = pendingProgress.split('\n');
+        pendingProgress = lines.pop()!.slice(-100_000);
+        for (const line of lines) if (line.startsWith('PA_PROGRESS ')) progress?.(redact(line.slice(12)));
+      });
+      target.on('error', (e) => {
+        clearTimeout(timer);clearTimeout(cancelTimer);signal?.removeEventListener('abort',cancel);
+        summarizeMobileTrace(artifactDir, 'spawn_error'); reject(new Error(`手机执行端无法启动：${redact(e.message)}。请先运行安装步骤。`));
+      });
+      target.stdin!.on('error', () => {});
+      target.on('close', (code) => {
+        clearTimeout(timer);clearTimeout(cancelTimer);signal?.removeEventListener('abort',cancel);
+        if (!evidenceHidden && !existsSync(holdFile) && !existsSync(privateMarker)) {
+          const tail = errDecoder.end();
+          if (tail) err = (err + tail).slice(-100_000);
+        }
+        // Upstream libraries can log provider errors. Never persist environment secrets.
+        writeFileSync(join(artifactDir, 'runner.log'), redact(err), { mode: 0o600 });
+        const hasResult=out.split('\n').some(s=>s.startsWith('PA_RESULT '));
+        const trajectory=summarizeMobileTrace(artifactDir, timedOut ? 'timeout_killed' : hasResult ? 'completed' : 'exited_without_result');
+        if(signal?.aborted)return reject(new Error('手机任务已取消'));
+        const slowest=trajectory.slowest.find((s:any)=>!['run','orchestration'].includes(s.phase));
+        if (slowest) progress?.(`轨迹最慢阶段：${slowest.phase}/${slowest.name} ${Math.round(slowest.durationMs)}毫秒；错误阶段${trajectory.failed.length}，规则拒绝${trajectory.policyBlocked.length}，未结束${trajectory.unfinished.length}`);
+        // The timer counts awake time only, so a sleep usually shows up here as a late timeout.
+        if (timedOut) {
+          const partial = stage();
+          if (partial) return accept({
+            ...partial, status:'waiting_user', waitReason:'call_user', submitted:false, artifactDir,
+            device:request.device, model:request.model, scenario:request.scenario, requestId, startupMode,
+            summary:partial.partialResult+'本轮超时。请补充还要核对的条件，或回复“仅看已有结果”。',
+          });
+        }
+        if (timedOut) return reject(new Error(`${(lastMacWake() ?? 0) > startedAt ? MAC_SLEPT : ''}手机任务超时，执行结果不明，请先查看手机再决定下一步。证据：${artifactDir}`));
+        const onPrivateScreen=holdActive||existsSync(holdFile);
+        try {
+          const line = out.split('\n').findLast((s) => s.startsWith('PA_RESULT '));
+          if (!line) throw new Error(`执行端退出 ${code}，没有结构化结果`);
+          const raw = JSON.parse(line.slice(10));
+          const ticketRun=request.mode==='take_ticket';
+          const commitRun=request.mode==='commit_action';
+          if (request.mode === 'preview' && (raw.submissionUncertain === true || (raw.submitted === true && !request.evalOpenWrites))) {
+            return reject(new PreviewSubmissionError(artifactDir, raw.submitted === true, raw.steps));
+          }
+          if (!['preview_ready', 'incomplete', 'blocked', 'error', 'ready', 'waiting_user', ...(ticketRun?['ticket_taken']:[]), ...(commitRun?['action_completed']:[])].includes(raw.status) || typeof raw.submitted !== 'boolean' || (raw.submitted && !ticketRun && !commitRun && !request.evalOpenWrites) || typeof raw.summary !== 'string' || !Number.isInteger(raw.steps) || raw.steps < 0) throw new Error('执行端结果格式无效');
+          if (raw.status==='ticket_taken' && !(raw.submitted && raw.ticket?.taken===true && typeof raw.ticket.number==='string' && raw.ticket.restaurant===request.queueTarget!.restaurant && raw.ticket.partySize===request.queueTarget!.partySize)) throw new Error('取号结果缺少号码或门店证据，结果不明，请查看美团短信或App');
+          const privateWait=raw.waitReason==='private_input'||raw.waitReason==='private_review';
+          const privateFilled=raw.privateOutcome==='filled'&&raw.status==='preview_ready'&&!raw.submitted;
+          const summary=privateFilled?PRIVATE_MOBILE_FILLED:privateWait||onPrivateScreen?PRIVATE_MOBILE_WAIT:redact(raw.summary);
+          const result: MobileResult = {status:raw.status, summary, steps:raw.steps, submitted:raw.submitted, artifactDir, requestId, device:request.device, model:request.model, scenario:request.scenario ?? 'meituan_booking', startupMode,...(commitRun&&request.writeAction?{writeAction:request.writeAction}:{}),trajectorySummary:join(artifactDir,'trajectory-summary.json')};
+          if (['usb', 'network_adb', 'portal'].includes(raw.transport)) result.transport = raw.transport;
+          if(privateFilled)result.privateOutcome='filled';
+          if (raw.deviceBusy===true && raw.status==='error' && !raw.submitted && raw.steps===0) {
+            return accept({...result,status:'device_busy'});
+          }
+          if (request.scenario === 'event_registration' && Array.isArray(raw.registrationChoices)) result.registrationChoices = raw.registrationChoices.filter((v: unknown) => typeof v === 'string');
+          if (request.scenario === 'event_registration' && /^[a-zA-Z0-9-]{1,96}$/.test(raw.registrationTab?.id ?? '') && /^[a-f0-9]{64}$/.test(raw.registrationTab?.key ?? '')) {
+            result.registrationTab = { id: raw.registrationTab.id, key: raw.registrationTab.key };
+          }
+          if (raw.waitReason === 'call_user' && raw.status === 'waiting_user') {
+            if (request.scenario !== 'generic_mobile' || request.mode !== 'preview' || request.preparingWrite || request.writeAction ||
+                request.allowedPackages || request.privateFormOnly || raw.submitted ||
+                onPrivateScreen || existsSync(privateMarker)) throw new Error('当前任务不能通过查询追问继续。');
+            result.waitReason = 'call_user';
+            if (typeof raw.partialResult === 'string') result.partialResult = redact(raw.partialResult).slice(0, 640);
+          }
+          if(raw.waitReason==='screen_unlock' && raw.status==='waiting_user') {
+            result.waitReason='screen_unlock';
+            result.unlockBeforeLaunch=raw.unlockBeforeLaunch===true;
+          }
+          if(['human_verification','manual_takeover','registration_choice','registration_form','private_input','private_review'].includes(raw.waitReason))result.waitReason=raw.waitReason;
+          if (raw.handedOver === true && result.status === 'waiting_user') result.handedOver = true;
+          if (!privateWait && !onPrivateScreen && result.status === 'waiting_user') {
+            if (typeof raw.pausedApp === 'string' && raw.pausedApp.trim()) {
+              result.pausedApp = redact(raw.pausedApp.trim()).slice(0, 40);
+            }
+            if (typeof raw.pausedBarrier === 'string' && raw.pausedBarrier.trim()) {
+              result.pausedBarrier = redact(raw.pausedBarrier.trim()).slice(0, 40);
+            }
+            const cleanApps = (list: unknown) => Array.isArray(list)
+              ? list.map((v) => (typeof v === 'string' ? redact(v.trim()).slice(0, 40) : '')).filter(Boolean).slice(0, 8)
+              : [];
+            const visited = cleanApps(raw.visitedApps);
+            const remaining = cleanApps(raw.remainingApps);
+            if (visited.length) result.visitedApps = visited;
+            if (remaining.length) result.remainingApps = remaining;
+          }
+          if (ticketRun) result.ticket = raw.ticket;
+          else if (request.scenario === 'meituan_queue') {
+            result.queue = raw.queue;
+            if (result.status === 'preview_ready' && !validQueueSnapshot(raw.queue, request.queueTarget!) && !noWaitAnswer(raw.queue, request.queueTarget!)) throw new Error('等位结果缺少对应门店及桌型证据');
+          }
+          if (request.scenario === 'nearby_restaurants' && result.status === 'preview_ready') {
+            if (!validNearbyCandidates(raw.candidates) || raw.submitted !== false) throw new Error('尚未从手机页面核对到门店候选');
+            result.candidates = raw.candidates;
+            result.summary = redact(nearbySummary(request.nearbyQuery!, raw.candidates));
+          }
+          if (code !== 0 || result.status === 'error') throw new Error(result.summary);
+          accept(result);
+        } catch (e) { reject(new Error(onPrivateScreen?PRIVATE_MOBILE_WAIT:`${redact((e as Error).message)}。证据：${artifactDir}`)); }
+      });
+      const wirePayload = warm ? `${JSON.stringify({ type: 'run', request: payload })}\n` : JSON.stringify(payload);
+      target.stdin!.end(wirePayload);
+    };
+
+    if (usedWarmHandoff) {
       try {
-        const line = out.split('\n').findLast((s) => s.startsWith('PA_RESULT '));
-        if (!line) throw new Error(`执行端退出 ${code}，没有结构化结果`);
-        const raw = JSON.parse(line.slice(10));
-        const ticketRun=request.mode==='take_ticket';
-        const commitRun=request.mode==='commit_action';
-        if (request.mode === 'preview' && (raw.submissionUncertain === true || (raw.submitted === true && !request.evalOpenWrites))) {
-          return reject(new PreviewSubmissionError(artifactDir, raw.submitted === true, raw.steps));
+        if (child.exitCode !== null || child.killed || !child.stdin?.writable) {
+          throw new Error('预热进程已退出或不可写');
         }
-        if (!['preview_ready', 'incomplete', 'blocked', 'error', 'ready', 'waiting_user', ...(ticketRun?['ticket_taken']:[]), ...(commitRun?['action_completed']:[])].includes(raw.status) || typeof raw.submitted !== 'boolean' || (raw.submitted && !ticketRun && !commitRun && !request.evalOpenWrites) || typeof raw.summary !== 'string' || !Number.isInteger(raw.steps) || raw.steps < 0) throw new Error('执行端结果格式无效');
-        if (raw.status==='ticket_taken' && !(raw.submitted && raw.ticket?.taken===true && typeof raw.ticket.number==='string' && raw.ticket.restaurant===request.queueTarget!.restaurant && raw.ticket.partySize===request.queueTarget!.partySize)) throw new Error('取号结果缺少号码或门店证据，结果不明，请查看美团短信或App');
-        const privateWait=raw.waitReason==='private_input'||raw.waitReason==='private_review';
-        const privateFilled=raw.privateOutcome==='filled'&&raw.status==='preview_ready'&&!raw.submitted;
-        const summary=privateFilled?PRIVATE_MOBILE_FILLED:privateWait||onPrivateScreen?PRIVATE_MOBILE_WAIT:redact(raw.summary);
-        const result: MobileResult = {status:raw.status, summary, steps:raw.steps, submitted:raw.submitted, artifactDir, requestId, device:request.device, model:request.model, scenario:request.scenario ?? 'meituan_booking',...(commitRun&&request.writeAction?{writeAction:request.writeAction}:{}),trajectorySummary:join(artifactDir,'trajectory-summary.json')};
-        if (['usb', 'network_adb', 'portal'].includes(raw.transport)) result.transport = raw.transport;
-        if(privateFilled)result.privateOutcome='filled';
-        if (raw.deviceBusy===true && raw.status==='error' && !raw.submitted && raw.steps===0) {
-          return accept({...result,status:'device_busy'});
-        }
-        if (request.scenario === 'event_registration' && Array.isArray(raw.registrationChoices)) result.registrationChoices = raw.registrationChoices.filter((v: unknown) => typeof v === 'string');
-        if (request.scenario === 'event_registration' && /^[a-zA-Z0-9-]{1,96}$/.test(raw.registrationTab?.id ?? '') && /^[a-f0-9]{64}$/.test(raw.registrationTab?.key ?? '')) {
-          result.registrationTab = { id: raw.registrationTab.id, key: raw.registrationTab.key };
-        }
-        if (raw.waitReason === 'call_user' && raw.status === 'waiting_user') {
-          if (request.scenario !== 'generic_mobile' || request.mode !== 'preview' || request.preparingWrite || request.writeAction ||
-              request.allowedPackages || request.privateFormOnly || raw.submitted ||
-              onPrivateScreen || existsSync(privateMarker)) throw new Error('当前任务不能通过查询追问继续。');
-          result.waitReason = 'call_user';
-          if (typeof raw.partialResult === 'string') result.partialResult = redact(raw.partialResult).slice(0, 640);
-        }
-        if(raw.waitReason==='screen_unlock' && raw.status==='waiting_user') {
-          result.waitReason='screen_unlock';
-          result.unlockBeforeLaunch=raw.unlockBeforeLaunch===true;
-        }
-        if(['human_verification','manual_takeover','registration_choice','registration_form','private_input','private_review'].includes(raw.waitReason))result.waitReason=raw.waitReason;
-        if (raw.handedOver === true && result.status === 'waiting_user') result.handedOver = true;
-        if (!privateWait && !onPrivateScreen && result.status === 'waiting_user') {
-          if (typeof raw.pausedApp === 'string' && raw.pausedApp.trim()) {
-            result.pausedApp = redact(raw.pausedApp.trim()).slice(0, 40);
-          }
-          if (typeof raw.pausedBarrier === 'string' && raw.pausedBarrier.trim()) {
-            result.pausedBarrier = redact(raw.pausedBarrier.trim()).slice(0, 40);
-          }
-          const cleanApps = (list: unknown) => Array.isArray(list)
-            ? list.map((v) => (typeof v === 'string' ? redact(v.trim()).slice(0, 40) : '')).filter(Boolean).slice(0, 8)
-            : [];
-          const visited = cleanApps(raw.visitedApps);
-          const remaining = cleanApps(raw.remainingApps);
-          if (visited.length) result.visitedApps = visited;
-          if (remaining.length) result.remainingApps = remaining;
-        }
-        if (ticketRun) result.ticket = raw.ticket;
-        else if (request.scenario === 'meituan_queue') {
-          result.queue = raw.queue;
-          if (result.status === 'preview_ready' && !validQueueSnapshot(raw.queue, request.queueTarget!) && !noWaitAnswer(raw.queue, request.queueTarget!)) throw new Error('等位结果缺少对应门店及桌型证据');
-        }
-        if (request.scenario === 'nearby_restaurants' && result.status === 'preview_ready') {
-          if (!validNearbyCandidates(raw.candidates) || raw.submitted !== false) throw new Error('尚未从手机页面核对到门店候选');
-          result.candidates = raw.candidates;
-          result.summary = redact(nearbySummary(request.nearbyQuery!, raw.candidates));
-        }
-        if (code !== 0 || result.status === 'error') throw new Error(result.summary);
-        accept(result);
-      } catch (e) { reject(new Error(onPrivateScreen?PRIVATE_MOBILE_WAIT:`${redact((e as Error).message)}。证据：${artifactDir}`)); }
-    });
-    child.stdin.end(JSON.stringify(payload));
+        attachAndSend(child, true);
+        return;
+      } catch {
+        killProcessGroup(child, 'SIGKILL');
+        progress?.('预热手机执行进程在交接任务前断开，已自动回退为干净单次启动。');
+        startupMode = 'fallback_cold';
+        child = spawnCold();
+        usedWarmHandoff = false;
+      }
+    }
+    attachAndSend(child, false);
   });
 }
 
