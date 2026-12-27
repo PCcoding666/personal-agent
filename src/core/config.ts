@@ -58,9 +58,25 @@ export interface AppConfig {
     portalTokenFile?: string;
     portalTokenEnv?: string;
     silent?: boolean;
+    realtime?: {
+      enabled?: boolean;
+      provider?: 'qwen' | 'openai';
+      model?: string;
+      voice?: string;
+      region?: 'cn-beijing' | 'ap-southeast-1';
+      asrModel?: string;
+      vadType?: 'server_vad' | 'semantic_vad';
+      vadSilenceMs?: number;
+      idleHangupSec?: number;
+      url?: string;
+      apiKeyEnv?: string;
+      workspaceIdEnv?: string;
+      connectTimeoutMs?: number;
+    };
+    callsDir?: string;
     pollSec: number;
     maxMinutes: number;
-  }; // 电话工具接口（voice-bot、ai-caller 蓝牙 HFP 或 portal-call 安卓单 APK）
+  }; // 电话工具接口（voice-bot、ai-caller 蓝牙 HFP 或 portal-call 安卓单 APK + 实时语音）
   mobile: MobileOptions;
   computer: ComputerOptions; // 云电脑：云端 Linux 桌面，经 SSH 隧道访问（部署脚本 deploy/computer/deploy.sh）
   approvalTtlMinutes: number;

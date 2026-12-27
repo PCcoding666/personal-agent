@@ -1,11 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import http from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { Duplex } from 'node:stream';
 import { setup, dm } from './helpers.ts';
 import { builtinWorkerPlugin } from '../src/plugins/workers/builtin.ts';
-import { resolvePhoneBackend } from '../src/plugins/workers/phone.ts';
+import { applyAnswers, buildPlan, describePlan, resolvePhoneBackend, type PhoneCheckpoint, type PhoneOptions } from '../src/plugins/workers/phone.ts';
+import { KeywordRouter } from '../src/router/router.ts';
 import {
   Pcm16Framer,
   PORTAL_AUDIO_FRAME_BYTES,
@@ -14,6 +18,15 @@ import {
   PortalCallWsClient,
   resamplePcm16Mono,
 } from '../src/plugins/workers/portal-call.ts';
+import {
+  PortalRealtimeRegistry,
+  buildPortalCallInstructions,
+  encodeStereoPcm16Wav,
+  isServiceHotline,
+  maskMobilePhones,
+  resolveRealtimeVoiceConfig,
+  type RealtimeWsLike,
+} from '../src/plugins/workers/portal-realtime.ts';
 
 const WS_MAGIC = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 
@@ -52,9 +65,11 @@ interface MockPortalCallServer {
   };
   recordedPlaces: Array<{ to: string; silent: boolean }>;
   recordedDtmf: string[];
+  recordedHangups: number;
   recordedClears: number;
   receivedUplinkPcm: Buffer[];
   wsConnections: number;
+  emitCallState(state: string): void;
   sendDownlinkPcm(pcm: Buffer): void;
   forceDisconnectWs(): void;
   close(): Promise<void>;
@@ -70,10 +85,18 @@ async function startMockPortalCallServer(token = 'portal-test-token-pa5'): Promi
   const recordedPlaces: Array<{ to: string; silent: boolean }> = [];
   const recordedDtmf: string[] = [];
   const receivedUplinkPcm: Buffer[] = [];
+  let recordedHangups = 0;
   let recordedClears = 0;
   let callCounter = 0;
   let wsConnections = 0;
   const activeWsSockets = new Set<Duplex>();
+
+  const broadcastEvent = (obj: Record<string, unknown>) => {
+    const frame = buildServerWsFrame(0x1, Buffer.from(JSON.stringify(obj), 'utf8'));
+    for (const s of activeWsSockets) {
+      if (!s.destroyed) s.write(frame);
+    }
+  };
 
   const checkAuth = (req: http.IncomingMessage): boolean => {
     const raw = req.headers.authorization;
@@ -143,6 +166,7 @@ async function startMockPortalCallServer(token = 'portal-test-token-pa5'): Promi
           sendJson(res, 409, { status: 'error', error: 'default_dialer_required', message: 'ROLE_DIALER required' });
           return;
         }
+        recordedHangups++;
         const prev = state.activeCall;
         state.activeCall = null;
         sendJson(res, 200, {
@@ -195,6 +219,7 @@ async function startMockPortalCallServer(token = 'portal-test-token-pa5'): Promi
       capabilities: ['core', 'virtual_display', 'call_audio'],
       defaultDialer: state.defaultDialer,
       shellUid: 2000,
+      activeCall: state.activeCall,
     });
 
     let buf = head.length ? Buffer.from(head) : Buffer.alloc(0);
@@ -253,6 +278,7 @@ async function startMockPortalCallServer(token = 'portal-test-token-pa5'): Promi
             recordedClears++;
             sendEvent({ type: 'audio.cleared', count: recordedClears });
           } else if (msg.type === 'call.hangup') {
+            recordedHangups++;
             const ended = state.activeCall
               ? { ...state.activeCall, state: 'ended' }
               : { callId: 'call-0', state: 'ended', to: '', silent: true };
@@ -280,9 +306,16 @@ async function startMockPortalCallServer(token = 'portal-test-token-pa5'): Promi
     state,
     recordedPlaces,
     recordedDtmf,
+    get recordedHangups() { return recordedHangups; },
     get recordedClears() { return recordedClears; },
     receivedUplinkPcm,
     get wsConnections() { return wsConnections; },
+    emitCallState(nextState: string) {
+      if (!state.activeCall) return;
+      state.activeCall = { ...state.activeCall, state: nextState };
+      broadcastEvent({ type: 'call.state', ...state.activeCall });
+      if (nextState === 'ended') state.activeCall = null;
+    },
     sendDownlinkPcm(pcm: Buffer) {
       const frame = buildServerWsFrame(0x2, pcm);
       for (const s of activeWsSockets) {
@@ -312,11 +345,12 @@ test('portal-call：与 ai-caller/voice-bot 共存解析 + 即使 approval.auto=
   const prevProxy = process.env.HTTP_PROXY;
   process.env.HTTP_PROXY = 'http://127.0.0.1:1';
   try {
-    const phoneOpts = {
+    const phoneOpts: PhoneOptions = {
       baseUrl: 'http://127.0.0.1:8765',
-      backend: 'portal-call' as const,
+      backend: 'portal-call',
       portalUrl: mock.baseUrl,
       portalToken: mock.token,
+      realtime: { enabled: false },
       pollSec: 10,
       maxMinutes: 10,
     };
@@ -378,6 +412,7 @@ test('portal-call：401 鉴权失败、409 未设默认电话应用、409 占线
       baseUrl: mock.baseUrl,
       backend: 'portal-call' as const,
       portalToken: mock.token,
+      realtime: { enabled: false },
       pollSec: 5,
       maxMinutes: 5,
     };
@@ -536,4 +571,378 @@ test('portal-call PCM 重采样与 20 ms 帧分片连续性校验', () => {
   const tail = framer.flush(true);
   assert.equal(tail.length, 1);
   assert.equal(tail[0].length, 640);
+});
+
+
+class FakeRealtimeWs implements RealtimeWsLike {
+  readyState = 0;
+  readonly url: string;
+  readonly headers: Record<string, string>;
+  readonly sent: Array<Record<string, any>> = [];
+  private listeners: Record<string, Array<(ev: any) => void>> = {
+    open: [],
+    message: [],
+    error: [],
+    close: [],
+  };
+
+  constructor(url: string, headers: Record<string, string>, opts: { autoConfirmSession?: boolean } = {}) {
+    this.url = url;
+    this.headers = headers;
+    queueMicrotask(() => {
+      if (this.readyState !== 0) return;
+      this.readyState = 1;
+      this.emit('open', {});
+      this.emitServer({ type: 'session.created', session: { id: 'sess_test' } });
+    });
+    if (opts.autoConfirmSession !== false) {
+      this.autoConfirmSession = true;
+    }
+  }
+
+  private autoConfirmSession = false;
+
+  addEventListener(type: 'open' | 'message' | 'error' | 'close', listener: (ev: any) => void): void {
+    this.listeners[type].push(listener);
+  }
+
+  send(data: string): void {
+    const parsed = JSON.parse(data) as Record<string, any>;
+    this.sent.push(parsed);
+    if (this.autoConfirmSession && parsed.type === 'session.update') {
+      queueMicrotask(() => {
+        this.emitServer({ type: 'session.updated', session: parsed.session });
+      });
+    }
+  }
+
+  close(code = 1000, reason = ''): void {
+    if (this.readyState === 3) return;
+    this.readyState = 3;
+    this.emit('close', { code, reason });
+  }
+
+  emitServer(payload: Record<string, unknown>): void {
+    if (this.readyState !== 1) return;
+    this.emit('message', { data: JSON.stringify(payload) });
+  }
+
+  private emit(type: 'open' | 'message' | 'error' | 'close', ev: any): void {
+    for (const fn of this.listeners[type]) fn(ev);
+  }
+}
+
+test('portal-call Realtime 拨号前凭据硬拦截：缺密钥或 Token Plan (sk-sp-) 均不拨号、不进 unknown', async () => {
+  assert.throws(
+    () => resolveRealtimeVoiceConfig({}, { env: { DASHSCOPE_API_KEY: 'sk-sp-demo-key' } }),
+    (err: unknown) => err instanceof PortalCallError && err.code === 'token_plan_key_unsupported',
+  );
+  assert.throws(
+    () => resolveRealtimeVoiceConfig({}, { env: {} }),
+    (err: unknown) => err instanceof PortalCallError && err.code === 'ai_provider_not_configured',
+  );
+  const resolved = resolveRealtimeVoiceConfig(
+    { provider: 'qwen', model: 'qwen3.8-omni-flash-realtime' },
+    { env: { PA_REALTIME_API_KEY: 'test-rt-key', PA_REALTIME_WORKSPACE_ID: 'llm-demo123456' } },
+  );
+  assert.equal(resolved.url, 'wss://llm-demo123456.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime?model=qwen3.8-omni-flash-realtime');
+  assert.equal(resolved.inputSampleRate, 16_000);
+  assert.equal(resolved.outputSampleRate, 24_000);
+
+  const mock = await startMockPortalCallServer();
+  try {
+    const app = await setup({}, [
+      builtinWorkerPlugin({
+        defaultCwd: '/tmp',
+        handoffDir: '/tmp/pa-handoffs',
+        phone: {
+          baseUrl: mock.baseUrl,
+          backend: 'portal-call',
+          portalToken: mock.token,
+          env: { DASHSCOPE_API_KEY: 'sk-sp-demo-key' },
+          pollSec: 5,
+          maxMinutes: 5,
+        },
+      }),
+    ]);
+    await app.control.ingest(dm('帮我给中国联通 10010 打电话查询降档'));
+    await app.control.idle();
+    const card = app.last()!;
+    const task = app.store.activeTasks('me')[0];
+    assert.equal(card.type, 'approval_card');
+    await app.control.command('me', { type: 'approval', approvalId: card.approvalId!, approve: true, cmdId: 'rt-guard-1' });
+    await app.control.idle();
+    assert.equal(app.store.getTask(task.id)!.state, 'failed');
+    assert.notEqual(app.store.getTask(task.id)!.outcome, 'unknown');
+    assert.match(app.last()!.text, /Token Plan/);
+    assert.equal(mock.recordedPlaces.length, 0);
+    await app.close();
+  } finally {
+    await mock.close();
+  }
+});
+
+test('portal-call × Qwen Realtime 端到端 10010 通话：预连校验 → 双向音频匀速发送 → DTMF 转人工 → audio.clear 打断 → 录音/转写/摘要落盘', async () => {
+  const mock = await startMockPortalCallServer('portal-rt-token');
+  const callsDir = mkdtempSync(join(tmpdir(), 'pa-portal-calls-'));
+  const registry = new PortalRealtimeRegistry();
+  const createdModels: FakeRealtimeWs[] = [];
+
+  const waitFor = async (pred: () => boolean, timeoutMs = 3000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!pred()) {
+      if (Date.now() > deadline) throw new Error('waitFor timeout');
+      await new Promise((r) => setTimeout(r, 15));
+    }
+  };
+
+  try {
+    const phoneOpts: PhoneOptions = {
+      baseUrl: 'http://127.0.0.1:8765',
+      backend: 'portal-call',
+      portalUrl: mock.baseUrl,
+      portalToken: mock.token,
+      callsDir,
+      realtimeRegistry: registry,
+      env: { PA_REALTIME_API_KEY: 'test-rt-key', PA_REALTIME_WORKSPACE_ID: 'llm-demo123456' },
+      realtime: {
+        provider: 'qwen' as const,
+        model: 'qwen3.8-omni-flash-realtime',
+        voice: 'longanlingxin',
+      },
+      createRealtimeWs: (url: string, headers: Record<string, string>) => {
+        const ws = new FakeRealtimeWs(url, headers);
+        createdModels.push(ws);
+        return ws;
+      },
+      summarizeCall: async (_plan, transcript) => ({
+        summary: '联通客服确认当前 69 元融合套餐无违约金，可去宽带降至 39 元纯手机套餐（需机主确认短信验证码）。',
+        conditions: '办理需验证机主短信验证码，已按护栏暂停。',
+        key_facts: ['无违约金', '新套餐 39 元/月', `共记录 ${transcript.length} 条事件`],
+        next_step: '由机主回拨或本人收码确认办理。',
+      }),
+      pollSec: 5,
+      maxMinutes: 10,
+    };
+
+    // 使用自定义测试路由直接注入带 authorize 边界的 10010 计划
+    const app = await setup({ approval: { auto: true }, phone: phoneOpts }, [
+      {
+        name: 'router-10010-test',
+        apply(ctx) {
+          ctx.router = {
+            async decide() {
+              return {
+                action: 'new_task',
+                title: '致电联通 10010 协商降档',
+                kind: 'phone_call',
+                args: {
+                  phone: '10010',
+                  callee: '中国联通客服',
+                  goal: '咨询去掉宽带并从 69 元降档至 39 元及以下纯手机套餐',
+                  authorize: '仅限客服明确确认零违约金且新套餐月租 <= 39 元时同意办理',
+                },
+                ack: '准备致电 10010，打前请你审批。',
+              };
+            },
+          };
+        },
+      },
+      builtinWorkerPlugin({ defaultCwd: '/tmp', handoffDir: '/tmp/pa-handoffs', phone: phoneOpts }),
+    ]);
+
+    await app.control.ingest(dm('致电 10010 协商去宽带降档'));
+    await app.control.idle();
+    const task = app.store.activeTasks('me')[0];
+    const card = app.last()!;
+    assert.equal(card.type, 'approval_card');
+    assert.match(card.text, /10010/);
+    assert.match(card.text, /授权边界：仅限客服明确确认零违约金且新套餐月租 <= 39 元时同意办理/);
+    assert.equal(mock.recordedPlaces.length, 0);
+
+    // 批准 → 先预连 Qwen Realtime → 再拨号 → 接通 Portal /pa/call/ws
+    await app.control.command('me', { type: 'approval', approvalId: card.approvalId!, approve: true, cmdId: 'rt-10010' });
+    await app.control.idle();
+    assert.equal(createdModels.length, 1);
+    assert.equal(mock.recordedPlaces.length, 1);
+    assert.deepEqual(mock.recordedPlaces[0], { to: '10010', silent: true });
+    assert.equal(mock.wsConnections, 1);
+
+    const model = createdModels[0];
+    const sessUpdate = model.sent.find((m) => m.type === 'session.update');
+    assert.ok(sessUpdate);
+    assert.equal(sessUpdate.session.audio.input.format.sample_rate, 16000);
+    assert.equal(sessUpdate.session.audio.output.format.sample_rate, 24000);
+    assert.equal(sessUpdate.session.tools.length, 2);
+    assert.match(sessUpdate.session.instructions, /零违约金/);
+    assert.match(sessUpdate.session.instructions, /短信验证码/);
+
+    // 热线 callee_first=true：振铃与刚接通时不抢话，不主动发开场 response.create
+    mock.emitCallState('active');
+    await waitFor(() => mock.receivedUplinkPcm.length >= 1); // 静音 kick 帧确保音频桥激活
+    assert.equal(model.sent.some((m) => m.type === 'response.create'), false);
+
+    // 1) 10010 下行 16 kHz PCM 流入 Qwen Realtime
+    const ivrFrame = Buffer.alloc(PORTAL_AUDIO_FRAME_BYTES);
+    for (let i = 0; i < 320; i++) ivrFrame.writeInt16LE(Math.round(Math.sin((2 * Math.PI * 600 * i) / 16000) * 8000), i * 2);
+    mock.sendDownlinkPcm(ivrFrame);
+    await waitFor(() => model.sent.some((m) => m.type === 'input_audio_buffer.append'));
+    model.emitServer({
+      type: 'conversation.item.input_audio_transcription.completed',
+      transcript: '您好，欢迎致电中国联通，查话费请按1，人工服务请按0。',
+    });
+
+    // 2) Qwen 调用 send_dtmf 按 0 转人工
+    model.emitServer({
+      type: 'response.output_item.done',
+      item: { type: 'function_call', call_id: 'fc_dtmf_1', name: 'send_dtmf', arguments: '{"digits":"0"}' },
+    });
+    await waitFor(() => mock.recordedDtmf.includes('0'));
+    assert.deepEqual(mock.recordedDtmf, ['0']);
+    assert.ok(model.sent.some((m) => m.type === 'conversation.item.create' && m.item?.type === 'function_call_output' && m.item?.call_id === 'fc_dtmf_1'));
+
+    // 3) 真人客服接通 + Qwen 突发推送 3 秒 24 kHz 音频（150 帧），校验客户端匀速播放不瞬时挤爆 Portal 100 帧缓冲
+    model.emitServer({
+      type: 'conversation.item.input_audio_transcription.completed',
+      transcript: '您好，工号 8021 为您服务，请问有什么可以帮您？',
+    });
+    const baselineUplink = mock.receivedUplinkPcm.length;
+    const burst24k = Buffer.alloc(24_000 * 2 * 3); // 3 秒 @ 24 kHz = 144000 bytes -> 150 个 20ms 16kHz 帧
+    for (let i = 0; i < burst24k.length / 2; i++) {
+      burst24k.writeInt16LE(Math.round(Math.sin((2 * Math.PI * 440 * i) / 24_000) * 9000), i * 2);
+    }
+    model.emitServer({ type: 'response.created' });
+    model.emitServer({ type: 'response.audio.delta', delta: burst24k.toString('base64') });
+    model.emitServer({ type: 'response.audio_transcript.done', response_id: 'r1', transcript: '您好，我想把 69 元融合套餐里的宽带取消掉，降成 39 元以内的纯手机套餐，请问有违约金吗？' });
+    await new Promise((r) => setTimeout(r, 80));
+    const deliveredAfter80ms = mock.receivedUplinkPcm.length - baselineUplink;
+    assert.ok(deliveredAfter80ms >= 2 && deliveredAfter80ms <= 12, `Expected paced uplink frames (2..12 in 80ms), got ${deliveredAfter80ms}`);
+
+    // 4) 对方插话打断 → 立即发 audio.clear + response.cancel 并丢弃剩余缓冲帧
+    model.emitServer({ type: 'input_audio_buffer.speech_started' });
+    await waitFor(() => mock.recordedClears >= 1);
+    assert.ok(model.sent.some((m) => m.type === 'response.cancel'));
+    const countRightAfterClear = mock.receivedUplinkPcm.length;
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(mock.receivedUplinkPcm.length, countRightAfterClear, 'Queued AI frames must stop immediately after barge-in');
+
+    // 5) 客服说明需验证码 → AI 暂停并调用 hangup_call 挂断
+    model.emitServer({
+      type: 'conversation.item.input_audio_transcription.completed',
+      transcript: '查到您 13812345678 目前无违约金，可降到 39 元套餐，但办理需要发短信验证码。',
+    });
+    model.emitServer({
+      type: 'response.audio_transcript.done',
+      response_id: 'r2',
+      transcript: '明白了，涉及验证码需要机主本人处理，我记下方案转告机主，谢谢再见。',
+    });
+    model.emitServer({
+      type: 'response.output_item.done',
+      item: { type: 'function_call', call_id: 'fc_hangup_1', name: 'hangup_call', arguments: '{"reason":"需机主验证码确认"}' },
+    });
+    model.emitServer({ type: 'response.done' });
+
+    await waitFor(() => mock.recordedHangups >= 1, 2500);
+    app.advance(1);
+    app.control.wakeDue();
+    await app.control.idle();
+
+    const finishedTask = app.store.getTask(task.id)!;
+    assert.equal(finishedTask.state, 'done');
+    const summaryText = app.last()!.text;
+    assert.match(summaryText, /无违约金/);
+    assert.match(summaryText, /已发送按键：0/);
+    assert.match(summaryText, /1\*\*\*\*\*\*5678/); // 手机号已脱敏
+    assert.ok(!summaryText.includes('13812345678'));
+
+    // 6) 校验落盘产物：recording.wav（合法 RIFF/WAVE 双声道 16 kHz）、transcript.json、result.json
+    const recDir = join(callsDir, 'call-1');
+    assert.equal(existsSync(join(recDir, 'recording.wav')), true);
+    assert.equal(existsSync(join(recDir, 'transcript.json')), true);
+    assert.equal(existsSync(join(recDir, 'result.json')), true);
+    const wav = readFileSync(join(recDir, 'recording.wav'));
+    assert.equal(wav.subarray(0, 4).toString('ascii'), 'RIFF');
+    assert.equal(wav.subarray(8, 12).toString('ascii'), 'WAVE');
+    assert.equal(wav.readUInt16LE(22), 2); // stereo
+    assert.equal(wav.readUInt32LE(24), 16000);
+    assert.ok(wav.length > 44);
+    const savedTranscript = JSON.parse(readFileSync(join(recDir, 'transcript.json'), 'utf8')) as Array<{ role: string; text: string }>;
+    assert.ok(savedTranscript.some((x) => x.role === 'callee' && x.text.includes('人工服务请按0')));
+    assert.ok(savedTranscript.some((x) => x.role === 'ai' && x.text.includes('69 元')));
+    await app.close();
+  } finally {
+    await registry.closeAll();
+    rmSync(callsDir, { recursive: true, force: true });
+    await mock.close();
+  }
+});
+
+test('portal-call 任务取消立即挂断手机并关闭实时语音会话', async () => {
+  const mock = await startMockPortalCallServer('portal-cancel-token');
+  const registry = new PortalRealtimeRegistry();
+  try {
+    const phoneOpts = {
+      baseUrl: mock.baseUrl,
+      backend: 'portal-call' as const,
+      portalToken: mock.token,
+      realtimeRegistry: registry,
+      env: { PA_REALTIME_API_KEY: 'test-rt-key', PA_REALTIME_WORKSPACE_ID: 'llm-demo123456' },
+      createRealtimeWs: (url: string, headers: Record<string, string>) => new FakeRealtimeWs(url, headers),
+      pollSec: 10,
+      maxMinutes: 10,
+    };
+    const app = await setup({}, [
+      builtinWorkerPlugin({ defaultCwd: '/tmp', handoffDir: '/tmp/pa-handoffs', phone: phoneOpts }),
+    ]);
+    await app.control.ingest(dm('帮我给联通客服 10010 打电话问套餐情况'));
+    await app.control.idle();
+    const card = app.last()!;
+    const task = app.store.activeTasks('me')[0];
+    await app.control.command('me', { type: 'approval', approvalId: card.approvalId!, approve: true, cmdId: 'rt-cancel-1' });
+    await app.control.idle();
+    assert.equal(mock.recordedPlaces.length, 1);
+
+    await app.control.command('me', { type: 'cancel', taskId: task.id, cmdId: 'rt-cancel-2' });
+    await app.control.idle();
+    assert.ok(mock.recordedHangups >= 1);
+    assert.equal(app.store.getTask(task.id)!.state, 'cancelled');
+    await app.close();
+  } finally {
+    await registry.closeAll();
+    await mock.close();
+  }
+});
+
+test('10010 等 5 位客服短号解析、受限授权描述、热线识别与 WAV/脱敏工具校验', async () => {
+  const cp: PhoneCheckpoint = { args: { goal: '去宽带降档' } };
+  applyAnswers(cp, ['号码是 10010']);
+  assert.equal(cp.args?.phone, '10010');
+
+  const built = buildPlan({
+    phone: '10010',
+    callee: '中国联通客服',
+    goal: '去宽带从 69 元降档至 39 元',
+    authorize: '仅零违约金且新套餐月租 <= 39 元时同意办理',
+  });
+  assert.ok(built.plan);
+  assert.equal(isServiceHotline(built.plan!), true);
+  assert.match(describePlan(built.plan!), /授权边界：仅零违约金且新套餐月租 <= 39 元时同意办理/);
+  const prompt = buildPortalCallInstructions(built.plan!);
+  assert.match(prompt, /send_dtmf/);
+  assert.match(prompt, /hangup_call/);
+  assert.match(prompt, /短信验证码/);
+
+  const kw = await new KeywordRouter().decide(dm('帮我给中国联通 10010 打电话去宽带降档'), [], {
+    search: () => [],
+    recentSessions: () => [],
+    runners: () => [],
+  });
+  assert.equal(kw.action, 'new_task');
+  assert.equal((kw as any).kind, 'phone_call');
+  assert.equal((kw as any).args.phone, '10010');
+  assert.equal((kw as any).args.restaurant, undefined);
+
+  assert.equal(maskMobilePhones('号码 13987654321 拨打 10010'), '号码 1******4321 拨打 10010');
+  const wav = encodeStereoPcm16Wav(Buffer.alloc(640), Buffer.alloc(1280), 16_000);
+  assert.equal(wav.length, 44 + 2560);
 });

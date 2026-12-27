@@ -5,7 +5,7 @@ import { PRIVATE_MOBILE_FILLED, PRIVATE_MOBILE_WAIT, type MobileOptions } from '
 import { mobileTask } from './mobile.ts';
 import { cancelComputerTask, computerTask, type ComputerWorkerOptions } from './computer.ts';
 import { publicLookupTask, type PublicLookup } from './public-lookup.ts';
-import { phoneCall, type PhoneOptions } from './phone.ts';
+import { cancelPhoneCall, phoneCall, type PhoneOptions } from './phone.ts';
 
 export type OrchestrateTool = 'mobile_task' | 'computer_task' | 'public_lookup' | 'phone_call' | 'context_recall';
 
@@ -347,8 +347,11 @@ export async function orchestrateTask(
 export async function cancelOrchestrateTask(
   task: Pick<Task, 'id'>,
   cp: OrchestrateCheckpoint | undefined,
-  deps: Pick<OrchestrateDeps, 'computer'>,
+  deps: Pick<OrchestrateDeps, 'computer' | 'phone'>,
 ): Promise<StopReceipt | undefined> {
+  if (cp?.activeTool === 'phone_call' && deps.phone) {
+    return cancelPhoneCall(task, cp.subCheckpoint as any, deps.phone);
+  }
   if (cp?.activeTool === 'computer_task' && deps.computer) {
     return cancelComputerTask(task, cp.subCheckpoint as any, deps.computer);
   }

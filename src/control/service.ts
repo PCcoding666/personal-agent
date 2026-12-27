@@ -1307,7 +1307,13 @@ export class ControlService {
         const traceId=this.trace.lookup(`task:${task.id}`);
         const span=traceId ? this.trace.start(traceId,'approval_policy','execution',undefined,requestId) : undefined;
         const writeQueue=false; // ticket taking no longer needs a separate approval
-        const phoneBackend = (content as { backend?: string } | undefined)?.backend ?? this.config.phone.backend;
+        const phoneBackend = (content as { backend?: string } | undefined)?.backend
+          ?? this.config.phone.backend
+          ?? (this.config.phone.deviceType === 'android' && this.config.phone.portalUrl
+            ? 'portal-call'
+            : this.config.phone.deviceType === 'iphone'
+              ? 'ai-caller'
+              : undefined);
         const isRealPhoneGateway = phoneBackend === 'ai-caller' || phoneBackend === 'portal-call';
         const allowed=!!this.config.approval?.auto && !writeQueue && !(kind==='phone_call' && (isRealPhoneGateway || ((content as any)?.dialer ?? this.config.phone.dialer ?? 'mock')!=='mock'));
         if(span) this.trace.end(span,allowed?'success':'waiting_user',allowed?'read_or_configured_auto':'explicit_approval_required');
