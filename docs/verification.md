@@ -1,5 +1,7 @@
 # 怎样确认一次改动真的通过了验证
 
+> 产品级 12 条核心验收红线与大改动/发版交差验真规矩见 [核心验收红线表（`ACCEPTANCE_CONSTITUTION.md`）](ACCEPTANCE_CONSTITUTION.md)。
+
 ## 在本地检查
 
 使用 Node.js 24 官方版和 Python 3.13。在仓库根目录运行以下命令，Python 依赖装在虚拟环境中。
