@@ -1716,6 +1716,12 @@ async def execute(req, trace=None):
                          if lookup and req.get('liveLookup') else None)
         install_guarded_http_reader(driver, trace)
         provider.private_input = PrivateInput(private_req, driver, package, latch)
+        if use_portal_vd:
+            driver.should_skip_live_retry = lambda: bool(
+                provider.private_input.protected
+                or (root / 'private-evidence').exists()
+                or latch.failure is not None
+            )
         if virtual_screen is not None:
             driver.compress_live_tree = True
         if lookup and not req.get('switchApps') and not req.get('switchAppNames'):
@@ -2819,7 +2825,10 @@ def main():
                 run_span.finish('blocked' if result['status']=='blocked' else 'incomplete','verification_blocked' if result['status']=='blocked' else 'evidence_incomplete')
         code = 0
     except Exception as exc:
+        from portal_virtual_display import LIVE_READ_ERROR_MESSAGES, format_live_read_error
         message = str(exc) or type(exc).__name__
+        if message.strip() in LIVE_READ_ERROR_MESSAGES:
+            message = format_live_read_error(message.strip())
         if req.get('tokenFile'):
             try:
                 secret = Path(req['tokenFile']).read_text().strip()

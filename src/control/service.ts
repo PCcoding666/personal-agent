@@ -51,6 +51,13 @@ function legacyWaitReason(message: OutboundMessage): string | undefined {
   return message.type === 'text' && message.taskId ? LEGACY_WAIT_REMINDER.exec(message.text)?.[1] : undefined;
 }
 
+const STALE_USER_WAIT_MS = 24 * 60 * 60 * 1000;
+
+export interface ClosedExpiredWait {
+  taskId: string;
+  reason: 'stale_waiting_user' | 'booking_window_ended';
+}
+
 function bookingWindowEnded(task: Task, args: Pick<MobileRequest, 'scenario' | 'goal' | 'bookingTarget'> | undefined, now: Date): boolean {
   if (task.kind !== 'mobile_task' || args?.scenario === 'taobao_water') return false;
   try {
@@ -466,6 +473,45 @@ export class ControlService {
     return closed;
   }
 
+  /**
+   * 非审批类 waiting_user 任务（人工接管 / 验证 / 提问等）自动归档结案：
+   * 超过 24 小时未处理，或已命中 bookingWindowEnded() 时软关闭为终态，
+   * 完整保留历史消息、轨迹与检查点，不再无限挂占首页「待我处理」。
+   */
+  async closeExpiredUserWaits(): Promise<ClosedExpiredWait[]> {
+    const now = this.now();
+    const closed: ClosedExpiredWait[] = [];
+    const dispatchOwners = new Set<string>();
+    for (const task of this.store.activeTasks()) {
+      if (task.state !== 'waiting_user') continue;
+      if (task.waitingFor?.startsWith('approval:')) continue;
+      const checkpoint = task.checkpoint as {
+        args?: Pick<MobileRequest, 'scenario' | 'goal' | 'bookingTarget'>;
+      } | undefined;
+      const windowEnded = bookingWindowEnded(task, checkpoint?.args, now);
+      const sinceIso = task.lastProgressAt || task.updatedAt || task.createdAt;
+      const waitedMs = now.getTime() - Date.parse(sinceIso);
+      const stale = Number.isFinite(waitedMs) && waitedMs >= STALE_USER_WAIT_MS;
+      if (!windowEnded && !stale) continue;
+      const reason: ClosedExpiredWait['reason'] = windowEnded ? 'booking_window_ended' : 'stale_waiting_user';
+      const traceId = this.trace.lookup(`task:${task.id}`);
+      if (traceId) this.trace.finishWait(traceId, 'cancelled', windowEnded ? 'booking_window_ended' : 'wait_expired');
+      const result = windowEnded
+        ? '目标时间窗已过，等待处理已自动归档关闭。'
+        : '超过 24 小时未处理，等待已自动归档关闭。';
+      this.store.updateTask(task.id, { state: 'cancelled', waitingFor: undefined, wakeAt: undefined, result }, true);
+      this.store.unsubscribeTask(task.id);
+      if (task.kind === 'mobile_task' || task.kind === 'orchestrate') {
+        await this.profiles.taskCancelled(task.id);
+        dispatchOwners.add(task.ownerId);
+      }
+      this.log(`等待过期自动归档（${reason}）：关闭任务 ${task.id}`);
+      closed.push({ taskId: task.id, reason });
+    }
+    for (const ownerId of dispatchOwners) this.dispatchQueued(ownerId);
+    return closed;
+  }
+
   /** 重启后补处理状态为 new 的事件。 */
   async recover(): Promise<void> {
     // 重启后没有 agent worker 还活着：崩溃时持有的 workspace 操作权不能永久锁死目录。
@@ -474,6 +520,7 @@ export class ControlService {
     const events = this.store.pendingEvents();
     const recoverEvents = async () => {
       await this.closeExpiredApprovals();
+      await this.closeExpiredUserWaits();
       for (const ev of events) {
         // A stale chat that never made it through routing must not silently start
         // a new real-world action on a later restart. Preserve it in the conversation.
@@ -619,6 +666,7 @@ export class ControlService {
     const router = this.ctx.router;
     if (!router) throw new Error('Router 未注册');
     await this.closeExpiredApprovals(); // 先清掉等过期审批的死任务，Router 看到的都是还能推进的任务
+    await this.closeExpiredUserWaits();
     const traceId=ev.kind === 'dm' ? this.trace.id(`event:${ev.id}`) : undefined;
     if (traceId && reqId) this.trace.link(`request:${reqId}`, traceId);
     const routeSpan=traceId ? this.trace.start(traceId,'route','execution',undefined,reqId) : undefined;

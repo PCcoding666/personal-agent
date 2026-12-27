@@ -57,8 +57,14 @@ const conversation=createConversation({inquiryDock:$('inquiry-dock'),isFresh:()=
   onRecheck:taskId=>act(sessionId,'check-stop',{taskId}),
   onCancelTask:async taskId=>{
     const item=snapshot?.inbox.find(t=>t.id===taskId);
-    if(!item?.sessionId||!item.canCancel)throw Error('任务已变化，请刷新后重试。');
-    await api('/api/lab/sessions/'+encodeURIComponent(item.sessionId)+'/cancel','POST',{taskId},30000);
+    if(!item)throw Error('任务已变化，请刷新后重试。');
+    if(item.sessionId&&item.canCancel){
+      await api('/api/lab/sessions/'+encodeURIComponent(item.sessionId)+'/cancel','POST',{taskId},30000);
+    }else if(item.canDismiss&&viewerRole==='admin'){
+      await api('/api/lab/inbox/cancel','POST',{taskId},30000);
+    }else{
+      throw Error('任务已变化，请刷新后重试。');
+    }
     await refresh();
   },messages:$('messages'),inbox:$('inbox-list'),status,names,why,
   onDetails:openDetails,onOpenTask:openTask,onAction:act,onEdit:editInstruction,onError:showError});

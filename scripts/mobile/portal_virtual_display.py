@@ -8,12 +8,39 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import httpx
 
 from mobile_trace import DeviceConnectionError
+
+
+LIVE_READ_RETRY_DELAYS: tuple[float, ...] = (1.0, 1.5)
+LIVE_READ_MAX_TOTAL_SEC: float = 18.0
+LIVE_READ_ERROR_MESSAGES: dict[str, str] = {
+    'live_timeout': '手机应用界面加载较慢，读取屏幕超时，请稍后重试。',
+    'live_busy': '手机界面正在切换或刷新中，暂时繁忙，请稍后重试。',
+    'live_unavailable': '手机虚拟屏界面暂不可读（应用可能仍在启动或切换中），请稍后重试。',
+}
+
+
+def format_live_read_error(error: str) -> str:
+    """Map Portal live-read error codes to clear, user-facing Chinese messages."""
+    code = str(error or '').strip()
+    return LIVE_READ_ERROR_MESSAGES.get(code, '手机虚拟屏界面读取超时，请稍后重试。')
+
+
+def _extract_live_read_error_code(exc: BaseException) -> str | None:
+    reason = getattr(exc, 'reason', None)
+    if isinstance(reason, str) and reason in LIVE_READ_ERROR_MESSAGES:
+        return reason
+    text = str(exc)
+    for code in ('live_timeout', 'live_busy', 'live_unavailable'):
+        if code in text:
+            return code
+    return None
 
 
 PATH_SHELL_STATUS = '/pa/shell/status'
@@ -348,12 +375,20 @@ def portal_virtual_display_driver(
     *,
     token_file: str | Path | None = None,
     timeout: float = 20.0,
+    live_read_retry_delays: tuple[float, ...] = LIVE_READ_RETRY_DELAYS,
+    live_read_max_total_sec: float = LIVE_READ_MAX_TOTAL_SEC,
+    sleep: Callable[[float], Any] = asyncio.sleep,
 ):
     """Create an AndroidPortalHttpDriver bound to a Portal-managed virtual display (no ADB)."""
-    import asyncio
     from mobilerun_core_local.driver.android.http import AndroidPortalHttpDriver
+    from virtual_display import LiveDisplayNotReady
 
     resolved_token = _resolve_bearer_token(token, token_file)
+
+    class _PortalLiveReadTimeout(LiveDisplayNotReady):
+        def __init__(self, reason: str) -> None:
+            TimeoutError.__init__(self, format_live_read_error(reason))
+            self.reason = str(reason)
 
     class PortalVirtualDisplayDriver(AndroidPortalHttpDriver):
         def __init__(self) -> None:
@@ -369,6 +404,10 @@ def portal_virtual_display_driver(
             self.compress_live_tree = False
             self.supports_live_state = True
             self.live_timing: dict[str, Any] | None = None
+            self.live_read_retry_delays: tuple[float, ...] = tuple(live_read_retry_delays)
+            self.live_read_max_total_sec: float = float(live_read_max_total_sec)
+            self.should_skip_live_retry: Callable[[], bool] | None = None
+            self._sleep = sleep
 
         async def connect(self) -> None:
             if self._connected:
@@ -433,16 +472,34 @@ def portal_virtual_display_driver(
                 return await self.virtual_display.screenshot()
             return await super().screenshot(hide_overlay=hide_overlay)
 
-        async def _read_live_display_http(self, display: int, timing: dict[str, Any]) -> dict[str, Any]:
+        def _retry_blocked(self) -> bool:
+            check = self.should_skip_live_retry
+            if check is None:
+                return False
+            try:
+                return bool(check())
+            except Exception:
+                return True
+
+        async def _read_live_display_once(
+            self,
+            display: int,
+            timing: dict[str, Any],
+            *,
+            request_timeout: float,
+        ) -> dict[str, Any]:
             from portal_availability import PortalReadFailure, StaleSnapshot, _require_fresh, validate_tree
 
             try:
-                response = await self._http.get(f'/pa/live-state?display={int(display)}', timeout=6.0)
+                response = await self._http.get(
+                    f'/pa/live-state?display={int(display)}',
+                    timeout=request_timeout,
+                )
             except (httpx.TimeoutException, httpx.TransportError):
-                raise TimeoutError('Portal transport') from None
+                raise _PortalLiveReadTimeout('live_timeout') from None
             if response.status_code == 404:
                 self.supports_live_state = False
-                return await super().get_ui_tree(filter=False)
+                return await self._read_state_full_with_retry(filter=False)
             if response.status_code != 200:
                 raise PortalReadFailure('/state_full', 'auth' if response.status_code in (401, 403) else 'display')
             for key in ('read', 'json', 'gzip'):
@@ -459,10 +516,12 @@ def portal_virtual_display_driver(
                     error = str(envelope.get('error') or '')
                     if error.lower().startswith('unknown endpoint'):
                         self.supports_live_state = False
-                        return await super().get_ui_tree(filter=False)
-                    if error in ('live_timeout', 'live_busy', 'live_unavailable'):
+                        return await self._read_state_full_with_retry(filter=False)
+                    if error in LIVE_READ_ERROR_MESSAGES:
                         timing['failure'] = error
-                        raise TimeoutError(error)
+                        if envelope.get('private') is True or envelope.get('protected') is True:
+                            raise PortalReadFailure('/state_full', 'display')
+                        raise _PortalLiveReadTimeout(error)
                     raise PortalReadFailure('/state_full', 'display')
                 tree = envelope['result']
                 _require_fresh(tree)
@@ -475,10 +534,60 @@ def portal_virtual_display_driver(
                         if type(stats.get(key)) is int and 0 <= stats[key] <= 60_000:
                             timing[key] = stats[key]
                 return tree
-            except StaleSnapshot:
+            except (StaleSnapshot, _PortalLiveReadTimeout, PortalReadFailure):
                 raise
             except (KeyError, TypeError, ValueError):
                 raise PortalReadFailure('/state_full', 'invalid') from None
+
+        async def _read_live_display_http(self, display: int, timing: dict[str, Any]) -> dict[str, Any]:
+            delays = self.live_read_retry_delays
+            deadline = time.monotonic() + max(1.0, self.live_read_max_total_sec)
+            attempt = 0
+            while True:
+                remaining = deadline - time.monotonic()
+                req_timeout = min(6.0, max(1.0, remaining))
+                try:
+                    tree = await self._read_live_display_once(display, timing, request_timeout=req_timeout)
+                    timing.pop('failure', None)
+                    if attempt:
+                        timing['retries'] = attempt
+                    return tree
+                except _PortalLiveReadTimeout as exc:
+                    if exc.reason not in ('live_timeout', 'live_busy'):
+                        raise
+                    if attempt >= len(delays) or self._retry_blocked():
+                        if attempt:
+                            timing['retries'] = attempt
+                        raise
+                    delay = float(delays[attempt])
+                    if time.monotonic() + delay >= deadline:
+                        if attempt:
+                            timing['retries'] = attempt
+                        raise
+                    attempt += 1
+                    timing['retries'] = attempt
+                    await self._sleep(delay)
+
+        async def _read_state_full_with_retry(self, *, filter: bool) -> dict[str, Any]:
+            delays = self.live_read_retry_delays
+            deadline = time.monotonic() + max(1.0, self.live_read_max_total_sec)
+            attempt = 0
+            while True:
+                try:
+                    return await super().get_ui_tree(filter=filter)
+                except Exception as exc:
+                    code = _extract_live_read_error_code(exc)
+                    if code is None:
+                        raise
+                    if code not in ('live_timeout', 'live_busy'):
+                        raise _PortalLiveReadTimeout(code) from None
+                    if attempt >= len(delays) or self._retry_blocked():
+                        raise _PortalLiveReadTimeout(code) from None
+                    delay = float(delays[attempt])
+                    if time.monotonic() + delay >= deadline:
+                        raise _PortalLiveReadTimeout(code) from None
+                    attempt += 1
+                    await self._sleep(delay)
 
         async def get_ui_tree(self, filter: bool = True) -> dict[str, Any]:
             await self.ensure_connected()
@@ -490,14 +599,14 @@ def portal_virtual_display_driver(
                 return await self._read_live_display_http(self.display_id, self.live_timing)
             tree: dict[str, Any] = {}
             for _ in range(8):
-                tree = await super().get_ui_tree(filter=filter)
+                tree = await self._read_state_full_with_retry(filter=filter)
                 if (
                     isinstance(tree, dict)
                     and isinstance(tree.get('a11y_tree'), dict)
                     and (tree.get('phone_state') or {}).get('packageName')
                 ):
                     break
-                await asyncio.sleep(0.5)
+                await self._sleep(0.5)
             return tree
 
     return PortalVirtualDisplayDriver()

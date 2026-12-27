@@ -210,6 +210,7 @@ async function startMockPortalCallServer(token = 'portal-test-token-pa5'): Promi
 
     wsConnections++;
     activeWsSockets.add(socket);
+    socket.on('error', () => { activeWsSockets.delete(socket); });
 
     const sendEvent = (obj: Record<string, unknown>) => {
       if (!socket.destroyed) socket.write(buildServerWsFrame(0x1, Buffer.from(JSON.stringify(obj), 'utf8')));

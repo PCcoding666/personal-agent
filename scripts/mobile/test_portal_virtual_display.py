@@ -29,6 +29,7 @@ class _MockPortalServer:
             'returnBadPng': False,
             'ensureError': None,
             'openError': None,
+            'liveStateQueue': [],
             'requests': [],
         }
         state = self.state
@@ -80,6 +81,10 @@ class _MockPortalServer:
                     self._send_json(200, {'status': 'success', 'result': {'interactive': False, 'keyguardLocked': True}})
                     return
                 if self.path.startswith('/pa/live-state?display='):
+                    if state['liveStateQueue']:
+                        status_code, payload = state['liveStateQueue'].pop(0)
+                        self._send_json(status_code, payload)
+                        return
                     did = state['displayId']
                     self._send_json(200, {
                         'status': 'success',
@@ -460,6 +465,157 @@ class PortalManagedVirtualDisplayTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(res_err['awakeRequested'], False)
             self.assertEqual(res_err['virtualDisplay'], False)
             self.assertIn('免 ADB', res_err['message'])
+
+    async def test_live_state_retries_transient_timeout_and_busy_with_bounded_backoff_and_chinese_errors(self):
+        from portal_availability import PortalReadFailure
+        from portal_virtual_display import (
+            LIVE_READ_RETRY_DELAYS,
+            format_live_read_error,
+            portal_virtual_display_driver,
+        )
+
+        self.assertEqual(LIVE_READ_RETRY_DELAYS, (1.0, 1.5))
+
+        sleeps: list[float] = []
+
+        async def fake_sleep(delay: float) -> None:
+            sleeps.append(delay)
+
+        vd_client = PortalManagedVirtualDisplay(self.server.base_url, token=self.server.token)
+        drv = portal_virtual_display_driver(
+            self.server.base_url,
+            vd_client,
+            token=self.server.token,
+            sleep=fake_sleep,
+        )
+        try:
+            await drv.connect()
+            drv.display_id = await vd_client.open()
+            drv.compress_live_tree = True
+
+            # 1. Transient live_timeout -> live_busy -> success recovers after 2 short backoffs (1.0s, 1.5s).
+            self.server.state['liveStateQueue'] = [
+                (200, {'status': 'error', 'error': 'live_timeout'}),
+                (200, {'status': 'error', 'error': 'live_busy'}),
+            ]
+            self.server.state['requests'].clear()
+            sleeps.clear()
+            tree = await drv.get_ui_tree(filter=False)
+            self.assertEqual(tree['phone_state']['packageName'], 'com.autonavi.minimap')
+            self.assertEqual(sleeps, [1.0, 1.5])
+            self.assertEqual(drv.live_timing.get('retries'), 2)
+            self.assertNotIn('failure', drv.live_timing)
+            live_reqs = [p for _, p, _ in self.server.state['requests'] if p.startswith('/pa/live-state')]
+            self.assertEqual(len(live_reqs), 3)
+
+            # 2. Persistent live_timeout stops after 2 retries (3 total calls) and raises readable Chinese error.
+            self.server.state['liveStateQueue'] = [
+                (200, {'status': 'error', 'error': 'live_timeout'}),
+                (200, {'status': 'error', 'error': 'live_timeout'}),
+                (200, {'status': 'error', 'error': 'live_timeout'}),
+            ]
+            self.server.state['requests'].clear()
+            sleeps.clear()
+            with self.assertRaises(TimeoutError) as timeout_err:
+                await drv.get_ui_tree(filter=False)
+            self.assertEqual(sleeps, [1.0, 1.5])
+            self.assertEqual(getattr(timeout_err.exception, 'reason', None), 'live_timeout')
+            self.assertEqual(str(timeout_err.exception), format_live_read_error('live_timeout'))
+            self.assertNotIn('live_timeout', str(timeout_err.exception))
+            self.assertIn('超时', str(timeout_err.exception))
+
+            # 3. Persistent live_busy and live_unavailable map to clear Chinese messages.
+            self.server.state['liveStateQueue'] = [
+                (200, {'status': 'error', 'error': 'live_busy'}),
+                (200, {'status': 'error', 'error': 'live_busy'}),
+                (200, {'status': 'error', 'error': 'live_busy'}),
+            ]
+            sleeps.clear()
+            with self.assertRaises(TimeoutError) as busy_err:
+                await drv.get_ui_tree(filter=False)
+            self.assertEqual(sleeps, [1.0, 1.5])
+            self.assertEqual(getattr(busy_err.exception, 'reason', None), 'live_busy')
+            self.assertNotIn('live_busy', str(busy_err.exception))
+            self.assertIn('繁忙', str(busy_err.exception))
+
+            self.server.state['liveStateQueue'] = [
+                (200, {'status': 'error', 'error': 'live_unavailable'}),
+            ]
+            sleeps.clear()
+            with self.assertRaises(TimeoutError) as unavail_err:
+                await drv.get_ui_tree(filter=False)
+            self.assertEqual(sleeps, [])
+            self.assertEqual(getattr(unavail_err.exception, 'reason', None), 'live_unavailable')
+            self.assertNotIn('live_unavailable', str(unavail_err.exception))
+            self.assertIn('暂不可读', str(unavail_err.exception))
+
+            # 4. Private / rejected pages must NEVER retry.
+            drv.should_skip_live_retry = lambda: True
+            self.server.state['liveStateQueue'] = [
+                (200, {'status': 'error', 'error': 'live_timeout'}),
+                (200, {'status': 'error', 'error': 'live_timeout'}),
+            ]
+            self.server.state['requests'].clear()
+            sleeps.clear()
+            with self.assertRaises(TimeoutError):
+                await drv.get_ui_tree(filter=False)
+            self.assertEqual(sleeps, [])
+            self.assertEqual(len([p for _, p, _ in self.server.state['requests'] if p.startswith('/pa/live-state')]), 1)
+
+            drv.should_skip_live_retry = None
+            self.server.state['liveStateQueue'] = [
+                (200, {'status': 'error', 'error': 'live_timeout', 'private': True}),
+            ]
+            sleeps.clear()
+            with self.assertRaises(PortalReadFailure):
+                await drv.get_ui_tree(filter=False)
+            self.assertEqual(sleeps, [])
+
+            self.server.state['liveStateQueue'] = [
+                (403, {'status': 'error', 'error': 'forbidden'}),
+            ]
+            sleeps.clear()
+            with self.assertRaises(PortalReadFailure) as denied_err:
+                await drv.get_ui_tree(filter=False)
+            self.assertEqual(denied_err.exception.phase, 'auth')
+            self.assertEqual(sleeps, [])
+
+            # 5. Bounded total budget stops retries immediately when remaining time cannot fit next backoff.
+            drv.live_read_max_total_sec = 0.5
+            self.server.state['liveStateQueue'] = [
+                (200, {'status': 'error', 'error': 'live_timeout'}),
+            ]
+            sleeps.clear()
+            with self.assertRaises(TimeoutError):
+                await drv.get_ui_tree(filter=False)
+            self.assertEqual(sleeps, [])
+
+            # 6. Fallback /state_full path also retries transient live_timeout/live_busy and maps error to Chinese.
+            drv.live_read_max_total_sec = 18.0
+            drv.compress_live_tree = False
+            calls = {'n': 0}
+
+            async def flaky_super_get_ui_tree(self_drv, filter=True):
+                calls['n'] += 1
+                if calls['n'] == 1:
+                    raise TimeoutError('live_timeout')
+                if calls['n'] == 2:
+                    raise TimeoutError('live_busy')
+                return {
+                    'a11y_tree': {'className': 'android.widget.FrameLayout', 'children': []},
+                    'phone_state': {'packageName': 'com.autonavi.minimap'},
+                }
+
+            sleeps.clear()
+            with patch('mobilerun_core_local.driver.android.http.AndroidPortalHttpDriver.get_ui_tree', new=flaky_super_get_ui_tree):
+                fallback_tree = await drv.get_ui_tree(filter=False)
+            self.assertEqual(fallback_tree['phone_state']['packageName'], 'com.autonavi.minimap')
+            self.assertEqual(sleeps, [1.0, 1.5])
+            self.assertEqual(calls['n'], 3)
+        finally:
+            await vd_client.close()
+            await vd_client.aclose()
+            await drv.aclose()
 
 
 if __name__ == '__main__':

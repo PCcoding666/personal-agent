@@ -650,6 +650,15 @@ export class LocalLab {
         const seen=markSeen(this.app,guest,taskId,version);
         json(res,seen?200:409,seen?{seen}:{error:'任务已更新，请重新查看。'});return true;
       }
+      if(path==='/api/lab/inbox/cancel'&&req.method==='POST'){
+        adminOnly();
+        const input=await body(req);
+        if(typeof input.taskId!=='string'||!/^task_[a-zA-Z0-9_-]+$/.test(input.taskId))throw new Error('任务标识无效');
+        const task=this.app.store.getTask(input.taskId);
+        if(!task||task.ownerId!==this.app.config.owner.id)throw new Error('任务不存在');
+        if(task.state!=='waiting_user')throw new Error('任务已结束或不再等待处理');
+        json(res,200,await this.app.control.command(this.app.config.owner.id,{type:'cancel',taskId:task.id,cmdId:randomUUID()}));return true;
+      }
       if(path==='/api/lab/sessions' && req.method==='GET') {
         const rows=guest
           ? this.app.store.db.prepare('SELECT id,title,created_at,updated_at FROM lab_sessions WHERE principal=? ORDER BY updated_at DESC').all(guest.id)

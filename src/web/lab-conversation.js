@@ -517,8 +517,9 @@ function liveCallFeedNode(liveCall) {
       const origin = task.sessionId ? '对话' : {weixin:'微信', cli:'命令行', lab:'已移除的对话'}[task.source] || '其他来源';
       const prompt = task.pausedApp || task.actionLabel || why[task.waitReason] || (task.approvalId ? '待你决定' : '待你回复');
       const when = timestamp(task.waitingSince || task.updatedAt);
-      const canCancel = onCancelTask && writable() && !task.imported && !!task.sessionId && !!task.canCancel;
-      updateSlot(row, JSON.stringify([task.title, task.sessionId, origin, prompt, when, canCancel, admin()]), () => {
+      const canCancelLocal = onCancelTask && writable() && !task.imported && !!task.sessionId && !!task.canCancel;
+      const canDismissRemote = onCancelTask && admin() && !task.sessionId && !!task.canDismiss;
+      updateSlot(row, JSON.stringify([task.title, task.sessionId, origin, prompt, when, canCancelLocal, canDismissRemote, admin()]), () => {
         const actions = element('div', 'inbox-actions');
         if (task.sessionId) actions.append(button('打开处理', () => onOpenTask(task.sessionId, task.id), 'inbox-go'));
         else if (admin()) {
@@ -529,7 +530,8 @@ function liveCallFeedNode(liveCall) {
           if (task.source === 'weixin') actions.append(element('span', 'sub', '请回微信处理'));
           actions.append(link);
         }
-        if (canCancel) actions.append(command(button('取消任务', b => send(b, 'inbox-cancel', {taskId: task.id}), 'task-cancel'), task.id));
+        if (canCancelLocal) actions.append(command(button('取消任务', b => send(b, 'inbox-cancel', {taskId: task.id}), 'task-cancel'), task.id));
+        else if (canDismissRemote) actions.append(command(button('取消 / 忽略', b => send(b, 'inbox-cancel', {taskId: task.id}), 'task-cancel inbox-dismiss'), task.id));
         return [element('div', 'sub', [origin, when, prompt].filter(Boolean).join(' · ')), element('h3', '', task.title), actions];
       });
     });

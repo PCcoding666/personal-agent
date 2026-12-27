@@ -474,6 +474,7 @@ test('/lab Worker 模型选择器立即切换真实执行模型并严格隔离�
   assert.doesNotMatch(JSON.stringify(guestSnap), /kimi-k3\.1-pro|qwen4-max/);
   assert.equal((await f.request('/api/lab/worker-model', undefined, guestHeaders)).status, 403);
   assert.equal((await f.request('/api/lab/worker-model', {model: 'qwen4-max'}, guestHeaders)).status, 403);
+  assert.equal((await f.request('/api/lab/inbox/cancel', {taskId: 'task_1'}, guestHeaders)).status, 403);
 });
 
 test('/lab 全双工模式支持同源嵌入、精确绑定当前对话并在对话流同步语音记录且不重复派单输入', async t => {
