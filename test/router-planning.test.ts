@@ -408,5 +408,5 @@ test('LlmRouter.decide passes noThinking=true and bounded timeoutMs to prevent r
   assert.equal(seenOpts.length, 1);
   assert.equal(seenOpts[0]?.json, true);
   assert.equal(seenOpts[0]?.noThinking, true);
-  assert.equal(seenOpts[0]?.timeoutMs, 25_000);
+  assert.equal(seenOpts[0]?.timeoutMs, 55_000);
 });

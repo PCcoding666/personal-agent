@@ -2,6 +2,7 @@ import type { App } from '../app.ts';
 import type { Task } from '../core/types.ts';
 import type { Guest } from '../control/access.ts';
 import { availableFrame, validWritePreview, type Preview, type WriteCheckpoint } from '../control/mobile-preview.ts';
+import { usesMobileNow } from '../control/service.ts';
 import { taskDisplayState } from '../control/store.ts';
 import { redact } from '../context/redact.ts';
 import { isValidWriteAction, writeActionLabel, type MobileWaitContext } from '../mobile/runtime.ts';
@@ -256,7 +257,7 @@ export function labStatus(app:App, sessionId:string, sessionTaskIds:Set<string>,
       display==='failed'&&['blocked','incomplete'].includes(worker?.status)?worker.status:display;
     const activeRun=currentRun?.status==='running'?currentRun:undefined;
     const anyProtectedRun=live&&worker ? runs.some(r=>r.traceId===traceId&&Date.parse(r.startedAt)>=Date.parse(worker.at)&&r.protected===true) : false;
-    const hideProgress=anyProtectedRun||currentRun?.protected===true||(t.kind==='mobile_task'&&phone?.privateProfile===true);
+    const hideProgress=anyProtectedRun||currentRun?.protected===true||(usesMobileNow(t)&&phone?.privateProfile===true);
     const progress=(state==='running'||state==='stopping')&&!hideProgress
       ?(activeRun?.progress??latestTaskProgress(app.control.taskProgressLogs(t.id))):undefined;
     const stepCount=(state==='running'||state==='stopping')&&!hideProgress&&typeof activeRun?.stepCount==='number'&&activeRun.stepCount>0

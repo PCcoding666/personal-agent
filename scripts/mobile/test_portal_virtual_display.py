@@ -215,6 +215,12 @@ class _MockPortalServer:
                         'result': {'closed': True, 'wasActive': was_active, 'targetDisplayId': None},
                     })
                     return
+                if self.path == '/keyboard/key':
+                    if state.get('wakeKeyError'):
+                        self._send_json(500, {'status': 'error', 'error': 'screen_off_blocked'})
+                        return
+                    self._send_json(200, {'status': 'success', 'result': {'key_code': body.get('key_code')}})
+                    return
                 self._send_json(404, {'status': 'error', 'error': 'unknown_endpoint'})
 
         self.httpd = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
@@ -426,6 +432,34 @@ class PortalManagedVirtualDisplayTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(client.display_id)
         finally:
             await client.aclose()
+
+    async def test_wake_portal_screen_handles_virtual_display_and_fallback_without_adb(self):
+        import portal_connection as pc
+
+        with patch.dict(os.environ, {'MOBILERUN_DEVICE_TOKEN': self.server.token, 'HTTP_PROXY': 'http://127.0.0.1:1'}):
+            # 1. Active virtual display returns immediately without sending /keyboard/key.
+            self.server.state['displayId'] = 11
+            self.server.state['requests'].clear()
+            res_vd = await pc.wake_portal_screen({'device': self.server.base_url})
+            self.assertEqual(res_vd['awakeRequested'], True)
+            self.assertEqual(res_vd['virtualDisplay'], True)
+            self.assertEqual(res_vd['message'], '后台虚拟屏运行中，无需点亮主屏')
+            self.assertFalse(any(p == '/keyboard/key' for _, p, _ in self.server.state['requests']))
+
+            # 2. No active virtual display -> sends KEYCODE_WAKEUP (224) via /keyboard/key.
+            self.server.state['displayId'] = None
+            self.server.state['requests'].clear()
+            res_key = await pc.wake_portal_screen({'device': self.server.base_url})
+            self.assertEqual(res_key['awakeRequested'], True)
+            self.assertEqual(res_key['virtualDisplay'], False)
+            self.assertIn(('POST', '/keyboard/key', {'key_code': 224}), self.server.state['requests'])
+
+            # 3. /keyboard/key error degrades gracefully to readable message instead of throwing.
+            self.server.state['wakeKeyError'] = True
+            res_err = await pc.wake_portal_screen({'device': self.server.base_url})
+            self.assertEqual(res_err['awakeRequested'], False)
+            self.assertEqual(res_err['virtualDisplay'], False)
+            self.assertIn('免 ADB', res_err['message'])
 
 
 if __name__ == '__main__':

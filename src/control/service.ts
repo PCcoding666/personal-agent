@@ -81,7 +81,7 @@ function changedScenarioWait(checkpoint: Record<string, unknown>): Extract<Worke
 
 type MobileWait = 'mobile_busy' | 'mobile_paused' | 'mobile_user_wait' | 'mobile_queue' | 'worker_capacity';
 
-function usesMobileNow(task?: Task): boolean {
+export function usesMobileNow(task?: Task): boolean {
   if (!task) return false;
   if (task.kind === 'mobile_task') return true;
   if (task.kind !== 'orchestrate') return false;
@@ -191,7 +191,7 @@ export class ControlService {
         mobileVision:this.config.mobile.vision===true,
         computerEnabled:!guest&&this.config.computer.enabled,...(guest?{allowedMobileApps:guest.perms.apps}:{}),
         ...this.health.snapshotForRouter({mobileEnabled:this.config.mobile.enabled,computerEnabled:!guest&&this.config.computer.enabled,guestApps:guest?.perms.apps}),
-        activeMobileTasks:[...this.running].map(id=>this.store.getTask(id)!).filter(t=>t.kind==='mobile_task').map(t=>ownTask(t.id)?{id:t.id,title:t.title,state:t.state}:{id:'other',title:'其他人的手机任务',state:t.state})}),
+        activeMobileTasks:[...this.running].map(id=>this.store.getTask(id)).filter((t): t is Task => usesMobileNow(t)).map(t=>ownTask(t.id)?{id:t.id,title:t.title,state:t.state}:{id:'other',title:'其他人的手机任务',state:t.state})}),
       recentRegistrationPage: () => {
         if (!event || event.kind !== 'dm' || !sameBinding) return undefined;
         const row = this.store.db.prepare(`SELECT t.result FROM tasks t JOIN task_inbox i ON i.task_id=t.id
@@ -1455,11 +1455,12 @@ export class ControlService {
       : {nearbyScope:origin.binding ?? '', deliveryId:`pa-nearby-${task.id}-result`};
     const result: OutboundMessage = {type:'text', taskId:task.id, requestId:task.requestId, text:summary, nearbyCard:card, data};
     const queued = [result];
+    let parent = 0;
     this.store.db.exec('BEGIN IMMEDIATE');
     try {
       this.store.updateTask(task.id, {state:'done', result:summary, checkpoint:undefined}, true);
       this.store.unsubscribeTask(task.id);
-      const parent = this.recordMessage(task.ownerId, result);
+      parent = this.recordMessage(task.ownerId, result);
       if (!local) {
         const index = Math.min(2, card.candidates.length);
         const hint: OutboundMessage = {type:'text', taskId:task.id, requestId:task.requestId,
@@ -1474,8 +1475,28 @@ export class ControlService {
       throw error;
     }
     for (const message of queued) this.publishMessage(task.ownerId, message);
+    if (local) {
+      this.deliverLocalMessage(parent, result);
+      return true;
+    }
     await this.flushMessages();
     return true;
+  }
+
+  private deliverLocalMessage(messageId: number, msg: OutboundMessage): void {
+    const traceId = this.trace.lookup(`message:${messageId}`);
+    const span = traceId ? this.trace.start(traceId, 'result_send', 'execution', undefined, msg.requestId) : undefined;
+    if (span) this.trace.end(span, 'success', 'channel_accepted');
+    if (msg.nearbyCard) this.store.acceptNearbyCard(messageId);
+    else {
+      this.store.markMessage(messageId, true);
+      if (msg.waitReminder && msg.taskId) {
+        const deliveredAt = this.now();
+        for (const fn of this.waitReminderListeners) {
+          try { fn(msg.taskId, deliveredAt); } catch { /* 节流订阅出错不影响投递 */ }
+        }
+      }
+    }
   }
 
   // ---------------- 消息发送（先落库，后发送，失败可重试） ----------------
@@ -1506,8 +1527,12 @@ export class ControlService {
       await this.flushMessages();
       return;
     }
-    this.recordMessage(ownerId, msg, requestTraceId, requestEventId);
+    const messageId = this.recordMessage(ownerId, msg, requestTraceId, requestEventId);
     this.publishMessage(ownerId, msg);
+    if (msg.data?.localOnly) {
+      this.deliverLocalMessage(messageId, msg);
+      return;
+    }
     await this.flushMessages();
   }
 

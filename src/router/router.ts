@@ -438,6 +438,8 @@ export function applyRuntimeHealthGuard(
   };
 }
 
+export const DEFAULT_ROUTER_TIMEOUT_MS = 55_000;
+
 export class LlmRouter implements RouterProvider {
   private model: ModelProvider;
   private modelName: string;
@@ -490,7 +492,7 @@ export class LlmRouter implements RouterProvider {
           { role: 'system', content: ROUTER_SYSTEM_PROMPT+(prefs?'\n以下是用户本人维护的生活与工具使用偏好（不含私密凭据；当用户本次原话未明确指定应用或通道时优先遵循；若用户本次明确指定了其他应用，以用户本次原话为准）：\n'+prefs:'')+(cases?.length?'\n以下是事件管理的当前记录，优先于历史回忆。open 表示仍在跟进，notifying 表示终审结论待通知，closed 表示已通知并结案。办理任务 done 只能证明提交完成。回答进度时使用最新证据。\n'+JSON.stringify(cases):'') },
           { role: 'user', content: buildRouterUserPrompt(event, taskList, hits, sessions, runners, ctx.recentDialogue?.() ?? []) + (runtime?'\n当前运行配置与实际执行器快照（优先于历史检索；任务可能在生成回复时结束，不要把快照说成回复时仍在运行）：'+JSON.stringify(runtime):'') + note },
         ],
-        { json: true, noThinking: true, timeoutMs: 25_000 },
+        { json: true, noThinking: true, timeoutMs: DEFAULT_ROUTER_TIMEOUT_MS },
       );
       const decision = groundOrchestrateDecision(
         groundGenericTarget(normalizeMobileDecision(parseDecision(raw, taskList, event.kind), event, taskList), event, taskList),

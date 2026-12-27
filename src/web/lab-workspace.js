@@ -31,6 +31,9 @@ const drafts=new Map();
 const pendingAttachmentsBySession=new Map();
 const pendingChats=new Map();
 const sendingSessions=new Map();
+const optimisticChats=new Map();
+const recentSubmissions=new Map();
+const DUPLICATE_SUBMIT_WINDOW_MS=15000;
 let sessionId,preferred=storage.get('pa-lab-session'), generation=0, snapshot, fresh=false;
 let screenUrl, screenEpoch=0, screenBusy=false, panel='', openedView='chat', sessionsSignature='';
 let viewerIdentity,lastSync,offline=false,initialized=false,connectionEpoch=0,viewerRole,firstLanding=true;
@@ -407,7 +410,7 @@ async function removeSession(id) {
   deleting=true;generation++;
   try {
     await api('/api/lab/sessions/'+encodeURIComponent(id)+'/delete','POST',{});
-    drafts.delete(id);storeDraft(id,"");pendingAttachmentsBySession.delete(id);pendingChats.delete(id);sendingSessions.delete(id);
+    drafts.delete(id);storeDraft(id,"");pendingAttachmentsBySession.delete(id);pendingChats.delete(id);sendingSessions.delete(id);optimisticChats.delete(id);recentSubmissions.delete(id);
     sessionRows=sessionRows.filter(s=>s.id!==id);sessionsSignature='';
     // Still looking at the conversation that is gone: land on a fresh one. Someone who has
     // already opened another conversation while the request was out stays where they went.
@@ -478,7 +481,8 @@ async function load() {
     lastConnectionError='';
     $('title').textContent=data.session.title;document.title=data.session.title+' · PA';
     syncInbox(data.inbox.length);
-    conversation.render(data);taskDetail.syncActions();setEmpty(data.timeline.length===0);
+    const merged=withOptimisticTimeline(sessionId,data);
+    conversation.render(merged);taskDetail.syncActions();setEmpty(merged.timeline.length===0);
     home.render(data,updates);
     reconcileChat(data);
     if(panel==='phone') renderPhone();
@@ -648,6 +652,65 @@ function reconcileChat(data){
     clearDraft(sessionId,pending.text);pendingChats.delete(sessionId);clearErrors();
   }else pending.unknown=false; // Any explicit retry uses the same server-side deduplication key.
 }
+function withOptimisticTimeline(origin,data){
+  const list=optimisticChats.get(origin);
+  if(!list?.length)return data;
+  const now=Date.now();
+  const seen=new Set((data.messages||[]).map(m=>m.clientId).filter(Boolean));
+  const remaining=list.filter(item=>!seen.has(item.id)&&now-item.sentAt<60000);
+  if(remaining.length)optimisticChats.set(origin,remaining);
+  else optimisticChats.delete(origin);
+  if(!remaining.length)return data;
+  const extra=[];
+  for(const item of remaining){
+    extra.push({
+      kind:'message',
+      key:'opt:'+item.id,
+      message:{
+        id:'opt:'+item.id,
+        at:item.at,
+        role:'user',
+        text:item.text,
+        status:'new',
+        imported:false,
+        clientId:item.id,
+        ...(item.attachments?.length?{attachments:item.attachments}:{}),
+      },
+    });
+    extra.push({
+      kind:'request',
+      key:'opt-work:'+item.id,
+      task:{
+        id:'opt:'+item.id,
+        kind:'request',
+        title:'处理这条指示',
+        state:'routing',
+        startedAt:item.at,
+        progress:'正在理解指令…',
+      },
+      imported:false,
+      messages:[],
+      canCancel:false,
+      canAnswer:false,
+    });
+  }
+  return {...data,timeline:[...(data.timeline||[]),...extra]};
+}
+function renderOptimisticNow(origin){
+  if(origin!==sessionId||!snapshot)return;
+  const merged=withOptimisticTimeline(origin,snapshot);
+  conversation.render(merged);
+  setEmpty(merged.timeline.length===0);
+  $('messages').scrollTop=$('messages').scrollHeight;
+}
+function dropOptimistic(origin,id){
+  const list=optimisticChats.get(origin);
+  if(!list?.length)return;
+  const next=list.filter(item=>item.id!==id);
+  if(next.length)optimisticChats.set(origin,next);
+  else optimisticChats.delete(origin);
+  renderOptimisticNow(origin);
+}
 $('compose').onsubmit=async event=>{
   event.preventDefault();
   const origin=sessionId;
@@ -656,20 +719,31 @@ $('compose').onsubmit=async event=>{
   const atts=[...currentAttachments(origin)];
   if(!rawText&&!atts.length)return;
   const text=rawText||`请查看上传的文件：${atts.map(a=>a.name).join('、')}`;
+  const attKey=atts.map(a=>a.id).join(',');
+  const recent=recentSubmissions.get(origin);
+  if(recent&&Date.now()-recent.at<DUPLICATE_SUBMIT_WINDOW_MS&&recent.text===text&&recent.attKey===attKey){
+    showError(Error('刚才已发送相同指令，正在理解中，请勿重复提交。'));
+    return;
+  }
   clearVoicePolish();
   const pending=pendingChats.get(origin);
   if(pending?.unknown)return;
   const id=pending?.text===text?pending.id:crypto.randomUUID();
   pendingChats.set(origin,{text,id});rememberDraft();sendingSessions.set(origin,id);clearErrors();syncAvailability();
+  const optEntry={id,text,at:new Date().toISOString(),sentAt:Date.now(),attachments:atts};
+  optimisticChats.set(origin,[...(optimisticChats.get(origin)||[]).filter(x=>x.id!==id),optEntry]);
+  renderOptimisticNow(origin);
   try {
     // 服务端收到后立刻返回 202；拿到 202 即清空输入框并释放发送按钮，不卡在后续轮询刷新上。
     await api('/api/lab/sessions/'+encodeURIComponent(origin)+'/chat','POST',{text,clientId:id,...(atts.length?{attachments:atts.map(a=>a.id)}:{})});
+    recentSubmissions.set(origin,{text,attKey,at:Date.now(),id});
     pendingChats.delete(origin);
     pendingAttachmentsBySession.delete(origin);
     if(origin===sessionId)renderAttachments();
     clearDraft(origin,rawText);
     if(origin===sessionId){$('messages').scrollTop=$('messages').scrollHeight;void refresh();}
   }catch(error){
+    if(!error.unknown)dropOptimistic(origin,id);
     if(error.privateInput){clearDraft(origin,rawText);pendingChats.delete(origin);}
     if(error.unknown)pendingChats.set(origin,{id,text,unknown:true});
     if(origin===sessionId)showError(error);
@@ -864,7 +938,14 @@ drawer.addEventListener('pointerdown',e=>{pressedOutside=outsideSheet(e);});
 drawer.addEventListener('click',e=>{if(pressedOutside&&outsideSheet(e))closePanel();pressedOutside=false;});
 for(const action of ['pause','resume','wake']) $(action).onclick=async()=>{
   const origin=sessionId;$(action).disabled=true;clearErrors();hideScreen('等待最新设备状态');
-  try{await act(origin,action,{});if(action==='wake')await getScreen();}
+  try{
+    const result=await act(origin,action,{});
+    if(action==='wake'){
+      if(result?.message && origin===sessionId)hideScreen(result.message);
+      await getScreen();
+      if(result?.message && origin===sessionId && $('screen').hidden)$('phone-empty').textContent=result.message;
+    }
+  }
   catch(error){if(origin===sessionId)showError(error);}
   finally{if(origin===sessionId && panel==='phone')renderPhone();}
 };

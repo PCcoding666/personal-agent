@@ -10,7 +10,7 @@ import { randomUUID, randomBytes } from 'node:crypto';
 import type { App } from '../app.ts';
 import { looksLikePrivateIdentity, privateInputNotice } from '../private/inbox.ts';
 import type { OutboundMessage } from '../core/plugin.ts';
-import { LocalLab } from './lab.ts';
+import { LocalLab, type WakeResult } from './lab.ts';
 import { TaskTraces } from './tasks.ts';
 import { WebAuth } from './auth.ts';
 import { ComputerPage } from './computer.ts';
@@ -42,9 +42,9 @@ function weixinStatus(app: App): { bound: boolean; status?: string; lastPollAt?:
   return w ? { bound: !!w.bound, status: w.status, lastPollAt: w.lastPollAt, lastError: w.lastError } : { bound: false };
 }
 
-export function startWeb(app: App, port: number, opts: {captureScreen?:()=>Promise<Buffer>;deviceBusy?:()=>boolean;live?:LivePageOptions;transcribe?:(audio:Buffer,mimeType:string)=>Promise<string>;polish?:(rawText:string)=>Promise<string>;describeImage?:(image:Buffer,mimeType:string,prompt?:string)=>Promise<string>} = {}): Promise<{ url: string; adminToken: string; publicUrl?: string; close(): void }> {
+export function startWeb(app: App, port: number, opts: {captureScreen?:()=>Promise<Buffer>;wakeScreen?:()=>Promise<WakeResult>;deviceBusy?:()=>boolean;live?:LivePageOptions;transcribe?:(audio:Buffer,mimeType:string)=>Promise<string>;polish?:(rawText:string)=>Promise<string>;describeImage?:(image:Buffer,mimeType:string,prompt?:string)=>Promise<string>} = {}): Promise<{ url: string; adminToken: string; publicUrl?: string; close(): void }> {
   const { control, store } = app;
-  const lab=new LocalLab(app,opts.captureScreen,opts.deviceBusy,opts.transcribe,opts.polish,opts.describeImage);
+  const lab=new LocalLab(app,opts.captureScreen,opts.deviceBusy,opts.transcribe,opts.polish,opts.describeImage,opts.wakeScreen);
   const liveWorkbench=new LiveWorkbench(app,{captureScreen:opts.captureScreen,...opts.live});
   const taskTraces=new TaskTraces(app);
   const adminToken=randomBytes(32).toString('base64url'); // 每次启动换一个，只写进 0600 的 data/server.json 给本机命令行用

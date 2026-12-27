@@ -353,3 +353,235 @@ test('等待卡片仅对非私密验证暂停暴露 App 标签与缩略图，私
     await app.close();
   }
 });
+
+test('跨 App orchestrate 运行手机步骤时同步投影工作台进度、步数、手机占用与 runtimeState', async () => {
+  const f = await fixture();
+  let release!: () => void;
+  const gate = new Promise<void>(r => { release = r; });
+  f.app.ctx.router = {
+    decide: async () => ({
+      action: 'new_task',
+      kind: 'orchestrate',
+      title: '小红书+高德查路线',
+      args: {
+        goal: '先查餐厅再查高德打车',
+        steps: [
+          { title: '小红书搜店', tool: 'mobile_task', args: { appName: '小红书', goal: '搜粤菜' } },
+          { title: '高德打车预估', tool: 'mobile_task', args: { appName: '高德地图', goal: '查打车预估' } },
+        ],
+      },
+    }),
+  };
+  f.app.ctx.workers.set('builtin', {
+    name: 'builtin',
+    run: async () => {
+      await gate;
+      return { status: 'done', summary: '已完成跨 App 任务' };
+    },
+  });
+  try {
+    const id = (await f.request('sessions', {})).body.id;
+    assert.equal((await f.request(`sessions/${id}/chat`, { text: '查餐厅再算打车', clientId: 'orch-progress-1' })).status, 202);
+    for (let n = 0; n < 30 && !f.app.control.activeWorkerTaskIds().length; n++) await new Promise(r => setTimeout(r, 5));
+    const taskId = f.app.control.activeWorkerTaskIds()[0];
+    assert.ok(taskId);
+    const traceId = f.app.control.trace.lookup(`task:${taskId}`)!;
+    const runName = '2026-12-27T12-33-43-505Z-172c9d64';
+    const runDir = join(f.app.config.mobile.artifactsDir, runName);
+    mkdirSync(runDir, { recursive: true });
+    const nowIso = f.app.now().toISOString();
+    writeFileSync(join(runDir, 'request.json'), JSON.stringify({ traceId }));
+    writeFileSync(join(runDir, 'trajectory.jsonl'), [
+      JSON.stringify({ runId: traceId, stepId: '0', event: 'start', name: 'agent_run', phase: 'orchestration', startedAt: nowIso }),
+      JSON.stringify({ runId: traceId, stepId: '1', event: 'end', name: 'inference_attempt', phase: 'model', startedAt: nowIso, durationMs: 500, status: 'success' }),
+      JSON.stringify({ runId: traceId, stepId: '2', event: 'start', name: 'inference_attempt', phase: 'model', startedAt: nowIso }),
+    ].join('\n') + '\n');
+    writeFileSync(join(runDir, 'runner.log'), 'PA_PROGRESS 正在打开：高德地图\nPA_PROGRESS 点击：打车预估\n');
+    const png = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), Buffer.from('orch-frame')]);
+    writeFileSync(join(runDir, '001-step.png'), png);
+
+    // ?view=workspace 必须投影出 orchestrate 的实时步数与最新进度
+    const ws = (await f.request(`sessions/${id}?view=workspace`)).body;
+    const item = ws.timeline.find((x: any) => x.kind === 'task' && x.task.id === taskId)?.task;
+    assert.ok(item);
+    assert.equal(item.state, 'running');
+    assert.equal(item.stepCount, 2);
+    assert.equal(item.progress, '点击：打车预估');
+
+    // phoneState 与 runtimeState.activeMobileTasks 均识别 orchestrate 占用手机
+    assert.equal(ws.phone.occupancy, 'pa');
+    assert.ok(ws.phone.busy.some((t: any) => t.id === taskId));
+    const rt = f.app.control.routerContext().runtimeState?.();
+    assert.ok(rt?.activeMobileTasks.some(t => t.id === taskId));
+
+    // workerScreen 也能读到 orchestrate 运行中的截图
+    const shot = await fetch(f.server.url + '/api/lab/screen');
+    assert.equal(shot.status, 200);
+    assert.equal(shot.headers.get('x-screen-source'), 'worker');
+    assert.ok(Buffer.from(await shot.arrayBuffer()).equals(png));
+  } finally {
+    release();
+    await f.close();
+  }
+});
+
+test('纯 Portal 免 ADB 模式下 /api/lab/screen 直取虚拟屏实时画面不被锁 409，失败回退 workerScreen，/wake 优雅返回', async () => {
+  const app = await setup({ approval: { auto: true } }, []);
+  app.config.mobile.enabled = true;
+  app.config.mobile.device = 'http://192.168.31.192:8080';
+  app.config.mobile.virtualDisplay = true;
+  app.config.mobile.virtualDisplayBackend = 'portal';
+  app.config.mobile.adbSerial = undefined;
+  app.config.mobile.artifactsDir = join(app.fx.root, 'mobile', 'runs');
+
+  const livePng = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), Buffer.from('vd-live')]);
+  const workerPng = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), Buffer.from('vd-worker')]);
+  let failCapture = false;
+  let captureCalls = 0;
+  let wakeCalls = 0;
+  let release!: () => void;
+  const gate = new Promise<void>(r => { release = r; });
+
+  app.ctx.router = {
+    decide: async () => ({ action: 'new_task', kind: 'mobile_task', title: '查高德', args: { appName: '高德地图', goal: '查路线' } }),
+  };
+  app.ctx.workers.set('builtin', {
+    name: 'builtin',
+    run: async () => { await gate; return { status: 'done', summary: '完成' }; },
+  });
+
+  const server = await startWeb(app, 0, {
+    deviceBusy: () => true, // 即使设备锁被占用，Portal 虚拟屏截屏也不应被拦回 409
+    captureScreen: async () => {
+      captureCalls++;
+      if (failCapture) throw new Error('portal screenshot error');
+      return livePng;
+    },
+    wakeScreen: async () => {
+      wakeCalls++;
+      return { awakeRequested: true, virtualDisplay: true, message: '后台虚拟屏运行中，无需点亮主屏' };
+    },
+  });
+
+  try {
+    const sess = await (await fetch(server.url + '/api/lab/sessions', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })).json() as any;
+    await fetch(`${server.url}/api/lab/sessions/${sess.id}/chat`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ text: '查高德路线', clientId: 'portal-vd-screen-1' }),
+    });
+    for (let n = 0; n < 30 && !app.control.activeWorkerTaskIds().length; n++) await new Promise(r => setTimeout(r, 5));
+    const taskId = app.control.activeWorkerTaskIds()[0];
+    const traceId = app.control.trace.lookup(`task:${taskId}`)!;
+    const runName = '2026-12-27T12-40-00-000Z-abcdef12';
+    const runDir = join(app.config.mobile.artifactsDir, runName);
+    mkdirSync(runDir, { recursive: true });
+    writeFileSync(join(runDir, 'request.json'), JSON.stringify({ traceId }));
+    writeFileSync(join(runDir, 'trajectory.jsonl'), JSON.stringify({ stepId: '1', event: 'start', name: 'get_state', phase: 'observe', startedAt: app.now().toISOString() }) + '\n');
+    writeFileSync(join(runDir, '001-step.png'), workerPng);
+
+    // 1. 优先拿 Portal 实时画面（不因 deviceBusy=true 返回 409）
+    const liveRes = await fetch(server.url + '/api/lab/screen');
+    assert.equal(liveRes.status, 200);
+    assert.equal(liveRes.headers.get('x-screen-source'), 'device');
+    assert.ok(Buffer.from(await liveRes.arrayBuffer()).equals(livePng));
+    assert.equal(captureCalls, 1);
+
+    // 2. /wake 在免 ADB Portal 模式下返回虚拟屏友好提示并清空缓存
+    const wakeRes = await fetch(`${server.url}/api/lab/sessions/${sess.id}/wake`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(wakeRes.status, 200);
+    const wakeBody = await wakeRes.json() as any;
+    assert.equal(wakeBody.awakeRequested, true);
+    assert.equal(wakeBody.virtualDisplay, true);
+    assert.equal(wakeBody.message, '后台虚拟屏运行中，无需点亮主屏');
+    assert.equal(wakeCalls, 1);
+
+    // 3. Portal 截屏失败时回退 workerScreen()
+    failCapture = true;
+    const fbRes = await fetch(server.url + '/api/lab/screen');
+    assert.equal(fbRes.status, 200);
+    assert.equal(fbRes.headers.get('x-screen-source'), 'worker');
+    assert.ok(Buffer.from(await fbRes.arrayBuffer()).equals(workerPng));
+
+    // 4. 人工暂停闸门仍严格拦截返回 423
+    await fetch(`${server.url}/api/lab/sessions/${sess.id}/pause`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal((await fetch(server.url + '/api/lab/screen')).status, 423);
+  } finally {
+    release();
+    server.close();
+    await app.control.idle();
+    await app.close();
+  }
+});
+
+test('/lab 本地回执与微信发件箱失败重试解耦，且 15 秒内同会话在途重复文本防重提交', async () => {
+  const f = await fixture();
+  let externalCalls = 0;
+  f.app.ctx.channels.set('console', {
+    name: 'console',
+    send: async () => {
+      externalCalls++;
+      await new Promise(r => setTimeout(r, 800));
+      throw new Error('simulated weixin ret=-2 prepare failed');
+    },
+  });
+  let routeCalls = 0;
+  let releaseRoute!: () => void;
+  let holdRoute = false;
+  const routeGate = new Promise<void>(r => { releaseRoute = r; });
+  f.app.ctx.router = {
+    decide: async (e) => {
+      routeCalls++;
+      if (holdRoute) await routeGate;
+      return { action: 'reply', text: `已收到：${e.text}` };
+    },
+  };
+  try {
+    // 预先塞入一条待重试的外部发件箱消息（模拟微信发件箱异常积压）
+    f.app.store.queueMessage(f.app.config.owner.id, { type: 'text', text: '历史微信积压消息' });
+
+    const id = (await f.request('sessions', {})).body.id;
+    const t0 = Date.now();
+    const r1 = await f.request(`sessions/${id}/chat`, { text: '查广州粤菜', clientId: 'decouple-msg-01' });
+    assert.equal(r1.status, 202);
+    await f.app.control.idle();
+    const elapsed = Date.now() - t0;
+
+    // 本地 /lab 路由与回执未触发外部渠道重试，毫秒级完成
+    assert.equal(externalCalls, 0);
+    assert.ok(elapsed < 500, `expected local reply not blocked by external outbox, got ${elapsed}ms`);
+    assert.equal(routeCalls, 1);
+
+    // 在途路由期间，15 秒内同会话发完全相同文本（即便 clientId 不同）自动防重
+    holdRoute = true;
+    const r2 = await f.request(`sessions/${id}/chat`, { text: '小红书查粤菜+高德打车', clientId: 'decouple-msg-02' });
+    assert.equal(r2.status, 202);
+    f.app.advance(0.1); // 6 秒后用户再次提交相同指令
+    const dup = await f.request(`sessions/${id}/chat`, { text: '小红书查粤菜+高德打车', clientId: 'decouple-msg-03' });
+    assert.equal(dup.status, 202);
+    assert.equal(dup.body.deduplicated, true);
+    releaseRoute();
+    await f.app.control.idle();
+    assert.equal(routeCalls, 2);
+
+    // 超过 15 秒后再发相同文本允许正常执行
+    holdRoute = false;
+    f.app.advance(0.3); // 再过 18 秒（累计 24 秒 > 15 秒）
+    const r4 = await f.request(`sessions/${id}/chat`, { text: '小红书查粤菜+高德打车', clientId: 'decouple-msg-04' });
+    assert.equal(r4.status, 202);
+    assert.equal(r4.body.deduplicated, undefined);
+    await f.app.control.idle();
+    assert.equal(routeCalls, 3);
+  } finally {
+    releaseRoute();
+    await f.close();
+  }
+});

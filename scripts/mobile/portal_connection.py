@@ -177,6 +177,48 @@ async def capture_portal_screenshot(config):
         return screen_state, 'main_display', png
 
 
+async def wake_portal_screen(config):
+    """Wake or inspect active virtual display over HTTP Portal without ADB."""
+    timeout = float(config.get('timeout') or 8)
+    driver = portal_driver(config['device'], token_file=config.get('tokenFile'), timeout=timeout)
+    async with driver.transport:
+        await connect_read_only(driver)
+        try:
+            vd_resp = await driver._http.get('/pa/virtual-display/status', timeout=min(timeout, 4.0))
+            if vd_resp.status_code == 200:
+                vd_json = vd_resp.json()
+                res = vd_json.get('result') if isinstance(vd_json, dict) and vd_json.get('status') == 'success' else None
+                if isinstance(res, dict) and res.get('active') is True:
+                    return {
+                        'awakeRequested': True,
+                        'virtualDisplay': True,
+                        'message': '后台虚拟屏运行中，无需点亮主屏',
+                    }
+        except Exception:
+            pass
+        try:
+            resp = await driver._http.post('/keyboard/key', json={'key_code': 224}, timeout=min(timeout, 5.0))
+            if resp.status_code == 200:
+                payload = None
+                try:
+                    payload = resp.json()
+                except Exception:
+                    payload = None
+                if not isinstance(payload, dict) or payload.get('status') != 'error':
+                    return {
+                        'awakeRequested': True,
+                        'virtualDisplay': False,
+                        'message': '已通过 Portal 发送唤醒指令',
+                    }
+        except Exception:
+            pass
+        return {
+            'awakeRequested': False,
+            'virtualDisplay': False,
+            'message': '当前无活跃虚拟屏，免 ADB 模式无法强制点亮熄屏主屏；直接发起手机任务即可自动使用后台虚拟屏',
+        }
+
+
 if __name__ == '__main__':
     try:
         cfg = json.load(sys.stdin)
@@ -192,6 +234,8 @@ if __name__ == '__main__':
                 if png:
                     payload['pngBase64'] = base64.b64encode(png).decode('ascii')
                 print(json.dumps(payload, ensure_ascii=False))
+        elif cfg.get('wake') is True:
+            print(json.dumps(asyncio.run(wake_portal_screen(cfg)), ensure_ascii=False))
         elif cfg.get('inspect') is True:
             print(json.dumps(asyncio.run(inspect_connection(cfg)), ensure_ascii=False))
         else:
