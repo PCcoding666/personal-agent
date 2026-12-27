@@ -349,10 +349,10 @@ class PortalManagedVirtualDisplayTests(unittest.IsolatedAsyncioTestCase):
         import run
         from portal_virtual_display import portal_virtual_display_driver
 
-        self.assertTrue(run.uses_portal_virtual_display({'virtualDisplayBackend': 'portal'}, 'http://192.168.31.192:8080', True))
-        self.assertTrue(run.uses_portal_virtual_display({}, 'http://192.168.31.192:8080', True))
-        self.assertFalse(run.uses_portal_virtual_display({'adbSerial': '100.86.1.119:5555'}, 'http://100.86.1.119:8080', True))
-        self.assertFalse(run.uses_portal_virtual_display({'virtualDisplayBackend': 'adb'}, 'http://192.168.31.192:8080', True))
+        self.assertTrue(run.uses_portal_virtual_display({'virtualDisplayBackend': 'portal'}, 'http://198.51.100.10:8080', True))
+        self.assertTrue(run.uses_portal_virtual_display({}, 'http://198.51.100.10:8080', True))
+        self.assertFalse(run.uses_portal_virtual_display({'adbSerial': '203.0.113.10:5555'}, 'http://203.0.113.10:8080', True))
+        self.assertFalse(run.uses_portal_virtual_display({'virtualDisplayBackend': 'adb'}, 'http://198.51.100.10:8080', True))
 
         # String surfaceId (real 64-bit uint serialized as string by pa5) is accepted.
         self.server.state['surfaceId'] = '11529215048874120198'

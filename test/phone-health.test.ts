@@ -212,7 +212,7 @@ test('免电脑 pa5 Portal 虚拟屏模式不调 adb，直接通过 Portal 巡�
 
   const pa5Mobile = {
     enabled: true,
-    device: 'http://192.168.31.192:8080',
+    device: 'http://198.51.100.10:8080',
     python: 'python',
     model: 'qwen4-max',
     apiBase: '',
@@ -226,7 +226,7 @@ test('免电脑 pa5 Portal 虚拟屏模式不调 adb，直接通过 Portal 巡�
   assert.equal(usesPortalVirtualDisplay(pa5Mobile), true);
   assert.equal(automaticTransport({ ...pa5Mobile, usbSerial: '74061835' }), false);
   // 老 ADB 配置（有 adbSerial 且未指定 backend=portal）保持走 ADB
-  assert.equal(usesPortalVirtualDisplay({ ...pa5Mobile, virtualDisplayBackend: undefined, adbSerial: '100.86.1.119:5555' }), false);
+  assert.equal(usesPortalVirtualDisplay({ ...pa5Mobile, virtualDisplayBackend: undefined, adbSerial: '203.0.113.10:5555' }), false);
 
   const commands: string[] = [];
   let stdinPayload = '';

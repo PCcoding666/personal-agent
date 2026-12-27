@@ -428,7 +428,7 @@ test('跨 App orchestrate 运行手机步骤时同步投影工作台进度、步
 test('纯 Portal 免 ADB 模式下 /api/lab/screen 直取虚拟屏实时画面不被锁 409，失败回退 workerScreen，/wake 优雅返回', async () => {
   const app = await setup({ approval: { auto: true } }, []);
   app.config.mobile.enabled = true;
-  app.config.mobile.device = 'http://192.168.31.192:8080';
+  app.config.mobile.device = 'http://198.51.100.10:8080';
   app.config.mobile.virtualDisplay = true;
   app.config.mobile.virtualDisplayBackend = 'portal';
   app.config.mobile.adbSerial = undefined;

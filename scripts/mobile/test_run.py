@@ -1727,7 +1727,7 @@ class CrossAppAndTwoPhaseRunTests(unittest.IsolatedAsyncioTestCase):
         from unittest.mock import AsyncMock, Mock, patch
 
         with TemporaryDirectory() as root:
-            screen = run.VirtualDisplay('100.86.1.119:5555', Path(root) / 'vd.log', package='com.tencent.mm')
+            screen = run.VirtualDisplay('203.0.113.10:5555', Path(root) / 'vd.log', package='com.tencent.mm')
             screen.open = AsyncMock(return_value=5)
             screen.close = AsyncMock()
             screen.hand_over = AsyncMock(return_value=True)
@@ -1741,7 +1741,7 @@ class CrossAppAndTwoPhaseRunTests(unittest.IsolatedAsyncioTestCase):
             keyboard = Mock(capture=AsyncMock(), restore=AsyncMock())
             req = {
                 'device': 'http://fixture.invalid:8080',
-                'adbSerial': '100.86.1.119:5555',
+                'adbSerial': '203.0.113.10:5555',
                 'virtualDisplay': True,
                 'scenario': 'nearby_restaurants',
                 'expectedPackage': 'com.sankuai.meituan',
