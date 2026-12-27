@@ -204,3 +204,62 @@ test('工作台快速检查同时读取 HTTP 和 ADB，失败不重拨，USB 不
   assert.equal(usb.adb,'ok');
   assert.equal(usb.accessibility,'on');
 });
+
+test('免电脑 pa5 Portal 虚拟屏模式不调 adb，直接通过 Portal 巡检无障碍、虚拟屏底座与已安装应用', async () => {
+  const { probePhoneSnapshot } = await import('../src/mobile/phone-health.ts');
+  const { RuntimeHealthCache } = await import('../src/control/runtime-health.ts');
+  const { usesPortalVirtualDisplay, automaticTransport } = await import('../src/mobile/transport.ts');
+
+  const pa5Mobile = {
+    enabled: true,
+    device: 'http://192.168.31.192:8080',
+    python: 'python',
+    model: 'qwen4-max',
+    apiBase: '',
+    apiKeyEnv: 'DASHSCOPE_API_KEY',
+    maxSteps: 35,
+    timeoutSec: 600,
+    artifactsDir: '',
+    virtualDisplay: true,
+    virtualDisplayBackend: 'portal' as const,
+  };
+  assert.equal(usesPortalVirtualDisplay(pa5Mobile), true);
+  assert.equal(automaticTransport({ ...pa5Mobile, usbSerial: '74061835' }), false);
+  // 老 ADB 配置（有 adbSerial 且未指定 backend=portal）保持走 ADB
+  assert.equal(usesPortalVirtualDisplay({ ...pa5Mobile, virtualDisplayBackend: undefined, adbSerial: '100.86.1.119:5555' }), false);
+
+  const commands: string[] = [];
+  let stdinPayload = '';
+  const snap = await probePhoneSnapshot(pa5Mobile, {
+    run: async (cmd, _args, _timeout, input) => {
+      commands.push(cmd);
+      stdinPayload = input ?? '';
+      return {
+        ok: true,
+        stdout: JSON.stringify({
+          portal: 'ok',
+          accessibility: 'on',
+          portalVirtualDisplay: 'ok',
+          packages: ['com.autonavi.minimap', 'com.dianping.v1', 'com.mobilerun.portal'],
+        }),
+      };
+    },
+    now: () => new Date('2026-12-27T12:00:00Z'),
+  });
+  assert.equal(commands.includes('adb'), false, 'portal virtualDisplay 模式绝不调用 adb');
+  assert.equal(JSON.parse(stdinPayload).inspect, true);
+  assert.equal(JSON.parse(stdinPayload).includeApps, true);
+  assert.equal(snap.portal, 'ok');
+  assert.equal(snap.adb, 'not_configured');
+  assert.equal(snap.portalVirtualDisplay, 'ok');
+  assert.equal(snap.accessibility, 'on');
+  assert.deepEqual(snap.installedApps?.map(a => a.name), ['高德地图', '大众点评']);
+  assert.match(describeHealth(snap), /Portal 虚拟屏：就绪（免电脑单 APK）/);
+  assert.doesNotMatch(describeHealth(snap), /未配置 mobile\.adbSerial/);
+
+  // RuntimeHealthCache.refreshForRetry 在 portalVirtualDisplay=ok 时不因 adb=not_configured 阻断重试
+  const cache = new RuntimeHealthCache();
+  cache.recordPhone(snap);
+  assert.equal(cache.phoneOfflineReason(), undefined);
+  assert.equal(cache.snapshotForRouter({ mobileEnabled: true, computerEnabled: false }).phoneHealth?.portalVirtualDisplay, 'ok');
+});

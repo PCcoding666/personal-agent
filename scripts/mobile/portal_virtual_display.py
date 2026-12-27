@@ -60,6 +60,14 @@ def _parse_size_spec(size: str) -> tuple[int, int, int]:
     return int(match.group(1)), int(match.group(2)), int(match.group(3))
 
 
+def _parse_surface_id(raw: Any) -> int | None:
+    if type(raw) is int:
+        return raw
+    if isinstance(raw, str) and raw.strip().isdigit():
+        return int(raw.strip())
+    return None
+
+
 class PortalManagedVirtualDisplay:
     """Async HTTP client wrapping all 9 M2 `pa5-shell` endpoints on Portal port 8080."""
 
@@ -223,8 +231,7 @@ class PortalManagedVirtualDisplay:
                 status_code=502,
             )
         self.display_id = raw_id
-        raw_surface = result.get('surfaceId')
-        self.surface_id = raw_surface if type(raw_surface) is int else None
+        self.surface_id = _parse_surface_id(result.get('surfaceId'))
         return self.display_id
 
     async def status(self) -> dict[str, Any]:
@@ -232,8 +239,8 @@ class PortalManagedVirtualDisplay:
         result = self._decode_json_result(resp, PATH_VD_STATUS)
         if result.get('active') and type(result.get('displayId')) is int:
             self.display_id = result['displayId']
-            raw_surface = result.get('surfaceId')
-            self.surface_id = raw_surface if type(raw_surface) is int else self.surface_id
+            parsed_surface = _parse_surface_id(result.get('surfaceId'))
+            self.surface_id = parsed_surface if parsed_surface is not None else self.surface_id
         elif result.get('active') is False:
             self.display_id = None
             self.surface_id = None
@@ -303,3 +310,165 @@ class PortalManagedVirtualDisplay:
             return self._decode_json_result(resp, PATH_VD_CLOSE)
         except PortalVirtualDisplayError as exc:
             return {'closed': False, 'error': exc.code, 'message': str(exc)}
+
+
+def portal_virtual_display_driver(
+    base_url: str,
+    virtual_display: PortalManagedVirtualDisplay,
+    token: str | None = None,
+    *,
+    token_file: str | Path | None = None,
+    timeout: float = 20.0,
+):
+    """Create an AndroidPortalHttpDriver bound to a Portal-managed virtual display (no ADB)."""
+    import asyncio
+    from mobilerun_core_local.driver.android.http import AndroidPortalHttpDriver
+
+    resolved_token = _resolve_bearer_token(token, token_file)
+
+    class PortalVirtualDisplayDriver(AndroidPortalHttpDriver):
+        def __init__(self) -> None:
+            super().__init__(
+                base_url,
+                resolved_token,
+                timeout=timeout,
+                transport=httpx.AsyncHTTPTransport(),
+            )
+            self.virtual_display = virtual_display
+            self.display_id: int | None = None
+            self.surface_id: int | None = None
+            self.compress_live_tree = False
+            self.supports_live_state = True
+            self.live_timing: dict[str, Any] | None = None
+
+        async def connect(self) -> None:
+            if self._connected:
+                return
+            self._client = httpx.AsyncClient(
+                base_url=self.url,
+                timeout=self.timeout,
+                headers={'Authorization': f'Bearer {self.token}'},
+                transport=self.transport,
+                trust_env=False,
+                follow_redirects=False,
+            )
+            try:
+                response = await self._client.get('/version')
+                if response.status_code in {401, 403}:
+                    raise PermissionError(
+                        f'{self._server_label} authentication failed; check the bearer token'
+                    )
+                response.raise_for_status()
+            except PermissionError:
+                await self._client.aclose()
+                self._client = None
+                raise
+            except Exception as exc:
+                await self._client.aclose()
+                self._client = None
+                raise ConnectionError(f'Could not connect to {self._server_label} at {self.url}') from exc
+            self._connected = True
+
+        async def aclose(self) -> None:
+            if self._client is not None and not self._client.is_closed:
+                await self._client.aclose()
+            self._client = None
+            self._connected = False
+
+        async def tap(self, x: int, y: int) -> None:
+            if self.display_id is not None:
+                await self.virtual_display.tap(int(x), int(y))
+                return
+            await super().tap(x, y)
+
+        async def swipe(self, x1: int, y1: int, x2: int, y2: int, duration_ms: float = 1000) -> None:
+            if self.display_id is not None:
+                await self.virtual_display.swipe(int(x1), int(y1), int(x2), int(y2), duration_ms=int(duration_ms))
+                return
+            await super().swipe(x1, y1, x2, y2, duration_ms=duration_ms)
+
+        async def press_key_code(self, key_code: int) -> None:
+            if self.display_id is not None:
+                await self.virtual_display.keyevent(int(key_code))
+                return
+            await super().press_key_code(key_code)
+
+        async def start_app(self, package: str, activity: str | None = None) -> str:
+            if self.display_id is not None:
+                await self.virtual_display.launch(package)
+                return f'Started {package}'
+            return await super().start_app(package, activity=activity)
+
+        async def screenshot(self, hide_overlay: bool = True) -> bytes:
+            if self.display_id is not None:
+                return await self.virtual_display.screenshot()
+            return await super().screenshot(hide_overlay=hide_overlay)
+
+        async def _read_live_display_http(self, display: int, timing: dict[str, Any]) -> dict[str, Any]:
+            from portal_availability import PortalReadFailure, StaleSnapshot, _require_fresh, validate_tree
+
+            try:
+                response = await self._http.get(f'/pa/live-state?display={int(display)}', timeout=6.0)
+            except (httpx.TimeoutException, httpx.TransportError):
+                raise TimeoutError('Portal transport') from None
+            if response.status_code == 404:
+                self.supports_live_state = False
+                return await super().get_ui_tree(filter=False)
+            if response.status_code != 200:
+                raise PortalReadFailure('/state_full', 'auth' if response.status_code in (401, 403) else 'display')
+            for key in ('read', 'json', 'gzip'):
+                value = response.headers.get('x-pa-' + key + '-ms', '')
+                if value.isdigit() and len(value) <= 6:
+                    timing[key] = int(value)
+            timing['bytes'] = response.num_bytes_downloaded
+            try:
+                envelope = response.json()
+                _require_fresh(envelope)
+                if not isinstance(envelope, dict):
+                    raise ValueError()
+                if envelope.get('status') != 'success':
+                    error = str(envelope.get('error') or '')
+                    if error.lower().startswith('unknown endpoint'):
+                        self.supports_live_state = False
+                        return await super().get_ui_tree(filter=False)
+                    if error in ('live_timeout', 'live_busy', 'live_unavailable'):
+                        timing['failure'] = error
+                        raise TimeoutError(error)
+                    raise PortalReadFailure('/state_full', 'display')
+                tree = envelope['result']
+                _require_fresh(tree)
+                validate_tree(tree)
+                if type(tree.get('pa_display')) is not int or tree.pop('pa_display') != display:
+                    raise PortalReadFailure('/state_full', 'display')
+                stats = tree.pop('pa_timing', {})
+                if isinstance(stats, dict):
+                    for key in ('roots', 'focus', 'tree'):
+                        if type(stats.get(key)) is int and 0 <= stats[key] <= 60_000:
+                            timing[key] = stats[key]
+                return tree
+            except StaleSnapshot:
+                raise
+            except (KeyError, TypeError, ValueError):
+                raise PortalReadFailure('/state_full', 'invalid') from None
+
+        async def get_ui_tree(self, filter: bool = True) -> dict[str, Any]:
+            await self.ensure_connected()
+            self.live_timing = None
+            if self.display_id is None:
+                return await super().get_ui_tree(filter=filter)
+            if self.compress_live_tree and self.supports_live_state and not filter:
+                self.live_timing = {}
+                return await self._read_live_display_http(self.display_id, self.live_timing)
+            tree: dict[str, Any] = {}
+            for _ in range(8):
+                tree = await super().get_ui_tree(filter=filter)
+                if (
+                    isinstance(tree, dict)
+                    and isinstance(tree.get('a11y_tree'), dict)
+                    and (tree.get('phone_state') or {}).get('packageName')
+                ):
+                    break
+                await asyncio.sleep(0.5)
+            return tree
+
+    return PortalVirtualDisplayDriver()

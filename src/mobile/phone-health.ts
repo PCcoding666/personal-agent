@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { reconnectAdb } from './mac-power.ts';
+import { usesPortalVirtualDisplay } from './transport.ts';
 import type { MobileOptions } from './runtime.ts';
 
 // Phone health check: catch the failures that used to surface only as a failed task.
@@ -59,7 +60,10 @@ export interface PhoneHealth {
   portal: 'ok' | 'unreachable';
   portalReason?: string;
   adb: 'ok' | 'unreachable' | 'not_configured';
-  /** Read over adb; absent when adb is unavailable. */
+  /** Portal pa5 on-device uid 2000 virtual display status (when running without ADB). */
+  portalVirtualDisplay?: 'ok' | 'unavailable';
+  portalVirtualDisplayReason?: string;
+  /** Read over adb or Portal HTTP; absent when neither is observable. */
   accessibility?: 'on' | 'off' | 'crashed';
   /** Installed task apps not on the battery whitelist; absent when adb is unavailable. */
   restricted?: string[];
@@ -147,15 +151,65 @@ export interface SnapshotProbeDeps extends ProbeDeps {
   now?: () => Date;
 }
 
+interface PortalInspectPayload {
+  accessibility?: 'on' | 'off' | 'crashed';
+  portalVirtualDisplay?: 'ok' | 'unavailable';
+  portalVirtualDisplayReason?: string;
+  packages?: string[];
+}
+
+function parsePortalInspect(stdout: string): PortalInspectPayload | undefined {
+  const trimmed = stdout.trim();
+  if (!trimmed.startsWith('{')) return undefined;
+  try {
+    const raw = JSON.parse(trimmed) as Record<string, unknown>;
+    const out: PortalInspectPayload = {};
+    if (raw.accessibility === 'on' || raw.accessibility === 'off' || raw.accessibility === 'crashed') {
+      out.accessibility = raw.accessibility;
+    }
+    if (raw.portalVirtualDisplay === 'ok' || raw.portalVirtualDisplay === 'unavailable') {
+      out.portalVirtualDisplay = raw.portalVirtualDisplay;
+    }
+    if (typeof raw.portalVirtualDisplayReason === 'string' && /^\w{1,50}$/.test(raw.portalVirtualDisplayReason)) {
+      out.portalVirtualDisplayReason = raw.portalVirtualDisplayReason;
+    }
+    if (Array.isArray(raw.packages)) {
+      out.packages = raw.packages.filter((p): p is string => typeof p === 'string' && p.length > 0);
+    }
+    return out;
+  } catch {
+    return undefined;
+  }
+}
+
+function installedKnownAppsFromPackages(packages: readonly string[]): InstalledAppInfo[] {
+  const installed = new Set(packages);
+  const seen = new Set<string>();
+  const apps: InstalledAppInfo[] = [];
+  for (const [pkg, name] of Object.entries(KNOWN_APPS)) {
+    if (!installed.has(pkg) || seen.has(name)) continue;
+    seen.add(name);
+    apps.push({ package: pkg, name });
+  }
+  return apps.sort((a, b) => a.package.localeCompare(b.package));
+}
+
 /** One probe for both callers; `snapshot: true` adds checkedAt and the installed known apps. */
 export async function probePhone(config: MobileOptions, deps: SnapshotProbeDeps & { snapshot: true }): Promise<PhoneHealthSnapshot>;
 export async function probePhone(config: MobileOptions, deps?: ProbeDeps): Promise<PhoneHealth>;
 export async function probePhone(config: MobileOptions, deps: SnapshotProbeDeps & { snapshot?: boolean } = {}): Promise<PhoneHealth | PhoneHealthSnapshot> {
   const exec = deps.run ?? run;
   const http = /^https?:\/\//.test(config.device);
+  const portalVd = usesPortalVirtualDisplay(config);
+  const serial = portalVd ? undefined : (http ? config.adbSerial : config.device);
+  const portalInput: Record<string, unknown> = { device: config.device, tokenFile: config.tokenFile };
+  if (portalVd) {
+    portalInput.inspect = true;
+    portalInput.timeout = deps.quick ? 4 : 8;
+    if (deps.snapshot) portalInput.includeApps = true;
+  }
   const portalRun = http ? exec(resolve(config.python), ['scripts/mobile/portal_connection.py'], deps.quick ? 5_000 : 25_000,
-    JSON.stringify({ device: config.device, tokenFile: config.tokenFile })) : undefined;
-  const serial = http ? config.adbSerial : config.device;
+    JSON.stringify(portalInput)) : undefined;
   let rawOut = '';
   let phone: ReturnType<typeof parsePhoneState>;
   if (serial) {
@@ -173,14 +227,21 @@ export async function probePhone(config: MobileOptions, deps: SnapshotProbeDeps 
   // USB 模式没有 HTTP 地址，依据同一设备的 Portal 包和无障碍状态判断。
   const portal: Run = portalRun ? await portalRun : { ok: !!phone, stdout: '', code: 'ADB' };
   const detail = portal.stdout.trim();
+  const inspected = portal.ok ? parsePortalInspect(detail) : undefined;
   const health: PhoneHealth = {
     portal: portal.ok ? 'ok' : 'unreachable',
     ...(portal.ok ? {} : { portalReason: portal.code ?? (/^\w{1,50}$/.test(detail) ? detail : undefined) }),
     adb: !serial ? 'not_configured' : phone ? 'ok' : 'unreachable',
-    ...(phone ?? {}),
+    ...(inspected?.portalVirtualDisplay ? { portalVirtualDisplay: inspected.portalVirtualDisplay } : {}),
+    ...(inspected?.portalVirtualDisplayReason ? { portalVirtualDisplayReason: inspected.portalVirtualDisplayReason } : {}),
+    ...(phone ?? (inspected?.accessibility ? { accessibility: inspected.accessibility } : {})),
   };
   if (!deps.snapshot) return health;
-  const installedApps = phone ? parseInstalledKnownApps(rawOut) : undefined;
+  const installedApps = phone
+    ? parseInstalledKnownApps(rawOut)
+    : inspected?.packages?.length
+      ? installedKnownAppsFromPackages(inspected.packages)
+      : undefined;
   return {
     checkedAt: (deps.now ?? (() => new Date()))().toISOString(),
     ...health,
@@ -198,7 +259,9 @@ export const A11Y_PATH = '设置 → 更多设置 → 无障碍 → 已下载的
 export function describeHealth(h: PhoneHealth, serial?: string): string {
   const lines = [
     `Portal：${h.portal === 'ok' ? '连得上' : `连不上${h.portalReason ? `（${h.portalReason}）` : ''}`}`,
-    `网络调试：${h.adb === 'ok' ? `连得上（${serial}）` : h.adb === 'unreachable' ? `连不上（${serial}）` : '未配置 mobile.adbSerial'}`,
+    ...(h.portalVirtualDisplay
+      ? [`Portal 虚拟屏：${h.portalVirtualDisplay === 'ok' ? '就绪（免电脑单 APK）' : `未就绪${h.portalVirtualDisplayReason ? `（${h.portalVirtualDisplayReason}）` : ''}`}`]
+      : [`网络调试：${h.adb === 'ok' ? `连得上（${serial}）` : h.adb === 'unreachable' ? `连不上（${serial}）` : '未配置 mobile.adbSerial'}`]),
   ];
   if (h.accessibility) lines.push(`Portal 无障碍服务：${{ on: '已开启', off: '已关闭', crashed: '已崩溃' }[h.accessibility]}`);
   if (h.restricted) lines.push(`未列入 Android 待机白名单：${h.restricted.length ? h.restricted.join('、') : '无'}`);
@@ -213,6 +276,7 @@ export const HEALTH_INTERVAL_MS = 3 * 60_000;
 const RECOVERED: Record<string, string> = {
   portal: '手机上的 Portal 已重新连上。',
   adb: '手机的网络调试已重新连上，任务恢复在后台虚拟屏运行。',
+  portalVd: '手机上的 Portal 免电脑虚拟屏服务已恢复。',
   a11y: 'Mobilerun Portal 的无障碍服务已恢复。',
   battery: '已巡检的任务应用均在 Android 待机白名单内。',
 };
@@ -232,6 +296,12 @@ function issues(h: PhoneHealth, misses: { portal: number; adb: number }, serial?
       text: `手机的网络调试（${serial}）连不上：后台虚拟屏和冻结检测暂时用不了，任务会改在主屏跑（需要解锁）。手机重启过的话，要插一次 USB 执行 adb tcpip 5555。`,
     });
     else if (h.adb === 'ok') out.set('adb', null);
+  }
+  if (h.portalVirtualDisplay && h.portal === 'ok') {
+    out.set('portalVd', h.portalVirtualDisplay === 'ok' ? null : {
+      signature: h.portalVirtualDisplayReason ?? 'unavailable',
+      text: `手机上的 Portal 免电脑虚拟屏底座未就绪（${h.portalVirtualDisplayReason ?? 'unavailable'}），请检查 Portal 应用中的无线配对或后台底座状态。`,
+    });
   }
   if (h.accessibility) out.set('a11y', h.accessibility === 'on' ? null : {
     signature: h.accessibility,

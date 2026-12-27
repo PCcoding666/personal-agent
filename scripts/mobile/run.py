@@ -1247,6 +1247,18 @@ async def complete_preview(success, reason, message, *, prefer_message, ctx):
     return await complete(success, reason, message, ctx=ctx)
 
 
+def uses_portal_virtual_display(req, device, virtual):
+    """True when the run should use Portal's on-device uid 2000 virtual display (pa5) without ADB."""
+    if not virtual or not str(device or '').startswith(('http://', 'https://')):
+        return False
+    backend = str(req.get('virtualDisplayBackend') or 'auto').strip().lower()
+    if backend == 'portal':
+        return True
+    if backend == 'adb':
+        return False
+    return not req.get('adbSerial') and not req.get('usbSerial')
+
+
 async def choose_transport(req, virtual):
     """Resolve at execution time, after taking the shared USB/Portal lock."""
     device = req['device']
@@ -1320,7 +1332,8 @@ async def execute(req, trace=None):
     latch.ensure()
     virtual = req.get('virtualDisplay') is True and not (current_app or fill_only)
     target_display_cleared = False
-    auto = device.startswith(('http://', 'https://')) and bool(req.get('usbSerial'))
+    use_portal_vd = uses_portal_virtual_display(req, device, virtual)
+    auto = device.startswith(('http://', 'https://')) and bool(req.get('usbSerial')) and not use_portal_vd
     if auto:
         try:
             with trace.span('device_connect', 'connect'):
@@ -1348,7 +1361,7 @@ async def execute(req, trace=None):
     keyboard = None
     virtual_screen = None
     handoff = False
-    if virtual and device.startswith(('http://', 'https://')):
+    if virtual and device.startswith(('http://', 'https://')) and not use_portal_vd:
         # Wireless hidden display: adb over the network (adb tcpip) next to the HTTP Portal.
         serial = req.get('adbSerial')
         if not isinstance(serial, str) or not ADB_SERIAL.fullmatch(serial):
@@ -1372,11 +1385,16 @@ async def execute(req, trace=None):
         lock.close()
         return dict(status='waiting_user', waitReason='call_user', steps=0,
                     summary='微信后台虚拟屏不可用，未打开主屏。请恢复手机调试连接后回复“重新查询”。')
-    if virtual:
+    if use_portal_vd:
+        from portal_virtual_display import PortalManagedVirtualDisplay, portal_virtual_display_driver
+        req['_transport'] = 'portal'
+        virtual_screen = PortalManagedVirtualDisplay(device, token_file=req.get('tokenFile'), package=requested_package)
+        driver = portal_virtual_display_driver(device, virtual_screen, token_file=req.get('tokenFile'))
+    elif virtual:
         virtual_screen = VirtualDisplay(device, root / 'virtual-display.log', package=requested_package)
-    if device.startswith(('http://', 'https://')):
+    if not use_portal_vd and device.startswith(('http://', 'https://')):
         driver = portal_driver(device, token_file=req.get('tokenFile'), **({'timeout': 5} if auto else {}))
-    else:
+    elif not use_portal_vd:
         from async_adbutils import adb
         from mobilerun_core_local.driver.android.portal import portal_ime_id, PORTAL_PACKAGE_NAME
         from virtual_display import PORTAL_TCP_NO_LISTEN, PORTAL_TCP_PROBE_CMD
@@ -1408,7 +1426,17 @@ async def execute(req, trace=None):
                 except Exception as exc:
                     raise await diagnose_usb_failure(device, PORTAL_PACKAGE_NAME) from exc
 
-        if keyboard is None:
+        if use_portal_vd:
+            await connect_wirelessly(driver, trace, latch, connect_read_only if nearby else None)
+            with trace.span("device_connect", "virtual_display"):
+                shell = await virtual_screen.shell_status()
+                if not shell.get('running'):
+                    await virtual_screen.shell_ensure()
+                driver.display_id = await virtual_screen.open()
+                driver.surface_id = virtual_screen.surface_id
+            req['_hiddenDisplay'] = True
+            print(f'PA_PROGRESS 已在手机后台虚拟屏 {driver.display_id} 运行（免电脑单 APK 模式），锁屏也能继续，主屏可照常使用', file=sys.stderr, flush=True)
+        elif keyboard is None:
             try:
                 await connect_wirelessly(driver, trace, latch, connect_read_only if nearby else None)
             except DeviceConnectionError as exc:
@@ -2450,11 +2478,20 @@ async def execute(req, trace=None):
                                     req['_handedOver'] = await virtual_screen.hand_over(package)
                             finally:
                                 # Anything still on the hidden display closes with it.
-                                await virtual_screen.close()
+                                try:
+                                    await virtual_screen.close()
+                                finally:
+                                    if use_portal_vd:
+                                        await virtual_screen.aclose()
             except TimeoutError:
                 req['_cleanupTimeout'] = '关闭虚拟屏'
                 raise
             finally:
+                if use_portal_vd:
+                    try:
+                        await driver.aclose()
+                    except Exception:
+                        pass
                 if keyboard:
                     with trace.span('cleanup','restore_keyboard'):
                         try:
@@ -2553,6 +2590,12 @@ def main():
     awake = hold_awake()
     wall_start = time.time()
     req = json.load(sys.stdin)
+    device_url = str(req.get('device') or '')
+    if device_url.startswith(('http://', 'https://')):
+        from urllib.parse import urlparse
+        parsed_host = urlparse(device_url).hostname
+        if parsed_host:
+            bypass_proxy_for_loopback(extra_hosts=(parsed_host,))
     if any(h in str(req.get('apiBase') or '') for h in ('dashscope.aliyuncs.com', 'maas.aliyuncs.com')):
         hosts = [h.strip() for h in (os.environ.get('NO_PROXY') or os.environ.get('no_proxy') or '').split(',') if h.strip()]
         for h in ('.aliyuncs.com', 'aliyuncs.com'):

@@ -61,6 +61,37 @@ class _MockPortalServer:
                 if not self._check_auth():
                     return
                 state['requests'].append(('GET', self.path, None))
+                if self.path == '/version':
+                    self._send_json(200, {'status': 'success', 'result': '0.7.28-pa5'})
+                    return
+                if self.path == '/state':
+                    self._send_json(200, {'status': 'success', 'result': '{}'})
+                    return
+                if self.path == '/packages':
+                    self._send_json(200, {
+                        'status': 'success',
+                        'result': [
+                            {'packageName': 'com.autonavi.minimap', 'label': '高德地图', 'isSystemApp': False},
+                            {'packageName': 'com.dianping.v1', 'label': '大众点评', 'isSystemApp': False},
+                        ],
+                    })
+                    return
+                if self.path == '/device_status':
+                    self._send_json(200, {'status': 'success', 'result': {'interactive': False, 'keyguardLocked': True}})
+                    return
+                if self.path.startswith('/pa/live-state?display='):
+                    did = state['displayId']
+                    self._send_json(200, {
+                        'status': 'success',
+                        'result': {
+                            'pa_display': did,
+                            'pa_timing': {'roots': 3, 'focus': 2, 'tree': 1},
+                            'a11y_tree': {'className': 'android.widget.FrameLayout', 'packageName': 'com.autonavi.minimap', 'children': []},
+                            'phone_state': {'currentApp': '高德地图', 'packageName': 'com.autonavi.minimap', 'activityName': ''},
+                            'device_context': {'screen_bounds': {'width': 1220, 'height': 2712}},
+                        },
+                    })
+                    return
                 if self.path == '/pa/shell/status':
                     self._send_json(200, {
                         'status': 'success',
@@ -300,6 +331,59 @@ class PortalManagedVirtualDisplayTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(client.display_id)
         finally:
             await client.aclose()
+
+    async def test_portal_virtual_display_driver_runs_behind_lockscreen_without_adb(self):
+        import portal_availability as pa
+        import portal_connection as pc
+        import run
+        from portal_virtual_display import portal_virtual_display_driver
+
+        self.assertTrue(run.uses_portal_virtual_display({'virtualDisplayBackend': 'portal'}, 'http://192.168.31.192:8080', True))
+        self.assertTrue(run.uses_portal_virtual_display({}, 'http://192.168.31.192:8080', True))
+        self.assertFalse(run.uses_portal_virtual_display({'adbSerial': '100.86.1.119:5555'}, 'http://100.86.1.119:8080', True))
+        self.assertFalse(run.uses_portal_virtual_display({'virtualDisplayBackend': 'adb'}, 'http://192.168.31.192:8080', True))
+
+        # String surfaceId (real 64-bit uint serialized as string by pa5) is accepted.
+        self.server.state['surfaceId'] = '11529215048874120198'
+        with patch.dict(os.environ, {'HTTP_PROXY': 'http://127.0.0.1:1', 'HTTPS_PROXY': 'http://127.0.0.1:1'}):
+            vd_client = PortalManagedVirtualDisplay(self.server.base_url, token=self.server.token)
+            drv = portal_virtual_display_driver(self.server.base_url, vd_client, token=self.server.token)
+            try:
+                await drv.connect()
+                drv.display_id = await vd_client.open()
+                drv.surface_id = vd_client.surface_id
+                drv.compress_live_tree = True
+                self.assertEqual(drv.display_id, 11)
+                self.assertEqual(drv.surface_id, 11529215048874120198)
+
+                # Guarded HTTP reader & read_ui must NOT reject a locked main screen while running on hidden display.
+                pa.install_guarded_http_reader(drv, None)
+                tree = await pa.read_ui(drv, None, filter=False)
+                self.assertEqual(tree['phone_state']['packageName'], 'com.autonavi.minimap')
+                self.assertIsNotNone(drv.live_timing)
+
+                await drv.start_app('com.autonavi.minimap')
+                await drv.tap(100, 200)
+                await drv.swipe(100, 400, 100, 200, duration_ms=300)
+                await drv.press_key_code(4)
+                shot = await drv.screenshot()
+                self.assertEqual(shot, SAMPLE_PNG)
+
+                # Inspect connection returns accessibility + portalVirtualDisplay + packages without ADB.
+                with patch.dict(os.environ, {'MOBILERUN_DEVICE_TOKEN': self.server.token}):
+                    inspected = await pc.inspect_connection({
+                        'device': self.server.base_url,
+                        'inspect': True,
+                        'includeApps': True,
+                    })
+                self.assertEqual(inspected['portal'], 'ok')
+                self.assertEqual(inspected['accessibility'], 'on')
+                self.assertEqual(inspected['portalVirtualDisplay'], 'ok')
+                self.assertIn('com.autonavi.minimap', inspected['packages'])
+            finally:
+                await vd_client.close()
+                await vd_client.aclose()
+                await drv.aclose()
 
 
 if __name__ == '__main__':

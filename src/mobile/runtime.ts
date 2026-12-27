@@ -29,8 +29,10 @@ export interface MobileOptions {
   /** Optional vision throttling: 'on_demand' skips uploading screenshots on text-rich initial navigation steps. */
   visionMode?: 'always' | 'on_demand';
   /** Run the app on a hidden display so the main screen stays free and a locked phone still works.
-   * Needs adb: a USB serial as `device`, or `adbSerial` (adb over the network, `adb tcpip`) next to an HTTP Portal. */
+   * Supports either Portal pa5 on-device uid 2000 virtual display (no ADB) or legacy ADB scrcpy. */
   virtualDisplay?: boolean;
+  /** 'portal' forces pa5 single-APK HTTP virtual display without ADB; 'adb' forces legacy ADB; 'auto' picks portal when no ADB serial is configured. */
+  virtualDisplayBackend?: 'auto' | 'adb' | 'portal';
   /** adb address of the same phone over the network, e.g. 100.86.1.119:5555. Falls back to the Portal when unreachable. */
   adbSerial?: string;
   /** With a Portal URL, prefer this exact USB phone and verify the network ADB peer against it. */

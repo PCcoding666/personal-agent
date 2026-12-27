@@ -225,7 +225,7 @@ def _previous_evidence(trace):
 
 def install_guarded_http_reader(driver, trace):
     """Put validated HTTP reads below the privacy and observation wrappers."""
-    if not wireless_driver(driver):
+    if not wireless_driver(driver) or getattr(driver, 'display_id', None) is not None:
         return
     if isinstance(getattr(driver, '_pa_read_options', None), ContextVar):
         return
@@ -250,7 +250,7 @@ def install_guarded_http_reader(driver, trace):
 
 async def read_ui(driver, trace, expected_package=None, allow_unlock_wait=False, **kwargs):
     """Return a validated tree; retry transient wireless GETs once, never gestures."""
-    if wireless_driver(driver):
+    if wireless_driver(driver) and getattr(driver, 'display_id', None) is None:
         artifacts = _previous_evidence(trace) if allow_unlock_wait else ()
         async def check():
             await require_unlocked(driver, trace, allow_unlock_wait, artifacts=artifacts)

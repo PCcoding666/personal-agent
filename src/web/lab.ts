@@ -7,13 +7,13 @@ import { containsSensitivePreference } from '../core/preferences.ts';
 import { readFileSync, readdirSync, existsSync, mkdirSync, writeFileSync, renameSync, realpathSync, statSync, lstatSync, rmSync } from 'node:fs';
 import { resolve, join, dirname, sep, basename, extname } from 'node:path';
 import { randomUUID, randomBytes } from 'node:crypto';
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { App } from '../app.ts';
 import type { OutboundMessage } from '../core/plugin.ts';
 import { NEARBY_SELECTION_TTL_MS } from '../control/nearby-selection.ts';
-import { activeAdbTarget } from '../mobile/transport.ts';
+import { activeAdbTarget, usesPortalVirtualDisplay } from '../mobile/transport.ts';
 import { nearbyDecision, validNearbyCard } from '../mobile/nearby.ts';
 import { looksLikePrivateIdentity, privateInputNotice } from '../private/inbox.ts';
 import { holdPath } from '../private/broker.ts';
@@ -114,6 +114,36 @@ export async function phoneScreen(device:string,guard?:{python:string;holdFile:s
   return r.stdout;
 }
 
+export async function portalPhoneScreen(mobile: { device: string; python: string; tokenFile?: string }, guard?: { holdFile: string; controlFile: string }): Promise<Buffer> {
+  const payload = JSON.stringify({
+    screenshot: true,
+    format: 'raw',
+    device: mobile.device,
+    tokenFile: mobile.tokenFile,
+    ...(guard ? { holdFile: guard.holdFile, controlFile: guard.controlFile } : {}),
+  });
+  const r = await new Promise<{ stdout: Buffer }>((accept, reject) => {
+    const child = spawn(resolve(mobile.python), ['scripts/mobile/portal_connection.py'], { stdio: ['pipe', 'pipe', 'ignore'] });
+    const chunks: Buffer[] = [];
+    let settled = false;
+    const done = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else accept({ stdout: Buffer.concat(chunks) });
+    };
+    const timer = setTimeout(() => { child.kill('SIGKILL'); done(new Error('timeout')); }, 10_000);
+    child.stdout.on('data', (d: Buffer) => { chunks.push(d); });
+    child.on('error', done);
+    child.on('close', (code) => done(code === 0 ? undefined : new Error('failed')));
+    child.stdin.on('error', () => {});
+    child.stdin.end(payload);
+  }).catch(() => { throw new Error('当前没有可显示的手机画面'); });
+  if (!r.stdout.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) throw new Error('未取得手机画面');
+  return r.stdout;
+}
+
 export class LocalLab {
   private app:App;
   private capture:()=>Promise<Buffer>;
@@ -142,8 +172,10 @@ export class LocalLab {
     this.artifactRoot=resolve(app.config.mobile.artifactsDir);
     this.controlFile=resolve(app.config.mobile.controlFile??join(this.artifactRoot,'..','control.json'));
     this.uploadRoot=resolve(dirname(this.controlFile),'uploads');
-    this.capture=capture??(async()=>phoneScreen(await activeAdbTarget(app.config.mobile),{python:app.config.mobile.python,
-      holdFile:holdPath(app.config.mobile),controlFile:this.controlFile}));
+    this.capture=capture??(async()=>usesPortalVirtualDisplay(app.config.mobile)
+      ? portalPhoneScreen(app.config.mobile,{holdFile:holdPath(app.config.mobile),controlFile:this.controlFile})
+      : phoneScreen(await activeAdbTarget(app.config.mobile),{python:app.config.mobile.python,
+          holdFile:holdPath(app.config.mobile),controlFile:this.controlFile}));
   }
   private session(id:string):any {
     const row=this.app.store.db.prepare('SELECT * FROM lab_sessions WHERE id=?').get(id) as any;

@@ -15,7 +15,7 @@ import { newRequestId } from '../control/trace.ts';
 import { wechatReadStage } from '../mobile/live-status.ts';
 import { LiveInputPacer } from './live-input.ts';
 import { phoneScreen } from './lab.ts';
-import { activeAdbTarget, automaticTransport, inspectTransport } from '../mobile/transport.ts';
+import { activeAdbTarget, automaticTransport, inspectTransport, usesPortalVirtualDisplay } from '../mobile/transport.ts';
 import {
   EVIDENCE_FRAME_RE,
   EVIDENCE_RUN_RE,
@@ -993,6 +993,45 @@ export class LiveWorkbench {
 
   private async defaultInspectScreen(): Promise<SmartScreenResult> {
     if (!this.app.config.mobile.enabled) throw new Error('手机执行能力未开启，无法读取画面');
+    if (usesPortalVirtualDisplay(this.app.config.mobile)) {
+      const { spawn } = await import('node:child_process');
+      const payload = JSON.stringify({
+        screenshot: true,
+        allowScreenOff: true,
+        device: this.app.config.mobile.device,
+        tokenFile: this.app.config.mobile.tokenFile,
+        holdFile: this.holdFile,
+        controlFile: this.controlFile,
+      });
+      const stdout = await new Promise<string>((accept, reject) => {
+        const child = spawn(resolve(this.app.config.mobile.python), ['scripts/mobile/portal_connection.py'], {
+          stdio: ['pipe', 'pipe', 'ignore'],
+        });
+        let out = '';
+        let settled = false;
+        const done = (err?: Error) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (err) reject(err);
+          else accept(out);
+        };
+        const timer = setTimeout(() => { child.kill('SIGKILL'); done(new Error('读取手机画面超时')); }, 10_000);
+        child.stdout.on('data', (d) => { out += d; });
+        child.on('error', done);
+        child.on('close', (code) => done(code === 0 ? undefined : new Error('当前没有可显示的手机画面')));
+        child.stdin.on('error', () => {});
+        child.stdin.end(payload);
+      });
+      const parsed = JSON.parse(stdout) as { screenState?: SmartScreenResult['screenState']; source?: SmartScreenResult['source']; pngBase64?: string };
+      const png = parsed.pngBase64 ? Buffer.from(parsed.pngBase64, 'base64') : undefined;
+      if (png && !png.subarray(0, 8).equals(PNG_MAGIC)) throw new Error('未取得手机画面');
+      return {
+        screenState: parsed.screenState ?? 'unknown',
+        source: parsed.source ?? 'none',
+        ...(png ? { png } : {}),
+      };
+    }
     const device = await activeAdbTarget(this.app.config.mobile);
     if (!device || !/^[a-zA-Z0-9._:-]+$/.test(device) || device.startsWith('-')) {
       throw new Error('当前设备未配置有效的 ADB 地址，无法读取手机画面');
@@ -1747,6 +1786,7 @@ export class LiveWorkbench {
         device: cfg.mobile.enabled ? cfg.mobile.device : null,
         autoTransport: cfg.mobile.enabled && automaticTransport(cfg.mobile),
         virtualDisplay: cfg.mobile.enabled ? Boolean(cfg.mobile.virtualDisplay) : false,
+        virtualDisplayBackend: cfg.mobile.enabled ? (usesPortalVirtualDisplay(cfg.mobile) ? 'portal' : (cfg.mobile.virtualDisplayBackend ?? 'adb')) : null,
         adbSerial: cfg.mobile.enabled ? (cfg.mobile.adbSerial ?? null) : null,
         model: cfg.mobile.enabled ? cfg.mobile.model : null,
       },
