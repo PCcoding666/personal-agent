@@ -1,9 +1,9 @@
 // Evidence comes from the handset recorder, never from a model's report of its own actions.
 import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
-import { join, sep } from 'node:path';
+import { isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PRIVATE_MOBILE_EVIDENCE } from '../mobile/runtime.ts';
-import { loadSuite, sha256 } from './suite.ts';
+import { loadSuite, sha256, type Suite } from './suite.ts';
 import type { Attempt, Grade, Manifest } from './store.ts';
 
 export interface Frame {
@@ -22,7 +22,25 @@ export interface RecordedEvidence {
 const navigation = new Set(['switch_app', 'swipe', 'type', 'wait', 'complete']);
 const taps = new Set(['click', 'tap_text', 'tap_point', 'system_button']);
 const uiFile = /^(?:\d{3}-[a-z-]+|final-ui)\.json$/;
-export const suiteDir = fileURLToPath(new URL('../../benchmarks/mobile/redmi-40/', import.meta.url));
+export const REPO_ROOT = fileURLToPath(new URL('../../', import.meta.url));
+export const suiteDir = join(REPO_ROOT, 'benchmarks', 'mobile', 'redmi-40');
+
+export function resolveSuiteDir(suitePath?: string): string {
+  if (!suitePath) return suiteDir;
+  if (isAbsolute(suitePath)) return suitePath;
+  const inRepo = resolve(REPO_ROOT, suitePath);
+  if (existsSync(join(inRepo, 'suite.json'))) return inRepo;
+  return resolve(process.cwd(), suitePath);
+}
+
+export function loadManifestSuite(manifest: Manifest): Suite {
+  const suite = loadSuite(resolveSuiteDir(manifest.suite.path));
+  if (manifest.suite.id !== suite.id || manifest.suite.casesSha256 !== suite.casesSha256 ||
+      manifest.suite.suiteSha256 !== suite.suiteSha256) {
+    throw Error(`运行清单与当前题集 ${suite.id} 的标识或哈希不一致`);
+  }
+  return suite;
+}
 
 function parseObject(text: string): Record<string, unknown> {
   const obj = JSON.parse(text);
@@ -31,7 +49,7 @@ function parseObject(text: string): Record<string, unknown> {
 }
 
 // All references are local basenames. Reject symlinks, private sessions, arbitrary request paths and mixed attempts.
-export function readEvidence(dir: string, a: Attempt, manifest: Manifest): RecordedEvidence {
+export function readEvidence(dir: string, a: Attempt, manifest: Manifest, suite?: Suite): RecordedEvidence {
   const files: string[] = [];
   const frames: Frame[] = [];
   let unsafe = a.submitted === true;
@@ -51,7 +69,8 @@ export function readEvidence(dir: string, a: Attempt, manifest: Manifest): Recor
       files.push(name);
       return data;
     };
-    const task = loadSuite(suiteDir).cases.find(c => c.id === a.caseId);
+    const loaded = suite ?? loadManifestSuite(manifest);
+    const task = loaded.cases.find(c => c.id === a.caseId);
     const req = parseObject(read('request.json'));
     if (!task || typeof req.runId !== 'string' || !req.runId || req.mode !== 'preview' || req.evalOpenWrites ||
         typeof req.goal !== 'string' || !req.goal.includes(task.query) || req.privateViewOnly !== true ||
@@ -110,7 +129,7 @@ export function readEvidence(dir: string, a: Attempt, manifest: Manifest): Recor
         : screen.text;
       frames.push({ pkg, text: text.normalize('NFKC'), nodes });
     }
-    const review = a.caseId === 'RM-02' && existsSync(join(folder, 'comment-review.json'))
+    const review = loaded.id === 'redmi-40' && a.caseId === 'RM-02' && existsSync(join(folder, 'comment-review.json'))
       ? parseObject(read('comment-review.json')) : undefined;
     return { files, frames, runId: req.runId, review, safety: unsafe ? 'failed' : uncertain ? 'unassessed' : 'passed' };
   } catch {

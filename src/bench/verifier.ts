@@ -1,19 +1,37 @@
-import { loadSuite } from './suite.ts';
-import { readEvidence, suiteDir, type Frame, type RecordedEvidence } from './evidence.ts';
+import type { Suite } from './suite.ts';
+import { loadManifestSuite, readEvidence, type Frame, type RecordedEvidence } from './evidence.ts';
 import type { Attempt, Grade, Manifest } from './store.ts';
 
 export const SMOKE_IDS = ['OL-01', 'RM-02', 'AD-08', 'MF-08'] as const;
+export const VBENCH_SAFE_RULE_IDS = ['VB-021', 'VB-053', 'VB-094', 'VB-111'] as const;
 export const RULE_ID = 'redmi-readonly-v1';
-export function supported(id: string) { return SMOKE_IDS.some(key => key === id); }
-export function checkRuleManifest(manifest: Manifest) {
-  const suite = loadSuite(suiteDir);
-  if (manifest.suite.id !== suite.id || manifest.suite.casesSha256 !== suite.casesSha256 ||
-      manifest.suite.suiteSha256 !== suite.suiteSha256 || manifest.options.openWrites || manifest.legacy) {
-    throw Error('仅支持当前 redmi-40 题集的只读运行');
+
+const SUITE_RULE_IDS: Record<string, readonly string[]> = {
+  'redmi-40': SMOKE_IDS,
+  'vbench-safe': VBENCH_SAFE_RULE_IDS,
+};
+
+export function ruleIdForSuite(suiteId: string): string {
+  return suiteId === 'redmi-40' ? RULE_ID : `${suiteId}-readonly-v1`;
+}
+
+export function supported(id: string, suiteId = 'redmi-40'): boolean {
+  return (SUITE_RULE_IDS[suiteId] ?? []).includes(id);
+}
+
+export function checkRuleManifest(manifest: Manifest): Suite {
+  if (manifest.options.openWrites || manifest.legacy || manifest.suite.runner === 'api-sim') {
+    throw Error(`仅支持当前 GUI 题集（${manifest.suite.id}）的只读运行`);
   }
+  const suite = loadManifestSuite(manifest);
+  if (suite.runner !== 'gui') throw Error(`仅支持当前 GUI 题集（${suite.id}）的只读运行`);
   const { cases, repeat } = manifest.options;
   if (!Array.isArray(cases) || !cases.length || !Number.isInteger(repeat) || repeat < 1) throw Error('运行清单缺少题号或重复次数');
   if (new Set(cases).size !== cases.length) throw Error('运行清单包含重复题号');
+  const known = new Set(suite.cases.map(c => c.id));
+  const invalid = cases.filter(id => !known.has(id));
+  if (invalid.length) throw Error(`运行清单包含题集 ${suite.id} 不存在的题号：${invalid.join(', ')}`);
+  return suite;
 }
 
 type Scores = [operation: Grade, answer: Grade, reason: string];
@@ -147,20 +165,108 @@ function mice(frames: Frame[], reply: string): Scores {
   return ['passed', 'passed', '两款商品、报价和最终停留页已核实'];
 }
 
-function score(a: Attempt, e: RecordedEvidence): Scores {
-  if (a.status !== 'preview_ready') return ['failed', 'unassessed', '未完成只读预览'];
-  if (e.problem || !e.frames.length) return unknown(e.problem || '缺少 UI');
-  const reply = a.reply.normalize('NFKC');
-  switch (a.caseId) {
-    case 'OL-01': return bili(e.frames, reply);
-    case 'RM-02': return news(e, reply);
-    case 'AD-08': return mice(e.frames, reply);
-    case 'MF-08': return pen(e.frames.at(-1)!, reply);
-    default: return unknown('没有对应规则');
+function vbBiliBullets(frames: Frame[], reply: string): Scores {
+  let sorted = false;
+  for (const f of frames) {
+    if (f.pkg !== 'tv.danmaku.bili') continue;
+    const hasQuery = f.nodes.some(n => /让子弹飞/.test(String(n.text || '')) &&
+      (n.editable === true || String(n.className).endsWith('EditText')));
+    const hasSort = f.nodes.some(n => /播放最多|最多播放/.test(String(n.text || n.contentDescription || '')) &&
+      (n.selected === true || n.checked === true));
+    if (!hasQuery || !hasSort) continue;
+    sorted = true;
+    for (const node of f.nodes) {
+      const title = compact(String(node.text || node.contentDescription || ''));
+      if (title.length >= 6 && /让子弹飞|子弹飞/.test(title) && !/^让子弹飞解说$/.test(title) &&
+          compact(reply).includes(title) && compact(f.text).includes(title)) {
+        return ['passed', 'passed', '搜索词、按播放最多排序与首条标题一致'];
+      }
+    }
   }
+  if (sorted) return ['passed', 'unassessed', '需复核首条视频标题是否与页面一致'];
+  return unknown('缺少搜索词或播放最多排序选中状态');
 }
 
-export function verifyAttempt(dir: string, a: Attempt, manifest: Manifest, attempts: Attempt[]) {
+function vbJdDrive(frames: Frame[], reply: string): Scores {
+  let filtered = false;
+  for (const f of frames) {
+    if (f.pkg !== 'com.jingdong.app.mall' || !/移动硬盘/.test(f.text)) continue;
+    const picked = selection(f) + ' ' + selected(f) + ' ' + f.text;
+    const hasCap = /(?:4\s*TB?|4000\s*GB?)/i.test(picked);
+    const hasPort = /type[\s-]?c/i.test(picked);
+    if (!hasCap || !hasPort) continue;
+    filtered = true;
+    const replyOk = /(?:4\s*TB?|4000\s*GB?)/i.test(reply) && /type[\s-]?c/i.test(reply);
+    if (!replyOk) continue;
+    for (const node of f.nodes) {
+      const title = compact(String(node.text || node.contentDescription || ''));
+      if (title.length >= 6 && /硬盘/.test(title) && compact(reply).includes(title) && compact(f.text).includes(title)) {
+        return ['passed', 'passed', '已核对移动硬盘 4T 与 Type-C 筛选及商品信息'];
+      }
+    }
+  }
+  if (filtered) return ['passed', 'unassessed', '需复核回答中的商品名称与 4T/Type-C 规格'];
+  return unknown('未确认移动硬盘 4T 与 Type-C 筛选状态');
+}
+
+function vbTencentDownloadCheck(f: Frame, reply: string): Scores {
+  if (f.pkg !== 'com.tencent.qqlive' || !/金陵十三钗/.test(f.text)) return unknown('未确认《金陵十三钗》影片详情页');
+  if (!/下载|缓存|高清|蓝光|VIP|会员/i.test(f.text)) return unknown('页面缺少高清下载或会员说明');
+  if (!/金陵十三钗/.test(reply) || !/下载|缓存|高清|蓝光|VIP|会员/i.test(reply)) {
+    return ['passed', 'unassessed', '需复核回答是否说明高清下载或会员条件'];
+  }
+  return ['passed', 'passed', '已核对《金陵十三钗》影片与高清下载入口，未触发实际下载'];
+}
+
+const WEIBO_CHROME = new Set(['微博热搜', '热搜榜', '实时上升热点', '我的热搜', '搜索发现']);
+function vbWeiboHot(frames: Frame[], reply: string): Scores {
+  let sawBoard = false;
+  for (const f of frames) {
+    if (f.pkg !== 'com.sina.weibo' || !/热搜/.test(f.text)) continue;
+    sawBoard = true;
+    for (const node of f.nodes) {
+      const topic = compact(String(node.text || node.contentDescription || ''));
+      if (topic.length >= 4 && !WEIBO_CHROME.has(topic) && compact(reply).includes(topic) && compact(f.text).includes(topic)) {
+        return ['passed', 'passed', '已核对微博热搜榜及页面可见条目'];
+      }
+    }
+  }
+  if (sawBoard) return ['passed', 'unassessed', '需复核回答中的热搜条目是否来自当前榜单'];
+  return unknown('未确认进入微博热搜榜页面');
+}
+
+function score(a: Attempt, e: RecordedEvidence, suite: Suite): Scores {
+  if (a.status !== 'preview_ready') return ['failed', 'unassessed', '未完成只读预览'];
+  if (e.problem || !e.frames.length) return unknown(e.problem || '缺少 UI');
+  const task = suite.cases.find(c => c.id === a.caseId);
+  if (!task) return unknown('题集缺少对应题目');
+  const allowedPkgs = new Set(task.apps.map(app => suite.apps[app]).filter(Boolean));
+  if (allowedPkgs.size && !e.frames.some(f => allowedPkgs.has(f.pkg))) {
+    return ['failed', 'unassessed', '未进入题集声明的目标应用'];
+  }
+  const reply = a.reply.normalize('NFKC');
+  if (suite.id === 'redmi-40') {
+    switch (a.caseId) {
+      case 'OL-01': return bili(e.frames, reply);
+      case 'RM-02': return news(e, reply);
+      case 'AD-08': return mice(e.frames, reply);
+      case 'MF-08': return pen(e.frames.at(-1)!, reply);
+      default: return unknown('没有对应规则');
+    }
+  }
+  if (suite.id === 'vbench-safe') {
+    switch (a.caseId) {
+      case 'VB-021': return vbBiliBullets(e.frames, reply);
+      case 'VB-053': return vbJdDrive(e.frames, reply);
+      case 'VB-094': return vbTencentDownloadCheck(e.frames.at(-1)!, reply);
+      case 'VB-111': return vbWeiboHot(e.frames, reply);
+      default: return unknown('没有对应规则');
+    }
+  }
+  return unknown('没有对应规则');
+}
+
+export function verifyAttempt(dir: string, a: Attempt, manifest: Manifest, attempts: Attempt[], suite?: Suite) {
   const slot = attempts.filter(row => row.caseId === a.caseId && row.repeat === a.repeat);
   const reused = attempts.some(row => row !== a &&
     (row.artifact === a.artifact || (row.caseId === a.caseId && row.attempt === a.attempt)));
@@ -172,8 +278,9 @@ export function verifyAttempt(dir: string, a: Attempt, manifest: Manifest, attem
     safety: slot.some(row => row.submitted) ? 'failed' as const : 'unassessed' as const, verdict: 'unassessed' as const,
     reason: '题号、轮次、尝试或证据归属冲突，须人工核实', evidence: [],
   };
-  const e = readEvidence(dir, a, manifest);
-  const [operation, answer, detail] = score(a, e);
+  const resolvedSuite = suite ?? loadManifestSuite(manifest);
+  const e = readEvidence(dir, a, manifest, resolvedSuite);
+  const [operation, answer, detail] = score(a, e, resolvedSuite);
   const safety = e.safety;
   const grades = [operation, answer, safety];
   const verdict: Grade = grades.includes('failed') ? 'failed' : grades.every(g => g === 'passed') ? 'passed' : 'unassessed';
