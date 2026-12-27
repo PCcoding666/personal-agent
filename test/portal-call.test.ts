@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Duplex } from 'node:stream';
 import { setup, dm } from './helpers.ts';
+import { startWeb } from '../src/web/server.ts';
 import { builtinWorkerPlugin } from '../src/plugins/workers/builtin.ts';
 import { applyAnswers, buildPlan, describePlan, resolvePhoneBackend, type PhoneCheckpoint, type PhoneOptions } from '../src/plugins/workers/phone.ts';
 import { KeywordRouter } from '../src/router/router.ts';
@@ -19,6 +20,7 @@ import {
   resamplePcm16Mono,
 } from '../src/plugins/workers/portal-call.ts';
 import {
+  PortalRealtimeBridge,
   PortalRealtimeRegistry,
   buildPortalCallInstructions,
   encodeStereoPcm16Wav,
@@ -945,4 +947,206 @@ test('10010 等 5 位客服短号解析、受限授权描述、热线识别与 W
   assert.equal(maskMobilePhones('号码 13987654321 拨打 10010'), '号码 1******4321 拨打 10010');
   const wav = encodeStereoPcm16Wav(Buffer.alloc(640), Buffer.alloc(1280), 16_000);
   assert.equal(wav.length, 44 + 2560);
+});
+
+test('坑 B：10010 热线拉宽 VAD、完整收集流式 ASR 转写，并拦截语音机器人阶段过早挂断', async () => {
+  const mock = await startMockPortalCallServer('portal-hotline-guard');
+  const registry = new PortalRealtimeRegistry();
+  const createdModels: FakeRealtimeWs[] = [];
+  const waitFor = async (pred: () => boolean, timeoutMs = 2500) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!pred()) {
+      if (Date.now() > deadline) throw new Error('waitFor timeout');
+      await new Promise((r) => setTimeout(r, 15));
+    }
+  };
+  try {
+    const bridge = new PortalRealtimeBridge({
+      portalUrl: mock.baseUrl,
+      portalToken: mock.token,
+      plan: {
+        phone: '10010',
+        callee: '中国联通客服',
+        goal: '去掉宽带并把69元套餐降档到39元以下纯手机套餐',
+      },
+      realtime: { provider: 'qwen', model: 'qwen3.8-omni-flash-realtime', vadSilenceMs: 600 },
+      maxMinutes: 10,
+      heartbeatMs: 500,
+      env: { PA_REALTIME_API_KEY: 'test-rt-key', PA_REALTIME_WORKSPACE_ID: 'llm-demo123456' },
+      createModelWs: (url, headers) => {
+        const ws = new FakeRealtimeWs(url, headers);
+        createdModels.push(ws);
+        return ws;
+      },
+    });
+    await bridge.prepareModel();
+    const placed = await new PortalCallHttpClient({ baseUrl: mock.baseUrl, token: mock.token }).place('10010', true);
+    registry.set(placed.callId, bridge, 'task_hotline_guard');
+    await bridge.attachCall(placed.callId);
+    mock.emitCallState('active');
+    await waitFor(() => bridge.snapshot().state === 'active');
+
+    const model = createdModels[0];
+    const sessUpdate = model.sent.find((m) => m.type === 'session.update');
+    assert.ok(sessUpdate);
+    // 1) 热线自动拉宽 VAD 静音窗口至 >= 1100ms，提示词强约束先转人工、禁早挂
+    assert.ok(sessUpdate.session.turn_detection.silence_duration_ms >= 1100);
+    assert.ok(sessUpdate.session.turn_detection.prefix_padding_ms >= 500);
+    assert.match(sessUpdate.session.instructions, /转人工客服/);
+    assert.match(sessUpdate.session.instructions, /严禁听到语音机器人一句“很抱歉”/);
+
+    // 2) 流式 delta / text + 空 completed 兜底完整收集对方语音，不丢字不重复
+    model.emitServer({ type: 'conversation.item.input_audio_transcription.delta', item_id: 'item_ivr_1', delta: '您好，欢迎致电中国联通，' });
+    model.emitServer({ type: 'conversation.item.input_audio_transcription.delta', item_id: 'item_ivr_1', delta: '请说出您要办理的业务。' });
+    await waitFor(() => bridge.liveSnapshot().lines.some((l) => l.role === 'callee' && l.text.includes('请说出您要办理的业务')));
+    model.emitServer({ type: 'conversation.item.input_audio_transcription.completed', item_id: 'item_ivr_1', transcript: '' });
+    await waitFor(() => bridge.snapshot().transcript.some((l) => l.role === 'callee' && l.text === '您好，欢迎致电中国联通，请说出您要办理的业务。'));
+
+    // text + stash 事件（Qwen Realtime 流式 ASR 格式）
+    model.emitServer({ type: 'conversation.item.input_audio_transcription.text', item_id: 'item_ivr_2', text: '很抱歉，', stash: '我没听清您说的业务' });
+    model.emitServer({ type: 'conversation.item.input_audio_transcription.completed', item_id: 'item_ivr_2', transcript: '很抱歉。' });
+    await waitFor(() => bridge.snapshot().transcript.some((l) => l.role === 'callee' && l.text.includes('我没听清您说的业务')));
+
+    // 3) 语音机器人说“很抱歉”时 AI 尝试早挂 → 被护栏拦截，不挂断并引导继续转人工
+    model.emitServer({
+      type: 'response.output_item.done',
+      item: { type: 'function_call', call_id: 'fc_early_hangup', name: 'hangup_call', arguments: '{"reason":"客服无法处理，礼貌结束通话"}' },
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(mock.recordedHangups, 0, 'Premature IVR hangup must be blocked');
+    const blockOut = model.sent.find((m) => m.type === 'conversation.item.create' && m.item?.call_id === 'fc_early_hangup');
+    assert.ok(blockOut);
+    assert.match(String(blockOut.item.output), /premature_hotline_hangup/);
+    assert.ok(model.sent.some((m) => m.type === 'response.create'));
+
+    // 4) 当系统明确播报“人工坐席已下班”时允许礼貌挂断
+    model.emitServer({
+      type: 'conversation.item.input_audio_transcription.completed',
+      item_id: 'item_after_hours',
+      transcript: '您好，当前已过人工服务时间，人工坐席已下班，请明天9点后再拨。',
+    });
+    model.emitServer({
+      type: 'response.output_item.done',
+      item: { type: 'function_call', call_id: 'fc_ok_hangup', name: 'hangup_call', arguments: '{"reason":"人工坐席已下班"}' },
+    });
+    await waitFor(() => mock.recordedHangups >= 1, 2500);
+    await bridge.waitUntilFinalized();
+  } finally {
+    await registry.closeAll();
+    await mock.close();
+  }
+});
+
+test('坑 A：/lab 工作台在 waiting_event 通话期间实时展示计时、进度与脱敏双边滚动字幕，挂断后保留纪要', async () => {
+  const mock = await startMockPortalCallServer('portal-live-ui-token');
+  const callsDir = mkdtempSync(join(tmpdir(), 'pa-portal-live-ui-'));
+  const registry = new PortalRealtimeRegistry();
+  const createdModels: FakeRealtimeWs[] = [];
+  const waitFor = async (pred: () => boolean, timeoutMs = 2500) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!pred()) {
+      if (Date.now() > deadline) throw new Error('waitFor timeout');
+      await new Promise((r) => setTimeout(r, 15));
+    }
+  };
+  try {
+    const phoneOpts: PhoneOptions = {
+      baseUrl: 'http://127.0.0.1:8765',
+      backend: 'portal-call',
+      portalUrl: mock.baseUrl,
+      portalToken: mock.token,
+      callsDir,
+      realtimeRegistry: registry,
+      env: { PA_REALTIME_API_KEY: 'test-rt-key', PA_REALTIME_WORKSPACE_ID: 'llm-demo123456' },
+      realtime: { provider: 'qwen', model: 'qwen3.8-omni-flash-realtime' },
+      createRealtimeWs: (url, headers) => {
+        const ws = new FakeRealtimeWs(url, headers);
+        createdModels.push(ws);
+        return ws;
+      },
+      pollSec: 5,
+      maxMinutes: 10,
+    };
+    const app = await setup({ phone: phoneOpts }, [
+      {
+        name: 'router-live-call-test',
+        apply(ctx) {
+          ctx.router = {
+            async decide() {
+              return {
+                action: 'new_task',
+                title: '致电 10010 查降档',
+                kind: 'phone_call',
+                args: { phone: '10010', callee: '中国联通客服', goal: '转人工查 39 元套餐' },
+              };
+            },
+          };
+        },
+      },
+      builtinWorkerPlugin({ defaultCwd: '/tmp', handoffDir: '/tmp/pa-handoffs', phone: phoneOpts }),
+    ]);
+    const web = await startWeb(app, 0, { deviceBusy: () => false, captureScreen: async () => Buffer.from([]) });
+    try {
+      const sess = await (await fetch(`${web.url}/api/lab/sessions`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })).json() as { id: string };
+      await fetch(`${web.url}/api/lab/sessions/${sess.id}/chat`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ text: '打 10010 查降档', clientId: 'live-call-ui-01' }),
+      });
+      await app.control.idle();
+      const beforeApprove = await (await fetch(`${web.url}/api/lab/sessions/${sess.id}`)).json() as any;
+      const approvalId = beforeApprove.approvals[0].id as string;
+      await fetch(`${web.url}/api/lab/sessions/${sess.id}/approval`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ approvalId, approve: true }),
+      });
+      await app.control.idle();
+
+      const model = createdModels[0];
+      mock.emitCallState('active');
+      await waitFor(() => registry.get('call-1')?.snapshot().state === 'active');
+
+      model.emitServer({ type: 'conversation.item.input_audio_transcription.completed', item_id: 'c1', transcript: '您好，工号 8021 为您服务，您手机号 13912345678 请说。' });
+      model.emitServer({ type: 'response.audio_transcript.done', response_id: 'r1', transcript: '你好，我是替机主打电话的AI助理，想了解降档至39元纯手机套餐。' });
+      model.emitServer({ type: 'response.output_item.done', item: { type: 'function_call', call_id: 'fc_d0', name: 'send_dtmf', arguments: '{"digits":"0"}' } });
+      await waitFor(() => mock.recordedDtmf.includes('0'));
+
+      // 校验 ?view=workspace 在 waiting_event 通话期间实时投影 liveCall（计时 + 双边字幕 + 脱敏）与 progress
+      const ws = await (await fetch(`${web.url}/api/lab/sessions/${sess.id}?view=workspace`)).json() as any;
+      const taskEntry = ws.timeline.find((e: any) => e.kind === 'task')?.task;
+      assert.ok(taskEntry);
+      assert.equal(taskEntry.state, 'waiting_event');
+      assert.ok(taskEntry.liveCall, 'expected liveCall projection during active call');
+      assert.equal(taskEntry.liveCall.state, 'active');
+      assert.match(taskEntry.liveCall.timer, /^\d{2}:\d{2}$/);
+      assert.match(taskEntry.liveCall.statusText, /^通话中 \d{2}:\d{2}$/);
+      assert.deepEqual(taskEntry.liveCall.dtmfSent, ['0']);
+      assert.ok(taskEntry.liveCall.lines.some((l: any) => l.role === 'callee' && l.text.includes('工号 8021') && l.text.includes('1******5678')));
+      assert.ok(!JSON.stringify(taskEntry.liveCall).includes('13912345678'));
+      assert.ok(taskEntry.liveCall.lines.some((l: any) => l.role === 'ai' && l.text.includes('39元纯手机套餐')));
+      assert.ok(taskEntry.progress && taskEntry.progress.includes('通话中'), `expected live progress, got ${taskEntry.progress}`);
+
+      // 挂断后结案，不再显示 liveCall，完整纪要保留在 task.result
+      mock.emitCallState('ended');
+      await waitFor(() => registry.get('call-1')?.isFinished === true, 2500);
+      await registry.get('call-1')?.waitUntilFinalized();
+      app.advance(1);
+      app.control.wakeDue();
+      await app.control.idle();
+
+      const afterEnd = await (await fetch(`${web.url}/api/lab/sessions/${sess.id}?view=workspace`)).json() as any;
+      const doneTask = afterEnd.timeline.find((e: any) => e.kind === 'task')?.task;
+      assert.equal(doneTask.state, 'done');
+      assert.equal(doneTask.liveCall, undefined);
+      assert.match(doneTask.result, /39元纯手机套餐/);
+    } finally {
+      web.close();
+      await app.close();
+    }
+  } finally {
+    await registry.closeAll();
+    rmSync(callsDir, { recursive: true, force: true });
+    await mock.close();
+  }
 });

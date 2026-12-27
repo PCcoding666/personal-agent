@@ -129,6 +129,28 @@ export interface PortalRealtimeSessionSnapshot {
   resultPath?: string;
 }
 
+export interface PortalCallLiveLine {
+  t: number;
+  clock: string;
+  role: 'callee' | 'ai' | 'system';
+  text: string;
+}
+
+export interface PortalCallLiveView {
+  callId: string;
+  state: PortalRealtimeSessionSnapshot['state'];
+  startedAt: string;
+  answeredAt?: string;
+  durationSec: number;
+  timer: string;
+  callee?: string;
+  phone?: string;
+  dtmfSent: string[];
+  lines: PortalCallLiveLine[];
+  statusText: string;
+  finalizing?: boolean;
+}
+
 export interface PortalRealtimeBridgeOptions {
   portalUrl: string;
   portalToken: string;
@@ -140,7 +162,16 @@ export interface PortalRealtimeBridgeOptions {
   env?: NodeJS.ProcessEnv;
   summarizeCall?: PortalCallSummarizer;
   createModelWs?: (url: string, headers: Record<string, string>) => RealtimeWsLike;
+  onProgress?: (snap: PortalRealtimeSessionSnapshot, progressLine: string) => void;
+  heartbeatMs?: number;
   log?: (msg: string) => void;
+}
+
+export function formatCallTimer(sec: number): string {
+  const s = Math.max(0, Math.floor(Number.isFinite(sec) ? sec : 0));
+  const mm = String(Math.floor(s / 60)).padStart(2, '0');
+  const ss = String(s % 60).padStart(2, '0');
+  return `${mm}:${ss}`;
 }
 
 const TOKEN_PLAN_KEY_RE = /^sk-sp-/i;
@@ -150,6 +181,11 @@ const HOTLINE_PHONE_RE = /^(?:100\d{2}|95\d{3,4}|123\d{2}|400\d{7})$/;
 const HOTLINE_CALLEE_RE = /客服|联通|移动|电信|银行|航空|热线|运营商|售后/;
 const MOBILE_PHONE_RE = /(?<!\d)1\d{6}(\d{4})(?!\d)/g;
 const GOODBYE_RE = /\[END\]|(?:再见|拜拜)[。！!~～\s]*$/;
+const HOTLINE_HUMAN_OR_RESULT_RE = /工号|人工客服|人工坐席|为您服务|帮您查|查到您|违约金|拆机费|光猫|套餐.{0,12}元|月租.{0,12}元|合约到期|可降档|最低.{0,8}元/;
+const HOTLINE_VALID_STOP_RE = /下班|非人工服务时间|服务时间已过|暂停人工|工作时间|明天再|无人接听|验证码|服务密码|刷脸|签字|本人办理|本人确认|营业厅|违约金|已完成|已办理|已确认/;
+const HOTLINE_MIN_VAD_SILENCE_MS = 1100;
+const HOTLINE_EARLY_HANGUP_WINDOW_SEC = 75;
+const HOTLINE_MAX_EARLY_HANGUP_REJECTS = 2;
 const MAX_UPLINK_QUEUE_FRAMES = 1500; // 最多缓存 30 秒 20 ms 帧，避免极端内存增长
 const MAX_DTMF_CALLS = 12;
 const INITIAL_PREFILL_FRAMES = 2; // 40 ms 初始预热，兼顾零欠载与瞬时打断
@@ -311,10 +347,12 @@ export function buildPortalCallInstructions(plan: PortalCallPlanLike): string {
 
   const ivrGuidance = hotline
     ? [
-        '语音导航与转人工策略：',
-        '- 接通后通常是语音导航自动播报，先听清播报，不要抢话，也不要向机器自我介绍或长篇大论说需求。',
-        '- 听到按键提示（如“人工服务请按 0”“宽带/套餐变更请按 X”）时，立刻调用 send_dtmf 工具发送对应数字键，按键后保持安静等待下一段播报或接通人工，不要把按键念出来。',
-        '- 如果是智能语音问答导航（如“请说出您要办理的业务”），只简短清晰说“转人工”或“人工服务”；听到“正在为您转接”“请稍候”或等待音乐时保持完全安静。',
+        '语音导航与转人工铁律（必须严格执行）：',
+        '- 第一步目标是转接真人人工客服！刚接通遇到智能语音机器人或自动导航播报时，先耐心听完播报不要抢话，也绝不要把套餐降档、取消宽带、授权边界等长篇诉求直接抛给机器人。',
+        '- 听到语音机器人问候或询问“您要办理什么业务”时，直接清晰简短地说“转人工客服”；如果机器人继续追问办什么业务，只简短回答“套餐变更，转人工客服”。',
+        '- 听到按键提示（如“人工服务请按 0”“宽带/套餐变更请按 X”）时，立刻调用 send_dtmf 工具发送对应数字键，按键后保持安静等待下一段播报或接通人工，不要把按键念出来；听到“正在为您转接”“请稍候”或等待音乐时保持完全安静。',
+        '- 严禁听到语音机器人一句“很抱歉”“没听清”“暂无法办理”或对方只播报了片段就挂断电话！必须再次清晰要求“请帮我转人工客服”或按语音导航键重试（至少尝试 3 轮以上）。',
+        '- 只有在以下三种情况才允许调用 hangup_call 挂断：① 已经接通真人客服并聊完核心诉求或触发授权/验证码边界；② 系统明确播报“当前已过人工服务时间/人工坐席已下班”；③ 多次尝试转人工仍确认无法继续。',
         '- 确认对面是真人客服（如“您好，工号 XXX 为您服务”）后再自然清晰说明核心诉求。',
       ].join('\n')
     : '开场单刀直入，对方接通说“喂/您好”后直接用一两句口语化短话说明来意。';
@@ -448,7 +486,9 @@ export class PortalRealtimeBridge {
   private endReason?: string;
   private endError?: string;
   private startedMono = Date.now();
+  private startedAtIso = new Date().toISOString();
   private answeredMono?: number;
+  private answeredAtIso?: string;
   private endedMono?: number;
   private lastActivityMono = Date.now();
 
@@ -463,9 +503,11 @@ export class PortalRealtimeBridge {
   private responding = false;
   private calleeSpeaking = false;
   private hangupAfterAudio = false;
+  private earlyHangupRejects = 0;
   private pendingGoodbyeTimer?: NodeJS.Timeout;
   private pacerTimer?: NodeJS.Timeout;
   private idleTimer?: NodeJS.Timeout;
+  private heartbeatTimer?: NodeJS.Timeout;
   private maxDurationTimer?: NodeJS.Timeout;
 
   private readonly uplinkFramer = new Pcm16Framer(PORTAL_AUDIO_FRAME_BYTES);
@@ -478,6 +520,8 @@ export class PortalRealtimeBridge {
 
   private readonly transcript: PortalTranscriptItem[] = [];
   private readonly streamedResponses = new Map<string, string>();
+  private readonly streamedCallee = new Map<string, string>();
+  private readonly recordedCalleeItemIds = new Set<string>();
   private readonly dtmfSent: string[] = [];
   private bargeInCount = 0;
   private downlinkFrames = 0;
@@ -535,6 +579,54 @@ export class PortalRealtimeBridge {
       recordingPath: this.recordingPath,
       transcriptPath: this.transcriptPath,
       resultPath: this.resultPath,
+    };
+  }
+
+  /** 生成面向 `/lab` 工作台的实时通话视图（计时 + 最近滚动字幕，已脱敏手机号）。 */
+  liveSnapshot(maxLines = 16): PortalCallLiveView {
+    const snap = this.snapshot();
+    const timer = formatCallTimer(snap.durationSec);
+    const lines: PortalCallLiveLine[] = snap.transcript.slice(-maxLines).map((item) => ({
+      t: item.t,
+      clock: formatCallTimer(item.t),
+      role: item.role,
+      text: maskMobilePhones(item.text),
+    }));
+    // 若对方正在说话且已有流式中间转写，追加到末尾作为实时字幕（不写入持久化 transcript）
+    const activeCalleePartial = [...this.streamedCallee.values()].map((s) => s.trim()).filter(Boolean).at(-1);
+    if (activeCalleePartial && !this.closed && lines.at(-1)?.text !== maskMobilePhones(activeCalleePartial)) {
+      const tNow = Math.max(0, Math.round((Date.now() - (this.answeredMono ?? this.startedMono)) / 100) / 10);
+      lines.push({
+        t: tNow,
+        clock: formatCallTimer(tNow),
+        role: 'callee',
+        text: `${maskMobilePhones(activeCalleePartial)}…`,
+      });
+    }
+    const statusText = snap.state === 'active'
+      ? `通话中 ${timer}`
+      : snap.state === 'dialing'
+        ? `拨号中 ${timer}`
+        : snap.state === 'preparing'
+          ? '准备通话中'
+          : !this.finalized
+            ? `整理纪要中 ${timer}`
+            : snap.state === 'failed'
+              ? `通话异常 ${timer}`
+              : `已挂断 ${timer}`;
+    return {
+      callId: snap.callId,
+      state: snap.state,
+      startedAt: this.startedAtIso,
+      ...(this.answeredAtIso ? { answeredAt: this.answeredAtIso } : {}),
+      durationSec: snap.durationSec,
+      timer,
+      callee: this.opts.plan.callee ?? this.opts.plan.restaurant,
+      phone: this.opts.plan.phone ? maskMobilePhones(this.opts.plan.phone) : undefined,
+      dtmfSent: snap.dtmfSent,
+      lines: lines.slice(-maxLines),
+      statusText,
+      finalizing: (snap.state === 'ended' || snap.state === 'failed') && !this.finalized,
     };
   }
 
@@ -645,7 +737,10 @@ export class PortalRealtimeBridge {
     this.callId = callId;
     this.state = 'dialing';
     this.startedMono = Date.now();
+    this.startedAtIso = new Date(this.startedMono).toISOString();
     this.lastActivityMono = this.startedMono;
+    const targetLabel = this.opts.plan.callee ?? this.opts.plan.restaurant ?? this.opts.plan.phone;
+    this.emitProgress(`拨号中 00:00 · 正在呼叫 ${maskMobilePhones(targetLabel)}`);
 
     const portalWs = new PortalCallWsClient({
       baseUrl: this.opts.portalUrl,
@@ -677,9 +772,15 @@ export class PortalRealtimeBridge {
     this.pacerTimer = setInterval(() => this.tickUplinkPacer(), PORTAL_AUDIO_FRAME_MS);
     this.pacerTimer.unref?.();
 
-    // 静默兜底与最大通话时长兜底
+    // 静默兜底、5 秒通话计时心跳与最大通话时长兜底
     this.idleTimer = setInterval(() => this.checkIdleWatchdog(), 1000);
     this.idleTimer.unref?.();
+
+    const heartbeatMs = Number.isFinite(this.opts.heartbeatMs) && this.opts.heartbeatMs! >= 500
+      ? Math.round(this.opts.heartbeatMs!)
+      : 5000;
+    this.heartbeatTimer = setInterval(() => this.emitHeartbeat(), heartbeatMs);
+    this.heartbeatTimer.unref?.();
 
     const maxMs = Math.max(15_000, Math.round(this.opts.maxMinutes * 60_000));
     this.maxDurationTimer = setTimeout(() => {
@@ -720,6 +821,13 @@ export class PortalRealtimeBridge {
   }
 
   private buildSessionUpdatePayload(): Record<string, unknown> {
+    // 运营商/客服热线 IVR 播报句间常有 0.5–0.9 秒停顿，适当拉宽静默窗口与前置填充避免过早抢话和转写截断
+    const effectiveSilenceMs = this.calleeFirst
+      ? Math.max(this.resolved.vadSilenceMs, HOTLINE_MIN_VAD_SILENCE_MS)
+      : this.resolved.vadSilenceMs;
+    const prefixPaddingMs = this.calleeFirst ? 500 : 350;
+    const vadThreshold = this.calleeFirst ? 0.4 : 0.45;
+
     if (this.resolved.provider === 'openai') {
       return {
         type: 'session.update',
@@ -733,7 +841,7 @@ export class PortalRealtimeBridge {
           turn_detection: {
             type: this.resolved.vadType,
             ...(this.resolved.vadType === 'server_vad'
-              ? { threshold: 0.5, prefix_padding_ms: 300, silence_duration_ms: this.resolved.vadSilenceMs }
+              ? { threshold: vadThreshold, prefix_padding_ms: prefixPaddingMs, silence_duration_ms: effectiveSilenceMs }
               : {}),
             create_response: true,
             interrupt_response: true,
@@ -757,9 +865,9 @@ export class PortalRealtimeBridge {
         input_audio_transcription: { model: this.resolved.asrModel },
         turn_detection: {
           type: this.resolved.vadType,
-          threshold: this.resolved.vadType === 'server_vad' ? 0.5 : 0.1,
-          prefix_padding_ms: 300,
-          silence_duration_ms: this.resolved.vadSilenceMs,
+          threshold: this.resolved.vadType === 'server_vad' ? vadThreshold : 0.1,
+          prefix_padding_ms: prefixPaddingMs,
+          silence_duration_ms: effectiveSilenceMs,
           create_response: true,
           interrupt_response: true,
         },
@@ -809,6 +917,7 @@ export class PortalRealtimeBridge {
     this.callActive = true;
     this.state = 'active';
     this.answeredMono = Date.now();
+    this.answeredAtIso = new Date(this.answeredMono).toISOString();
     this.lastActivityMono = this.answeredMono;
     this.addLine('system', '通话已接通');
     this.sendSilenceKickOnce();
@@ -928,18 +1037,66 @@ export class PortalRealtimeBridge {
         : streamed.trim();
       if (full) {
         this.addLine('ai', full);
-        if (GOODBYE_RE.test(full) && this.transcript.some((item) => item.role === 'callee')) {
+        if (GOODBYE_RE.test(full) && this.transcript.some((item) => item.role === 'callee') && !this.isPrematureHotlineHangup('goodbye')) {
           this.scheduleGracefulGoodbye();
         }
       }
       return;
     }
 
+    if (type === 'conversation.item.input_audio_transcription.delta') {
+      const itemId = typeof ev.item_id === 'string' && ev.item_id ? ev.item_id : '_default';
+      const delta = typeof ev.delta === 'string' ? ev.delta : '';
+      if (delta) {
+        this.lastActivityMono = Date.now();
+        this.streamedCallee.set(itemId, (this.streamedCallee.get(itemId) ?? '') + delta);
+      }
+      return;
+    }
+
+    if (type === 'conversation.item.input_audio_transcription.text') {
+      const itemId = typeof ev.item_id === 'string' && ev.item_id ? ev.item_id : '_default';
+      const textPart = typeof ev.text === 'string' ? ev.text : '';
+      const stashPart = typeof ev.stash === 'string' ? ev.stash : '';
+      const combined = `${textPart}${stashPart}`.trim();
+      if (combined) {
+        this.lastActivityMono = Date.now();
+        this.streamedCallee.set(itemId, combined);
+      }
+      return;
+    }
+
     if (type === 'conversation.item.input_audio_transcription.completed') {
-      const text = typeof ev.transcript === 'string' ? ev.transcript.trim() : '';
-      if (text) {
+      const itemId = typeof ev.item_id === 'string' && ev.item_id ? ev.item_id : '';
+      const streamed = itemId ? (this.streamedCallee.get(itemId) ?? '') : (this.streamedCallee.get('_default') ?? '');
+      if (itemId) this.streamedCallee.delete(itemId);
+      else this.streamedCallee.delete('_default');
+      const raw = typeof ev.transcript === 'string' ? ev.transcript.trim() : '';
+      const text = raw.length >= streamed.trim().length ? raw : streamed.trim();
+      if (text && (!itemId || !this.recordedCalleeItemIds.has(itemId))) {
+        if (itemId) this.recordedCalleeItemIds.add(itemId);
         this.lastActivityMono = Date.now();
         this.addLine('callee', text);
+      }
+      return;
+    }
+
+    if ((type === 'conversation.item.completed' || type === 'conversation.item.created') && ev.item?.role === 'user') {
+      const itemId = typeof ev.item?.id === 'string' ? ev.item.id : '';
+      if (itemId && this.recordedCalleeItemIds.has(itemId)) return;
+      const contents = Array.isArray(ev.item?.content) ? ev.item.content : [];
+      const joined = contents
+        .map((c: any) => (typeof c?.transcript === 'string' ? c.transcript.trim() : ''))
+        .filter(Boolean)
+        .join(' ')
+        .trim();
+      if (joined) {
+        if (itemId) {
+          this.recordedCalleeItemIds.add(itemId);
+          this.streamedCallee.delete(itemId);
+        }
+        this.lastActivityMono = Date.now();
+        this.addLine('callee', joined);
       }
       return;
     }
@@ -1016,6 +1173,22 @@ export class PortalRealtimeBridge {
 
     if (name === 'hangup_call') {
       const reason = typeof args.reason === 'string' ? args.reason.trim() : 'AI 结束通话';
+      if (this.isPrematureHotlineHangup(reason)) {
+        this.earlyHangupRejects++;
+        this.addLine('system', `拦截过早挂断（第 ${this.earlyHangupRejects} 次）：尚未接通真人客服，引导继续转人工`);
+        this.sendToolOutput(callId, {
+          ok: false,
+          blocked: 'premature_hotline_hangup',
+          instruction: '现在很可能还是智能语音机器人，严禁过早挂断！请立刻简短清晰地说“请帮我转人工客服”，或根据语音提示调用 send_dtmf 按转人工数字键。只有在已经接通真人客服谈完核心诉求，或系统明确播报人工坐席已下班时才可挂断。',
+        });
+        this.sendToModel({
+          type: 'response.create',
+          response: {
+            instructions: '不要挂断电话！现在大概率仍是语音机器人。请立刻用简短清晰的中文说“请帮我转人工客服”，如果刚听到了按键提示请先调用 send_dtmf。',
+          },
+        });
+        return;
+      }
       this.addLine('system', `AI 请求挂断：${reason}`);
       this.hangupAfterAudio = true;
       this.sendToolOutput(callId, { ok: true, status: 'hanging_up' });
@@ -1111,6 +1284,45 @@ export class PortalRealtimeBridge {
     }
   }
 
+  private isPrematureHotlineHangup(reason: string): boolean {
+    if (!this.calleeFirst) return false;
+    if (this.earlyHangupRejects >= HOTLINE_MAX_EARLY_HANGUP_REJECTS) return false;
+    const elapsedSec = Math.max(0, Math.round((Date.now() - (this.answeredMono ?? this.startedMono)) / 1000));
+    if (elapsedSec >= HOTLINE_EARLY_HANGUP_WINDOW_SEC) return false;
+    if (HOTLINE_VALID_STOP_RE.test(reason)) return false;
+    const calleeText = this.transcript
+      .filter((item) => item.role === 'callee')
+      .map((item) => item.text)
+      .join(' ');
+    if (HOTLINE_VALID_STOP_RE.test(calleeText) || HOTLINE_HUMAN_OR_RESULT_RE.test(calleeText)) return false;
+    return true;
+  }
+
+  private emitProgress(progressLine: string): void {
+    if (!this.opts.onProgress) return;
+    try {
+      this.opts.onProgress(this.snapshot(), progressLine);
+    } catch { /* 进度回调出错不影响通话主循环 */ }
+  }
+
+  private emitHeartbeat(): void {
+    if (this.closed) return;
+    const snap = this.snapshot();
+    const timer = formatCallTimer(snap.durationSec);
+    if (this.state === 'dialing') {
+      const targetLabel = this.opts.plan.callee ?? this.opts.plan.restaurant ?? this.opts.plan.phone;
+      this.emitProgress(`拨号中 ${timer} · 等待 ${maskMobilePhones(targetLabel)} 接听`);
+      return;
+    }
+    if (this.state === 'active') {
+      const lastSpoken = [...this.transcript].reverse().find((item) => item.role === 'callee' || item.role === 'ai');
+      const tail = lastSpoken
+        ? `${lastSpoken.role === 'ai' ? 'AI' : '对方'}：${maskMobilePhones(lastSpoken.text).slice(0, 32)}`
+        : '等待对方语音…';
+      this.emitProgress(`通话中 ${timer} · ${tail}`);
+    }
+  }
+
   private addLine(role: PortalTranscriptItem['role'], text: string): void {
     const clean = text.trim();
     if (!clean) return;
@@ -1118,6 +1330,10 @@ export class PortalRealtimeBridge {
     const t = Math.max(0, Math.round((Date.now() - base) / 100) / 10);
     this.transcript.push({ t, role, text: clean });
     this.log(`[portal-call ${this.callId}] [${t.toFixed(1)}s] ${role}: ${clean}`);
+    const timer = formatCallTimer(t);
+    const phase = this.state === 'active' ? '通话中' : this.state === 'dialing' ? '拨号中' : '通话';
+    const tag = role === 'ai' ? 'AI' : role === 'callee' ? '对方' : '系统';
+    this.emitProgress(`${phase} ${timer} · ${tag}：${maskMobilePhones(clean).slice(0, 44)}`);
   }
 
   private sendToModel(payload: Record<string, unknown>): void {
@@ -1147,12 +1363,15 @@ export class PortalRealtimeBridge {
     this.cancelPendingGoodbye();
     if (this.pacerTimer) { clearInterval(this.pacerTimer); this.pacerTimer = undefined; }
     if (this.idleTimer) { clearInterval(this.idleTimer); this.idleTimer = undefined; }
+    if (this.heartbeatTimer) { clearInterval(this.heartbeatTimer); this.heartbeatTimer = undefined; }
     if (this.maxDurationTimer) { clearTimeout(this.maxDurationTimer); this.maxDurationTimer = undefined; }
     this.uplinkQueue.length = 0;
     this.uplinkFramer.clear();
 
     try { this.portalWs?.close(1000, reason); } catch { /* ignore */ }
     try { this.modelWs?.close(1000, reason); } catch { /* ignore */ }
+    const endTimer = formatCallTimer(this.snapshot().durationSec);
+    this.emitProgress(`通话已挂断（${endTimer}），正在生成纪要…`);
 
     this.finalizePromise = (async () => {
       if (this.opts.summarizeCall && this.transcript.some((item) => item.role === 'callee' || item.role === 'ai')) {
@@ -1167,6 +1386,7 @@ export class PortalRealtimeBridge {
       }
       this.persistArtifacts();
       this.finalized = true;
+      this.emitProgress(`通话纪要已生成（${endTimer}）`);
     })();
     return this.finalizePromise;
   }
@@ -1238,20 +1458,37 @@ export function readPersistedPortalCallResult(callsDir: string | undefined, call
   }
 }
 
-/** 进程内活跃 Portal 实时语音会话注册表（支持 poll 轮询、任务取消立即挂断与关闭清理）。 */
+const activeTaskBridges = new Map<string, PortalRealtimeBridge>();
+
+/** 进程内活跃 Portal 实时语音会话注册表（支持 poll 轮询、任务取消立即挂断与工作台实时字幕读取）。 */
 export class PortalRealtimeRegistry {
   private readonly sessions = new Map<string, PortalRealtimeBridge>();
+  private readonly callTaskIds = new Map<string, string>();
 
-  set(callId: string, bridge: PortalRealtimeBridge): void {
+  set(callId: string, bridge: PortalRealtimeBridge, taskId?: string): void {
     this.sessions.set(callId, bridge);
+    if (taskId) {
+      this.callTaskIds.set(callId, taskId);
+      activeTaskBridges.set(taskId, bridge);
+    }
   }
 
   get(callId: string): PortalRealtimeBridge | undefined {
     return this.sessions.get(callId);
   }
 
+  getLiveCall(callId: string, maxLines = 16): PortalCallLiveView | undefined {
+    return this.sessions.get(callId)?.liveSnapshot(maxLines);
+  }
+
   delete(callId: string): void {
+    const bridge = this.sessions.get(callId);
     this.sessions.delete(callId);
+    const taskId = this.callTaskIds.get(callId);
+    this.callTaskIds.delete(callId);
+    if (taskId && activeTaskBridges.get(taskId) === bridge) {
+      activeTaskBridges.delete(taskId);
+    }
   }
 
   async hangup(callId: string, reason = 'cancelled'): Promise<boolean> {
@@ -1260,16 +1497,29 @@ export class PortalRealtimeRegistry {
     try {
       await bridge.hangupAndClose(reason);
     } finally {
-      this.sessions.delete(callId);
+      this.delete(callId);
     }
     return true;
   }
 
   async closeAll(reason = 'shutdown'): Promise<void> {
     const entries = [...this.sessions.entries()];
-    this.sessions.clear();
+    for (const [callId] of entries) {
+      this.delete(callId);
+    }
     await Promise.all(entries.map(([, b]) => b.hangupAndClose(reason).catch(() => {})));
   }
+}
+
+export function getLivePortalCall(taskId?: string, callId?: string, maxLines = 16): PortalCallLiveView | undefined {
+  if (taskId) {
+    const byTask = activeTaskBridges.get(taskId);
+    if (byTask) return byTask.liveSnapshot(maxLines);
+  }
+  if (callId) {
+    return defaultPortalRealtimeRegistry.getLiveCall(callId, maxLines);
+  }
+  return undefined;
 }
 
 export const defaultPortalRealtimeRegistry = new PortalRealtimeRegistry();

@@ -160,7 +160,7 @@ export function formatTaskStepLine(task, {names, why, stateText, prompt}) {
   let progress = '';
   if (task.state === 'queued' || task.state === 'waiting_user') {
     progress = why[task.waitReason] || step || '';
-  } else if (task.state === 'running' || task.state === 'stopping' || task.state === 'routing') {
+  } else if (task.state === 'running' || task.state === 'stopping' || task.state === 'routing' || task.state === 'waiting_event') {
     const detail = typeof task.progress === 'string' ? task.progress.trim() : '';
     const hasStepInDetail = /第\s*\d+(?:\s*\/\s*\d+)?\s*步/.test(detail);
     const count = Number.isInteger(task.stepCount) && task.stepCount > 0 && !hasStepInDetail ? `第 ${task.stepCount} 步` : '';
@@ -421,13 +421,47 @@ export function createConversation({messages, inbox, inquiryDock, onOpenTask, on
     });
   }
 
+function liveCallFeedNode(liveCall) {
+  const wrap = element('section', 'live-call-feed');
+  wrap.setAttribute('aria-label', '实时通话字幕');
+  const head = element('div', 'live-call-head');
+  const badge = element('span', 'live-call-status');
+  badge.append(element('span', 'live-call-dot'), element('strong', '', liveCall.statusText || '通话中'));
+  const targetText = [liveCall.callee, liveCall.phone].filter(Boolean).join(' · ');
+  head.append(badge);
+  if (targetText) head.append(element('span', 'live-call-target', targetText));
+  if (Array.isArray(liveCall.dtmfSent) && liveCall.dtmfSent.length) {
+    head.append(element('span', 'live-call-dtmf', '已按键：' + liveCall.dtmfSent.join('、')));
+  }
+  const list = element('div', 'live-call-lines');
+  const lines = Array.isArray(liveCall.lines) ? liveCall.lines : [];
+  if (lines.length) {
+    for (const item of lines) {
+      const row = element('div', 'live-call-line role-' + (item.role || 'system'));
+      const tag = item.role === 'ai' ? 'AI' : item.role === 'callee' ? '对方' : '系统';
+      row.append(
+        element('span', 'live-call-clock', '[' + (item.clock || '00:00') + ']'),
+        element('span', 'live-call-role', tag + '：'),
+        element('span', 'live-call-text', item.text || ''),
+      );
+      list.append(row);
+    }
+  } else {
+    list.append(element('div', 'live-call-empty', liveCall.state === 'dialing' ? '正在拨号，等待对方接听…' : '已接通，等待对方开口…'));
+  }
+  wrap.append(head, list);
+  queueMicrotask(() => { list.scrollTop = list.scrollHeight; });
+  return wrap;
+}
+
   function showTask(row, entry, waiting, followUp) {
     const task = entry.task;
     const hasTask = entry.kind === 'task';
     const local = hasTask && !entry.imported && task.sessionId === sessionId && writable();
     const rich = task.state === 'done' && entry.messages?.findLast(m => m.taskId === task.id && m.nearbyCard);
+    const liveCall = !terminal.has(task.state) && task.liveCall ? task.liveCall : null;
     const prompt = task.waitPrompt;
-    const stateText = task.queuePosition ? '排队第 ' + task.queuePosition + ' 位' : status[task.state] || task.state;
+    const stateText = liveCall?.statusText || (task.queuePosition ? '排队第 ' + task.queuePosition + ' 位' : status[task.state] || task.state);
     const parts = row.parts;
     const send = scopedSend(sessionId);
     row.dataset.taskId = hasTask ? task.id : '';
@@ -447,10 +481,11 @@ export function createConversation({messages, inbox, inquiryDock, onOpenTask, on
       : delegated ? '这一步需要由管理员处理。'
       : pending ? prompt : '';
     const gallery = Array.isArray(task.evidenceGallery) ? task.evidenceGallery : [];
-    updateSlot(parts.body, JSON.stringify([rich, local, text, pending, task.pausedApp, task.pausedBarrier, task.visitedApps, task.remainingApps, followUp, gallery]), () => {
+    updateSlot(parts.body, JSON.stringify([rich, local, text, pending, task.pausedApp, task.pausedBarrier, task.visitedApps, task.remainingApps, followUp, gallery, liveCall]), () => {
       const nodes = [];
       if (followUp) nodes.push(element('p', 'task-followup', '已收到补充，是否采纳请核对结果。'));
       if (pending) nodes.push(contextChips(task));
+      if (liveCall) nodes.push(liveCallFeedNode(liveCall));
       if (rich) nodes.push(nearbyResult(rich, local && !rich.imported, send));
       else if (text) nodes.push(prose('task-result', text));
       if (gallery.length) nodes.push(evidenceGalleryNode(gallery));

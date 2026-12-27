@@ -465,7 +465,7 @@ async function load() {
     snapshot=data;fresh=true;lastSync=Date.now();document.body.inert=false;
     $('today-heading').textContent=new Intl.DateTimeFormat('zh-CN',{timeZone:TIME_ZONE,month:'long',day:'numeric',weekday:'long'}).format(new Date());
     const badges=new Map(updates.items.map(t=>[t.sessionId,'新结果']));
-    for(const t of data.system.activity)if(t.sessionId)badges.set(t.sessionId,status[t.state]||'处理中');
+    for(const t of data.system.activity)if(t.sessionId)badges.set(t.sessionId,t.liveCall?.statusText||status[t.state]||'处理中');
     for(const t of data.inbox)badges.set(t.sessionId,'待处理');
     showSessions(sessions.map(s=>({...s,badge:badges.get(s.id)})));
     $('open-phone').hidden=!data.capabilities.mobile||viewerRole==='guest'&&!viewer.perms.screen;
@@ -606,7 +606,7 @@ function renderSystem(){
     ['最近一次回传',last(s.result.last)],
   ];
   const activity=s.activity.map(a=>{
-    const label=esc(a.queuePosition?'排队第 '+a.queuePosition+' 位':status[a.state]||a.state);
+    const label=esc(a.liveCall?.statusText||(a.queuePosition?'排队第 '+a.queuePosition+' 位':status[a.state]||a.state));
     const stepBadge=Number.isInteger(a.stepCount)&&a.stepCount>0?'第 '+Number(a.stepCount)+' 步':'';
     const detail=[label,stepBadge,a.progress&&esc(a.progress),esc(a.source)].filter(Boolean).join(' · ');
     const nav=a.sessionId?'<button data-open-session="'+esc(a.sessionId)+'" data-task="'+(a.kind==='task'?esc(a.id):'')+'">进入对话</button>'

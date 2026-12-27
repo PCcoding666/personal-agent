@@ -561,6 +561,7 @@ export async function phoneCall(task: Task, cp: PhoneCheckpoint, answers: string
             env: opts.env,
             summarizeCall: opts.summarizeCall,
             createModelWs: opts.createRealtimeWs,
+            onProgress: (_snap, line) => tools.log(line),
             log: (msg) => tools.log(msg),
           });
           await preparedBridge.prepareModel();
@@ -596,7 +597,7 @@ export async function phoneCall(task: Task, cp: PhoneCheckpoint, answers: string
           tools.actions.commit(act.id, cp.callId);
           if (preparedBridge) {
             const registry = opts.realtimeRegistry ?? defaultPortalRealtimeRegistry;
-            registry.set(cp.callId, preparedBridge);
+            registry.set(cp.callId, preparedBridge, task.id);
             try {
               await preparedBridge.attachCall(cp.callId);
             } catch (wsErr) {
