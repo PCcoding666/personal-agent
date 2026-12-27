@@ -504,6 +504,12 @@ export class PortalCallWsClient {
     this.sendCommand({ type: 'ping', ts });
   }
 
+  /** 直接发送已对齐的 16 kHz PCM 二进制帧（供实时语音桥 20 ms 匀速队列使用）。 */
+  sendPcmFrame(frame: Buffer): void {
+    if (!frame.length) return;
+    this.sendRaw(0x2, frame);
+  }
+
   /**
    * 发送上行 AI 语音 PCM：若 sourceSampleRate 与 16 kHz 不同则先重采样，再按 20 ms（640 字节）切帧发送。
    * 返回本次实际发出的 640 字节帧数量。

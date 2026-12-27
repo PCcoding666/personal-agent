@@ -51,6 +51,13 @@ function legacyWaitReason(message: OutboundMessage): string | undefined {
   return message.type === 'text' && message.taskId ? LEGACY_WAIT_REMINDER.exec(message.text)?.[1] : undefined;
 }
 
+const STALE_USER_WAIT_MS = 24 * 60 * 60 * 1000;
+
+export interface ClosedExpiredWait {
+  taskId: string;
+  reason: 'stale_waiting_user' | 'booking_window_ended';
+}
+
 function bookingWindowEnded(task: Task, args: Pick<MobileRequest, 'scenario' | 'goal' | 'bookingTarget'> | undefined, now: Date): boolean {
   if (task.kind !== 'mobile_task' || args?.scenario === 'taobao_water') return false;
   try {
@@ -81,7 +88,7 @@ function changedScenarioWait(checkpoint: Record<string, unknown>): Extract<Worke
 
 type MobileWait = 'mobile_busy' | 'mobile_paused' | 'mobile_user_wait' | 'mobile_queue' | 'worker_capacity';
 
-function usesMobileNow(task?: Task): boolean {
+export function usesMobileNow(task?: Task): boolean {
   if (!task) return false;
   if (task.kind === 'mobile_task') return true;
   if (task.kind !== 'orchestrate') return false;
@@ -191,7 +198,7 @@ export class ControlService {
         mobileVision:this.config.mobile.vision===true,
         computerEnabled:!guest&&this.config.computer.enabled,...(guest?{allowedMobileApps:guest.perms.apps}:{}),
         ...this.health.snapshotForRouter({mobileEnabled:this.config.mobile.enabled,computerEnabled:!guest&&this.config.computer.enabled,guestApps:guest?.perms.apps}),
-        activeMobileTasks:[...this.running].map(id=>this.store.getTask(id)!).filter(t=>t.kind==='mobile_task').map(t=>ownTask(t.id)?{id:t.id,title:t.title,state:t.state}:{id:'other',title:'其他人的手机任务',state:t.state})}),
+        activeMobileTasks:[...this.running].map(id=>this.store.getTask(id)).filter((t): t is Task => usesMobileNow(t)).map(t=>ownTask(t.id)?{id:t.id,title:t.title,state:t.state}:{id:'other',title:'其他人的手机任务',state:t.state})}),
       recentRegistrationPage: () => {
         if (!event || event.kind !== 'dm' || !sameBinding) return undefined;
         const row = this.store.db.prepare(`SELECT t.result FROM tasks t JOIN task_inbox i ON i.task_id=t.id
@@ -466,6 +473,45 @@ export class ControlService {
     return closed;
   }
 
+  /**
+   * 非审批类 waiting_user 任务（人工接管 / 验证 / 提问等）自动归档结案：
+   * 超过 24 小时未处理，或已命中 bookingWindowEnded() 时软关闭为终态，
+   * 完整保留历史消息、轨迹与检查点，不再无限挂占首页「待我处理」。
+   */
+  async closeExpiredUserWaits(): Promise<ClosedExpiredWait[]> {
+    const now = this.now();
+    const closed: ClosedExpiredWait[] = [];
+    const dispatchOwners = new Set<string>();
+    for (const task of this.store.activeTasks()) {
+      if (task.state !== 'waiting_user') continue;
+      if (task.waitingFor?.startsWith('approval:')) continue;
+      const checkpoint = task.checkpoint as {
+        args?: Pick<MobileRequest, 'scenario' | 'goal' | 'bookingTarget'>;
+      } | undefined;
+      const windowEnded = bookingWindowEnded(task, checkpoint?.args, now);
+      const sinceIso = task.lastProgressAt || task.updatedAt || task.createdAt;
+      const waitedMs = now.getTime() - Date.parse(sinceIso);
+      const stale = Number.isFinite(waitedMs) && waitedMs >= STALE_USER_WAIT_MS;
+      if (!windowEnded && !stale) continue;
+      const reason: ClosedExpiredWait['reason'] = windowEnded ? 'booking_window_ended' : 'stale_waiting_user';
+      const traceId = this.trace.lookup(`task:${task.id}`);
+      if (traceId) this.trace.finishWait(traceId, 'cancelled', windowEnded ? 'booking_window_ended' : 'wait_expired');
+      const result = windowEnded
+        ? '目标时间窗已过，等待处理已自动归档关闭。'
+        : '超过 24 小时未处理，等待已自动归档关闭。';
+      this.store.updateTask(task.id, { state: 'cancelled', waitingFor: undefined, wakeAt: undefined, result }, true);
+      this.store.unsubscribeTask(task.id);
+      if (task.kind === 'mobile_task' || task.kind === 'orchestrate') {
+        await this.profiles.taskCancelled(task.id);
+        dispatchOwners.add(task.ownerId);
+      }
+      this.log(`等待过期自动归档（${reason}）：关闭任务 ${task.id}`);
+      closed.push({ taskId: task.id, reason });
+    }
+    for (const ownerId of dispatchOwners) this.dispatchQueued(ownerId);
+    return closed;
+  }
+
   /** 重启后补处理状态为 new 的事件。 */
   async recover(): Promise<void> {
     // 重启后没有 agent worker 还活着：崩溃时持有的 workspace 操作权不能永久锁死目录。
@@ -474,6 +520,7 @@ export class ControlService {
     const events = this.store.pendingEvents();
     const recoverEvents = async () => {
       await this.closeExpiredApprovals();
+      await this.closeExpiredUserWaits();
       for (const ev of events) {
         // A stale chat that never made it through routing must not silently start
         // a new real-world action on a later restart. Preserve it in the conversation.
@@ -619,6 +666,7 @@ export class ControlService {
     const router = this.ctx.router;
     if (!router) throw new Error('Router 未注册');
     await this.closeExpiredApprovals(); // 先清掉等过期审批的死任务，Router 看到的都是还能推进的任务
+    await this.closeExpiredUserWaits();
     const traceId=ev.kind === 'dm' ? this.trace.id(`event:${ev.id}`) : undefined;
     if (traceId && reqId) this.trace.link(`request:${reqId}`, traceId);
     const routeSpan=traceId ? this.trace.start(traceId,'route','execution',undefined,reqId) : undefined;
@@ -1307,7 +1355,13 @@ export class ControlService {
         const traceId=this.trace.lookup(`task:${task.id}`);
         const span=traceId ? this.trace.start(traceId,'approval_policy','execution',undefined,requestId) : undefined;
         const writeQueue=false; // ticket taking no longer needs a separate approval
-        const phoneBackend = (content as { backend?: string } | undefined)?.backend ?? this.config.phone.backend;
+        const phoneBackend = (content as { backend?: string } | undefined)?.backend
+          ?? this.config.phone.backend
+          ?? (this.config.phone.deviceType === 'android' && this.config.phone.portalUrl
+            ? 'portal-call'
+            : this.config.phone.deviceType === 'iphone'
+              ? 'ai-caller'
+              : undefined);
         const isRealPhoneGateway = phoneBackend === 'ai-caller' || phoneBackend === 'portal-call';
         const allowed=!!this.config.approval?.auto && !writeQueue && !(kind==='phone_call' && (isRealPhoneGateway || ((content as any)?.dialer ?? this.config.phone.dialer ?? 'mock')!=='mock'));
         if(span) this.trace.end(span,allowed?'success':'waiting_user',allowed?'read_or_configured_auto':'explicit_approval_required');
@@ -1449,11 +1503,12 @@ export class ControlService {
       : {nearbyScope:origin.binding ?? '', deliveryId:`pa-nearby-${task.id}-result`};
     const result: OutboundMessage = {type:'text', taskId:task.id, requestId:task.requestId, text:summary, nearbyCard:card, data};
     const queued = [result];
+    let parent = 0;
     this.store.db.exec('BEGIN IMMEDIATE');
     try {
       this.store.updateTask(task.id, {state:'done', result:summary, checkpoint:undefined}, true);
       this.store.unsubscribeTask(task.id);
-      const parent = this.recordMessage(task.ownerId, result);
+      parent = this.recordMessage(task.ownerId, result);
       if (!local) {
         const index = Math.min(2, card.candidates.length);
         const hint: OutboundMessage = {type:'text', taskId:task.id, requestId:task.requestId,
@@ -1468,8 +1523,28 @@ export class ControlService {
       throw error;
     }
     for (const message of queued) this.publishMessage(task.ownerId, message);
+    if (local) {
+      this.deliverLocalMessage(parent, result);
+      return true;
+    }
     await this.flushMessages();
     return true;
+  }
+
+  private deliverLocalMessage(messageId: number, msg: OutboundMessage): void {
+    const traceId = this.trace.lookup(`message:${messageId}`);
+    const span = traceId ? this.trace.start(traceId, 'result_send', 'execution', undefined, msg.requestId) : undefined;
+    if (span) this.trace.end(span, 'success', 'channel_accepted');
+    if (msg.nearbyCard) this.store.acceptNearbyCard(messageId);
+    else {
+      this.store.markMessage(messageId, true);
+      if (msg.waitReminder && msg.taskId) {
+        const deliveredAt = this.now();
+        for (const fn of this.waitReminderListeners) {
+          try { fn(msg.taskId, deliveredAt); } catch { /* 节流订阅出错不影响投递 */ }
+        }
+      }
+    }
   }
 
   // ---------------- 消息发送（先落库，后发送，失败可重试） ----------------
@@ -1500,8 +1575,12 @@ export class ControlService {
       await this.flushMessages();
       return;
     }
-    this.recordMessage(ownerId, msg, requestTraceId, requestEventId);
+    const messageId = this.recordMessage(ownerId, msg, requestTraceId, requestEventId);
     this.publishMessage(ownerId, msg);
+    if (msg.data?.localOnly) {
+      this.deliverLocalMessage(messageId, msg);
+      return;
+    }
     await this.flushMessages();
   }
 

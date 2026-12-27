@@ -2,12 +2,14 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import type { MobileOptions } from '../mobile/runtime.ts';
 import { KNOWN_APPS, probePhoneSnapshot, type InstalledAppInfo, type PhoneHealthSnapshot } from '../mobile/phone-health.ts';
+import { usesPortalVirtualDisplay } from '../mobile/transport.ts';
 import type { Clock } from './store.ts';
 
 export interface RouterPhoneHealth {
   online: boolean | 'unknown';
   portal?: 'ok' | 'unreachable';
   portalReason?: string;
+  portalVirtualDisplay?: 'ok' | 'unavailable';
   accessibility?: 'on' | 'off' | 'crashed';
   adb?: 'ok' | 'unreachable' | 'not_configured';
   checkedAt?: string;
@@ -127,7 +129,15 @@ export class RuntimeHealthCache {
     const snapshot = await this.probeLive(config, opts);
     const reason = this.phoneOfflineReason();
     if (reason) return reason;
-    if (config.virtualDisplay && snapshot.adb !== 'ok') return '后台虚拟屏所需的 ADB 未连接，请检查手机调试连接。';
+    if (config.virtualDisplay) {
+      if (usesPortalVirtualDisplay(config)) {
+        if (snapshot.portalVirtualDisplay && snapshot.portalVirtualDisplay !== 'ok') {
+          return 'Portal 后台虚拟屏底座未就绪，请检查手机上的 Mobilerun Portal 服务状态。';
+        }
+      } else if (snapshot.adb !== 'ok') {
+        return '后台虚拟屏所需的 ADB 未连接，请检查手机调试连接。';
+      }
+    }
   }
 
   /**
@@ -264,6 +274,7 @@ export class RuntimeHealthCache {
           online,
           portal: this.phone.portal,
           ...(this.phone.portalReason ? { portalReason: this.phone.portalReason } : {}),
+          ...(this.phone.portalVirtualDisplay ? { portalVirtualDisplay: this.phone.portalVirtualDisplay } : {}),
           ...(this.phone.accessibility ? { accessibility: this.phone.accessibility } : {}),
           adb: this.phone.adb,
           checkedAt: this.phone.checkedAt,

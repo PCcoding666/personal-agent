@@ -16,6 +16,7 @@ import { runnersPlugin } from './plugins/runners/index.ts';
 import { builtinWorkerPlugin } from './plugins/workers/builtin.ts';
 import type { OrchestratePlanner } from './plugins/workers/orchestrate.ts';
 import type { PublicLookup } from './plugins/workers/public-lookup.ts';
+import { defaultPortalRealtimeRegistry, type PortalCallSummarizer } from './plugins/workers/portal-realtime.ts';
 import { qwenRunnerPlugin } from './plugins/runners/qwen.ts';
 import { Computer, type ComputerLike } from './computer/remote.ts';
 
@@ -121,7 +122,36 @@ export async function createApp(config: AppConfig, opts: { plugins?: Plugin[]; n
           });
         }) satisfies PublicLookup,
       } : {}),
-      phone: config.phone,
+      phone: {
+        ...config.phone,
+        callsDir: config.phone.callsDir ?? (config.dbPath === ':memory:' ? undefined : join(dirname(resolve(config.dbPath)), 'calls')),
+        summarizeCall: (async (plan, transcript) => {
+          const modelName = config.router.provider === 'auto' ? 'dashscope' : config.router.provider;
+          const model = ctx.models.get(modelName) ?? ctx.models.get('dashscope') ?? ctx.models.get('deepseek');
+          if (!model || !transcript.length) return null;
+          const lines = transcript.map((x) => `[${x.t.toFixed(1)}s] ${x.role}: ${x.text}`).join('\n');
+          const raw = await model.chat(
+            config.router.model,
+            [
+              {
+                role: 'system',
+                content: '请根据通话逐句记录输出严格 JSON：{"summary":"一句话核心结论","outcome":"结果分类","conditions":"违约金/合约/验证码等限制条件（无则空字符串）","key_facts":["核实到的关键事实"],"next_step":"给机主的明确下一步"}。只依据对话原话，严禁编造数字或承诺。',
+              },
+              { role: 'user', content: JSON.stringify({ plan, transcript: lines }) },
+            ],
+            { json: true, timeoutMs: 25_000, noThinking: true },
+          );
+          const parsed = JSON.parse(raw) as Record<string, unknown>;
+          if (typeof parsed?.summary !== 'string' || !parsed.summary.trim()) return null;
+          return {
+            summary: parsed.summary.trim(),
+            outcome: typeof parsed.outcome === 'string' && parsed.outcome.trim() ? parsed.outcome.trim() : undefined,
+            conditions: typeof parsed.conditions === 'string' && parsed.conditions.trim() ? parsed.conditions.trim() : undefined,
+            key_facts: Array.isArray(parsed.key_facts) ? parsed.key_facts.filter((v): v is string => typeof v === 'string' && v.trim().length > 0) : undefined,
+            next_step: typeof parsed.next_step === 'string' && parsed.next_step.trim() ? parsed.next_step.trim() : undefined,
+          };
+        }) satisfies PortalCallSummarizer,
+      },
       mobile: { ...config.mobile, model: config.mobile.model || config.worker.model },
       ...(computer ? { computer: { computer, workbenchUrl: () => (workbench.url ? `${workbench.url}/computer` : undefined) } } : {}),
       orchestratePlanner,
@@ -192,6 +222,7 @@ export async function createApp(config: AppConfig, opts: { plugins?: Plugin[]; n
     async close() {
       await control.idle();
       await control.cases.idle();
+      await defaultPortalRealtimeRegistry.closeAll('app_close');
       control.closeLiveTimers();
       computer?.close();
       await ctx.dispose();

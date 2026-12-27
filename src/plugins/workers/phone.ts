@@ -10,6 +10,16 @@ import {
   resolvePortalToken,
   type PortalCallStatus,
 } from './portal-call.ts';
+import {
+  PortalRealtimeBridge,
+  defaultPortalRealtimeRegistry,
+  formatPortalCallOutcome,
+  readPersistedPortalCallResult,
+  type PortalCallSummarizer,
+  type PortalRealtimeConfig,
+  type PortalRealtimeRegistry,
+  type RealtimeWsLike,
+} from './portal-realtime.ts';
 
 export type PhoneBackend = 'voice-bot' | 'ai-caller' | 'portal-call';
 
@@ -19,12 +29,24 @@ export interface PhoneOptions {
   deviceType?: 'android' | 'iphone'; // 可选：未显式指定 backend 时，android+portalUrl 走 portal-call，iphone 走 ai-caller
   dialer?: string; // voice-bot 线路：mock / redmi / sip；留空用服务端默认
   device?: string; // ai-caller 已配对手机的蓝牙地址或名称；留空自动选唯一已连接/已配对手机
-  voice?: string; // ai-caller 可选 AI 音色
+  voice?: string; // ai-caller / portal-call 可选 AI 音色
   portalUrl?: string; // portal-call 专用地址（如 http://127.0.0.1:8080）；留空回落到 baseUrl
   portalToken?: string; // portal-call Bearer Token
   portalTokenFile?: string; // portal-call Token 文件路径
   portalTokenEnv?: string; // portal-call Token 环境变量名（默认 MOBILERUN_DEVICE_TOKEN）
   silent?: boolean; // portal-call 听筒/麦克风静音接管（默认 true）
+  /** portal-call 实时语音对话大脑配置（默认启用阿里百炼 Qwen Realtime；设 enabled: false 仅做纯信令拨号） */
+  realtime?: PortalRealtimeConfig;
+  /** 通话录音、逐句转写与摘要落盘目录（portal-call 默认 data/calls） */
+  callsDir?: string;
+  /** 可选通话摘要生成器（测试或注入 PA 模型） */
+  summarizeCall?: PortalCallSummarizer;
+  /** 测试注入用：替换实时语音 WS 连接工厂 */
+  createRealtimeWs?: (url: string, headers: Record<string, string>) => RealtimeWsLike;
+  /** 测试注入用：替换进程内实时语音会话注册表 */
+  realtimeRegistry?: PortalRealtimeRegistry;
+  /** 测试注入用：自定义环境变量映射 */
+  env?: NodeJS.ProcessEnv;
   pollSec: number;
   maxMinutes: number; // 超过这个时间还没结果就放弃
   fetch?: typeof fetch;
@@ -48,6 +70,12 @@ export interface PhonePlan {
   extra?: string;
   callee?: string;
   context?: string;
+  /** 机主明确在审批卡上确认的受限办理边界（未填写时严格默认只问不办） */
+  authorize?: string;
+  /** 是否等待对方先开口（如 10010 语音导航；留空按号码/客服名称自动判断） */
+  calleeFirst?: boolean;
+  /** 可选语音导航按键提示（如 { 人工: '0' }） */
+  menuHints?: Record<string, string>;
   mode: 'inquire';
 }
 
@@ -75,7 +103,7 @@ export interface AiCallerTranscriptEvent {
 }
 
 const PHONE_RE = /^\+?\d{3,15}$/;
-const PHONE_IN_TEXT = /\+?\d[\d\s-]{6,}\d/;
+const PHONE_IN_TEXT = /(?<!\d)(?:100\d{2}|95\d{3,4}|123\d{2}|\+?\d[\d\s-]{6,}\d)(?!\d)/;
 const AI_CALLER_LIVE_STATES = new Set(['dialing', 'answering', 'starting', 'active', 'ending']);
 const AI_CALLER_RETRY_CODES = new Set(['line_busy', 'line_recovering', 'device_recovering']);
 // 这些 503 均在拨号前由 ai-caller 预检拦截，确定尚未发出真实呼叫，可安全标记失败而非 unknown。
@@ -120,14 +148,26 @@ export function buildPlan(args: Record<string, any>): { plan?: PhonePlan; missin
       extra: args.extra || undefined,
       callee: args.callee || undefined,
       context: args.context || undefined,
-      mode: 'inquire', // 只问不订：真下单需要服务端开 ALLOW_BOOK，当前不开放
+      authorize: typeof args.authorize === 'string' && args.authorize.trim() ? args.authorize.trim() : undefined,
+      calleeFirst: typeof args.calleeFirst === 'boolean' ? args.calleeFirst : undefined,
+      menuHints: args.menuHints && typeof args.menuHints === 'object' && !Array.isArray(args.menuHints)
+        ? Object.fromEntries(
+            Object.entries(args.menuHints as Record<string, unknown>)
+              .filter(([, v]) => typeof v === 'string' && v.trim().length > 0)
+              .map(([k, v]) => [k, String(v).trim()]),
+          )
+        : undefined,
+      mode: 'inquire', // 默认只问不订：真下单或受限办理仅在审批卡显式展示 authorize 边界后由机主批准
     },
   };
 }
 
 export function describePlan(p: PhonePlan): string {
   if (p.restaurant) return `给「${p.restaurant}」（${p.phone}）打电话，问${p.date ?? '今天'} ${p.time ?? '18:00'} ${p.party_size ?? 2} 位有没有位子${p.extra ? `（${p.extra}）` : ''}。只问不订。`;
-  return `给${p.callee ? `「${p.callee}」` : ''}${p.phone} 打电话：${p.goal}${p.context ? `（已知：${p.context}）` : ''}。只问不办。`;
+  const boundary = p.authorize
+    ? `授权边界：${p.authorize}（遇短信验证码、服务密码或任何超界条件立即暂停记录交回机主）。`
+    : '只问不办。';
+  return `给${p.callee ? `「${p.callee}」` : ''}${p.phone} 打电话：${p.goal}${p.context ? `（已知：${p.context}）` : ''}。${boundary}`;
 }
 
 /** 把通用电话计划转换为 ai-caller 的任务结构（严格保持只问不订、不泄露隐私与如实说明 AI 身份）。 */
@@ -197,8 +237,9 @@ const FAIL_HINT: Record<string, string> = {
   dialer_unavailable: '所选线路没有配置。',
   timeout: '通话超时。',
   line_error: '线路脚本异常。',
-  ai_provider_not_configured: 'ai-caller 未配置语音模型密钥（OPENAI_API_KEY 或 DASHSCOPE_API_KEY）。',
-  ai_model_unavailable: 'ai-caller 语音模型暂不可用，请检查网络与模型凭据。',
+  ai_provider_not_configured: '未配置语音模型密钥（PA_REALTIME_API_KEY / 标准 DASHSCOPE_API_KEY 或 OPENAI_API_KEY），已阻止拨号。',
+  token_plan_key_unsupported: '当前百炼密钥为 Token Plan（sk-sp-），不支持 Realtime 实时语音 WebSocket；请在 .env 中配置标准百炼密钥 PA_REALTIME_API_KEY，已阻止拨号。',
+  ai_model_unavailable: '实时语音模型暂不可用，请检查网络与模型凭据。',
   device_not_found: 'ai-caller 未找到已配对的目标手机。',
   device_not_ready: '手机蓝牙免提（HFP）未就绪，请检查手机蓝牙连接。',
   phone_disconnected: '通话期间手机蓝牙已断开。',
@@ -358,17 +399,41 @@ async function pollPortalCall(
   opts: PhoneOptions,
   client: PortalCallHttpClient,
 ): Promise<WorkerOutcome> {
+  const registry = opts.realtimeRegistry ?? defaultPortalRealtimeRegistry;
+  const bridge = cp.callId ? registry.get(cp.callId) : undefined;
+  const now = tools.now().getTime();
+
+  if (bridge?.isFinished) {
+    await bridge.waitUntilFinalized();
+    const snap = bridge.snapshot();
+    registry.delete(cp.callId!);
+    if (snap.state === 'failed' && !snap.transcript.some((item) => item.role === 'callee' || item.role === 'ai')) {
+      return { status: 'failed', error: snap.error ?? 'Portal 实时语音通话异常中断。' };
+    }
+    return { status: 'done', summary: formatPortalCallOutcome(snap) };
+  }
+
   let st: PortalCallStatus | undefined;
   try {
     st = await client.getStatus();
   } catch (err) {
     tools.log(`查 Portal 通话状态失败：${(err as Error).message}`);
   }
-  const now = tools.now().getTime();
   const active = st?.activeCall ?? null;
   const sameCall = active && active.callId === cp.callId;
 
   if (st && (!sameCall || active.state === 'ended')) {
+    if (bridge) {
+      await bridge.hangupAndClose('status_ended');
+      await bridge.waitUntilFinalized();
+      const snap = bridge.snapshot();
+      registry.delete(cp.callId!);
+      return { status: 'done', summary: formatPortalCallOutcome(snap) };
+    }
+    const persisted = cp.callId ? readPersistedPortalCallResult(opts.callsDir, cp.callId) : undefined;
+    if (persisted) {
+      return { status: 'done', summary: persisted };
+    }
     const started = cp.startedAt ? new Date(cp.startedAt).getTime() : now;
     const durationSec = Math.max(0, Math.round((now - started) / 1000));
     return {
@@ -379,22 +444,60 @@ async function pollPortalCall(
 
   const state = sameCall ? active.state : '';
   if (state && !PORTAL_CALL_LIVE_STATES.has(state)) {
+    if (bridge) {
+      await bridge.hangupAndClose(`state_${state}`);
+      registry.delete(cp.callId!);
+    }
     return { status: 'failed', error: `Portal 通话异常结束（状态 ${state}）。` };
   }
 
   const started = cp.startedAt ? new Date(cp.startedAt).getTime() : now;
   if (now - started > opts.maxMinutes * 60_000) {
+    if (bridge) {
+      await bridge.hangupAndClose('timeout');
+      registry.delete(cp.callId!);
+    }
     try { await client.hangup(cp.callId); } catch { /* ignore */ }
     return {
       status: 'failed',
       error: `电话 ${cp.callId} 超过 ${opts.maxMinutes} 分钟仍无结果（状态 ${state || '未知'}），已尝试挂断并停止等待。`,
     };
   }
+  const snap = bridge?.snapshot();
+  const turnsNote = snap && snap.transcript.length > 0 ? ` · 已记录 ${snap.transcript.length} 条对话` : '';
   return {
     status: 'waiting_event',
     checkpoint: cp,
     wakeAt: new Date(now + opts.pollSec * 1000).toISOString(),
-    note: `Portal 通话进行中：${state || '未知'}`,
+    note: `Portal 通话进行中：${state || snap?.state || '未知'}${turnsNote}`,
+  };
+}
+
+/** 取消正在进行的电话任务：立即停掉 Portal 实时语音桥并向手机发起挂断。 */
+export async function cancelPhoneCall(
+  _task: Pick<Task, 'id'>,
+  cp: PhoneCheckpoint | undefined,
+  opts: PhoneOptions,
+): Promise<{ confirmed: boolean; note: string } | undefined> {
+  const backend = resolvePhoneBackend(opts);
+  if (backend !== 'portal-call' || !cp?.callId) return undefined;
+  const registry = opts.realtimeRegistry ?? defaultPortalRealtimeRegistry;
+  const stoppedBridge = await registry.hangup(cp.callId, 'user_cancelled');
+  const portalUrl = (opts.portalUrl ?? opts.baseUrl).replace(/\/+$/, '');
+  const token = resolvePortalToken(opts);
+  let hungUpHttp = false;
+  if (!stoppedBridge && token) {
+    try {
+      const client = new PortalCallHttpClient({ baseUrl: portalUrl, token });
+      await client.hangup(cp.callId);
+      hungUpHttp = true;
+    } catch {
+      /* 通话可能已自然结束 */
+    }
+  }
+  return {
+    confirmed: stoppedBridge || hungUpHttp,
+    note: stoppedBridge || hungUpHttp ? `已挂断 Portal 通话（${cp.callId}）。` : `已尝试停止 Portal 通话（${cp.callId}），请核对手机通话状态。`,
   };
 }
 
@@ -432,6 +535,11 @@ export async function phoneCall(task: Task, cp: PhoneCheckpoint, answers: string
   // 3. 发起（登记操作，重启后不重拨）
   if (!cp.callId) {
     let aiCallerDevice: AiCallerDevice | undefined;
+    let preparedBridge: PortalRealtimeBridge | undefined;
+    const portalBaseUrl = (opts.portalUrl ?? base).replace(/\/+$/, '');
+    const portalToken = backend === 'portal-call' ? resolvePortalToken(opts) : '';
+    const usePortalRealtime = backend === 'portal-call' && opts.realtime?.enabled !== false;
+
     if (backend === 'ai-caller') {
       const ready = await ensureAiCallerDeviceReady(f, base, opts.device);
       if (!ready.device) return { status: 'failed', error: ready.error ?? FAIL_HINT.device_not_ready };
@@ -440,25 +548,67 @@ export async function phoneCall(task: Task, cp: PhoneCheckpoint, answers: string
     if (backend === 'portal-call') {
       const ready = await ensurePortalCallReady(portalClient!);
       if (!ready.status) return { status: 'failed', error: ready.error ?? FAIL_HINT.default_dialer_required };
+      if (usePortalRealtime) {
+        try {
+          preparedBridge = new PortalRealtimeBridge({
+            portalUrl: portalBaseUrl,
+            portalToken,
+            plan,
+            realtime: opts.realtime,
+            voice: opts.voice,
+            maxMinutes: opts.maxMinutes,
+            callsDir: opts.callsDir,
+            env: opts.env,
+            summarizeCall: opts.summarizeCall,
+            createModelWs: opts.createRealtimeWs,
+            onProgress: (_snap, line) => tools.log(line),
+            log: (msg) => tools.log(msg),
+          });
+          await preparedBridge.prepareModel();
+        } catch (err) {
+          preparedBridge?.abortPrepared();
+          if (err instanceof PortalCallError) {
+            return { status: 'failed', error: FAIL_HINT[err.code] ?? err.message };
+          }
+          return { status: 'failed', error: `实时语音模型预连接失败（未拨号）：${(err as Error).message}` };
+        }
+      }
     }
 
     const act = tools.actions.prepare('phone_call', cp.approvalId!, plan);
     cp.actionId = act.id;
-    if (act.state === 'committed' && act.result) cp.callId = act.result;
-    else if (act.state === 'unknown') return { status: 'failed', outcome: 'unknown', traceStatus: 'incomplete', error: '上次拨号结果不明。请先核对通话记录，不会再次拨打。' };
-    else {
+    if (act.state === 'committed' && act.result) {
+      preparedBridge?.abortPrepared();
+      cp.callId = act.result;
+    } else if (act.state === 'unknown') {
+      preparedBridge?.abortPrepared();
+      return { status: 'failed', outcome: 'unknown', traceStatus: 'incomplete', error: '上次拨号结果不明。请先核对通话记录，不会再次拨打。' };
+    } else {
       tools.actions.markUnknown(act.id);
       if (backend === 'portal-call') {
         try {
           const placed = await portalClient!.place(plan.phone, opts.silent ?? true);
           if (!placed?.callId) {
+            preparedBridge?.abortPrepared();
             return { status: 'failed', outcome: 'unknown', traceStatus: 'incomplete', error: 'Portal 拨号回执缺少 callId。请先核对通话记录，不会再次拨打。' };
           }
           cp.callId = String(placed.callId);
           cp.startedAt = tools.now().toISOString();
           tools.actions.commit(act.id, cp.callId);
-          await tools.notify(`在打了：${describePlan(plan)}（线路 Portal 单 APK · ${opts.silent === false ? '常规音频' : '静默接管'}）`);
+          if (preparedBridge) {
+            const registry = opts.realtimeRegistry ?? defaultPortalRealtimeRegistry;
+            registry.set(cp.callId, preparedBridge, task.id);
+            try {
+              await preparedBridge.attachCall(cp.callId);
+            } catch (wsErr) {
+              registry.delete(cp.callId);
+              return { status: 'failed', error: `已尝试拨号但无法接通手机音频流（已自动挂断）：${(wsErr as Error).message}` };
+            }
+          }
+          const voiceTag = preparedBridge ? ` · 实时语音 ${preparedBridge.config.model}` : '';
+          await tools.notify(`在打了：${describePlan(plan)}（线路 Portal 单 APK · ${opts.silent === false ? '常规音频' : '静默接管'}${voiceTag}）`);
         } catch (err) {
+          preparedBridge?.abortPrepared();
           if (err instanceof PortalCallError) {
             if (err.statusCode === 409 && err.code === 'call_already_active') {
               tools.actions.fail(act.id, err.code);

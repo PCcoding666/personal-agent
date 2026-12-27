@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import type { Plugin, StopReceipt, WorkerRuntime, WorkerTools } from '../../core/plugin.ts';
 import type { InboundEvent, Task, WorkerOutcome } from '../../core/types.ts';
 import { publicLookupTask, type PublicLookup } from './public-lookup.ts';
-import { phoneCall, type PhoneOptions } from './phone.ts';
+import { cancelPhoneCall, phoneCall, type PhoneOptions } from './phone.ts';
 import { mobileTask } from './mobile.ts';
 import type { MobileOptions } from '../../mobile/runtime.ts';
 import { cancelComputerTask, checkComputerStop, computerTask, type ComputerWorkerOptions } from './computer.ts';
@@ -95,8 +95,9 @@ export class BuiltinWorker implements WorkerRuntime {
   }
 
   async cancel(task: Task): Promise<StopReceipt | undefined> {
+    if (task.kind === 'phone_call' && this.opts.phone) return cancelPhoneCall(task, task.checkpoint as any, this.opts.phone);
     if (task.kind === 'computer_task' && this.opts.computer) return cancelComputerTask(task, task.checkpoint as any, this.opts.computer);
-    if (task.kind === 'orchestrate') return cancelOrchestrateTask(task, task.checkpoint as any, { computer: this.opts.computer });
+    if (task.kind === 'orchestrate') return cancelOrchestrateTask(task, task.checkpoint as any, { computer: this.opts.computer, phone: this.opts.phone });
     return undefined;
   }
 

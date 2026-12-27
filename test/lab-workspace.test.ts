@@ -322,3 +322,69 @@ test('running tasks surface sanitized semantic progress and step count, and hide
     assert.deepEqual(f.app.control.taskProgressLogs(taskId), []);
   } finally { allowFinish.release(); }
 });
+
+test('non-web inbox items expose canDismiss and admin can soft-cancel via /api/lab/inbox/cancel while preserving history', async t => {
+  const f = await fixture(t);
+  const home = await f.session();
+  const owner = f.app.config.owner.id;
+
+  // 1. Weixin-origin waiting_user task.
+  const wxEv = f.app.store.insertEvent({
+    kind: 'dm', source: 'weixin', externalId: 'wx-zombie-1', ownerId: owner, senderId: owner, text: '微信里查海底捞排队',
+  })!;
+  const wxTask = f.app.store.createTask(owner, '微信查海底捞排队', 'mobile_task', 'dm');
+  f.app.store.enqueueForTask(wxTask.id, wxEv.id);
+  f.app.store.setEventStatus(wxEv.id, 'delivered', wxTask.id);
+  f.app.store.updateTask(wxTask.id, {
+    state: 'waiting_user',
+    waitingFor: 'question',
+    checkpoint: { waitReason: 'human_verification', waitPrompt: '请完成验证', keepMe: 'wx-cp' },
+  }, true);
+  const wxTrace = f.app.control.trace.id(`task:${wxTask.id}`);
+  f.app.control.trace.start(wxTrace, 'answer_wait', 'user_wait');
+
+  // 2. Deleted lab session waiting_user task.
+  const ghostEv = f.app.store.insertEvent({
+    kind: 'dm', source: 'lab:deleted-session-0001', externalId: 'ghost-1', ownerId: owner, senderId: owner, text: '旧会话任务',
+  })!;
+  const ghostTask = f.app.store.createTask(owner, '已删会话的待办', 'generic', 'dm');
+  f.app.store.enqueueForTask(ghostTask.id, ghostEv.id);
+  f.app.store.setEventStatus(ghostEv.id, 'delivered', ghostTask.id);
+  f.app.store.updateTask(ghostTask.id, {
+    state: 'waiting_user',
+    waitingFor: 'question',
+    checkpoint: { waitReason: 'manual_takeover', waitPrompt: '请手动处理', keepMe: 'ghost-cp' },
+  }, true);
+
+  const snap = await f.snapshot(home);
+  const wxCard = (snap.inbox as JsonRow[]).find((x) => x.id === wxTask.id);
+  const ghostCard = (snap.inbox as JsonRow[]).find((x) => x.id === ghostTask.id);
+  assert.ok(wxCard && ghostCard);
+  assert.equal(wxCard.canCancel, false);
+  assert.equal(wxCard.canDismiss, true);
+  assert.equal(ghostCard.canCancel, false);
+  assert.equal(ghostCard.canDismiss, true);
+
+  // Soft-cancel both via /api/lab/inbox/cancel.
+  const r1 = await f.request('/api/lab/inbox/cancel', { taskId: wxTask.id });
+  assert.equal(r1.status, 200);
+  const r2 = await f.request('/api/lab/inbox/cancel', { taskId: ghostTask.id });
+  assert.equal(r2.status, 200);
+
+  // Already-closed task cannot be cancelled again.
+  const r3 = await f.request('/api/lab/inbox/cancel', { taskId: wxTask.id });
+  assert.equal(r3.status, 400);
+
+  // Both vanish from inbox while keeping task row, checkpoint, events, messages, and trace.
+  const after = await f.snapshot(home);
+  assert.deepEqual(after.inbox, []);
+  const wxRow = f.app.store.getTask(wxTask.id)!;
+  const ghostRow = f.app.store.getTask(ghostTask.id)!;
+  assert.equal(wxRow.state, 'cancelled');
+  assert.equal(ghostRow.state, 'cancelled');
+  assert.equal((wxRow.checkpoint as any)?.keepMe, 'wx-cp');
+  assert.equal((ghostRow.checkpoint as any)?.keepMe, 'ghost-cp');
+  assert.ok(f.app.store.db.prepare('SELECT 1 FROM events WHERE id=?').get(wxEv.id));
+  assert.ok(f.app.store.db.prepare('SELECT 1 FROM execution_trace WHERE trace_id=?').get(wxTrace));
+  assert.ok(f.app.store.db.prepare("SELECT 1 FROM messages WHERE json_extract(body,'$.taskId')=?").get(wxTask.id));
+});

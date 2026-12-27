@@ -195,3 +195,74 @@ test('delivers one updated legacy reminder for a date-only booking that is still
   assert.doesNotMatch(channel.sent[0].msg.text, /\bquestion\b/);
   assert.deepEqual(store.unsentMessages(), []);
 });
+
+test('watchdog soft-closes stale non-approval waiting_user tasks after 24h and keeps history intact', async (t) => {
+  let clock = new Date('2026-12-26T00:00:00Z');
+  const now = () => clock;
+  const store = new Store(':memory:', now);
+  t.after(() => store.close());
+  const { channel, control, watchdog } = connect(store, now);
+
+  const manual = store.createTask(ownerId, '微信人工接管', 'mobile_task', 'dm');
+  store.updateTask(manual.id, {
+    state: 'waiting_user',
+    waitingFor: 'question',
+    checkpoint: { waitReason: 'manual_takeover', waitPrompt: '请在手机上完成操作', keepKey: 'manual-cp' },
+  }, true);
+  const manualTrace = control.trace.id(`task:${manual.id}`);
+  control.trace.start(manualTrace, 'answer_wait', 'user_wait');
+  const msgId = store.queueMessage(ownerId, { type: 'question', taskId: manual.id, text: '请在手机上完成操作' });
+  store.markMessage(msgId, true);
+
+  const verify = store.createTask(ownerId, '验证码待处理', 'mobile_task', 'dm');
+  store.updateTask(verify.id, {
+    state: 'waiting_user',
+    waitingFor: 'question',
+    checkpoint: { humanVerification: true, waitReason: 'human_verification', keepKey: 'verify-cp' },
+  }, true);
+
+  // Still under 24h: must remain waiting_user.
+  clock = new Date('2026-12-26T23:00:00Z');
+  const fresh = store.createTask(ownerId, '刚发起的提问', 'generic', 'dm');
+  store.updateTask(fresh.id, { state: 'waiting_user', waitingFor: 'question', checkpoint: { waitPrompt: '请补充城市' } }, true);
+
+  // Advance past 24h for manual & verify, while fresh is only 1h30m old.
+  clock = new Date('2026-12-27T00:30:00Z');
+  const findings = await watchdog.check();
+
+  assert.ok(findings.some((f) => f.taskId === manual.id && f.issue === 'expired_waiting_user' && f.action === 'closed'));
+  assert.ok(findings.some((f) => f.taskId === verify.id && f.issue === 'expired_waiting_user' && f.action === 'closed'));
+  assert.equal(store.getTask(manual.id)?.state, 'cancelled');
+  assert.equal(store.getTask(verify.id)?.state, 'cancelled');
+  assert.equal((store.getTask(manual.id)?.checkpoint as any)?.keepKey, 'manual-cp');
+  assert.equal((store.getTask(verify.id)?.checkpoint as any)?.keepKey, 'verify-cp');
+  assert.equal(store.getTask(fresh.id)?.state, 'waiting_user');
+  assert.deepEqual(store.activeTasks(ownerId).map((x) => x.id), [fresh.id]);
+  // Messages and trace rows are preserved (no DELETE).
+  const msgCount = (store.db.prepare("SELECT COUNT(*) AS n FROM messages WHERE json_extract(body,'$.taskId')=?").get(manual.id) as { n: number }).n;
+  assert.ok(msgCount >= 1);
+  const waitSpan = store.db.prepare("SELECT status, reason_code, ended_at FROM execution_trace WHERE trace_id=? AND category='user_wait'").get(manualTrace) as any;
+  assert.equal(waitSpan.status, 'cancelled');
+  assert.equal(waitSpan.reason_code, 'wait_expired');
+  assert.ok(waitSpan.ended_at);
+  assert.equal(channel.sent.some((s) => s.msg.taskId === manual.id || s.msg.taskId === verify.id), false);
+});
+
+test('watchdog soft-closes waiting_user task whose booking window ended even within 24h', async (t) => {
+  let clock = new Date('2026-12-27T02:00:00Z'); // 10:00 +08:00
+  const now = () => clock;
+  const store = new Store(':memory:', now);
+  t.after(() => store.close());
+  const { watchdog } = connect(store, now);
+  const task = mobileWait(store, { target: { date: '2026-12-27', time: '12:00' } });
+
+  clock = new Date('2026-12-27T04:05:00Z'); // 12:05 +08:00 -> booking window passed
+  const findings = await watchdog.check();
+
+  assert.ok(findings.some((f) => f.taskId === task.id && f.issue === 'expired_booking_wait' && f.action === 'closed'));
+  const closed = store.getTask(task.id)!;
+  assert.equal(closed.state, 'cancelled');
+  assert.match(closed.result ?? '', /时间窗已过/);
+  assert.ok((closed.checkpoint as any)?.args?.bookingTarget);
+  assert.deepEqual(store.activeTasks(ownerId), []);
+});

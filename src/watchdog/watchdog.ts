@@ -7,7 +7,14 @@ import type { Task } from '../core/types.ts';
 
 export interface WatchdogFinding {
   taskId: string;
-  issue: 'stalled_running' | 'stuck_queued' | 'user_waiting_long' | 'overdue_wake' | 'expired_null_wake_followup';
+  issue:
+    | 'stalled_running'
+    | 'stuck_queued'
+    | 'user_waiting_long'
+    | 'overdue_wake'
+    | 'expired_null_wake_followup'
+    | 'expired_waiting_user'
+    | 'expired_booking_wait';
   action: 'redispatched' | 'reminded' | 'reported' | 'closed';
 }
 
@@ -48,6 +55,13 @@ export class Watchdog {
   async check(): Promise<WatchdogFinding[]> {
     const findings: WatchdogFinding[] = [];
     await this.control.closeExpiredApprovals();
+    for (const closed of await this.control.closeExpiredUserWaits()) {
+      findings.push({
+        taskId: closed.taskId,
+        issue: closed.reason === 'booking_window_ended' ? 'expired_booking_wait' : 'expired_waiting_user',
+        action: 'closed',
+      });
+    }
     await this.control.profiles.resumeReady();
     const now = this.now().getTime();
     const minutesSince = (iso: string) => (now - new Date(iso).getTime()) / 60_000;

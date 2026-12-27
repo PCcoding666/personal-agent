@@ -4,10 +4,20 @@ import { promisify } from 'node:util';
 import type { MobileOptions } from './runtime.ts';
 
 const exec = promisify(execFile);
-type MobileLink = Pick<MobileOptions, 'device'|'usbSerial'|'adbSerial'|'python'|'tokenFile'>;
+type MobileLink = Pick<MobileOptions, 'device'|'usbSerial'|'adbSerial'|'python'|'tokenFile'|'virtualDisplay'|'virtualDisplayBackend'>;
 export type Transport = 'usb' | 'network_adb' | 'portal' | 'offline' | 'mismatch' | 'no_adb' | 'unknown';
 
+export function usesPortalVirtualDisplay(
+  mobile: Pick<MobileOptions, 'device'|'virtualDisplay'|'virtualDisplayBackend'|'adbSerial'|'usbSerial'>,
+): boolean {
+  if (!mobile.virtualDisplay || !/^https?:\/\//i.test(mobile.device)) return false;
+  if (mobile.virtualDisplayBackend === 'portal') return true;
+  if (mobile.virtualDisplayBackend === 'adb') return false;
+  return !mobile.adbSerial && !mobile.usbSerial;
+}
+
 export function automaticTransport(mobile: MobileLink): boolean {
+  if (usesPortalVirtualDisplay(mobile)) return false;
   return Boolean(mobile.usbSerial && /^https?:\/\//i.test(mobile.device));
 }
 

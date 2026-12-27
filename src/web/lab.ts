@@ -5,15 +5,17 @@ import { initHome, markSeen, results } from './lab-home.ts';
 import { polishTranscript } from './lab-voice-polish.ts';
 import { containsSensitivePreference } from '../core/preferences.ts';
 import { readFileSync, readdirSync, existsSync, mkdirSync, writeFileSync, renameSync, realpathSync, statSync, lstatSync, rmSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { resolve, join, dirname, sep, basename, extname } from 'node:path';
 import { randomUUID, randomBytes } from 'node:crypto';
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { App } from '../app.ts';
 import type { OutboundMessage } from '../core/plugin.ts';
 import { NEARBY_SELECTION_TTL_MS } from '../control/nearby-selection.ts';
-import { activeAdbTarget } from '../mobile/transport.ts';
+import { usesMobileNow } from '../control/service.ts';
+import { activeAdbTarget, usesPortalVirtualDisplay } from '../mobile/transport.ts';
 import { nearbyDecision, validNearbyCard } from '../mobile/nearby.ts';
 import { looksLikePrivateIdentity, privateInputNotice } from '../private/inbox.ts';
 import { holdPath } from '../private/broker.ts';
@@ -114,10 +116,88 @@ export async function phoneScreen(device:string,guard?:{python:string;holdFile:s
   return r.stdout;
 }
 
+export async function portalPhoneScreen(mobile: { device: string; python: string; tokenFile?: string }, guard?: { holdFile: string; controlFile: string }): Promise<Buffer> {
+  const payload = JSON.stringify({
+    screenshot: true,
+    format: 'raw',
+    device: mobile.device,
+    tokenFile: mobile.tokenFile,
+    ...(guard ? { holdFile: guard.holdFile, controlFile: guard.controlFile } : {}),
+  });
+  const r = await new Promise<{ stdout: Buffer }>((accept, reject) => {
+    const child = spawn(resolve(mobile.python), ['scripts/mobile/portal_connection.py'], { stdio: ['pipe', 'pipe', 'ignore'] });
+    const chunks: Buffer[] = [];
+    let settled = false;
+    const done = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else accept({ stdout: Buffer.concat(chunks) });
+    };
+    const timer = setTimeout(() => { child.kill('SIGKILL'); done(new Error('timeout')); }, 10_000);
+    child.stdout.on('data', (d: Buffer) => { chunks.push(d); });
+    child.on('error', done);
+    child.on('close', (code) => done(code === 0 ? undefined : new Error('failed')));
+    child.stdin.on('error', () => {});
+    child.stdin.end(payload);
+  }).catch(() => { throw new Error('当前没有可显示的手机画面'); });
+  if (!r.stdout.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) throw new Error('未取得手机画面');
+  return r.stdout;
+}
+
+export interface WakeResult {
+  awakeRequested: boolean;
+  virtualDisplay?: boolean;
+  message?: string;
+}
+
+export async function portalWakeScreen(mobile: { device: string; python: string; tokenFile?: string }): Promise<WakeResult> {
+  const payload = JSON.stringify({
+    wake: true,
+    device: mobile.device,
+    tokenFile: mobile.tokenFile,
+  });
+  const r = await new Promise<{ stdout: string }>((accept, reject) => {
+    const child = spawn(resolve(mobile.python), ['scripts/mobile/portal_connection.py'], { stdio: ['pipe', 'pipe', 'ignore'] });
+    const chunks: Buffer[] = [];
+    let settled = false;
+    const done = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else accept({ stdout: Buffer.concat(chunks).toString('utf8') });
+    };
+    const timer = setTimeout(() => { child.kill('SIGKILL'); done(new Error('timeout')); }, 10_000);
+    child.stdout.on('data', (d: Buffer) => { chunks.push(d); });
+    child.on('error', done);
+    child.on('close', (code) => done(code === 0 ? undefined : new Error('failed')));
+    child.stdin.on('error', () => {});
+    child.stdin.end(payload);
+  }).catch(() => { throw new Error('当前无法连接手机 Portal，请确认手机在线后重试'); });
+  try {
+    const parsed = JSON.parse(r.stdout.trim()) as Partial<WakeResult>;
+    return {
+      awakeRequested: parsed.awakeRequested === true,
+      virtualDisplay: parsed.virtualDisplay === true,
+      ...(typeof parsed.message === 'string' && parsed.message ? { message: parsed.message } : {}),
+    };
+  } catch {
+    throw new Error('手机唤醒状态返回异常，请稍后重试');
+  }
+}
+
+const CHAT_DEDUP_WINDOW_MS = 15_000;
+
 export class LocalLab {
   private app:App;
   private capture:()=>Promise<Buffer>;
+  private wakePortal:()=>Promise<WakeResult>;
   private deviceBusy:()=>boolean;
+  private externalLockBusy=false;
+  private externalLockCheckedAt=0;
+  private externalLockProbing=false;
   private transcribeFn?:(audio:Buffer,mimeType:string)=>Promise<string>;
   private polishFn?:(rawText:string)=>Promise<string>;
   private describeImageFn?:(image:Buffer,mimeType:string,prompt?:string)=>Promise<string>;
@@ -130,20 +210,46 @@ export class LocalLab {
   private artifactRoot:string;
   private uploadRoot:string;
   readonly controlFile:string;
-  constructor(app:App,capture?:()=>Promise<Buffer>,deviceBusy?:()=>boolean,transcribe?:(audio:Buffer,mimeType:string)=>Promise<string>,polish?:(rawText:string)=>Promise<string>,describeImage?:(image:Buffer,mimeType:string,prompt?:string)=>Promise<string>) {
+  constructor(app:App,capture?:()=>Promise<Buffer>,deviceBusy?:()=>boolean,transcribe?:(audio:Buffer,mimeType:string)=>Promise<string>,polish?:(rawText:string)=>Promise<string>,describeImage?:(image:Buffer,mimeType:string,prompt?:string)=>Promise<string>,wakeScreen?:()=>Promise<WakeResult>) {
     this.app=app;
     this.transcribeFn=transcribe;
     this.polishFn=polish;
     this.describeImageFn=describeImage;
     initHome(app);
     this.deviceBusy=deviceBusy??(()=>{
-      try{execFileSync(resolve(app.config.mobile.python),['-c',"import fcntl,pathlib; p=pathlib.Path.home()/'.local/state/personal-agent/mobile-device.lock'; p.parent.mkdir(parents=True,exist_ok=True); f=p.open('a'); fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)"],{timeout:1500,stdio:'ignore'});return false;}catch{return true;}
+      if(this.app.control.activeWorkerTaskIds().some(id=>usesMobileNow(this.app.store.getTask(id))))return true;
+      this.probeExternalLockAsync();
+      return this.externalLockBusy;
     });
     this.artifactRoot=resolve(app.config.mobile.artifactsDir);
     this.controlFile=resolve(app.config.mobile.controlFile??join(this.artifactRoot,'..','control.json'));
     this.uploadRoot=resolve(dirname(this.controlFile),'uploads');
-    this.capture=capture??(async()=>phoneScreen(await activeAdbTarget(app.config.mobile),{python:app.config.mobile.python,
-      holdFile:holdPath(app.config.mobile),controlFile:this.controlFile}));
+    this.wakePortal=wakeScreen??(()=>portalWakeScreen(app.config.mobile));
+    this.capture=capture??(async()=>usesPortalVirtualDisplay(app.config.mobile)
+      ? portalPhoneScreen(app.config.mobile,{holdFile:holdPath(app.config.mobile),controlFile:this.controlFile})
+      : phoneScreen(await activeAdbTarget(app.config.mobile),{python:app.config.mobile.python,
+          holdFile:holdPath(app.config.mobile),controlFile:this.controlFile}));
+  }
+  private probeExternalLockAsync():void {
+    const mobile=this.app.config.mobile;
+    if(!mobile.enabled||!mobile.python||usesPortalVirtualDisplay(mobile)){
+      this.externalLockBusy=false;return;
+    }
+    const now=Date.now();
+    if(this.externalLockProbing||now-this.externalLockCheckedAt<10_000)return;
+    const lockFile=join(homedir(),'.local','state','personal-agent','mobile-device.lock');
+    if(!existsSync(lockFile)){this.externalLockBusy=false;this.externalLockCheckedAt=now;return;}
+    this.externalLockProbing=true;
+    this.externalLockCheckedAt=now;
+    try{
+      execFile(resolve(mobile.python),['-c',"import fcntl,pathlib; p=pathlib.Path.home()/'.local/state/personal-agent/mobile-device.lock'; f=p.open('a'); fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)"],{timeout:1500},(err)=>{
+        this.externalLockBusy=Boolean(err);
+        this.externalLockProbing=false;
+      });
+    }catch{
+      this.externalLockBusy=false;
+      this.externalLockProbing=false;
+    }
   }
   private session(id:string):any {
     const row=this.app.store.db.prepare('SELECT * FROM lab_sessions WHERE id=?').get(id) as any;
@@ -298,9 +404,12 @@ export class LocalLab {
   private phoneState():any {
     const paused=this.manuallyPaused();
     const ids=new Set(this.app.control.activeWorkerTaskIds());
-    const busy=this.app.store.db.prepare(`SELECT id,title,state FROM tasks WHERE owner_id=? AND kind='mobile_task'
+    const busy=(this.app.store.db.prepare(`SELECT id FROM tasks WHERE owner_id=? AND kind IN ('mobile_task','orchestrate')
       AND (state='running' OR id IN (SELECT value FROM json_each(?)))`)
-      .all(this.app.config.owner.id,JSON.stringify([...ids])).map(t=>({...t,id:String(t.id),title:protectedText(t.title)}));
+      .all(this.app.config.owner.id,JSON.stringify([...ids])) as {id:string}[])
+      .map(row=>this.app.store.getTask(String(row.id)))
+      .filter((t): t is NonNullable<typeof t> => usesMobileNow(t))
+      .map(t=>({id:t.id,title:protectedText(t.title),state:t.state}));
     const locked=this.deviceBusy();
     const privateProfile=existsSync(holdPath(this.app.config.mobile));
     const screenBlocked=privateProfile?'private':paused?'manual':undefined;
@@ -341,7 +450,7 @@ export class LocalLab {
     return {bytes,at:stat.mtime.toISOString()};
   }
   private workerScreen(only?:(taskId:string)=>boolean):Screen|undefined{
-    const traces=new Set(this.app.control.activeWorkerTaskIds().filter(id=>this.app.store.getTask(id)?.kind==='mobile_task'&&(!only||only(id)))
+    const traces=new Set(this.app.control.activeWorkerTaskIds().filter(id=>usesMobileNow(this.app.store.getTask(id))&&(!only||only(id)))
       .flatMap(id=>this.app.control.trace.lookup(`task:${id}`)??[]));
     if(!traces.size)return;
     const current=this.runs(traces).findLast(run=>{
@@ -467,7 +576,7 @@ export class LocalLab {
     const globalTraceIds=new Set(traceIds);
     for(const taskId of this.app.control.activeWorkerTaskIds()){
       const task=this.app.store.getTask(taskId);
-      if(task?.ownerId!==this.app.config.owner.id||task.kind!=='mobile_task')continue;
+      if(task?.ownerId!==this.app.config.owner.id||!usesMobileNow(task))continue;
       const tid=this.app.control.trace.lookup(`task:${taskId}`);if(tid)globalTraceIds.add(tid);
     }
     const runs=globalTraceIds.size?this.runs(globalTraceIds):[],phone=this.phoneState();
@@ -540,6 +649,15 @@ export class LocalLab {
         const {taskId,version}=await body(req);
         const seen=markSeen(this.app,guest,taskId,version);
         json(res,seen?200:409,seen?{seen}:{error:'任务已更新，请重新查看。'});return true;
+      }
+      if(path==='/api/lab/inbox/cancel'&&req.method==='POST'){
+        adminOnly();
+        const input=await body(req);
+        if(typeof input.taskId!=='string'||!/^task_[a-zA-Z0-9_-]+$/.test(input.taskId))throw new Error('任务标识无效');
+        const task=this.app.store.getTask(input.taskId);
+        if(!task||task.ownerId!==this.app.config.owner.id)throw new Error('任务不存在');
+        if(task.state!=='waiting_user')throw new Error('任务已结束或不再等待处理');
+        json(res,200,await this.app.control.command(this.app.config.owner.id,{type:'cancel',taskId:task.id,cmdId:randomUUID()}));return true;
       }
       if(path==='/api/lab/sessions' && req.method==='GET') {
         const rows=guest
@@ -695,22 +813,44 @@ export class LocalLab {
         const blocked=this.screenPolicy();
         if(blocked){this.invalidateScreen();json(res,423,{error:blocked});return true;}
         const epoch=this.screenEpoch;
-        const worker=this.workerScreen();
-        let screen=worker;
-        if(!screen){
-          if(this.deviceBusy()){this.invalidateScreen();json(res,409,{error:'手机正在使用，暂无可显示画面'});return true;}
-          if(this.screen?.source==='device'&&Date.now()-Date.parse(this.screen.at)<=2000)screen=this.screen;
-          else{
+        const portalVd=usesPortalVirtualDisplay(this.app.config.mobile);
+        let screen:Screen|undefined;
+        let usedWorker=false;
+        if(portalVd){
+          if(this.screen?.source==='device'&&Date.now()-Date.parse(this.screen.at)<=2000){
+            screen=this.screen;
+          }else{
             this.capturePending??=this.capture().then(bytes=>({bytes,at:new Date().toISOString(),source:'device'}));
             const pending=this.capturePending;
             try{screen=await pending;}
-            catch(e){if(epoch===this.screenEpoch)this.screenFailedAt=new Date().toISOString();throw e;}
-            finally{if(this.capturePending===pending)this.capturePending=undefined;}
+            catch(captureErr){
+              try{screen=this.workerScreen();usedWorker=Boolean(screen);}
+              catch{screen=undefined;}
+              if(!screen){
+                if(epoch===this.screenEpoch)this.screenFailedAt=new Date().toISOString();
+                throw captureErr;
+              }
+            }finally{if(this.capturePending===pending)this.capturePending=undefined;}
+          }
+        }else{
+          const worker=this.workerScreen();
+          usedWorker=Boolean(worker);
+          screen=worker;
+          if(!screen){
+            if(this.deviceBusy()){this.invalidateScreen();json(res,409,{error:'手机正在使用，暂无可显示画面'});return true;}
+            if(this.screen?.source==='device'&&Date.now()-Date.parse(this.screen.at)<=2000)screen=this.screen;
+            else{
+              this.capturePending??=this.capture().then(bytes=>({bytes,at:new Date().toISOString(),source:'device'}));
+              const pending=this.capturePending;
+              try{screen=await pending;}
+              catch(e){if(epoch===this.screenEpoch)this.screenFailedAt=new Date().toISOString();throw e;}
+              finally{if(this.capturePending===pending)this.capturePending=undefined;}
+            }
           }
         }
         const changed=this.screenPolicy()??(epoch!==this.screenEpoch?'已丢弃之前的画面':undefined);
         if(changed){this.invalidateScreen();json(res,423,{error:changed});return true;}
-        if(!worker&&this.deviceBusy()){this.invalidateScreen();json(res,409,{error:'手机正在使用，已丢弃之前的画面'});return true;}
+        if(!portalVd&&!usedWorker&&this.deviceBusy()){this.invalidateScreen();json(res,409,{error:'手机正在使用，已丢弃之前的画面'});return true;}
         this.screen=screen;this.screenFailedAt=undefined;
         res.writeHead(200,{'content-type':'image/png','cache-control':'no-store','x-captured-at':screen.at,'x-screen-source':screen.source});
         res.end(screen.bytes);return true;
@@ -761,6 +901,11 @@ export class LocalLab {
         json(res,200,{deleted:true});return true;
       }
       if(action==='wake') {
+        if(usesPortalVirtualDisplay(this.app.config.mobile)) {
+          const result=await this.wakePortal();
+          this.invalidateScreen();
+          json(res,200,result);return true;
+        }
         const device=await activeAdbTarget(this.app.config.mobile);
         if(!/^[a-zA-Z0-9._:-]+$/.test(device)||device.startsWith('-'))throw new Error('当前设备不支持点亮');
         await exec('adb',['-s',device,'shell','input','keyevent','KEYCODE_WAKEUP'],{timeout:5000});this.invalidateScreen();
@@ -795,6 +940,29 @@ export class LocalLab {
         if(guest)this.countChat(guest);
         const trimmed=text.trim();
         const existing=this.app.store.getEventByExternalId(`lab:${id}`,input.clientId);
+        if(!existing && !nearbySelection){
+          const recent=this.app.store.db.prepare(
+            "SELECT id, received_at, body, status, task_id, request_id FROM events WHERE source=? AND owner_id=? ORDER BY id DESC LIMIT 1"
+          ).get(`lab:${id}`,this.app.config.owner.id) as {id:number;received_at:string;body:string;status:string;task_id:string|null;request_id:string|null}|undefined;
+          const recentTask=recent?.task_id?this.app.store.getTask(recent.task_id):undefined;
+          const recentInFlight=recent?.status==='new' || (recentTask!==undefined && ['queued','running','waiting_user'].includes(recentTask.state));
+          if(recent && recentInFlight){
+            const ageMs=this.app.now().getTime()-Date.parse(recent.received_at);
+            if(ageMs>=0 && ageMs<=CHAT_DEDUP_WINDOW_MS){
+              try{
+                const prevBody=JSON.parse(recent.body);
+                const prevText=typeof prevBody?.text==='string'?prevBody.text.trim():'';
+                const prevAttIds=Array.isArray(prevBody?.payload?.attachments)?prevBody.payload.attachments.map((a:any)=>String(a?.id??'')):[];
+                const nextAttIds=resolvedAttachments.map(a=>a.id);
+                if(prevText===trimmed && JSON.stringify(prevAttIds)===JSON.stringify(nextAttIds)){
+                  const dedupRequestId=isRequestId(recent.request_id)?recent.request_id:newRequestId();
+                  res.setHeader('x-pa-request-id',dedupRequestId);
+                  json(res,202,{accepted:true,deduplicated:true,requestId:dedupRequestId});return true;
+                }
+              }catch{/* ignore malformed body */}
+            }
+          }
+        }
         const requestId=existing?.requestId ?? newRequestId();
         const context=messages.filter(m=>m.imported&&m.text!==privateInputNotice).slice(-20).map(m=>({role:m.role,content:m.text}));
         const describer=resolvedAttachments.some(a=>a.isImage)?this.imageDescriber():undefined;

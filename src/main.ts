@@ -30,6 +30,7 @@ import { reconcileStandaloneGenericHold } from './private/broker.ts';
 import { watchPortal } from './mobile/portal-watch.ts';
 import { lastMacWake, reconnectAdb, watchMacWake } from './mobile/mac-power.ts';
 import { HEALTH_INTERVAL_MS, describeHealth, healthStateFile, probePhone, probePhoneSnapshot, watchPhoneHealth } from './mobile/phone-health.ts';
+import { usesPortalVirtualDisplay } from './mobile/transport.ts';
 import { runMobile, formatMobileResult, parseQueueArgs, MEITUAN_PREVIEW_GOAL, TAOBAO_WATER_GOAL } from './mobile/runtime.ts';
 import { benchCommand } from './bench/cli.ts';
 import { verifyCommand } from './verify/cli.ts';
@@ -206,7 +207,7 @@ async function healthCommand(): Promise<void> {
   }
   const h = await probePhone(config.mobile);
   console.log(describeHealth(h, config.mobile.adbSerial));
-  const broken = h.portal !== 'ok' || h.adb === 'unreachable' || (h.accessibility && h.accessibility !== 'on');
+  const broken = h.portal !== 'ok' || h.adb === 'unreachable' || h.portalVirtualDisplay === 'unavailable' || (h.accessibility && h.accessibility !== 'on');
   if (broken) process.exitCode = 1;
 }
 
@@ -524,7 +525,7 @@ async function serve(): Promise<void> {
   }, 10_000);
   // After the Mac wakes, redial network adb so the next phone task does not start on a dead link.
   const adbSerial = config.mobile.adbSerial;
-  const wakeTick = config.mobile.enabled && adbSerial?.includes(':')
+  const wakeTick = config.mobile.enabled && !usesPortalVirtualDisplay(config.mobile) && adbSerial?.includes(':')
     ? watchMacWake({ lastWake: lastMacWake, busy: () => control.mobileTaskRunning(), reconnect: () => reconnectAdb(adbSerial), log: m => control.log(m) })
     : undefined;
   const wakeTimer = wakeTick ? setInterval(() => void wakeTick().catch(() => {}), 20_000) : undefined;

@@ -29,6 +29,7 @@ class _MockPortalServer:
             'returnBadPng': False,
             'ensureError': None,
             'openError': None,
+            'liveStateQueue': [],
             'requests': [],
         }
         state = self.state
@@ -61,6 +62,41 @@ class _MockPortalServer:
                 if not self._check_auth():
                     return
                 state['requests'].append(('GET', self.path, None))
+                if self.path == '/version':
+                    self._send_json(200, {'status': 'success', 'result': '0.7.28-pa5'})
+                    return
+                if self.path == '/state':
+                    self._send_json(200, {'status': 'success', 'result': '{}'})
+                    return
+                if self.path == '/packages':
+                    self._send_json(200, {
+                        'status': 'success',
+                        'result': [
+                            {'packageName': 'com.autonavi.minimap', 'label': '高德地图', 'isSystemApp': False},
+                            {'packageName': 'com.dianping.v1', 'label': '大众点评', 'isSystemApp': False},
+                        ],
+                    })
+                    return
+                if self.path == '/device_status':
+                    self._send_json(200, {'status': 'success', 'result': {'interactive': False, 'keyguardLocked': True}})
+                    return
+                if self.path.startswith('/pa/live-state?display='):
+                    if state['liveStateQueue']:
+                        status_code, payload = state['liveStateQueue'].pop(0)
+                        self._send_json(status_code, payload)
+                        return
+                    did = state['displayId']
+                    self._send_json(200, {
+                        'status': 'success',
+                        'result': {
+                            'pa_display': did,
+                            'pa_timing': {'roots': 3, 'focus': 2, 'tree': 1},
+                            'a11y_tree': {'className': 'android.widget.FrameLayout', 'packageName': 'com.autonavi.minimap', 'children': []},
+                            'phone_state': {'currentApp': '高德地图', 'packageName': 'com.autonavi.minimap', 'activityName': ''},
+                            'device_context': {'screen_bounds': {'width': 1220, 'height': 2712}},
+                        },
+                    })
+                    return
                 if self.path == '/pa/shell/status':
                     self._send_json(200, {
                         'status': 'success',
@@ -184,6 +220,12 @@ class _MockPortalServer:
                         'result': {'closed': True, 'wasActive': was_active, 'targetDisplayId': None},
                     })
                     return
+                if self.path == '/keyboard/key':
+                    if state.get('wakeKeyError'):
+                        self._send_json(500, {'status': 'error', 'error': 'screen_off_blocked'})
+                        return
+                    self._send_json(200, {'status': 'success', 'result': {'key_code': body.get('key_code')}})
+                    return
                 self._send_json(404, {'status': 'error', 'error': 'unknown_endpoint'})
 
         self.httpd = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
@@ -300,6 +342,280 @@ class PortalManagedVirtualDisplayTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(client.display_id)
         finally:
             await client.aclose()
+
+    async def test_portal_virtual_display_driver_runs_behind_lockscreen_without_adb(self):
+        import portal_availability as pa
+        import portal_connection as pc
+        import run
+        from portal_virtual_display import portal_virtual_display_driver
+
+        self.assertTrue(run.uses_portal_virtual_display({'virtualDisplayBackend': 'portal'}, 'http://198.51.100.10:8080', True))
+        self.assertTrue(run.uses_portal_virtual_display({}, 'http://198.51.100.10:8080', True))
+        self.assertFalse(run.uses_portal_virtual_display({'adbSerial': '203.0.113.10:5555'}, 'http://203.0.113.10:8080', True))
+        self.assertFalse(run.uses_portal_virtual_display({'virtualDisplayBackend': 'adb'}, 'http://198.51.100.10:8080', True))
+
+        # String surfaceId (real 64-bit uint serialized as string by pa5) is accepted.
+        self.server.state['surfaceId'] = '11529215048874120198'
+        with patch.dict(os.environ, {'HTTP_PROXY': 'http://127.0.0.1:1', 'HTTPS_PROXY': 'http://127.0.0.1:1'}):
+            vd_client = PortalManagedVirtualDisplay(self.server.base_url, token=self.server.token)
+            drv = portal_virtual_display_driver(self.server.base_url, vd_client, token=self.server.token)
+            try:
+                await drv.connect()
+                drv.display_id = await vd_client.open()
+                drv.surface_id = vd_client.surface_id
+                drv.compress_live_tree = True
+                self.assertEqual(drv.display_id, 11)
+                self.assertEqual(drv.surface_id, 11529215048874120198)
+
+                # Guarded HTTP reader & read_ui must NOT reject a locked main screen while running on hidden display.
+                pa.install_guarded_http_reader(drv, None)
+                tree = await pa.read_ui(drv, None, filter=False)
+                self.assertEqual(tree['phone_state']['packageName'], 'com.autonavi.minimap')
+                self.assertIsNotNone(drv.live_timing)
+
+                await drv.start_app('com.autonavi.minimap')
+                await drv.tap(100, 200)
+                await drv.swipe(100, 400, 100, 200, duration_ms=300)
+                await drv.press_key_code(4)
+                shot = await drv.screenshot()
+                self.assertEqual(shot, SAMPLE_PNG)
+
+                # Inspect connection returns accessibility + portalVirtualDisplay + packages without ADB.
+                with patch.dict(os.environ, {'MOBILERUN_DEVICE_TOKEN': self.server.token}):
+                    inspected = await pc.inspect_connection({
+                        'device': self.server.base_url,
+                        'inspect': True,
+                        'includeApps': True,
+                    })
+                self.assertEqual(inspected['portal'], 'ok')
+                self.assertEqual(inspected['accessibility'], 'on')
+                self.assertEqual(inspected['portalVirtualDisplay'], 'ok')
+                self.assertIn('com.autonavi.minimap', inspected['packages'])
+            finally:
+                await vd_client.close()
+                await vd_client.aclose()
+                await drv.aclose()
+
+    async def test_reattach_app_and_retire_close_without_touching_main_screen(self):
+        async def no_sleep(_):
+            return None
+
+        client = PortalManagedVirtualDisplay(self.server.base_url, token=self.server.token, package='com.tencent.mm')
+        try:
+            await client.open()
+            self.server.state['requests'].clear()
+
+            # Stage 1 checks virtual display status then relaunches on the virtual display.
+            res1 = await client.reattach_app('com.tencent.mm', stage=1, sleep=no_sleep)
+            self.assertEqual(res1['packageName'], 'com.tencent.mm')
+            paths1 = [(m, p) for m, p, _ in self.server.state['requests']]
+            self.assertEqual(paths1, [('GET', '/pa/virtual-display/status'), ('POST', '/pa/virtual-display/launch')])
+
+            # Stage 2 parks ONLY the virtual display via HOME (keyCode=3) then relaunches to recreate surface.
+            self.server.state['requests'].clear()
+            res2 = await client.reattach_app('com.tencent.mm', stage=2, sleep=no_sleep)
+            self.assertEqual(res2['packageName'], 'com.tencent.mm')
+            self.assertEqual(
+                [(m, p, b) for m, p, b in self.server.state['requests']],
+                [
+                    ('POST', '/pa/virtual-display/input', {'action': 'keyevent', 'keyCode': 3}),
+                    ('POST', '/pa/virtual-display/launch', {'packageName': 'com.tencent.mm'}),
+                ],
+            )
+
+            # Normal close with retire_package parks virtual display cleanly before closing.
+            self.server.state['requests'].clear()
+            closed = await client.close(retire_package='com.tencent.mm')
+            self.assertTrue(closed['closed'])
+            self.assertEqual(
+                [(m, p, b) for m, p, b in self.server.state['requests']],
+                [
+                    ('POST', '/pa/virtual-display/input', {'action': 'keyevent', 'keyCode': 3}),
+                    ('POST', '/pa/virtual-display/close', {}),
+                ],
+            )
+            self.assertIsNone(client.display_id)
+        finally:
+            await client.aclose()
+
+    async def test_wake_portal_screen_handles_virtual_display_and_fallback_without_adb(self):
+        import portal_connection as pc
+
+        with patch.dict(os.environ, {'MOBILERUN_DEVICE_TOKEN': self.server.token, 'HTTP_PROXY': 'http://127.0.0.1:1'}):
+            # 1. Active virtual display returns immediately without sending /keyboard/key.
+            self.server.state['displayId'] = 11
+            self.server.state['requests'].clear()
+            res_vd = await pc.wake_portal_screen({'device': self.server.base_url})
+            self.assertEqual(res_vd['awakeRequested'], True)
+            self.assertEqual(res_vd['virtualDisplay'], True)
+            self.assertEqual(res_vd['message'], '后台虚拟屏运行中，无需点亮主屏')
+            self.assertFalse(any(p == '/keyboard/key' for _, p, _ in self.server.state['requests']))
+
+            # 2. No active virtual display -> sends KEYCODE_WAKEUP (224) via /keyboard/key.
+            self.server.state['displayId'] = None
+            self.server.state['requests'].clear()
+            res_key = await pc.wake_portal_screen({'device': self.server.base_url})
+            self.assertEqual(res_key['awakeRequested'], True)
+            self.assertEqual(res_key['virtualDisplay'], False)
+            self.assertIn(('POST', '/keyboard/key', {'key_code': 224}), self.server.state['requests'])
+
+            # 3. /keyboard/key error degrades gracefully to readable message instead of throwing.
+            self.server.state['wakeKeyError'] = True
+            res_err = await pc.wake_portal_screen({'device': self.server.base_url})
+            self.assertEqual(res_err['awakeRequested'], False)
+            self.assertEqual(res_err['virtualDisplay'], False)
+            self.assertIn('免 ADB', res_err['message'])
+
+    async def test_live_state_retries_transient_timeout_and_busy_with_bounded_backoff_and_chinese_errors(self):
+        from portal_availability import PortalReadFailure
+        from portal_virtual_display import (
+            LIVE_READ_RETRY_DELAYS,
+            format_live_read_error,
+            portal_virtual_display_driver,
+        )
+
+        self.assertEqual(LIVE_READ_RETRY_DELAYS, (1.0, 1.5))
+
+        sleeps: list[float] = []
+
+        async def fake_sleep(delay: float) -> None:
+            sleeps.append(delay)
+
+        vd_client = PortalManagedVirtualDisplay(self.server.base_url, token=self.server.token)
+        drv = portal_virtual_display_driver(
+            self.server.base_url,
+            vd_client,
+            token=self.server.token,
+            sleep=fake_sleep,
+        )
+        try:
+            await drv.connect()
+            drv.display_id = await vd_client.open()
+            drv.compress_live_tree = True
+
+            # 1. Transient live_timeout -> live_busy -> success recovers after 2 short backoffs (1.0s, 1.5s).
+            self.server.state['liveStateQueue'] = [
+                (200, {'status': 'error', 'error': 'live_timeout'}),
+                (200, {'status': 'error', 'error': 'live_busy'}),
+            ]
+            self.server.state['requests'].clear()
+            sleeps.clear()
+            tree = await drv.get_ui_tree(filter=False)
+            self.assertEqual(tree['phone_state']['packageName'], 'com.autonavi.minimap')
+            self.assertEqual(sleeps, [1.0, 1.5])
+            self.assertEqual(drv.live_timing.get('retries'), 2)
+            self.assertNotIn('failure', drv.live_timing)
+            live_reqs = [p for _, p, _ in self.server.state['requests'] if p.startswith('/pa/live-state')]
+            self.assertEqual(len(live_reqs), 3)
+
+            # 2. Persistent live_timeout stops after 2 retries (3 total calls) and raises readable Chinese error.
+            self.server.state['liveStateQueue'] = [
+                (200, {'status': 'error', 'error': 'live_timeout'}),
+                (200, {'status': 'error', 'error': 'live_timeout'}),
+                (200, {'status': 'error', 'error': 'live_timeout'}),
+            ]
+            self.server.state['requests'].clear()
+            sleeps.clear()
+            with self.assertRaises(TimeoutError) as timeout_err:
+                await drv.get_ui_tree(filter=False)
+            self.assertEqual(sleeps, [1.0, 1.5])
+            self.assertEqual(getattr(timeout_err.exception, 'reason', None), 'live_timeout')
+            self.assertEqual(str(timeout_err.exception), format_live_read_error('live_timeout'))
+            self.assertNotIn('live_timeout', str(timeout_err.exception))
+            self.assertIn('超时', str(timeout_err.exception))
+
+            # 3. Persistent live_busy and live_unavailable map to clear Chinese messages.
+            self.server.state['liveStateQueue'] = [
+                (200, {'status': 'error', 'error': 'live_busy'}),
+                (200, {'status': 'error', 'error': 'live_busy'}),
+                (200, {'status': 'error', 'error': 'live_busy'}),
+            ]
+            sleeps.clear()
+            with self.assertRaises(TimeoutError) as busy_err:
+                await drv.get_ui_tree(filter=False)
+            self.assertEqual(sleeps, [1.0, 1.5])
+            self.assertEqual(getattr(busy_err.exception, 'reason', None), 'live_busy')
+            self.assertNotIn('live_busy', str(busy_err.exception))
+            self.assertIn('繁忙', str(busy_err.exception))
+
+            self.server.state['liveStateQueue'] = [
+                (200, {'status': 'error', 'error': 'live_unavailable'}),
+            ]
+            sleeps.clear()
+            with self.assertRaises(TimeoutError) as unavail_err:
+                await drv.get_ui_tree(filter=False)
+            self.assertEqual(sleeps, [])
+            self.assertEqual(getattr(unavail_err.exception, 'reason', None), 'live_unavailable')
+            self.assertNotIn('live_unavailable', str(unavail_err.exception))
+            self.assertIn('暂不可读', str(unavail_err.exception))
+
+            # 4. Private / rejected pages must NEVER retry.
+            drv.should_skip_live_retry = lambda: True
+            self.server.state['liveStateQueue'] = [
+                (200, {'status': 'error', 'error': 'live_timeout'}),
+                (200, {'status': 'error', 'error': 'live_timeout'}),
+            ]
+            self.server.state['requests'].clear()
+            sleeps.clear()
+            with self.assertRaises(TimeoutError):
+                await drv.get_ui_tree(filter=False)
+            self.assertEqual(sleeps, [])
+            self.assertEqual(len([p for _, p, _ in self.server.state['requests'] if p.startswith('/pa/live-state')]), 1)
+
+            drv.should_skip_live_retry = None
+            self.server.state['liveStateQueue'] = [
+                (200, {'status': 'error', 'error': 'live_timeout', 'private': True}),
+            ]
+            sleeps.clear()
+            with self.assertRaises(PortalReadFailure):
+                await drv.get_ui_tree(filter=False)
+            self.assertEqual(sleeps, [])
+
+            self.server.state['liveStateQueue'] = [
+                (403, {'status': 'error', 'error': 'forbidden'}),
+            ]
+            sleeps.clear()
+            with self.assertRaises(PortalReadFailure) as denied_err:
+                await drv.get_ui_tree(filter=False)
+            self.assertEqual(denied_err.exception.phase, 'auth')
+            self.assertEqual(sleeps, [])
+
+            # 5. Bounded total budget stops retries immediately when remaining time cannot fit next backoff.
+            drv.live_read_max_total_sec = 0.5
+            self.server.state['liveStateQueue'] = [
+                (200, {'status': 'error', 'error': 'live_timeout'}),
+            ]
+            sleeps.clear()
+            with self.assertRaises(TimeoutError):
+                await drv.get_ui_tree(filter=False)
+            self.assertEqual(sleeps, [])
+
+            # 6. Fallback /state_full path also retries transient live_timeout/live_busy and maps error to Chinese.
+            drv.live_read_max_total_sec = 18.0
+            drv.compress_live_tree = False
+            calls = {'n': 0}
+
+            async def flaky_super_get_ui_tree(self_drv, filter=True):
+                calls['n'] += 1
+                if calls['n'] == 1:
+                    raise TimeoutError('live_timeout')
+                if calls['n'] == 2:
+                    raise TimeoutError('live_busy')
+                return {
+                    'a11y_tree': {'className': 'android.widget.FrameLayout', 'children': []},
+                    'phone_state': {'packageName': 'com.autonavi.minimap'},
+                }
+
+            sleeps.clear()
+            with patch('mobilerun_core_local.driver.android.http.AndroidPortalHttpDriver.get_ui_tree', new=flaky_super_get_ui_tree):
+                fallback_tree = await drv.get_ui_tree(filter=False)
+            self.assertEqual(fallback_tree['phone_state']['packageName'], 'com.autonavi.minimap')
+            self.assertEqual(sleeps, [1.0, 1.5])
+            self.assertEqual(calls['n'], 3)
+        finally:
+            await vd_client.close()
+            await vd_client.aclose()
+            await drv.aclose()
 
 
 if __name__ == '__main__':

@@ -2,6 +2,8 @@ import type { App } from '../app.ts';
 import type { Task } from '../core/types.ts';
 import type { Guest } from '../control/access.ts';
 import { availableFrame, validWritePreview, type Preview, type WriteCheckpoint } from '../control/mobile-preview.ts';
+import { usesMobileNow } from '../control/service.ts';
+import { formatCallTimer, getLivePortalCall, maskMobilePhones, type PortalCallLiveView } from '../plugins/workers/portal-realtime.ts';
 import { taskDisplayState } from '../control/store.ts';
 import { redact } from '../context/redact.ts';
 import { isValidWriteAction, writeActionLabel, type MobileWaitContext } from '../mobile/runtime.ts';
@@ -221,6 +223,49 @@ function makeTimeline(messages: ChatEntry[], tasks: WorkItem[], requests: WorkIt
   return timeline;
 }
 
+function projectLiveCall(t: Task, state: string, nowIso: string, guest?: Guest): PortalCallLiveView | undefined {
+  if (guest || t.kind !== 'phone_call') return undefined;
+  if (state !== 'running' && state !== 'waiting_event' && state !== 'stopping') return undefined;
+  const cp = t.checkpoint as {
+    callId?: string;
+    startedAt?: string;
+    plan?: { phone?: string; callee?: string; restaurant?: string };
+  } | undefined;
+  const live = getLivePortalCall(t.id, cp?.callId, 16);
+  if (live) {
+    const safeLines = live.lines
+      .map((line) => {
+        const cleaned = safeLabText(maskMobilePhones(line.text));
+        if (!cleaned || cleaned === privateInputNotice) return undefined;
+        return { ...line, text: cleaned };
+      })
+      .filter((x): x is NonNullable<typeof x> => Boolean(x));
+    return {
+      ...live,
+      callee: safeLabText(live.callee),
+      phone: live.phone ? safeLabText(maskMobilePhones(live.phone)) : undefined,
+      statusText: safeLabText(live.statusText) ?? `通话中 ${live.timer}`,
+      lines: safeLines,
+    };
+  }
+  if (!cp?.callId) return undefined;
+  const startedMs = cp.startedAt ? Date.parse(cp.startedAt) : Date.parse(t.updatedAt);
+  const durationSec = Number.isFinite(startedMs) ? Math.max(0, Math.round((Date.parse(nowIso) - startedMs) / 1000)) : 0;
+  const timer = formatCallTimer(durationSec);
+  return {
+    callId: cp.callId,
+    state: 'active',
+    startedAt: cp.startedAt ?? t.updatedAt,
+    durationSec,
+    timer,
+    callee: safeLabText(cp.plan?.callee ?? cp.plan?.restaurant),
+    phone: cp.plan?.phone ? safeLabText(maskMobilePhones(cp.plan.phone)) : undefined,
+    dtmfSent: [],
+    lines: [],
+    statusText: `通话中 ${timer}`,
+  };
+}
+
 // State is grounded in live controller ownership, not unfinished historical spans.
 export function labStatus(app:App, sessionId:string, sessionTaskIds:Set<string>, phone:any, runs:any[], messages: ChatEntry[] = [], guest?: Guest) {
   const db=app.store.db, now=app.now().toISOString(), owner=app.config.owner.id;
@@ -256,9 +301,17 @@ export function labStatus(app:App, sessionId:string, sessionTaskIds:Set<string>,
       display==='failed'&&['blocked','incomplete'].includes(worker?.status)?worker.status:display;
     const activeRun=currentRun?.status==='running'?currentRun:undefined;
     const anyProtectedRun=live&&worker ? runs.some(r=>r.traceId===traceId&&Date.parse(r.startedAt)>=Date.parse(worker.at)&&r.protected===true) : false;
-    const hideProgress=anyProtectedRun||currentRun?.protected===true||(t.kind==='mobile_task'&&phone?.privateProfile===true);
-    const progress=(state==='running'||state==='stopping')&&!hideProgress
-      ?(activeRun?.progress??latestTaskProgress(app.control.taskProgressLogs(t.id))):undefined;
+    const hideProgress=anyProtectedRun||currentRun?.protected===true||(usesMobileNow(t)&&phone?.privateProfile===true);
+    const liveCall=projectLiveCall(t,state,now,guest);
+    let progress:string|undefined;
+    if(liveCall){
+      const latestLine=liveCall.lines.at(-1);
+      const roleTag=latestLine?.role==='ai'?'AI':latestLine?.role==='callee'?'对方':'系统';
+      const raw=latestLine?`${liveCall.statusText} · ${roleTag}：${latestLine.text}`:liveCall.statusText;
+      progress=raw.length>64?raw.slice(0,63)+'…':raw;
+    }else if((state==='running'||state==='stopping'||(state==='waiting_event'&&t.kind==='phone_call'))&&!hideProgress){
+      progress=activeRun?.progress??latestTaskProgress(app.control.taskProgressLogs(t.id));
+    }
     const stepCount=(state==='running'||state==='stopping')&&!hideProgress&&typeof activeRun?.stepCount==='number'&&activeRun.stepCount>0
       ?activeRun.stepCount:undefined;
     const rawDegradation=(t.checkpoint as {degradation?:unknown}|undefined)?.degradation;
@@ -267,11 +320,12 @@ export function labStatus(app:App, sessionId:string, sessionTaskIds:Set<string>,
       originEventId:origin?.id,requestId:t.requestId,traceId,startedAt:t.createdAt,updatedAt:t.updatedAt,
       ...(degradation?{degradedFrom:degradation.from,degradedReason:degradation.reason}:{}),
       step:state==='running'?(child??lookupStep??worker):t.state==='waiting_user'?wait:queue,
-      ...(progress?{progress}:{}),...(stepCount?{stepCount}:{}),
+      ...(progress?{progress}:{}),...(stepCount?{stepCount}:{}),...(liveCall?{liveCall}:{}),
       queuePosition:mobileQueue.get(t.id),waitingSince:t.state==='waiting_user'?(wait?.at??t.updatedAt):undefined,
       ...waiting,waitingFor:t.waitingFor,waitReason:waiting?.waitReason??t.waitingFor,canAnswer:!!local&&!!waiting?.canAnswer,
       canCheckStop:!!local&&!guest&&state==='stop_pending',
-      canCancel:!!local&&ACTIVE.has(t.state),reason:worker?.reason,result:safeLabText(t.result)};
+      canCancel:!!local&&ACTIVE.has(t.state),
+      canDismiss:!guest&&!local&&t.state==='waiting_user',reason:worker?.reason,result:safeLabText(t.result)};
   };
   // Global badges only need active work. Terminal history is read for the selected session.
   const tasks=new Map([...app.store.activeTasks(owner),...app.store.pendingStops(owner)].map(t=>[t.id,t]));

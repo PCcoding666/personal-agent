@@ -274,7 +274,7 @@ class HiddenDisplayTests(unittest.IsolatedAsyncioTestCase):
             command = f.spawned[0]
             self.assertTrue(command.startswith('cp /data/local/tmp/pa-scrcpy-5.0.1.keep /data/local/tmp/pa-scrcpy-'))
             for option in ('new_display=610x1356/240', 'power_on=false', 'control=false', 'max_fps=1', 'cleanup=true',
-                           'display_ime_policy=hide'):
+                           'vd_destroy_content=true', 'display_ime_policy=hide'):
                 self.assertIn(option, command)
             await f.close()
             self.assertTrue(f.proc.terminated)
@@ -310,6 +310,137 @@ class HiddenDisplayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(vd.root_tasks(STACKS, 0, 'com.sankuai.meituan'), [])
         self.assertEqual(vd.root_tasks(STACKS, 5, 'com.sankuai'), [])
         self.assertEqual(vd.root_tasks(STACKS, 0, 'com.miui.home'), [9])
+        tasks = vd.package_tasks(STACKS + """RootTask id=21 bounds=[0,0][1220,2712] displayId=0 userId=0
+  taskId=21: com.tencent.mm/.ui.LauncherUI bounds=[0,0][1220,2712] userId=0 visible=false
+RootTask id=22 bounds=[0,0][1220,2712] displayId=0 userId=0
+  taskId=22: com.example.fg/.MainActivity bounds=[0,0][1220,2712] userId=0 visible=true
+""", 'com.tencent.mm')
+        self.assertEqual(tasks, [{'task_id': 21, 'display_id': 0, 'visible': False}])
+
+    async def test_retire_tasks_parks_and_removes_only_virtual_display_tasks(self):
+        wechat_stacks = """RootTask id=9 bounds=[0,0][1220,2712] displayId=0 userId=0
+  taskId=9: com.tencent.mm/.ui.LauncherUI bounds=[0,0][1220,2712] userId=0 visible=true
+RootTask id=18 bounds=[0,0][1220,2712] displayId=5 userId=0
+  taskId=18: com.tencent.mm/.ui.LauncherUI bounds=[0,0][1220,2712] userId=0 visible=true
+"""
+        f = self.fake()
+        f.display_id = 5
+        async def custom_adb(*args, timeout=30):
+            f.calls.append(args)
+            if args[:2] == ('shell', 'am stack list'):
+                return 0, wechat_stacks
+            return 0, ''
+        f._adb = custom_adb
+        retired = await f.retire_tasks(['com.tencent.mm'])
+        self.assertEqual(retired, [18])
+        shell_cmds = [a[1] for a in f.calls if a[0] == 'shell']
+        self.assertIn('input -d 5 keyevent 3', shell_cmds)
+        self.assertIn('am stack remove 18', shell_cmds)
+        self.assertNotIn('am stack remove 9', shell_cmds)
+        self.assertFalse(any('force-stop' in c or 'pm clear' in c for c in shell_cmds))
+
+    async def test_start_app_migrates_background_main_task_but_never_yanks_visible_main_foreground(self):
+        bg_stacks = """RootTask id=9 bounds=[0,0][1220,2712] displayId=0 userId=0
+  taskId=9: com.miui.home/.Launcher bounds=[0,0][1220,2712] userId=0 visible=true
+RootTask id=21 bounds=[0,0][1220,2712] displayId=0 userId=0
+  taskId=21: com.tencent.mm/.ui.LauncherUI bounds=[0,0][1220,2712] userId=0 visible=false
+"""
+        fg_stacks = """RootTask id=22 bounds=[0,0][1220,2712] displayId=0 userId=0
+  taskId=22: com.tencent.mm/.ui.LauncherUI bounds=[0,0][1220,2712] userId=0 visible=true
+"""
+        class StackDevice(Device):
+            def __init__(self, stacks):
+                super().__init__('0.7.28-pa4')
+                self.stacks = stacks
+            async def shell(self, cmd, encoding='utf-8'):
+                if cmd == 'am stack list':
+                    self.cmds.append(cmd)
+                    return self.stacks
+                if cmd.startswith('cmd package resolve-activity'):
+                    self.cmds.append(cmd)
+                    return 'priority=0\ncom.tencent.mm/.ui.LauncherUI'
+                return await super().shell(cmd, encoding=encoding)
+
+        d_bg = vd.display_driver_class(Base)()
+        d_bg.display_id = 7
+        d_bg.device = StackDevice(bg_stacks)
+        await d_bg.start_app('com.tencent.mm')
+        self.assertIn('am display move-stack 21 7', d_bg.device.cmds)
+        self.assertLess(
+            d_bg.device.cmds.index('am display move-stack 21 7'),
+            d_bg.device.cmds.index('am start --display 7 -n com.tencent.mm/.ui.LauncherUI'),
+        )
+        self.assertFalse(any('force-stop' in c for c in d_bg.device.cmds))
+
+        # When the user is actively viewing WeChat on display 0 (visible=true), never yank it off display 0.
+        d_fg = vd.display_driver_class(Base)()
+        d_fg.display_id = 7
+        d_fg.device = StackDevice(fg_stacks)
+        await d_fg.start_app('com.tencent.mm')
+        self.assertFalse(any(c.startswith('am display move-stack') for c in d_fg.device.cmds))
+        self.assertFalse(any('force-stop' in c for c in d_fg.device.cmds))
+
+    async def test_reattach_app_stage2_resets_virtual_surface_without_touching_main_screen(self):
+        class WechatDevice(Device):
+            async def shell(self, cmd, encoding='utf-8'):
+                if cmd.startswith('cmd package resolve-activity'):
+                    self.cmds.append(cmd)
+                    return 'priority=0\ncom.tencent.mm/.ui.LauncherUI'
+                return await super().shell(cmd, encoding=encoding)
+
+        d = vd.display_driver_class(Base)()
+        d.display_id = 8
+        d.device = WechatDevice('0.7.28-pa4')
+        await d.reattach_app('com.tencent.mm', stage=2)
+        self.assertIn('input -d 8 keyevent 3', d.device.cmds)
+        self.assertIn('am start --display 8 --activity-clear-top --activity-single-top -n com.tencent.mm/.ui.LauncherUI', d.device.cmds)
+        self.assertFalse(any('force-stop' in c or 'display 0' in c or '-d 0' in c for c in d.device.cmds))
+
+    async def test_cold_start_live_unavailable_retries_until_ready_and_fast_app_has_zero_delay(self):
+        import httpx
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        d = vd.display_driver_class(Base)()
+        d.display_id = 3
+        d.device = Device('0.7.28-pa4')
+        await d.set_target_display(3)
+        d.compress_live_tree = True
+        d.COLD_START_UNAVAILABLE_DELAYS = (0.0, 0.0, 0.0, 0.0, 0.0)
+        tree = dict(phone_state=dict(packageName='com.ss.android.article.news'), a11y_tree=dict(text='头条'),
+                    device_context=dict(screen_bounds=dict(width=610, height=1356)))
+        ok_resp = httpx.Response(200, json=dict(status='success', result=dict(tree, pa_display=3)))
+        unavail_resp = httpx.Response(200, json=dict(status='error', error='live_unavailable'))
+        timeout_resp = httpx.Response(200, json=dict(status='error', error='live_timeout'))
+
+        # 1. Fast app: succeeds on first probe with zero retries and zero sleeps.
+        request = AsyncMock(return_value=ok_resp)
+        d.portal = SimpleNamespace(tcp_available=True, local_tcp_port=8888, _tcp_request=request)
+        await d.start_app('com.sankuai.meituan')
+        with patch('virtual_display.asyncio.sleep', AsyncMock()) as sleeper:
+            got = await d.get_ui_tree(filter=False)
+        self.assertEqual(got, tree)
+        sleeper.assert_not_awaited()
+        self.assertNotIn('retries', d.live_timing)
+        self.assertIsNone(d._launch_at)
+
+        # 2. Cold-start app (e.g. OL-03 今日头条 / VB-039 抖音 / VB-119 闲鱼): 4 live_unavailable then ready.
+        request = AsyncMock(side_effect=[unavail_resp, unavail_resp, unavail_resp, unavail_resp, ok_resp])
+        d.portal = SimpleNamespace(tcp_available=True, local_tcp_port=8888, _tcp_request=request)
+        await d.start_app('com.sankuai.meituan')
+        got2 = await d.get_ui_tree(filter=False)
+        self.assertEqual(got2, tree)
+        self.assertEqual(request.await_count, 5)
+        self.assertEqual(d.live_timing.get('retries'), 4)
+        self.assertIsNone(d._launch_at)
+
+        # 3. live_timeout must NOT spin inside DisplayDriver (immediate raise so outer timeouts stay bounded).
+        request = AsyncMock(return_value=timeout_resp)
+        d.portal = SimpleNamespace(tcp_available=True, local_tcp_port=8888, _tcp_request=request)
+        with self.assertRaises(vd.LiveDisplayNotReady) as caught:
+            await d.get_ui_tree(filter=False)
+        self.assertEqual(caught.exception.reason, 'live_timeout')
+        self.assertEqual(request.await_count, 1)
 
     def test_black_screenshot_detects_main_screen_flag_secure_with_status_bar_but_passes_dark_mode_ui(self):
         import io

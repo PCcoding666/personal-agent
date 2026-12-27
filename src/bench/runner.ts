@@ -3,6 +3,7 @@
 import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { usesPortalVirtualDisplay } from '../mobile/transport.ts';
 import type { MobileOptions, MobileRequest, MobileResult } from '../mobile/runtime.ts';
 import { gradeAxes, runApiSimCase, upstreamCaseNo, vendorPin } from './apisim.ts';
 import { attemptRow, rawFromRun } from './classify.ts';
@@ -166,7 +167,7 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
   if (!Number.isInteger(opts.repeat) || opts.repeat < 1 || opts.repeat > 20) throw Error('--repeat 必须为 1–20');
   if (!Number.isInteger(opts.maxInfraRetries) || opts.maxInfraRetries < 0 || opts.maxInfraRetries > 10) throw Error('--max-infra-retries 必须为 0–10');
   const adbSerial = apiSim ? null : opts.device.startsWith('http') ? deps.mobile.adbSerial ?? null : opts.device;
-  if (!apiSim && opts.display === 'virtual' && !adbSerial) throw Error('后台虚拟屏需要 adb：请配置 mobile.adbSerial，或用 --display main');
+  if (!apiSim && opts.display === 'virtual' && !adbSerial && !usesPortalVirtualDisplay(deps.mobile)) throw Error('后台虚拟屏需要 adb：请配置 mobile.adbSerial，或用 --display main');
   const runId = opts.runId ?? defaultRunId(suite, opts.model, opts.variant, deps.now());
   const dir = runPath(opts.benchRoot, runId);
   const existing = existsSync(join(dir, 'manifest.json')) ? readManifest(dir) : undefined;

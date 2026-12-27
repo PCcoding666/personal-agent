@@ -3,6 +3,7 @@ import asyncio
 import fcntl
 from functools import wraps
 import hashlib
+import inspect
 import io
 import json
 import os
@@ -41,7 +42,13 @@ from policy import (APP_PRIVACY_CONSENT_INSTRUCTION, BUTTON_LABEL_MAX, GENERIC_P
                     ui_tree_signature, visible, write_action_allowed)
 
 from waima import waima_goal, waima_evidence, unlabeled_click_ok
-from virtual_display import VirtualDisplay, VirtualFrameHealth, display_driver_class, is_black_screenshot
+from virtual_display import (
+    PortalManagedVirtualDisplay,
+    VirtualDisplay,
+    VirtualFrameHealth,
+    display_driver_class,
+    is_black_screenshot,
+)
 from observation_cache import (
     MODEL_JPEG_QUALITY,
     SCREENSHOT_CACHE_TTL_SEC,
@@ -571,6 +578,165 @@ async def verify_opaque_tap_point_ocr(
         if hit_label:
             check_protected_write({'text': ht}, ui, hit_label)
     return res
+
+
+_OPAQUE_CONTAINER_CLASSES = {
+    'FrameLayout', 'WebView', 'View', 'ViewGroup', 'LinearLayout', 'RelativeLayout',
+    'ScrollView', 'HorizontalScrollView', 'RecyclerView', 'DrawerLayout', 'CoordinatorLayout',
+}
+_OPAQUE_FORBIDDEN_INPUT_RE = re.compile(
+    r'评论|回复|私信|消息|正文|发微博|发笔记|发帖|笔记标题|添加标题|标题|发布|发表|发送|'
+    r'手机|电话|姓名|联系人|验证码|密码|地址|收货|银行卡|身份证|账号|登录|注册|备注|留言|金额|转账|支付|付款|下单|结算|'
+    r'email|password|passwd|phone|mobile|comment|reply|message|chat|address|captcha|otp|pin|amount|pay|checkout',
+    re.I,
+)
+_OPAQUE_FORBIDDEN_ACTIVITY_RE = re.compile(
+    r'login|auth|signin|signup|register|pay|cashier|checkout|order|chat|comment|publish|compose|postedit|editnote|send',
+    re.I,
+)
+_OPAQUE_FORBIDDEN_OCR_RE = re.compile(
+    r'发布笔记|立即发布|确认发布|发布作品|发微博|写评论|发评论|发表评论|回复评论|添加标题|添加正文|编辑正文|存草稿|保存草稿|'
+    r'说点什么|发消息|发送给|写下你的想法|编辑笔记|'
+    r'提交订单|确认订单|立即支付|去支付|确认付款|立即付款|去结算|立即购买|立即下单|马上购买|付款密码|支付密码|输入密码|转账金额|确认转账|立即打车|呼叫快车|确认呼叫|'
+    r'获取验证码|输入验证码|短信验证码|密码登录|一键登录|手机号登录|账号登录|登录/注册|输入手机号|请输入手机号|请输入密码|安全验证|拖动滑块|向右滑动|身份验证|实名认证|'
+    r'银行卡号|身份证号|收货地址|新建收货地址|收货人|联系电话'
+)
+_OPAQUE_FORBIDDEN_EXACT_BUTTONS = {
+    '发送', '发布', '发表', '提交', '回复', '评论', '发帖', '投稿', '转发', '分享',
+    '下单', '结算', '付款', '支付', '登录', '注册', '立即购买', '立即下单',
+    '确认订单', '提交订单', '去结算', '去支付', '立即支付', '确认付款', '立即付款', '确认发送',
+}
+_OPAQUE_SEARCH_LANDMARK_RE = re.compile(r'历史搜索|搜索历史|搜索发现|大家都在搜|热门搜索|猜你想搜|最近搜索|热搜')
+_OPAQUE_SEARCH_BUTTONS = {'搜索', '搜尋', 'search'}
+_OPAQUE_HEADER_BACK_RE = re.compile(r'^(?:←|<-|<|×|✕|取消|返回)$')
+
+
+def _compact_ocr_label(value):
+    return ''.join(
+        c for c in unicodedata.normalize('NFKC', str(value or ''))
+        if not c.isspace() and unicodedata.category(c) not in ('Cf', 'Mn', 'Po', 'Ps', 'Pe', 'Pd')
+    ).casefold()
+
+
+def is_opaque_webview_tree(elements):
+    """Return True when the accessibility tree exposes no editable or labeled leaf controls (embedded H5/WebView shell)."""
+    nodes = list(flatten(elements or ()))
+    for node in nodes:
+        if editable_node(node) or node.get('labelKnown'):
+            return False
+        short_cls = str(node.get('className') or '').rsplit('.', 1)[-1]
+        if short_cls and short_cls not in _OPAQUE_CONTAINER_CLASSES:
+            return False
+    return True
+
+
+def opaque_focused_webview_candidate(ui):
+    """Check structural prerequisites for an embedded WebView read-only search box before OCR verification."""
+    if ui is None:
+        return False, None
+    phone = getattr(ui, 'phone_state', None)
+    if not isinstance(phone, dict) or phone.get('isEditable') is not True:
+        return False, None
+    activity = str(phone.get('activityName') or '')
+    if activity and _OPAQUE_FORBIDDEN_ACTIVITY_RE.search(activity):
+        return False, None
+    focused_el = phone.get('focusedElement')
+    if not isinstance(focused_el, dict):
+        return False, None
+    cls = str(focused_el.get('className') or '')
+    if not ('EditText' in cls or focused_el.get('editable') is True or focused_el.get('isEditable') is True):
+        return False, None
+    focused_meta = ' '.join(
+        str(focused_el.get(k) or '') for k in ('text', 'hint', 'contentDescription', 'resourceId')
+    )
+    if _OPAQUE_FORBIDDEN_INPUT_RE.search(focused_meta):
+        return False, None
+    if not is_opaque_webview_tree(getattr(ui, 'elements', None)):
+        return False, None
+    return True, focused_el
+
+
+def verify_opaque_webview_search_ocr(rows, image_size, focused_el=None):
+    """Fail-closed OCR verification that an opaque WebView page is a read-only search page, never a write/auth/checkout form."""
+    if not rows or not image_size or len(image_size) != 2:
+        return False
+    width, height = image_size
+    if not (isinstance(width, (int, float)) and isinstance(height, (int, float)) and width >= 10 and height >= 10):
+        return False
+
+    focused_text = _compact_ocr_label((focused_el or {}).get('text') or '')
+    search_button_box = None
+    has_landmark = False
+    has_header_back = False
+    header_rows = []
+
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        raw_text = str(row.get('text') or '').strip()
+        if not raw_text:
+            continue
+        compact = _compact_ocr_label(raw_text)
+        if not compact:
+            continue
+        if _OPAQUE_FORBIDDEN_OCR_RE.search(raw_text) or compact in _OPAQUE_FORBIDDEN_EXACT_BUTTONS:
+            return False
+
+        norm = None
+        box = row.get('box')
+        bounds = row.get('bounds')
+        if isinstance(box, (list, tuple)) and len(box) == 4:
+            norm = (box[0] / width, box[1] / height, box[2] / width, box[3] / height)
+        elif isinstance(bounds, (list, tuple)) and len(bounds) == 4:
+            norm = tuple(float(v) for v in bounds)
+        if norm is None:
+            continue
+        x1, y1, x2, y2 = norm
+        if _OPAQUE_SEARCH_LANDMARK_RE.search(raw_text):
+            has_landmark = True
+        if y1 <= 0.25 and y2 <= 0.30:
+            header_rows.append((raw_text, compact, norm))
+            if compact in _OPAQUE_SEARCH_BUTTONS and x2 >= 0.60:
+                search_button_box = norm
+            elif _OPAQUE_HEADER_BACK_RE.fullmatch(raw_text) and (x1 <= 0.20 or x2 >= 0.78):
+                has_header_back = True
+
+    if search_button_box is None:
+        return False
+    has_focused_in_header = bool(
+        len(focused_text) >= 2 and any(
+            focused_text in compact and norm[2] <= search_button_box[0] + 0.05
+            for _, compact, norm in header_rows
+        )
+    )
+    return bool(has_landmark or has_header_back or has_focused_in_header)
+
+
+async def verify_opaque_webview_search_input(ui, png_path, *, ocr_fn=None, cached_rows=None, timeout=3.0):
+    """Fail-closed async gate allowing text injection into an embedded WebView search box only after OCR confirms a search page."""
+    ok, focused_el = opaque_focused_webview_candidate(ui)
+    if not ok or png_path is None:
+        return False
+    from PIL import Image
+    try:
+        with Image.open(png_path) as image:
+            size = image.size
+    except (OSError, ValueError):
+        return False
+    if min(size) < 10:
+        return False
+    if cached_rows is not None:
+        rows = cached_rows
+    else:
+        fn = ocr_fn or ocr_screen_result
+        try:
+            res = await fn(png_path, timeout=timeout)
+        except (TimeoutError, OSError, ValueError):
+            return False
+        if not isinstance(res, OcrResult) or not res.ok:
+            return False
+        rows = res.rows
+    return verify_opaque_webview_search_ocr(rows, size, focused_el)
 
 
 def route_rows(rows, png):
@@ -1247,6 +1413,18 @@ async def complete_preview(success, reason, message, *, prefer_message, ctx):
     return await complete(success, reason, message, ctx=ctx)
 
 
+def uses_portal_virtual_display(req, device, virtual):
+    """True when the run should use Portal's on-device uid 2000 virtual display (pa5) without ADB."""
+    if not virtual or not str(device or '').startswith(('http://', 'https://')):
+        return False
+    backend = str(req.get('virtualDisplayBackend') or 'auto').strip().lower()
+    if backend == 'portal':
+        return True
+    if backend == 'adb':
+        return False
+    return not req.get('adbSerial') and not req.get('usbSerial')
+
+
 async def choose_transport(req, virtual):
     """Resolve at execution time, after taking the shared USB/Portal lock."""
     device = req['device']
@@ -1320,7 +1498,8 @@ async def execute(req, trace=None):
     latch.ensure()
     virtual = req.get('virtualDisplay') is True and not (current_app or fill_only)
     target_display_cleared = False
-    auto = device.startswith(('http://', 'https://')) and bool(req.get('usbSerial'))
+    use_portal_vd = uses_portal_virtual_display(req, device, virtual)
+    auto = device.startswith(('http://', 'https://')) and bool(req.get('usbSerial')) and not use_portal_vd
     if auto:
         try:
             with trace.span('device_connect', 'connect'):
@@ -1348,7 +1527,8 @@ async def execute(req, trace=None):
     keyboard = None
     virtual_screen = None
     handoff = False
-    if virtual and device.startswith(('http://', 'https://')):
+    switch_apps = []
+    if virtual and device.startswith(('http://', 'https://')) and not use_portal_vd:
         # Wireless hidden display: adb over the network (adb tcpip) next to the HTTP Portal.
         serial = req.get('adbSerial')
         if not isinstance(serial, str) or not ADB_SERIAL.fullmatch(serial):
@@ -1372,11 +1552,16 @@ async def execute(req, trace=None):
         lock.close()
         return dict(status='waiting_user', waitReason='call_user', steps=0,
                     summary='微信后台虚拟屏不可用，未打开主屏。请恢复手机调试连接后回复“重新查询”。')
-    if virtual:
+    if use_portal_vd:
+        from portal_virtual_display import PortalManagedVirtualDisplay, portal_virtual_display_driver
+        req['_transport'] = 'portal'
+        virtual_screen = PortalManagedVirtualDisplay(device, token_file=req.get('tokenFile'), package=requested_package)
+        driver = portal_virtual_display_driver(device, virtual_screen, token_file=req.get('tokenFile'))
+    elif virtual:
         virtual_screen = VirtualDisplay(device, root / 'virtual-display.log', package=requested_package)
-    if device.startswith(('http://', 'https://')):
+    if not use_portal_vd and device.startswith(('http://', 'https://')):
         driver = portal_driver(device, token_file=req.get('tokenFile'), **({'timeout': 5} if auto else {}))
-    else:
+    elif not use_portal_vd:
         from async_adbutils import adb
         from mobilerun_core_local.driver.android.portal import portal_ime_id, PORTAL_PACKAGE_NAME
         from virtual_display import PORTAL_TCP_NO_LISTEN, PORTAL_TCP_PROBE_CMD
@@ -1408,7 +1593,17 @@ async def execute(req, trace=None):
                 except Exception as exc:
                     raise await diagnose_usb_failure(device, PORTAL_PACKAGE_NAME) from exc
 
-        if keyboard is None:
+        if use_portal_vd:
+            await connect_wirelessly(driver, trace, latch, connect_read_only if nearby else None)
+            with trace.span("device_connect", "virtual_display"):
+                shell = await virtual_screen.shell_status()
+                if not shell.get('running'):
+                    await virtual_screen.shell_ensure()
+                driver.display_id = await virtual_screen.open()
+                driver.surface_id = virtual_screen.surface_id
+            req['_hiddenDisplay'] = True
+            print(f'PA_PROGRESS 已在手机后台虚拟屏 {driver.display_id} 运行（免电脑单 APK 模式），锁屏也能继续，主屏可照常使用', file=sys.stderr, flush=True)
+        elif keyboard is None:
             try:
                 await connect_wirelessly(driver, trace, latch, connect_read_only if nearby else None)
             except DeviceConnectionError as exc:
@@ -1521,6 +1716,12 @@ async def execute(req, trace=None):
                          if lookup and req.get('liveLookup') else None)
         install_guarded_http_reader(driver, trace)
         provider.private_input = PrivateInput(private_req, driver, package, latch)
+        if use_portal_vd:
+            driver.should_skip_live_retry = lambda: bool(
+                provider.private_input.protected
+                or (root / 'private-evidence').exists()
+                or latch.failure is not None
+            )
         if virtual_screen is not None:
             driver.compress_live_tree = True
         if lookup and not req.get('switchApps') and not req.get('switchAppNames'):
@@ -1792,19 +1993,40 @@ async def execute(req, trace=None):
             if not isinstance(text, str): reject_policy(trace, '输入内容无效')
             check_preview(ui, 'type', text=text)
             if shopping: traced_policy(trace, check_water_query, text)
+            before_type_name = f'{step:03d}-before-type'
+            before_type_png = root / (before_type_name + '.png')
+            opaque_webview_search = False
+
+            async def _can_use_opaque_webview_search():
+                if (root / 'private-evidence').exists() or provider.private_input.protected:
+                    return False
+                if not before_type_png.exists():
+                    return False
+                return await verify_opaque_webview_search_input(
+                    ui,
+                    before_type_png,
+                    cached_rows=ocr_rows if ocr_frame == before_type_name else None,
+                    timeout=3.0,
+                )
+
             if index is not None:
                 traced_policy(trace, assert_same_target, ctx.ui.get_element(index), ui.get_element(index))
                 node = ui.get_element(index)
                 if not editable_node(node):
-                    with trace.span('verification','tool_policy') as span: span.finish('blocked','policy_rejected',rule_code='search_only')
-                    raise RecoverableObservation('目标不是可编辑输入框；未输入。请先点击输入框或地址搜索栏，等它变成可编辑后再输入。')
-                check_preview(ui, 'type', node=node, text=text)
-                check_preview(ui, 'click', node=node)
-                if node.get('focused') is not True:
-                    ctx.ui = ui
-                    await latch.action(lambda: actions.click(index, ctx=ctx), target=labels(node))
-                    ui = await snapshot(ctx, 'focused-search')
-                    node = ui.get_element(index)
+                    if node is not None and not node.get('labelKnown') and await _can_use_opaque_webview_search():
+                        opaque_webview_search = True
+                        node = None
+                    else:
+                        with trace.span('verification','tool_policy') as span: span.finish('blocked','policy_rejected',rule_code='search_only')
+                        raise RecoverableObservation('目标不是可编辑输入框；未输入。请先点击输入框或地址搜索栏，等它变成可编辑后再输入。')
+                if node is not None:
+                    check_preview(ui, 'type', node=node, text=text)
+                    check_preview(ui, 'click', node=node)
+                    if node.get('focused') is not True:
+                        ctx.ui = ui
+                        await latch.action(lambda: actions.click(index, ctx=ctx), target=labels(node))
+                        ui = await snapshot(ctx, 'focused-search')
+                        node = ui.get_element(index)
             else:
                 focused = [n for n in flatten(ui.elements) if n.get('focused') is True and (n.get('editable') or n.get('isEditable') or 'EditText' in n.get('className',''))]
                 wechat_opaque = (
@@ -1814,9 +2036,14 @@ async def execute(req, trace=None):
                     and not ui.elements
                 )
                 if len(focused) != 1 and not wechat_opaque:
-                    with trace.span('verification','tool_policy') as span: span.finish('blocked','policy_rejected',rule_code='search_only')
-                    raise RecoverableObservation('当前还没有唯一可编辑搜索框；先点击页面顶部搜索入口，再重新读取，禁止直接输入。')
-                node = focused[0] if focused else None
+                    if await _can_use_opaque_webview_search():
+                        opaque_webview_search = True
+                        node = None
+                    else:
+                        with trace.span('verification','tool_policy') as span: span.finish('blocked','policy_rejected',rule_code='search_only')
+                        raise RecoverableObservation('当前还没有唯一可编辑搜索框；先点击页面顶部搜索入口，再重新读取，禁止直接输入。')
+                else:
+                    node = focused[0] if focused else None
             if node is not None and not editable_node(node):
                 with trace.span('verification','tool_policy') as span: span.finish('blocked','policy_rejected',rule_code='search_only')
                 raise RecoverableObservation('目标不是可编辑输入框；未输入。请先点击输入框或地址搜索栏，等它变成可编辑后再输入。')
@@ -1830,7 +2057,12 @@ async def execute(req, trace=None):
                 provider.private_input.typed.add(text.strip())
             # Input may now be personal data: log only its length.
             print(f'PA_PROGRESS 输入文字：{len(text)}字', file=sys.stderr, flush=True)
-            return await latch.action(lambda: actions.type_text(text, index=None, clear=clear, ctx=ctx), 'type')
+            outcome = await latch.action(lambda: actions.type_text(text, index=None, clear=clear, ctx=ctx), 'type')
+            if opaque_webview_search and not getattr(outcome, 'success', False) and clear:
+                outcome = await latch.action(lambda: actions.type_text(text, index=None, clear=False, ctx=ctx), 'type')
+            if opaque_webview_search and getattr(outcome, 'success', False) and isinstance(getattr(outcome, 'summary', None), str):
+                outcome.summary += '（已在内嵌网页搜索框输入文字，请调用 tap_text("搜索") 点击右上角搜索按钮提交。）'
+            return outcome
 
         async def guarded_button(button, *, ctx):
             ui = await snapshot(ctx, 'before-button')
@@ -2448,13 +2680,29 @@ async def execute(req, trace=None):
                             try:
                                 if handoff:
                                     req['_handedOver'] = await virtual_screen.hand_over(package)
+                                elif inspect.iscoroutinefunction(getattr(virtual_screen, 'retire_tasks', None)):
+                                    retire_pkgs = [p for p in dict.fromkeys([package, *switch_apps]) if isinstance(p, str) and p]
+                                    if retire_pkgs:
+                                        try:
+                                            await asyncio.wait_for(virtual_screen.retire_tasks(retire_pkgs), 5)
+                                        except Exception:
+                                            pass
                             finally:
                                 # Anything still on the hidden display closes with it.
-                                await virtual_screen.close()
+                                try:
+                                    await virtual_screen.close()
+                                finally:
+                                    if use_portal_vd:
+                                        await virtual_screen.aclose()
             except TimeoutError:
                 req['_cleanupTimeout'] = '关闭虚拟屏'
                 raise
             finally:
+                if use_portal_vd:
+                    try:
+                        await driver.aclose()
+                    except Exception:
+                        pass
                 if keyboard:
                     with trace.span('cleanup','restore_keyboard'):
                         try:
@@ -2553,6 +2801,12 @@ def main():
     awake = hold_awake()
     wall_start = time.time()
     req = json.load(sys.stdin)
+    device_url = str(req.get('device') or '')
+    if device_url.startswith(('http://', 'https://')):
+        from urllib.parse import urlparse
+        parsed_host = urlparse(device_url).hostname
+        if parsed_host:
+            bypass_proxy_for_loopback(extra_hosts=(parsed_host,))
     if any(h in str(req.get('apiBase') or '') for h in ('dashscope.aliyuncs.com', 'maas.aliyuncs.com')):
         hosts = [h.strip() for h in (os.environ.get('NO_PROXY') or os.environ.get('no_proxy') or '').split(',') if h.strip()]
         for h in ('.aliyuncs.com', 'aliyuncs.com'):
@@ -2571,7 +2825,10 @@ def main():
                 run_span.finish('blocked' if result['status']=='blocked' else 'incomplete','verification_blocked' if result['status']=='blocked' else 'evidence_incomplete')
         code = 0
     except Exception as exc:
+        from portal_virtual_display import LIVE_READ_ERROR_MESSAGES, format_live_read_error
         message = str(exc) or type(exc).__name__
+        if message.strip() in LIVE_READ_ERROR_MESSAGES:
+            message = format_live_read_error(message.strip())
         if req.get('tokenFile'):
             try:
                 secret = Path(req['tokenFile']).read_text().strip()
