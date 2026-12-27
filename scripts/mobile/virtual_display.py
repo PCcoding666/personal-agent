@@ -620,3 +620,6 @@ def display_driver_class(base):
             return tree
 
     return DisplayDriver
+
+
+from portal_virtual_display import PortalManagedVirtualDisplay, PortalVirtualDisplayError  # noqa: E402,F401

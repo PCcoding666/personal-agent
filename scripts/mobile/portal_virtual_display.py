@@ -1,0 +1,305 @@
+"""HTTP client for Mobilerun Portal's on-device uid 2000 virtual display (`pa5-shell` / `0.7.28-pa5`).
+
+Talks directly to Portal's authenticated HTTP endpoints (`/pa/shell/*` and `/pa/virtual-display/*`)
+with `trust_env=False` (bypassing macOS Clash / HTTP_PROXY) and strict `Authorization: Bearer <token>`,
+leaving the legacy ADB-based `VirtualDisplay` in `virtual_display.py` 100% untouched.
+"""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from mobile_trace import DeviceConnectionError
+
+
+PATH_SHELL_STATUS = '/pa/shell/status'
+PATH_SHELL_ENSURE = '/pa/shell/ensure'
+PATH_VD_OPEN = '/pa/virtual-display/open'
+PATH_VD_STATUS = '/pa/virtual-display/status'
+PATH_VD_LAUNCH = '/pa/virtual-display/launch'
+PATH_VD_INPUT = '/pa/virtual-display/input'
+PATH_VD_SCREENSHOT = '/pa/virtual-display/screenshot'
+PATH_VD_HANDOVER = '/pa/virtual-display/handover'
+PATH_VD_CLOSE = '/pa/virtual-display/close'
+
+PNG_MAGIC = b'\x89PNG\r\n\x1a\n'
+
+
+class PortalVirtualDisplayError(DeviceConnectionError):
+    """Structured error raised when a Portal-managed virtual display HTTP call fails."""
+
+    def __init__(self, code: str, message: str, *, status_code: int = 0):
+        super().__init__(code, message)
+        self.status_code = status_code
+
+
+def _resolve_bearer_token(token: str | None = None, token_file: str | Path | None = None) -> str:
+    resolved = (token or os.environ.get('MOBILERUN_DEVICE_TOKEN') or '').strip()
+    if not resolved and token_file:
+        resolved = Path(token_file).read_text(encoding='utf-8').strip()
+    if not resolved:
+        raise PortalVirtualDisplayError(
+            'missing_token',
+            'Portal 托管虚拟屏缺少 Bearer Token，请传入 token / token_file 或设置 MOBILERUN_DEVICE_TOKEN。',
+            status_code=401,
+        )
+    return resolved
+
+
+def _parse_size_spec(size: str) -> tuple[int, int, int]:
+    from virtual_display import VIRTUAL_DISPLAY_SIZE_RE, valid_virtual_display_size
+
+    cleaned = str(size or '').strip()
+    if not valid_virtual_display_size(cleaned):
+        raise ValueError(f'无效的后台虚拟屏尺寸：{size}')
+    match = VIRTUAL_DISPLAY_SIZE_RE.fullmatch(cleaned)
+    assert match is not None
+    return int(match.group(1)), int(match.group(2)), int(match.group(3))
+
+
+class PortalManagedVirtualDisplay:
+    """Async HTTP client wrapping all 9 M2 `pa5-shell` endpoints on Portal port 8080."""
+
+    def __init__(
+        self,
+        base_url: str,
+        token: str | None = None,
+        *,
+        token_file: str | Path | None = None,
+        size: str | None = None,
+        package: str | None = None,
+        max_size: int | None = None,
+        timeout: float = 30.0,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ):
+        from virtual_display import resolve_virtual_display_size
+
+        self.base_url = str(base_url).rstrip('/')
+        self.token = _resolve_bearer_token(token, token_file)
+        self.size = resolve_virtual_display_size(size, package=package)
+        self.max_size = max_size if max_size is not None else (1920 if package == 'com.tencent.mm' else None)
+        self.timeout = float(timeout)
+        self._transport = transport
+        self._client: httpx.AsyncClient | None = None
+
+        self.display_id: int | None = None
+        self.surface_id: int | None = None
+        self.last_screenshot_display_id: int | None = None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None or self._client.is_closed:
+            kwargs: dict[str, Any] = {
+                'trust_env': False,
+                'follow_redirects': False,
+                'timeout': self.timeout,
+            }
+            if self._transport is not None:
+                kwargs['transport'] = self._transport
+            self._client = httpx.AsyncClient(**kwargs)
+        return self._client
+
+    def _headers(self) -> dict[str, str]:
+        return {'Authorization': f'Bearer {self.token}'}
+
+    async def aclose(self) -> None:
+        if self._client is not None and not self._client.is_closed:
+            await self._client.aclose()
+        self._client = None
+
+    async def __aenter__(self) -> 'PortalManagedVirtualDisplay':
+        await self.open()
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb) -> None:
+        try:
+            await self.close()
+        finally:
+            await self.aclose()
+
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: dict[str, Any] | None = None,
+        timeout: float | None = None,
+    ) -> httpx.Response:
+        client = self._get_client()
+        url = f'{self.base_url}{path}'
+        try:
+            return await client.request(
+                method,
+                url,
+                headers=self._headers(),
+                json=json_body,
+                timeout=timeout or self.timeout,
+            )
+        except httpx.TimeoutException as exc:
+            raise PortalVirtualDisplayError(
+                'portal_timeout',
+                f'请求 Portal {path} 超时：{exc}',
+                status_code=504,
+            ) from None
+        except httpx.HTTPError as exc:
+            raise PortalVirtualDisplayError(
+                'portal_unreachable',
+                f'无法连接 Portal {path}：{exc}',
+                status_code=503,
+            ) from None
+
+    @staticmethod
+    def _decode_json_result(resp: httpx.Response, path: str) -> dict[str, Any]:
+        try:
+            payload = resp.json()
+        except ValueError:
+            payload = None
+
+        if resp.status_code == 401:
+            raise PortalVirtualDisplayError(
+                'unauthorized',
+                f'Portal {path} 鉴权失败（401 Unauthorized），请检查 Bearer Token。',
+                status_code=401,
+            )
+
+        if resp.status_code < 200 or resp.status_code >= 300 or not isinstance(payload, dict) or payload.get('status') != 'success':
+            err_code = (
+                str(payload.get('error'))
+                if isinstance(payload, dict) and payload.get('error')
+                else f'http_{resp.status_code}'
+            )
+            err_msg = (
+                str(payload.get('message'))
+                if isinstance(payload, dict) and payload.get('message')
+                else f'Portal {path} 返回异常（HTTP {resp.status_code}: {err_code}）'
+            )
+            raise PortalVirtualDisplayError(err_code, err_msg, status_code=resp.status_code)
+
+        result = payload.get('result')
+        if not isinstance(result, dict):
+            raise PortalVirtualDisplayError(
+                'invalid_response',
+                f'Portal {path} 返回的 result 不是 JSON 对象。',
+                status_code=resp.status_code,
+            )
+        return result
+
+    async def shell_status(self) -> dict[str, Any]:
+        resp = await self._request('GET', PATH_SHELL_STATUS)
+        return self._decode_json_result(resp, PATH_SHELL_STATUS)
+
+    async def shell_ensure(self) -> dict[str, Any]:
+        resp = await self._request('POST', PATH_SHELL_ENSURE, json_body={})
+        return self._decode_json_result(resp, PATH_SHELL_ENSURE)
+
+    async def open(
+        self,
+        *,
+        width: int | None = None,
+        height: int | None = None,
+        dpi: int | None = None,
+        max_size: int | None = None,
+        timeout: float | None = None,
+    ) -> int:
+        default_w, default_h, default_dpi = _parse_size_spec(self.size)
+        body: dict[str, Any] = {
+            'width': default_w if width is None else int(width),
+            'height': default_h if height is None else int(height),
+            'dpi': default_dpi if dpi is None else int(dpi),
+        }
+        effective_max_size = self.max_size if max_size is None else max_size
+        if effective_max_size is not None:
+            body['maxSize'] = int(effective_max_size)
+
+        resp = await self._request('POST', PATH_VD_OPEN, json_body=body, timeout=timeout or max(self.timeout, 35.0))
+        result = self._decode_json_result(resp, PATH_VD_OPEN)
+        raw_id = result.get('displayId')
+        if type(raw_id) is not int or raw_id < 1:
+            raise PortalVirtualDisplayError(
+                'invalid_display_id',
+                f'Portal 开屏未返回有效 displayId：{raw_id!r}',
+                status_code=502,
+            )
+        self.display_id = raw_id
+        raw_surface = result.get('surfaceId')
+        self.surface_id = raw_surface if type(raw_surface) is int else None
+        return self.display_id
+
+    async def status(self) -> dict[str, Any]:
+        resp = await self._request('GET', PATH_VD_STATUS)
+        result = self._decode_json_result(resp, PATH_VD_STATUS)
+        if result.get('active') and type(result.get('displayId')) is int:
+            self.display_id = result['displayId']
+            raw_surface = result.get('surfaceId')
+            self.surface_id = raw_surface if type(raw_surface) is int else self.surface_id
+        elif result.get('active') is False:
+            self.display_id = None
+            self.surface_id = None
+        return result
+
+    async def launch(self, package_name: str) -> dict[str, Any]:
+        resp = await self._request('POST', PATH_VD_LAUNCH, json_body={'packageName': str(package_name)})
+        return self._decode_json_result(resp, PATH_VD_LAUNCH)
+
+    async def start_app(self, package_name: str) -> dict[str, Any]:
+        return await self.launch(package_name)
+
+    async def input(self, action: str, **params: Any) -> dict[str, Any]:
+        body: dict[str, Any] = {'action': str(action), **params}
+        resp = await self._request('POST', PATH_VD_INPUT, json_body=body)
+        return self._decode_json_result(resp, PATH_VD_INPUT)
+
+    async def tap(self, x: int, y: int) -> dict[str, Any]:
+        return await self.input('tap', x=int(x), y=int(y))
+
+    async def swipe(self, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 300) -> dict[str, Any]:
+        return await self.input(
+            'swipe',
+            x1=int(x1),
+            y1=int(y1),
+            x2=int(x2),
+            y2=int(y2),
+            durationMs=int(duration_ms),
+        )
+
+    async def keyevent(self, key_code: int) -> dict[str, Any]:
+        return await self.input('keyevent', keyCode=int(key_code))
+
+    async def screenshot(self, *, timeout: float | None = None) -> bytes:
+        resp = await self._request('GET', PATH_VD_SCREENSHOT, timeout=timeout or max(self.timeout, 30.0))
+        if resp.status_code != 200:
+            self._decode_json_result(resp, PATH_VD_SCREENSHOT)
+        data = resp.content
+        if not data or not data.startswith(b'\x89PNG'):
+            raise PortalVirtualDisplayError(
+                'invalid_png',
+                'Portal 虚拟屏截图未返回有效 PNG 数据（缺少 \\x89PNG 文件头）。',
+                status_code=502,
+            )
+        header_display = resp.headers.get('x-pa-display-id', '').strip()
+        if header_display.isdigit():
+            self.last_screenshot_display_id = int(header_display)
+        return data
+
+    async def handover(self, package_name: str) -> dict[str, Any]:
+        resp = await self._request('POST', PATH_VD_HANDOVER, json_body={'packageName': str(package_name)})
+        return self._decode_json_result(resp, PATH_VD_HANDOVER)
+
+    async def hand_over(self, package_name: str) -> bool:
+        try:
+            result = await self.handover(package_name)
+        except PortalVirtualDisplayError:
+            return False
+        return bool(result.get('verified'))
+
+    async def close(self) -> dict[str, Any]:
+        """Always resets local display tracking and sends best-effort close to Portal."""
+        self.display_id = None
+        self.surface_id = None
+        try:
+            resp = await self._request('POST', PATH_VD_CLOSE, json_body={})
+            return self._decode_json_result(resp, PATH_VD_CLOSE)
+        except PortalVirtualDisplayError as exc:
+            return {'closed': False, 'error': exc.code, 'message': str(exc)}

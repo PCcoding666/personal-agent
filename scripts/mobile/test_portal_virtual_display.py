@@ -1,0 +1,306 @@
+import http.server
+import json
+import os
+import threading
+import unittest
+from unittest.mock import patch
+
+import virtual_display as vd
+from portal_virtual_display import (
+    PNG_MAGIC,
+    PortalManagedVirtualDisplay,
+    PortalVirtualDisplayError,
+)
+
+
+SAMPLE_PNG = PNG_MAGIC + b'\x00\x00\x00\x0dIHDRfake-png-body'
+
+
+class _MockPortalServer:
+    """Real loopback HTTP server simulating M2 Portal `pa5-shell` endpoints."""
+
+    def __init__(self, token='portal-vd-secret'):
+        self.token = token
+        self.state = {
+            'paired': True,
+            'running': True,
+            'displayId': None,
+            'surfaceId': 4619827677550801152,
+            'returnBadPng': False,
+            'ensureError': None,
+            'openError': None,
+            'requests': [],
+        }
+        state = self.state
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def _send_json(self, status, payload):
+                raw = json.dumps(payload).encode('utf-8')
+                self.send_response(status)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _check_auth(self):
+                if self.headers.get('Authorization') != f'Bearer {token}':
+                    self._send_json(401, {'status': 'error', 'error': 'Unauthorized'})
+                    return False
+                return True
+
+            def _read_json(self):
+                length = int(self.headers.get('Content-Length') or 0)
+                if length <= 0:
+                    return {}
+                return json.loads(self.rfile.read(length).decode('utf-8'))
+
+            def do_GET(self):
+                if not self._check_auth():
+                    return
+                state['requests'].append(('GET', self.path, None))
+                if self.path == '/pa/shell/status':
+                    self._send_json(200, {
+                        'status': 'success',
+                        'result': {
+                            'paired': state['paired'],
+                            'running': state['running'],
+                            'uid': 2000 if state['running'] else None,
+                            'capabilities': ['core', 'virtual_display', 'call_audio'],
+                        },
+                    })
+                    return
+                if self.path == '/pa/virtual-display/status':
+                    did = state['displayId']
+                    self._send_json(200, {
+                        'status': 'success',
+                        'result': {
+                            'active': did is not None,
+                            'shellRunning': state['running'],
+                            'displayId': did,
+                            'surfaceId': state['surfaceId'] if did is not None else None,
+                            'targetDisplayId': did,
+                        },
+                    })
+                    return
+                if self.path == '/pa/virtual-display/screenshot':
+                    did = state['displayId']
+                    if did is None:
+                        self._send_json(409, {
+                            'status': 'error',
+                            'error': 'no_active_virtual_display',
+                            'message': 'No active virtual display',
+                        })
+                        return
+                    payload = b'not-a-png' if state['returnBadPng'] else SAMPLE_PNG
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'image/png')
+                    self.send_header('Content-Length', str(len(payload)))
+                    self.send_header('X-PA-Display-Id', str(did))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                self._send_json(404, {'status': 'error', 'error': 'unknown_endpoint'})
+
+            def do_POST(self):
+                if not self._check_auth():
+                    return
+                body = self._read_json()
+                state['requests'].append(('POST', self.path, body))
+                if self.path == '/pa/shell/ensure':
+                    if state['ensureError'] == 'pairing_required':
+                        self._send_json(409, {
+                            'status': 'error',
+                            'error': 'pairing_required',
+                            'message': 'Wireless pairing required',
+                        })
+                        return
+                    self._send_json(200, {
+                        'status': 'success',
+                        'result': {'paired': True, 'running': True, 'uid': 2000, 'ensureResult': 'running'},
+                    })
+                    return
+                if self.path == '/pa/virtual-display/open':
+                    if state['openError'] == 'needs_wifi':
+                        self._send_json(503, {
+                            'status': 'error',
+                            'error': 'needs_wifi',
+                            'message': 'Wi-Fi required',
+                        })
+                        return
+                    state['displayId'] = 11
+                    self._send_json(200, {
+                        'status': 'success',
+                        'result': {
+                            'displayId': 11,
+                            'surfaceId': state['surfaceId'],
+                            'width': body.get('width', 610),
+                            'height': body.get('height', 1356),
+                            'dpi': body.get('dpi', 240),
+                            'targetDisplayId': 11,
+                        },
+                    })
+                    return
+                if self.path == '/pa/virtual-display/launch':
+                    if state['displayId'] is None:
+                        self._send_json(409, {'status': 'error', 'error': 'no_active_virtual_display'})
+                        return
+                    pkg = body.get('packageName', '')
+                    self._send_json(200, {
+                        'status': 'success',
+                        'result': {'packageName': pkg, 'component': f'{pkg}/.MainActivity', 'displayId': state['displayId']},
+                    })
+                    return
+                if self.path == '/pa/virtual-display/input':
+                    if state['displayId'] is None:
+                        self._send_json(409, {'status': 'error', 'error': 'no_active_virtual_display'})
+                        return
+                    self._send_json(200, {
+                        'status': 'success',
+                        'result': {'action': body.get('action'), 'displayId': state['displayId']},
+                    })
+                    return
+                if self.path == '/pa/virtual-display/handover':
+                    if state['displayId'] is None:
+                        self._send_json(409, {'status': 'error', 'error': 'no_active_virtual_display'})
+                        return
+                    self._send_json(200, {
+                        'status': 'success',
+                        'result': {
+                            'packageName': body.get('packageName'),
+                            'fromDisplayId': state['displayId'],
+                            'movedTaskIds': [77],
+                            'verified': True,
+                        },
+                    })
+                    return
+                if self.path == '/pa/virtual-display/close':
+                    was_active = state['displayId'] is not None
+                    state['displayId'] = None
+                    self._send_json(200, {
+                        'status': 'success',
+                        'result': {'closed': True, 'wasActive': was_active, 'targetDisplayId': None},
+                    })
+                    return
+                self._send_json(404, {'status': 'error', 'error': 'unknown_endpoint'})
+
+        self.httpd = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.port = self.httpd.server_address[1]
+        self.base_url = f'http://127.0.0.1:{self.port}'
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+class PortalManagedVirtualDisplayTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.server = _MockPortalServer()
+
+    async def asyncTearDown(self):
+        self.server.close()
+
+    async def test_full_lifecycle_bypasses_proxy_and_validates_raw_png(self):
+        # Verify re-export from virtual_display does not disturb legacy VirtualDisplay.
+        self.assertIs(vd.PortalManagedVirtualDisplay, PortalManagedVirtualDisplay)
+        self.assertTrue(hasattr(vd, 'VirtualDisplay'))
+
+        # Broken proxy env must be completely ignored via trust_env=False.
+        with patch.dict(os.environ, {'HTTP_PROXY': 'http://127.0.0.1:1', 'HTTPS_PROXY': 'http://127.0.0.1:1'}):
+            client = PortalManagedVirtualDisplay(self.server.base_url, token=self.server.token, size='610x1356/240')
+            try:
+                shell = await client.shell_status()
+                self.assertTrue(shell['running'])
+                self.assertEqual(shell['uid'], 2000)
+
+                ensured = await client.shell_ensure()
+                self.assertEqual(ensured['ensureResult'], 'running')
+
+                display_id = await client.open()
+                self.assertEqual(display_id, 11)
+                self.assertEqual(client.display_id, 11)
+
+                st = await client.status()
+                self.assertTrue(st['active'])
+                self.assertEqual(st['displayId'], 11)
+
+                launched = await client.launch('com.tencent.mm')
+                self.assertEqual(launched['component'], 'com.tencent.mm/.MainActivity')
+
+                tap_res = await client.tap(200, 300)
+                self.assertEqual(tap_res['action'], 'tap')
+                swipe_res = await client.swipe(10, 20, 300, 400, duration_ms=450)
+                self.assertEqual(swipe_res['action'], 'swipe')
+                key_res = await client.keyevent(4)
+                self.assertEqual(key_res['action'], 'keyevent')
+
+                png = await client.screenshot()
+                self.assertTrue(png.startswith(b'\x89PNG'))
+                self.assertEqual(png, SAMPLE_PNG)
+                self.assertEqual(client.last_screenshot_display_id, 11)
+
+                handover = await client.handover('com.tencent.mm')
+                self.assertTrue(handover['verified'])
+                self.assertTrue(await client.hand_over('com.tencent.mm'))
+
+                closed = await client.close()
+                self.assertTrue(closed['closed'])
+                self.assertTrue(closed['wasActive'])
+                self.assertIsNone(client.display_id)
+            finally:
+                await client.aclose()
+
+    async def test_auth_errors_bad_png_and_close_fallback(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('MOBILERUN_DEVICE_TOKEN', None)
+            with self.assertRaises(PortalVirtualDisplayError) as missing:
+                PortalManagedVirtualDisplay(self.server.base_url)
+            self.assertEqual(missing.exception.code, 'missing_token')
+
+        bad = PortalManagedVirtualDisplay(self.server.base_url, token='wrong-token')
+        try:
+            with self.assertRaises(PortalVirtualDisplayError) as unauth:
+                await bad.shell_status()
+            self.assertEqual(unauth.exception.status_code, 401)
+            self.assertEqual(unauth.exception.code, 'unauthorized')
+        finally:
+            await bad.aclose()
+
+        client = PortalManagedVirtualDisplay(self.server.base_url, token=self.server.token)
+        try:
+            self.server.state['ensureError'] = 'pairing_required'
+            with self.assertRaises(PortalVirtualDisplayError) as pair_err:
+                await client.shell_ensure()
+            self.assertEqual(pair_err.exception.status_code, 409)
+            self.assertEqual(pair_err.exception.code, 'pairing_required')
+            self.server.state['ensureError'] = None
+
+            self.server.state['openError'] = 'needs_wifi'
+            with self.assertRaises(PortalVirtualDisplayError) as wifi_err:
+                await client.open()
+            self.assertEqual(wifi_err.exception.status_code, 503)
+            self.assertEqual(wifi_err.exception.code, 'needs_wifi')
+            self.server.state['openError'] = None
+
+            await client.open()
+            self.server.state['returnBadPng'] = True
+            with self.assertRaises(PortalVirtualDisplayError) as png_err:
+                await client.screenshot()
+            self.assertEqual(png_err.exception.code, 'invalid_png')
+            self.server.state['returnBadPng'] = False
+
+            # Even if server disappears before close(), close() resets local state gracefully without crashing.
+            self.server.close()
+            fallback = await client.close()
+            self.assertFalse(fallback['closed'])
+            self.assertIsNone(client.display_id)
+        finally:
+            await client.aclose()
+
+
+if __name__ == '__main__':
+    unittest.main()

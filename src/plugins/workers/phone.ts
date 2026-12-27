@@ -1,20 +1,41 @@
-// 打电话任务（phone_call）：支持 voice-bot（POST /calls、GET /calls/:id）与 ai-caller 蓝牙 HFP 网关（/v1/conversations）。
+// 打电话任务（phone_call）：支持 voice-bot（POST /calls、GET /calls/:id）、
+// ai-caller 蓝牙 HFP 网关（/v1/conversations，适合 iPhone/Mac）与 portal-call（安卓单 APK 0.7.28-pa5）。
 // 流程：整理拨打计划 → 审批（与计划绑定）→ 登记操作（重启后不重拨）→ 发起拨号 → 定时查状态 → 回报结论。
 import { createHash } from 'node:crypto';
 import type { WorkerTools } from '../../core/plugin.ts';
 import type { Task, WorkerOutcome } from '../../core/types.ts';
+import {
+  PortalCallError,
+  PortalCallHttpClient,
+  resolvePortalToken,
+  type PortalCallStatus,
+} from './portal-call.ts';
 
-export type PhoneBackend = 'voice-bot' | 'ai-caller';
+export type PhoneBackend = 'voice-bot' | 'ai-caller' | 'portal-call';
 
 export interface PhoneOptions {
-  baseUrl: string; // voice-bot bridge.py 或 ai-caller 网关地址
-  backend?: PhoneBackend; // 默认 voice-bot；设为 ai-caller 走蓝牙 HFP 网关
+  baseUrl: string; // voice-bot bridge.py、ai-caller 网关地址，或 portal-call 时的默认 Portal 地址
+  backend?: PhoneBackend; // 默认 voice-bot；ai-caller 走蓝牙 HFP；portal-call 走安卓单 APK
+  deviceType?: 'android' | 'iphone'; // 可选：未显式指定 backend 时，android+portalUrl 走 portal-call，iphone 走 ai-caller
   dialer?: string; // voice-bot 线路：mock / redmi / sip；留空用服务端默认
   device?: string; // ai-caller 已配对手机的蓝牙地址或名称；留空自动选唯一已连接/已配对手机
   voice?: string; // ai-caller 可选 AI 音色
+  portalUrl?: string; // portal-call 专用地址（如 http://127.0.0.1:8080）；留空回落到 baseUrl
+  portalToken?: string; // portal-call Bearer Token
+  portalTokenFile?: string; // portal-call Token 文件路径
+  portalTokenEnv?: string; // portal-call Token 环境变量名（默认 MOBILERUN_DEVICE_TOKEN）
+  silent?: boolean; // portal-call 听筒/麦克风静音接管（默认 true）
   pollSec: number;
   maxMinutes: number; // 超过这个时间还没结果就放弃
   fetch?: typeof fetch;
+}
+
+/** 解析实际生效的电话后端（保持向后兼容：未显式指定且无 deviceType 时默认 voice-bot）。 */
+export function resolvePhoneBackend(opts: Pick<PhoneOptions, 'backend' | 'deviceType' | 'portalUrl'>): PhoneBackend {
+  if (opts.backend) return opts.backend;
+  if (opts.deviceType === 'android' && opts.portalUrl) return 'portal-call';
+  if (opts.deviceType === 'iphone') return 'ai-caller';
+  return 'voice-bot';
 }
 
 export interface PhonePlan {
@@ -182,8 +203,16 @@ const FAIL_HINT: Record<string, string> = {
   device_not_ready: '手机蓝牙免提（HFP）未就绪，请检查手机蓝牙连接。',
   phone_disconnected: '通话期间手机蓝牙已断开。',
   invalid_number: '电话号码格式不被网关接受。',
+  invalid_phone_number: '电话号码格式不被 Portal 通话接口接受。',
   server_stopping: 'ai-caller 网关正在关闭。',
+  unauthorized: 'Portal 鉴权失败（401），请核对 phone.portalToken / MOBILERUN_DEVICE_TOKEN。',
+  missing_token: 'Portal 通话缺少 Bearer Token，请配置 phone.portalToken / portalTokenFile 或 MOBILERUN_DEVICE_TOKEN。',
+  default_dialer_required: 'Mobilerun Portal 尚未开启「PA 通话能力（默认电话应用）」，未发起拨号。请在手机 Portal 设置页授权后重试。',
+  call_permission_required: 'Mobilerun Portal 缺少拨号权限（CALL_PHONE），请在手机系统设置授权后重试。',
+  call_already_active: '手机当前已有通话进行中，稍后再试。',
 };
+
+const PORTAL_CALL_LIVE_STATES = new Set(['dialing', 'ringing', 'active', 'holding']);
 
 function apiErrorCode(body: any, status: number): string {
   const nested = body?.error && typeof body.error === 'object' ? body.error.code : undefined;
@@ -304,10 +333,81 @@ async function pollAiCaller(
   };
 }
 
+async function ensurePortalCallReady(client: PortalCallHttpClient): Promise<{ status?: PortalCallStatus; error?: string }> {
+  let st: PortalCallStatus;
+  try {
+    st = await client.getStatus();
+  } catch (err) {
+    if (err instanceof PortalCallError) {
+      return { error: FAIL_HINT[err.code] ?? err.message };
+    }
+    return { error: `无法连接手机 Portal 通话服务：${(err as Error).message}` };
+  }
+  if (!st.defaultDialer) {
+    return { error: FAIL_HINT.default_dialer_required };
+  }
+  if (!st.shellRunning || !st.callAudioReady) {
+    return { error: '手机 uid 2000 底座或 call_audio 音频引擎未就绪，请先在 Portal 中启动 Shell Access 后重试。' };
+  }
+  return { status: st };
+}
+
+async function pollPortalCall(
+  cp: PhoneCheckpoint,
+  tools: WorkerTools,
+  opts: PhoneOptions,
+  client: PortalCallHttpClient,
+): Promise<WorkerOutcome> {
+  let st: PortalCallStatus | undefined;
+  try {
+    st = await client.getStatus();
+  } catch (err) {
+    tools.log(`查 Portal 通话状态失败：${(err as Error).message}`);
+  }
+  const now = tools.now().getTime();
+  const active = st?.activeCall ?? null;
+  const sameCall = active && active.callId === cp.callId;
+
+  if (st && (!sameCall || active.state === 'ended')) {
+    const started = cp.startedAt ? new Date(cp.startedAt).getTime() : now;
+    const durationSec = Math.max(0, Math.round((now - started) / 1000));
+    return {
+      status: 'done',
+      summary: `Portal 通话已结束（callId=${cp.callId}${durationSec > 0 ? `，约 ${durationSec} 秒` : ''}）。`,
+    };
+  }
+
+  const state = sameCall ? active.state : '';
+  if (state && !PORTAL_CALL_LIVE_STATES.has(state)) {
+    return { status: 'failed', error: `Portal 通话异常结束（状态 ${state}）。` };
+  }
+
+  const started = cp.startedAt ? new Date(cp.startedAt).getTime() : now;
+  if (now - started > opts.maxMinutes * 60_000) {
+    try { await client.hangup(cp.callId); } catch { /* ignore */ }
+    return {
+      status: 'failed',
+      error: `电话 ${cp.callId} 超过 ${opts.maxMinutes} 分钟仍无结果（状态 ${state || '未知'}），已尝试挂断并停止等待。`,
+    };
+  }
+  return {
+    status: 'waiting_event',
+    checkpoint: cp,
+    wakeAt: new Date(now + opts.pollSec * 1000).toISOString(),
+    note: `Portal 通话进行中：${state || '未知'}`,
+  };
+}
+
 export async function phoneCall(task: Task, cp: PhoneCheckpoint, answers: string[], tools: WorkerTools, opts: PhoneOptions): Promise<WorkerOutcome> {
   const f = opts.fetch ?? fetch;
   const base = opts.baseUrl.replace(/\/+$/, '');
-  const backend: PhoneBackend = opts.backend ?? 'voice-bot';
+  const backend: PhoneBackend = resolvePhoneBackend(opts);
+  const portalClient = backend === 'portal-call'
+    ? new PortalCallHttpClient({
+        baseUrl: (opts.portalUrl ?? base).replace(/\/+$/, ''),
+        token: resolvePortalToken(opts),
+      })
+    : undefined;
   if (answers.length && !cp.callId) applyAnswers(cp, answers);
 
   // 1. 计划
@@ -318,7 +418,7 @@ export async function phoneCall(task: Task, cp: PhoneCheckpoint, answers: string
   }
   const plan = cp.plan;
 
-  // 2. 审批（与计划绑定，计划变了要重新审批；ai-caller 真机蓝牙拨号始终走人工审批）
+  // 2. 审批（与计划绑定，计划变了要重新审批；ai-caller / portal-call 真机拨号始终走人工审批）
   const auto = tools.autoApprove('phone_call', { ...plan, backend, dialer: opts.dialer });
   if (!auto && (!cp.approvalId || !tools.isApproved(cp.approvalId, plan))) {
     cp.approvalId = tools.requestApproval(`打电话：${plan.restaurant ?? plan.callee ?? plan.phone}`, plan);
@@ -337,6 +437,10 @@ export async function phoneCall(task: Task, cp: PhoneCheckpoint, answers: string
       if (!ready.device) return { status: 'failed', error: ready.error ?? FAIL_HINT.device_not_ready };
       aiCallerDevice = ready.device;
     }
+    if (backend === 'portal-call') {
+      const ready = await ensurePortalCallReady(portalClient!);
+      if (!ready.status) return { status: 'failed', error: ready.error ?? FAIL_HINT.default_dialer_required };
+    }
 
     const act = tools.actions.prepare('phone_call', cp.approvalId!, plan);
     cp.actionId = act.id;
@@ -344,60 +448,88 @@ export async function phoneCall(task: Task, cp: PhoneCheckpoint, answers: string
     else if (act.state === 'unknown') return { status: 'failed', outcome: 'unknown', traceStatus: 'incomplete', error: '上次拨号结果不明。请先核对通话记录，不会再次拨打。' };
     else {
       tools.actions.markUnknown(act.id);
-      let res: Response;
-      try {
-        if (backend === 'ai-caller') {
-          const payload: Record<string, unknown> = {
-            address: aiCallerDevice!.address,
-            number: plan.phone,
-            task: buildAiCallerTask(plan),
-          };
-          if (opts.voice) payload.voice = opts.voice;
-          res = await f(`${base}/v1/conversations`, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify(payload),
-            signal: AbortSignal.timeout(30_000),
-          });
-        } else {
-          res = await f(`${base}/calls`, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ ...plan, dialer: opts.dialer }),
-            signal: AbortSignal.timeout(15_000),
-          });
+      if (backend === 'portal-call') {
+        try {
+          const placed = await portalClient!.place(plan.phone, opts.silent ?? true);
+          if (!placed?.callId) {
+            return { status: 'failed', outcome: 'unknown', traceStatus: 'incomplete', error: 'Portal 拨号回执缺少 callId。请先核对通话记录，不会再次拨打。' };
+          }
+          cp.callId = String(placed.callId);
+          cp.startedAt = tools.now().toISOString();
+          tools.actions.commit(act.id, cp.callId);
+          await tools.notify(`在打了：${describePlan(plan)}（线路 Portal 单 APK · ${opts.silent === false ? '常规音频' : '静默接管'}）`);
+        } catch (err) {
+          if (err instanceof PortalCallError) {
+            if (err.statusCode === 409 && err.code === 'call_already_active') {
+              tools.actions.fail(act.id, err.code);
+              cp.actionId = undefined;
+              return { status: 'waiting_event', checkpoint: cp, wakeAt: new Date(tools.now().getTime() + opts.pollSec * 2000).toISOString(), note: '线路忙，稍后再拨' };
+            }
+            if (err.statusCode >= 400 && err.statusCode < 500) {
+              tools.actions.fail(act.id, `${err.statusCode} ${err.code}`);
+              return { status: 'failed', error: FAIL_HINT[err.code] ?? err.message };
+            }
+            return { status: 'failed', outcome: 'unknown', traceStatus: 'incomplete', error: 'Portal 拨号回执异常。请先核对通话记录，不会再次拨打。' };
+          }
+          return { status: 'failed', outcome: 'unknown', traceStatus: 'incomplete', error: '没有收到 Portal 拨号回执。请先核对通话记录，不会再次拨打。' };
         }
-      } catch {
-        return { status: 'failed', outcome: 'unknown', traceStatus: 'incomplete', error: '没有收到拨号回执。请先核对通话记录，不会再次拨打。' };
+      } else {
+        let res: Response;
+        try {
+          if (backend === 'ai-caller') {
+            const payload: Record<string, unknown> = {
+              address: aiCallerDevice!.address,
+              number: plan.phone,
+              task: buildAiCallerTask(plan),
+            };
+            if (opts.voice) payload.voice = opts.voice;
+            res = await f(`${base}/v1/conversations`, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify(payload),
+              signal: AbortSignal.timeout(30_000),
+            });
+          } else {
+            res = await f(`${base}/calls`, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ ...plan, dialer: opts.dialer }),
+              signal: AbortSignal.timeout(15_000),
+            });
+          }
+        } catch {
+          return { status: 'failed', outcome: 'unknown', traceStatus: 'incomplete', error: '没有收到拨号回执。请先核对通话记录，不会再次拨打。' };
+        }
+        const body = (await res.json().catch(() => ({}))) as any;
+        const errCode = apiErrorCode(body, res.status);
+        if (res.status === 409 && (backend === 'voice-bot' || AI_CALLER_RETRY_CODES.has(errCode))) {
+          tools.actions.fail(act.id, errCode || 'line_busy');
+          cp.actionId = undefined;
+          return { status: 'waiting_event', checkpoint: cp, wakeAt: new Date(tools.now().getTime() + opts.pollSec * 2000).toISOString(), note: '线路忙，稍后再拨' };
+        }
+        const callId = backend === 'ai-caller' ? body?.id : body?.call_id;
+        const isSafePredial503 = backend === 'ai-caller' && res.status === 503 && AI_CALLER_PREDIAL_503_CODES.has(errCode);
+        if ((res.status >= 500 && !isSafePredial503) || (res.ok && !callId)) {
+          return { status: 'failed', outcome: 'unknown', traceStatus: 'incomplete', error: '拨号回执不完整。请先核对通话记录，不会再次拨打。' };
+        }
+        if (!res.ok) {
+          tools.actions.fail(act.id, `${res.status} ${errCode}`);
+          const detail = typeof body?.detail === 'string' ? `（${body.detail}）` : '';
+          return { status: 'failed', error: FAIL_HINT[errCode] ?? `电话服务拒绝了请求：${errCode}${detail}` };
+        }
+        cp.callId = String(callId);
+        cp.startedAt = tools.now().toISOString();
+        tools.actions.commit(act.id, cp.callId);
+        const lineLabel = backend === 'ai-caller'
+          ? `蓝牙 HFP · ${aiCallerDevice?.name ?? aiCallerDevice?.address ?? '默认手机'}`
+          : (body.dialer ?? opts.dialer ?? '默认');
+        await tools.notify(`在打了：${describePlan(plan)}（线路 ${lineLabel}）`);
       }
-      const body = (await res.json().catch(() => ({}))) as any;
-      const errCode = apiErrorCode(body, res.status);
-      if (res.status === 409 && (backend === 'voice-bot' || AI_CALLER_RETRY_CODES.has(errCode))) {
-        tools.actions.fail(act.id, errCode || 'line_busy');
-        cp.actionId = undefined;
-        return { status: 'waiting_event', checkpoint: cp, wakeAt: new Date(tools.now().getTime() + opts.pollSec * 2000).toISOString(), note: '线路忙，稍后再拨' };
-      }
-      const callId = backend === 'ai-caller' ? body?.id : body?.call_id;
-      const isSafePredial503 = backend === 'ai-caller' && res.status === 503 && AI_CALLER_PREDIAL_503_CODES.has(errCode);
-      if ((res.status >= 500 && !isSafePredial503) || (res.ok && !callId)) {
-        return { status: 'failed', outcome: 'unknown', traceStatus: 'incomplete', error: '拨号回执不完整。请先核对通话记录，不会再次拨打。' };
-      }
-      if (!res.ok) {
-        tools.actions.fail(act.id, `${res.status} ${errCode}`);
-        const detail = typeof body?.detail === 'string' ? `（${body.detail}）` : '';
-        return { status: 'failed', error: FAIL_HINT[errCode] ?? `电话服务拒绝了请求：${errCode}${detail}` };
-      }
-      cp.callId = String(callId);
-      cp.startedAt = tools.now().toISOString();
-      tools.actions.commit(act.id, cp.callId);
-      const lineLabel = backend === 'ai-caller'
-        ? `蓝牙 HFP · ${aiCallerDevice?.name ?? aiCallerDevice?.address ?? '默认手机'}`
-        : (body.dialer ?? opts.dialer ?? '默认');
-      await tools.notify(`在打了：${describePlan(plan)}（线路 ${lineLabel}）`);
     }
   }
 
   // 4. 查结果
+  if (backend === 'portal-call') return pollPortalCall(cp, tools, opts, portalClient!);
   if (backend === 'ai-caller') return pollAiCaller(cp, tools, opts, f, base);
 
   let st: any;
