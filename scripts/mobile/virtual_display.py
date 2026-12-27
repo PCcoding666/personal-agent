@@ -96,6 +96,14 @@ class DisplayFocusLost(RuntimeError):
     """Focus is not on the hidden display; nothing was read or tapped."""
 
 
+class LiveDisplayNotReady(TimeoutError):
+    """Portal answered quickly that the target virtual display is transiently busy or still mounting a window."""
+
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = str(reason)
+
+
 def is_black_screenshot(png_bytes):
     """Return True when a valid PNG screenshot is blacked out by SurfaceFlinger FLAG_SECURE.
 
@@ -142,12 +150,25 @@ class VirtualFrameHealth:
             return shot
         if is_black_screenshot(shot):
             if self.consecutive_black_frames == 0:
-                try:
-                    await self.driver.start_app(self.package)
-                    await self.sleep(1.0)
-                    shot = await recapture()
-                except Exception:
-                    pass
+                reattach = getattr(self.driver, 'reattach_app', None)
+                if callable(reattach) and asyncio.iscoroutinefunction(reattach):
+                    stages = (1, 2) if self.on_virtual else (1,)
+                    for stage in stages:
+                        try:
+                            await reattach(self.package, stage=stage)
+                            await self.sleep(1.0)
+                            shot = await recapture()
+                        except Exception:
+                            pass
+                        if not is_black_screenshot(shot):
+                            break
+                else:
+                    try:
+                        await self.driver.start_app(self.package)
+                        await self.sleep(1.0)
+                        shot = await recapture()
+                    except Exception:
+                        pass
             if is_black_screenshot(shot):
                 self.consecutive_black_frames += 1
                 if self.consecutive_black_frames >= 2 and for_model:
@@ -182,16 +203,28 @@ def parse_scrcpy_surface(dumpsys_ids):
     return int(ids[0]) if len(ids) == 1 else None
 
 
-def root_tasks(stack_list, display_id, package):
-    """Root task ids on display_id whose tasks belong to package, from `am stack list`."""
-    found, current = [], None
+def package_tasks(stack_list, package):
+    """All root tasks belonging to package across displays, with displayId and visibility from `am stack list`."""
+    found = {}
+    current = None
+    pkg_pat = re.compile(r'\s*taskId=\d+: ' + re.escape(package) + r'/')
     for line in (stack_list or '').splitlines():
         match = re.match(r'\s*RootTask id=(\d+)\b.*\bdisplayId=(-?\d+)', line)
         if match:
-            current = int(match[1]) if int(match[2]) == display_id else None
-        elif current is not None and re.match(r'\s*taskId=\d+: ' + re.escape(package) + '/', line):
-            if current not in found: found.append(current)
-    return found
+            current = (int(match[1]), int(match[2]))
+        elif current is not None and pkg_pat.match(line):
+            task_id, disp_id = current
+            vis = 'visible=true' in line
+            if task_id not in found:
+                found[task_id] = {'task_id': task_id, 'display_id': disp_id, 'visible': vis}
+            elif vis:
+                found[task_id]['visible'] = True
+    return list(found.values())
+
+
+def root_tasks(stack_list, display_id, package):
+    """Root task ids on display_id whose tasks belong to package, from `am stack list`."""
+    return [t['task_id'] for t in package_tasks(stack_list, package) if t['display_id'] == display_id]
 
 
 def scrcpy_server(scrcpy='scrcpy'):
@@ -292,6 +325,8 @@ class VirtualDisplay:
         options = ['scid=' + scid, 'log_level=info', 'video=true', 'audio=false', 'control=false', 'tunnel_forward=true',
                    'new_display=' + self.size, f'max_fps={self.max_fps}', f'video_bit_rate={self.bit_rate}', 'send_device_meta=false',
                    'send_frame_meta=false', 'send_dummy_byte=true', 'power_on=false', 'cleanup=true',
+                   # Explicitly destroy virtual-display tasks on removal so closed runs do not reparent apps to display 0.
+                   'vd_destroy_content=true',
                    # Without this HyperOS shows the keyboard of a field focused on the hidden display on the main
                    # screen, in front of whoever is using the phone. Input still reaches the field (Android 12+).
                    'display_ime_policy=hide']
@@ -355,13 +390,55 @@ class VirtualDisplay:
             return False
         return bool(moved) and all(task in root_tasks(after, 0, package) for task in moved)
 
+    async def retire_tasks(self, packages):
+        """Cleanly park and remove ONLY tasks living on this virtual display so closing does not reparent them to display 0.
+
+        Never touches display 0 and never force-stops apps (preserving user state and app data).
+        """
+        if self.display_id is None or self.display_id <= 0:
+            return []
+        pkg_list = [packages] if isinstance(packages, str) else [p for p in (packages or ()) if isinstance(p, str) and p]
+        if not pkg_list:
+            return []
+        try:
+            _, stacks = await self._adb('shell', 'am stack list', timeout=10)
+        except (asyncio.TimeoutError, OSError):
+            return []
+        targets = []
+        for pkg in pkg_list:
+            for tid in root_tasks(stacks, self.display_id, pkg):
+                if tid not in targets:
+                    targets.append(tid)
+        if not targets:
+            return []
+        try:
+            # Park on the virtual display first so Android flushes onPause/onStop cleanly before stack removal.
+            await self._adb('shell', f'input -d {int(self.display_id)} keyevent 3', timeout=5)
+            await asyncio.sleep(0.2)
+        except (asyncio.TimeoutError, OSError):
+            pass
+        retired = []
+        for tid in targets:
+            try:
+                await self._adb('shell', f'am stack remove {int(tid)}', timeout=10)
+                retired.append(tid)
+            except (asyncio.TimeoutError, OSError):
+                pass
+        return retired
+
     async def close(self):
         if self._drain:
             self._drain.cancel()
         if self._writer:
             self._writer.close()
         self._reader = self._writer = self._drain = None
-        # Closing the video socket ends the server; the display and anything left on it go with it.
+        # Closing the video socket ends the server; give scrcpy a brief grace window to release the virtual
+        # display cleanly (honoring vd_destroy_content=true) before terminating.
+        if self.proc and self.proc.returncode is None:
+            try:
+                await asyncio.wait_for(self.proc.wait(), 0.25)
+            except asyncio.TimeoutError:
+                pass
         if self.proc and self.proc.returncode is None:
             self.proc.terminate()
             try: await asyncio.wait_for(self.proc.wait(), 5)
@@ -426,7 +503,7 @@ async def read_live_display(portal, display, timing):
             error = envelope.get('error')
             if error in ('live_timeout','live_busy','live_unavailable'):
                 timing['failure'] = error
-                raise TimeoutError(error)
+                raise LiveDisplayNotReady(error)
             raise PortalReadFailure('/state_full', 'display')
         tree = envelope['result']
         _require_fresh(tree)
@@ -453,6 +530,15 @@ def display_driver_class(base):
         compress_live_tree = False
         supports_live_state = False
         live_timing = None
+        _launch_at = None
+        _launch_package = None
+        _live_io_bounded = False
+        COLD_START_WINDOW_SEC = 15.0
+        COLD_START_UNAVAILABLE_DELAYS = (0.4, 0.6, 0.8, 1.0, 1.2, 1.5, 1.8)
+        BOUNDED_COLD_START_UNAVAILABLE_DELAYS = (0.35, 0.55, 0.75, 0.95)
+        STEADY_UNAVAILABLE_DELAYS = (0.25, 0.45, 0.75)
+        BOUNDED_STEADY_UNAVAILABLE_DELAYS = (0.25, 0.45)
+        LIVE_BUSY_DELAYS = (0.2, 0.35)
 
         async def _bounded(self, coro, seconds):
             deadline = asyncio.timeout(seconds)
@@ -560,20 +646,83 @@ def display_driver_class(base):
         async def press_key_code(self, key_code):
             await self._input(f'keyevent {int(key_code)}')
 
-        async def start_app(self, package, activity=None):
-            return await self._bounded(self._start_app(package, activity), INPUT_DEADLINE)
-
-        async def _start_app(self, package, activity=None):
-            await self.ensure_connected()
+        async def _resolve_component(self, package, activity=None):
             if not re.fullmatch(r'[A-Za-z0-9_.]+', package): raise ValueError('包名无效')
             component = activity if activity and '/' in activity else None
             if not component:
                 resolved = await self.device.shell(f'cmd package resolve-activity --brief {shlex.quote(package)}')
                 component = resolved.strip().splitlines()[-1].strip()
             if not re.fullmatch(r'[A-Za-z0-9_.]+/[A-Za-z0-9_.$]+', component): raise RuntimeError('无法解析应用入口')
+            return component
+
+        async def _migrate_background_tasks(self, package):
+            """Move non-foreground tasks of package onto this virtual display without touching display 0's active foreground."""
+            if self.display_id is None or self.display_id <= 0:
+                return []
+            try:
+                stacks = await self.device.shell('am stack list')
+            except Exception:
+                return []
+            moved = []
+            for task in package_tasks(stacks, package):
+                if task['display_id'] == int(self.display_id):
+                    continue
+                if task['display_id'] == 0 and task['visible']:
+                    # Never yank an app the user is actively viewing on the main screen.
+                    continue
+                try:
+                    await self.device.shell(f"am display move-stack {int(task['task_id'])} {int(self.display_id)}")
+                    moved.append(task['task_id'])
+                except Exception:
+                    pass
+            return moved
+
+        async def start_app(self, package, activity=None):
+            return await self._bounded(self._start_app(package, activity), INPUT_DEADLINE)
+
+        async def _start_app(self, package, activity=None):
+            await self.ensure_connected()
+            component = await self._resolve_component(package, activity)
+            await self._migrate_background_tasks(package)
             out = await self.device.shell(f'am start --display {int(self.display_id)} -n {shlex.quote(component)}')
             if 'Error' in out: raise RuntimeError('后台虚拟屏启动应用失败')
+            self._launch_at = time.monotonic()
+            self._launch_package = package
             return out
+
+        async def reattach_app(self, package, *, stage=1):
+            """Controlled black-screen recovery on the virtual display without force-stopping or touching display 0."""
+            return await self._bounded(self._reattach_app(package, stage=stage), INPUT_DEADLINE)
+
+        async def _reattach_app(self, package, *, stage=1):
+            await self.ensure_connected()
+            component = await self._resolve_component(package)
+            if stage >= 2 and self.display_id is not None and self.display_id > 0:
+                # Cycle Activity through onStop->onRestart on the virtual display ONLY to force fresh SurfaceFlinger attachment.
+                await self.device.shell(f'input -d {int(self.display_id)} keyevent 3')
+                await asyncio.sleep(0.3)
+                await self._migrate_background_tasks(package)
+                out = await self.device.shell(
+                    f'am start --display {int(self.display_id)} --activity-clear-top --activity-single-top -n {shlex.quote(component)}'
+                )
+                if 'Error' in out:
+                    raise RuntimeError('后台虚拟屏重迁应用失败')
+                self._launch_at = time.monotonic()
+                self._launch_package = package
+                return out
+            return await self._start_app(package)
+
+        def _in_cold_start(self):
+            return self._launch_at is not None and (time.monotonic() - self._launch_at) <= self.COLD_START_WINDOW_SEC
+
+        def _live_retry_delays(self, reason):
+            if reason == 'live_busy':
+                return self.LIVE_BUSY_DELAYS
+            if reason == 'live_unavailable':
+                if self._in_cold_start():
+                    return self.BOUNDED_COLD_START_UNAVAILABLE_DELAYS if self._live_io_bounded else self.COLD_START_UNAVAILABLE_DELAYS
+                return self.BOUNDED_STEADY_UNAVAILABLE_DELAYS if self._live_io_bounded else self.STEADY_UNAVAILABLE_DELAYS
+            return ()
 
         async def screenshot(self, hide_overlay=True):
             return await self._bounded(self._screenshot(), SCREENSHOT_DEADLINE)
@@ -596,8 +745,25 @@ def display_driver_class(base):
             self.live_timing = None
             if (self.compress_live_tree and self.supports_live_state and not filter and self.display_id
                     and getattr(getattr(self, 'portal', None), 'tcp_available', False)):
-                self.live_timing = {}
-                return await read_live_display(self.portal, self.display_id, self.live_timing)
+                attempt = 0
+                delays = None
+                while True:
+                    self.live_timing = {}
+                    try:
+                        tree = await read_live_display(self.portal, self.display_id, self.live_timing)
+                        if attempt:
+                            self.live_timing['retries'] = attempt
+                        self._launch_at = None
+                        return tree
+                    except LiveDisplayNotReady as exc:
+                        if delays is None:
+                            delays = self._live_retry_delays(exc.reason)
+                        if attempt >= len(delays):
+                            if attempt:
+                                self.live_timing['retries'] = attempt
+                            raise
+                        await asyncio.sleep(delays[attempt])
+                        attempt += 1
             # Between activities (or right after launch) the hidden display briefly has no app window.
             for attempt in range(8):
                 # Keep the original target display, Portal and filter. Only change

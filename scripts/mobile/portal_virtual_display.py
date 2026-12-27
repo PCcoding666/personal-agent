@@ -6,6 +6,7 @@ leaving the legacy ADB-based `VirtualDisplay` in `virtual_display.py` 100% untou
 """
 from __future__ import annotations
 
+import asyncio
 import os
 from pathlib import Path
 from typing import Any
@@ -253,6 +254,32 @@ class PortalManagedVirtualDisplay:
     async def start_app(self, package_name: str) -> dict[str, Any]:
         return await self.launch(package_name)
 
+    async def reattach_app(self, package_name: str, *, stage: int = 1, sleep=asyncio.sleep) -> dict[str, Any]:
+        """Controlled black-screen recovery on the Portal-managed virtual display without touching display 0."""
+        if stage >= 2 and self.display_id is not None:
+            try:
+                await self.keyevent(3)
+                await sleep(0.3)
+            except PortalVirtualDisplayError:
+                pass
+        else:
+            try:
+                await self.status()
+            except PortalVirtualDisplayError:
+                pass
+        return await self.launch(package_name)
+
+    async def retire_tasks(self, packages=None, *, sleep=asyncio.sleep) -> bool:
+        """Park the app on the virtual display before closing so Android flushes state without touching display 0."""
+        if self.display_id is None:
+            return False
+        try:
+            await self.keyevent(3)
+            await sleep(0.2)
+            return True
+        except PortalVirtualDisplayError:
+            return False
+
     async def input(self, action: str, **params: Any) -> dict[str, Any]:
         body: dict[str, Any] = {'action': str(action), **params}
         resp = await self._request('POST', PATH_VD_INPUT, json_body=body)
@@ -301,8 +328,10 @@ class PortalManagedVirtualDisplay:
             return False
         return bool(result.get('verified'))
 
-    async def close(self) -> dict[str, Any]:
+    async def close(self, *, retire_package: str | None = None) -> dict[str, Any]:
         """Always resets local display tracking and sends best-effort close to Portal."""
+        if retire_package and self.display_id is not None:
+            await self.retire_tasks(retire_package)
         self.display_id = None
         self.surface_id = None
         try:

@@ -231,3 +231,44 @@ class LiveIOTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.provider.get_state()).formatted_text, '路线')
         self.assertEqual(self.driver.read.await_count, 4)
         self.assertFalse(self.latch.failure)
+
+    async def test_cold_start_live_unavailable_recovers_across_app_load_attempts_with_single_relaunch(self):
+        import time
+        from virtual_display import LiveDisplayNotReady
+
+        self.io.APP_LOAD_ATTEMPTS = LiveIO.APP_LOAD_ATTEMPTS
+        self.driver._launch_at = time.monotonic()
+        self.driver.start_app = AsyncMock()
+        self.driver.read.side_effect = [
+            LiveDisplayNotReady('live_unavailable'),
+            LiveDisplayNotReady('live_unavailable'),
+            LiveDisplayNotReady('live_unavailable'),
+            page(),
+        ]
+        self.assertEqual((await self.provider.get_state()).formatted_text, '路线')
+        self.assertEqual(self.driver.read.await_count, 4)
+        # Exactly one bounded cold-start relaunch on attempt 2 (never mid-run after load completes).
+        self.driver.start_app.assert_awaited_once_with(APP)
+        self.assertFalse(self.latch.failure)
+
+        # Persistent live_unavailable still stops cleanly after APP_LOAD_ATTEMPTS instead of hanging forever.
+        self.driver.start_app.reset_mock()
+        self.driver._launch_at = time.monotonic()
+        self.driver.read.side_effect = LiveDisplayNotReady('live_unavailable')
+        with self.assertRaises(LiveReadStop):
+            await self.provider.get_state()
+        self.assertEqual(self.driver.read.await_count, 4 + LiveIO.APP_LOAD_ATTEMPTS)
+        self.driver.start_app.assert_awaited_once_with(APP)
+
+    async def test_private_page_never_retries_or_relaunches_on_live_unavailable(self):
+        import time
+        from virtual_display import LiveDisplayNotReady
+
+        self.private.protected = True
+        self.driver._launch_at = time.monotonic()
+        self.driver.start_app = AsyncMock()
+        self.driver.read.side_effect = LiveDisplayNotReady('live_unavailable')
+        with self.assertRaises(LiveReadStop):
+            await self.provider.get_state()
+        self.driver.read.assert_awaited_once()
+        self.driver.start_app.assert_not_awaited()

@@ -14,6 +14,7 @@ from copy import deepcopy
 from lookup_progress import LookupStop
 from mobile_trace import DeviceConnectionError, DeviceLinkLost, PolicyRejection
 from portal_availability import PortalReadFailure, StaleSnapshot, _require_fresh
+from virtual_display import LiveDisplayNotReady
 
 
 class LiveReadStop(LookupStop):
@@ -25,6 +26,7 @@ class LiveIO:
     SCREENSHOT_SECONDS = 8
     RETRY_DELAY = 0.3
     STALE_ATTEMPTS = 4
+    APP_LOAD_ATTEMPTS = 4
 
     def __init__(self, private):
         self.private = private
@@ -61,6 +63,7 @@ class LiveIO:
 
         driver.get_ui_tree = get_ui_tree
         driver.screenshot = screenshot
+        driver._live_io_bounded = True
         self.private.live_io = self
         return self
 
@@ -94,7 +97,7 @@ class LiveIO:
 
     async def _observe(self, name, seconds, read, invalidate=None):
         nested = self.in_capture.get()
-        max_attempts = max(2, self.STALE_ATTEMPTS)
+        max_attempts = max(2, self.STALE_ATTEMPTS, self.APP_LOAD_ATTEMPTS)
         for attempt in range(1, max_attempts + 1):
             self.latch.ensure()
             if not nested and name == 'screenshot_io':
@@ -129,8 +132,15 @@ class LiveIO:
                     self.latch.fail(exc)
                 # HTTP already retries its GET once with lock rechecks.
                 # Dead/hung links cap at 2 attempts; StaleSnapshot means Portal answered
-                # while a heavy page (e.g. Amap 30+ ride quotes) is still hydrating.
-                limit = self.STALE_ATTEMPTS if isinstance(exc, StaleSnapshot) else 2
+                # while a heavy page is still hydrating; LiveDisplayNotReady (live_unavailable /
+                # live_busy) means Portal answered promptly while a cold-starting app or splash
+                # transition has not mounted its accessibility window yet.
+                transient_live = isinstance(exc, LiveDisplayNotReady) and exc.reason in ('live_unavailable', 'live_busy')
+                limit = (
+                    self.STALE_ATTEMPTS if isinstance(exc, StaleSnapshot)
+                    else self.APP_LOAD_ATTEMPTS if transient_live
+                    else 2
+                )
                 if (attempt >= limit or isinstance(exc, PortalReadFailure) or self.private.protected
                         or (self.trace.root / 'private-evidence').exists()):
                     if isinstance(exc, StaleSnapshot):
@@ -140,9 +150,23 @@ class LiveIO:
                     label = '界面读取' if name == 'ui_tree' else '截图或隐私核对'
                     cause = '超时' if isinstance(exc, TimeoutError) else '失败'
                     self.latch.fail(LiveReadStop(f'手机{label}{cause}。'))
+                if (transient_live and exc.reason == 'live_unavailable' and attempt == 2
+                        and getattr(self.private.driver, '_launch_at', None) is not None
+                        and not self.private.protected and self.private.package):
+                    # One bounded cold-start relaunch if the initial am start was dropped before any window mounted.
+                    try:
+                        await self.private.driver.start_app(self.private.package)
+                    except Exception:
+                        pass
                 print('PA_PROGRESS 手机读取未成功，重新核对一次界面', file=sys.stderr, flush=True)
-                # Portal caps a11y reads at 2s and keeps refreshing in the background; wait longer on StaleSnapshot so heavy transitions (e.g. Amap route page) finish loading.
-                delay = self.RETRY_DELAY * (4 + 2 * attempt) if isinstance(exc, StaleSnapshot) else self.RETRY_DELAY
+                # Portal caps a11y reads at 2s and keeps refreshing in the background; wait longer on StaleSnapshot
+                # or transient app-load readiness so heavy cold starts finish loading.
+                if isinstance(exc, StaleSnapshot):
+                    delay = self.RETRY_DELAY * (4 + 2 * attempt)
+                elif transient_live:
+                    delay = self.RETRY_DELAY * (2 + attempt)
+                else:
+                    delay = self.RETRY_DELAY
                 await asyncio.sleep(delay)
             except (DeviceConnectionError, PolicyRejection) as exc:
                 # FastAgent swallows screenshot exceptions. A lock, takeover

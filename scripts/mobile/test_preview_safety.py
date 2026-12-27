@@ -38,6 +38,21 @@ class PreviewTests(unittest.TestCase):
         self.assertTrue(preview_refusal(page(), 'click', node=dict(text='加入购物车')))
         self.assertTrue(preview_refusal(page(), 'ocr', node=dict(text='发微博')))
         self.assertTrue(preview_refusal(page(), 'button', button='enter'))
+        # Even on an opaque WebView with no exposed element nodes, focusedElement mentioning comment/reply/message must stay blocked.
+        for bad_label in ('写评论', '回复评论', '发私信', '发送消息', '笔记标题', '发微博'):
+            with self.subTest(bad_label=bad_label):
+                opaque_ui = Obj(
+                    elements=[dict(className='FrameLayout', text='android.widget.FrameLayout', editable=False, focused=False)],
+                    formatted_text='',
+                    phone_state=dict(
+                        packageName='com.example',
+                        activityName='',
+                        isEditable=True,
+                        focusedElement=dict(text=bad_label, className='android.widget.EditText', resourceId=''),
+                    ),
+                )
+                self.assertTrue(preview_refusal(opaque_ui, 'type', text='测试'))
+                self.assertTrue(preview_refusal(opaque_ui, 'button', button='enter'))
 
     def test_reading_and_search_remain_available(self):
         ui = page(dict(focused=True, editable=True, hint='搜索'), text='发布会新闻')

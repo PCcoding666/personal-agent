@@ -71,9 +71,19 @@ def preview_refusal(ui, action, *, node=None, button='', text='', point=None):
                 '搜索|搜一搜|search|query', ' '.join(str(n.get(k) or '') for k in
                 ('hint','contentDescription','resourceId','guardLabel')), re.I) for n in nodes):
             return '预览只允许返回或在已确认的搜索框按回车。'
-    if action == 'type' and (re.search(r'[\r\n\u2028\u2029]', text) or
-                             any((n.get('focused') or n is node) and re.search(r'评论|回复|私信|消息|正文|发微博|笔记标题',
-                                 str(n.get('hint') or '') + str(n.get('contentDescription') or '')) for n in [*nodes, node or {}])):
+    focused_el = (getattr(ui, 'phone_state', None) or {}).get('focusedElement')
+    focused_el = focused_el if isinstance(focused_el, dict) else {}
+    if action == 'type' and (
+        re.search(r'[\r\n\u2028\u2029]', text)
+        or any((n.get('focused') or n is node) and re.search(
+            r'评论|回复|私信|消息|正文|发微博|笔记标题',
+            str(n.get('hint') or '') + str(n.get('contentDescription') or ''),
+        ) for n in [*nodes, node or {}])
+        or re.search(
+            r'评论|回复|私信|消息|正文|发微博|笔记标题',
+            ' '.join(str(focused_el.get(k) or '') for k in ('text', 'hint', 'contentDescription', 'resourceId')),
+        )
+    ):
         return '预览不在编辑器中输入内容或模拟发送。'
 
     def unsafe(n):

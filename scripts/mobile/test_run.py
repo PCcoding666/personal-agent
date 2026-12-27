@@ -1583,3 +1583,189 @@ class CrossAppAndTwoPhaseRunTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(run.ManualTakeover):
             latch2.ensure()
 
+    async def test_virtual_frame_health_two_stage_reattach_recovers_and_bounds_takeover(self):
+        from PIL import Image
+        import io
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        def png(color):
+            buf = io.BytesIO()
+            Image.new('RGB', (40, 40), color).save(buf, format='PNG')
+            return buf.getvalue()
+
+        black = png((0, 0, 0))
+        lit = png((24, 52, 88))
+
+        # Stage 1 still returns black -> Stage 2 resets virtual surface -> recovers lit frame cleanly.
+        frames = [black, black, lit]
+        reattach = AsyncMock()
+        driver = SimpleNamespace(
+            display_id=9,
+            screenshot=AsyncMock(side_effect=lambda: frames.pop(0)),
+            reattach_app=reattach,
+            get_ui_tree=AsyncMock(return_value={'phone_state': {'packageName': 'com.tencent.mm'}, 'a11y_tree': {}}),
+        )
+        latch = run.SafetyLatch()
+        cache = run.ScreenshotCache(driver, None, latch).install()
+        health = run.VirtualFrameHealth(
+            driver, latch, package='com.tencent.mm',
+            is_opaque=lambda: True, is_protected=lambda: False,
+            takeover_cls=run.ManualTakeover, sleep=AsyncMock(), on_virtual=True,
+        )
+        cache.on_raw_frame = health.inspect
+        got = await cache.capture(for_model=True)
+        self.assertEqual(got, lit)
+        self.assertEqual(health.consecutive_black_frames, 0)
+        self.assertEqual([c.kwargs['stage'] for c in reattach.await_args_list], [1, 2])
+
+        # Persistent black across both stages still fails closed with ManualTakeover on frame 2.
+        persistent = [black, black, black, black]
+        reattach2 = AsyncMock()
+        driver2 = SimpleNamespace(
+            display_id=9,
+            screenshot=AsyncMock(side_effect=lambda: persistent.pop(0)),
+            reattach_app=reattach2,
+            get_ui_tree=AsyncMock(return_value={'phone_state': {'packageName': 'com.tencent.mm'}, 'a11y_tree': {}}),
+        )
+        latch2 = run.SafetyLatch()
+        cache2 = run.ScreenshotCache(driver2, None, latch2).install()
+        health2 = run.VirtualFrameHealth(
+            driver2, latch2, package='com.tencent.mm',
+            is_opaque=lambda: True, is_protected=lambda: False,
+            takeover_cls=run.ManualTakeover, sleep=AsyncMock(), on_virtual=True,
+        )
+        cache2.on_raw_frame = health2.inspect
+        self.assertEqual(await cache2.capture(for_model=True), black)
+        self.assertEqual(health2.consecutive_black_frames, 1)
+        self.assertEqual([c.kwargs['stage'] for c in reattach2.await_args_list], [1, 2])
+        with self.assertRaises(run.ManualTakeover):
+            await cache2.capture(for_model=True)
+
+    async def test_opaque_webview_search_input_recovers_taobao_shangou_and_stays_fail_closed(self):
+        from PIL import Image
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from local_ocr import OcrResult
+
+        def make_ui(*, is_editable=True, focused=None, elements=None, activity=''):
+            return SimpleNamespace(
+                phone_state={
+                    'currentApp': '淘宝',
+                    'packageName': 'com.taobao.taobao',
+                    'activityName': activity,
+                    'isEditable': is_editable,
+                    'focusedElement': focused if focused is not None else {
+                        'text': '药房',
+                        'className': 'android.widget.EditText',
+                        'resourceId': '',
+                    },
+                },
+                elements=elements if elements is not None else [
+                    {'index': 1, 'className': 'FrameLayout', 'text': 'android.widget.FrameLayout', 'bounds': '0,0,610,1356', 'editable': False, 'focused': False, 'labelKnown': False},
+                    {'index': 2, 'className': 'FrameLayout', 'text': 'android.widget.FrameLayout', 'bounds': '0,0,610,1332', 'editable': False, 'focused': False, 'labelKnown': False},
+                ],
+                formatted_text='',
+            )
+
+        valid_rows = [
+            {'text': '←', 'box': [22, 152, 54, 182], 'confidence': 1.0},
+            {'text': '药房', 'box': [120, 152, 220, 182], 'confidence': 0.9},
+            {'text': '搜索', 'box': [518, 156, 566, 180], 'confidence': 1.0},
+            {'text': '历史搜索', 'box': [20, 270, 112, 296], 'confidence': 1.0},
+            {'text': '搜索发现', 'box': [18, 396, 112, 420], 'confidence': 1.0},
+        ]
+
+        with TemporaryDirectory() as tmp:
+            png = Path(tmp) / '003-before-type.png'
+            Image.new('RGB', (610, 1356), (255, 255, 255)).save(png, format='PNG')
+            tiny = Path(tmp) / 'tiny.png'
+            Image.new('RGB', (1, 1), (0, 0, 0)).save(tiny, format='PNG')
+
+            # 1. Positive case: exact VB-046 / VB-086 Taobao Shangou H5 search box passes.
+            ok_ocr = AsyncMock(return_value=OcrResult(ok=True, rows=valid_rows))
+            self.assertTrue(await run.verify_opaque_webview_search_input(make_ui(), png, ocr_fn=ok_ocr))
+
+            # 2. Fail-closed on OCR failure / timeout / empty / blocked 1x1 screenshot.
+            self.assertFalse(await run.verify_opaque_webview_search_input(make_ui(), tiny, ocr_fn=ok_ocr))
+            self.assertFalse(await run.verify_opaque_webview_search_input(make_ui(), png, ocr_fn=AsyncMock(return_value=OcrResult(ok=False, rows=[], error='timeout'))))
+            self.assertFalse(await run.verify_opaque_webview_search_input(make_ui(), png, ocr_fn=AsyncMock(side_effect=TimeoutError())))
+            self.assertFalse(await run.verify_opaque_webview_search_input(make_ui(), png, ocr_fn=AsyncMock(return_value=OcrResult(ok=True, rows=[]))))
+
+            # 3. Fail-closed if ANY write / order / payment / publish / chat / comment / login / private-field signal appears in OCR.
+            for forbidden in ('发送', '发布笔记', '写评论', '提交订单', '去支付', '立即购买', '获取验证码', '收货地址', '密码登录', '说点什么'):
+                with self.subTest(forbidden_ocr=forbidden):
+                    bad_rows = [*valid_rows, {'text': forbidden, 'box': [40, 900, 260, 960], 'confidence': 1.0}]
+                    self.assertFalse(await run.verify_opaque_webview_search_input(
+                        make_ui(), png, ocr_fn=AsyncMock(return_value=OcrResult(ok=True, rows=bad_rows))
+                    ))
+
+            # 4. Fail-closed if header has NO 搜索 button (e.g. generic form or chat screen).
+            no_search_rows = [r for r in valid_rows if r['text'] != '搜索']
+            self.assertFalse(await run.verify_opaque_webview_search_input(
+                make_ui(), png, ocr_fn=AsyncMock(return_value=OcrResult(ok=True, rows=no_search_rows))
+            ))
+
+            # 5. Fail-closed if focusedElement is a private/write/comment/chat field or not EditText, or page is not opaque.
+            for bad_focus in (
+                {'text': '说点什么...', 'className': 'android.widget.EditText', 'resourceId': 'comment_input'},
+                {'text': '请输入手机号', 'className': 'android.widget.EditText', 'resourceId': ''},
+                {'text': '收货地址', 'className': 'android.widget.EditText', 'resourceId': ''},
+                {'text': '药房', 'className': 'android.widget.TextView', 'resourceId': ''},
+            ):
+                with self.subTest(bad_focus=bad_focus):
+                    self.assertFalse(await run.verify_opaque_webview_search_input(make_ui(focused=bad_focus), png, ocr_fn=ok_ocr))
+
+            self.assertFalse(await run.verify_opaque_webview_search_input(make_ui(is_editable=False), png, ocr_fn=ok_ocr))
+            self.assertFalse(await run.verify_opaque_webview_search_input(make_ui(activity='CheckoutOrderActivity'), png, ocr_fn=ok_ocr))
+            native_elements = [{'index': 1, 'className': 'TextView', 'text': '提交订单', 'editable': False, 'focused': False, 'labelKnown': True}]
+            self.assertFalse(await run.verify_opaque_webview_search_input(make_ui(elements=native_elements), png, ocr_fn=ok_ocr))
+
+    async def test_normal_virtual_display_exit_retires_tasks_without_handover(self):
+        from pathlib import Path
+        from unittest.mock import AsyncMock, Mock, patch
+
+        with TemporaryDirectory() as root:
+            screen = run.VirtualDisplay('100.86.1.119:5555', Path(root) / 'vd.log', package='com.tencent.mm')
+            screen.open = AsyncMock(return_value=5)
+            screen.close = AsyncMock()
+            screen.hand_over = AsyncMock(return_value=True)
+            screen.retire_tasks = AsyncMock(return_value=[18])
+
+            class Driver:
+                def __init__(self, **kw): self.device = object()
+                async def connect(self): pass
+                async def set_target_display(self, display_id): pass
+
+            keyboard = Mock(capture=AsyncMock(), restore=AsyncMock())
+            req = {
+                'device': 'http://fixture.invalid:8080',
+                'adbSerial': '100.86.1.119:5555',
+                'virtualDisplay': True,
+                'scenario': 'nearby_restaurants',
+                'expectedPackage': 'com.sankuai.meituan',
+                'artifactDir': root,
+                'mode': 'preview',
+                'maxSteps': 5,
+                'timeoutSec': 30,
+                'goal': '查附近餐厅',
+                'apiKeyEnv': 'OPENAI_API_KEY',
+                'model': 'qwen4-max',
+                'apiBase': 'https://example.invalid/v1',
+            }
+            with patch.object(Path, 'home', return_value=Path(root)), \
+                    patch('run.adb_reachable', AsyncMock(return_value=True)), \
+                    patch('run.clear_target_display', AsyncMock()), \
+                    patch('run.VirtualDisplay', return_value=screen), \
+                    patch('run.display_driver_class', return_value=Driver), \
+                    patch('run.KeyboardRestore', return_value=keyboard), \
+                    patch('async_adbutils.adb.device', AsyncMock()), \
+                    patch('nearby_restaurants.search_nearby', AsyncMock(return_value={'status': 'preview_ready', 'summary': 'ok', 'steps': 1})):
+                out = await run.execute(req, run.Trajectory(Path(root)))
+            self.assertEqual(out['status'], 'preview_ready')
+            screen.hand_over.assert_not_awaited()
+            screen.retire_tasks.assert_awaited_once()
+            self.assertIn('com.sankuai.meituan', screen.retire_tasks.await_args.args[0])
+            screen.close.assert_awaited_once()
+

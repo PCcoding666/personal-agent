@@ -385,6 +385,48 @@ class PortalManagedVirtualDisplayTests(unittest.IsolatedAsyncioTestCase):
                 await vd_client.aclose()
                 await drv.aclose()
 
+    async def test_reattach_app_and_retire_close_without_touching_main_screen(self):
+        async def no_sleep(_):
+            return None
+
+        client = PortalManagedVirtualDisplay(self.server.base_url, token=self.server.token, package='com.tencent.mm')
+        try:
+            await client.open()
+            self.server.state['requests'].clear()
+
+            # Stage 1 checks virtual display status then relaunches on the virtual display.
+            res1 = await client.reattach_app('com.tencent.mm', stage=1, sleep=no_sleep)
+            self.assertEqual(res1['packageName'], 'com.tencent.mm')
+            paths1 = [(m, p) for m, p, _ in self.server.state['requests']]
+            self.assertEqual(paths1, [('GET', '/pa/virtual-display/status'), ('POST', '/pa/virtual-display/launch')])
+
+            # Stage 2 parks ONLY the virtual display via HOME (keyCode=3) then relaunches to recreate surface.
+            self.server.state['requests'].clear()
+            res2 = await client.reattach_app('com.tencent.mm', stage=2, sleep=no_sleep)
+            self.assertEqual(res2['packageName'], 'com.tencent.mm')
+            self.assertEqual(
+                [(m, p, b) for m, p, b in self.server.state['requests']],
+                [
+                    ('POST', '/pa/virtual-display/input', {'action': 'keyevent', 'keyCode': 3}),
+                    ('POST', '/pa/virtual-display/launch', {'packageName': 'com.tencent.mm'}),
+                ],
+            )
+
+            # Normal close with retire_package parks virtual display cleanly before closing.
+            self.server.state['requests'].clear()
+            closed = await client.close(retire_package='com.tencent.mm')
+            self.assertTrue(closed['closed'])
+            self.assertEqual(
+                [(m, p, b) for m, p, b in self.server.state['requests']],
+                [
+                    ('POST', '/pa/virtual-display/input', {'action': 'keyevent', 'keyCode': 3}),
+                    ('POST', '/pa/virtual-display/close', {}),
+                ],
+            )
+            self.assertIsNone(client.display_id)
+        finally:
+            await client.aclose()
+
 
 if __name__ == '__main__':
     unittest.main()
