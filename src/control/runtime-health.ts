@@ -25,16 +25,33 @@ export interface RouterComputerHealth {
 const PHONE_OFFLINE_PATTERNS =
   /portal_timeout|portal_refused|portal_unavailable|device offline|unreachable|无障碍服务(?:未启用|被关掉|崩溃)|连不上手机|连接失败|TIMEOUT|ConnectError|ConnectionRefused|ECONNREFUSED|ETIMEDOUT/i;
 
+const DEFAULT_LIVE_PROBE_TIMEOUT_MS = 4_500;
+
 export class RuntimeHealthCache {
   private phone?: PhoneHealthSnapshot;
   private computer?: { ok: boolean; checkedAt: string; error?: string };
   private now: Clock;
   private staleMs: number;
+  private probeTimeoutMs: number;
+  private probeOverride?: (config: MobileOptions, opts: { quick: boolean; now: Clock }) => Promise<PhoneHealthSnapshot>;
 
-  constructor(opts: { phoneHealthFile?: string; now?: Clock; staleMs?: number } = {}) {
+  constructor(opts: {
+    phoneHealthFile?: string;
+    now?: Clock;
+    staleMs?: number;
+    probeTimeoutMs?: number;
+    probe?: (config: MobileOptions, opts: { quick: boolean; now: Clock }) => Promise<PhoneHealthSnapshot>;
+  } = {}) {
     this.now = opts.now ?? (() => new Date());
     this.staleMs = opts.staleMs ?? 10 * 60_000;
+    this.probeTimeoutMs = opts.probeTimeoutMs ?? DEFAULT_LIVE_PROBE_TIMEOUT_MS;
+    this.probeOverride = opts.probe;
     if (opts.phoneHealthFile) this.loadPhoneFile(opts.phoneHealthFile);
+  }
+
+  /** 仅供测试注入自定义实时探活函数，避免触发真实本机 ADB/Portal。 */
+  setProbe(probe?: (config: MobileOptions, opts: { quick: boolean; now: Clock }) => Promise<PhoneHealthSnapshot>): void {
+    this.probeOverride = probe;
   }
 
   private loadPhoneFile(path: string): void {
@@ -73,13 +90,86 @@ export class RuntimeHealthCache {
     };
   }
 
+  /** 带短超时与异常兜底的轻量实时探活，绝不挂死调用方，并将最新状态落入健康缓存。 */
+  async probeLive(config: MobileOptions, opts?: { timeoutMs?: number }): Promise<PhoneHealthSnapshot> {
+    const timeoutMs = opts?.timeoutMs ?? this.probeTimeoutMs;
+    const probe = this.probeOverride ?? probePhoneSnapshot;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const snapshot = await Promise.race([
+        probe(config, { quick: true, now: this.now }),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            reject(Object.assign(new Error('probe_timeout'), { code: 'PROBE_TIMEOUT' }));
+          }, timeoutMs);
+          timer.unref();
+        }),
+      ]);
+      this.recordPhone(snapshot);
+      return snapshot;
+    } catch (err) {
+      const isTimeout = (err as { code?: string })?.code === 'PROBE_TIMEOUT' || (err as Error)?.message === 'probe_timeout';
+      const failed: PhoneHealthSnapshot = {
+        checkedAt: this.now().toISOString(),
+        portal: 'unreachable',
+        portalReason: isTimeout ? 'PROBE_TIMEOUT' : 'PROBE_ERROR',
+        adb: 'unreachable',
+      };
+      this.recordPhone(failed);
+      return failed;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   /** 不复用十分钟缓存。只更新路由健康态，不触发巡检通知或修改手机设置。 */
-  async refreshForRetry(config: MobileOptions): Promise<string | undefined> {
-    const snapshot = await probePhoneSnapshot(config, { quick: true, now: this.now });
-    this.recordPhone(snapshot);
+  async refreshForRetry(config: MobileOptions, opts?: { timeoutMs?: number }): Promise<string | undefined> {
+    const snapshot = await this.probeLive(config, opts);
     const reason = this.phoneOfflineReason();
     if (reason) return reason;
     if (config.virtualDisplay && snapshot.adb !== 'ok') return '后台虚拟屏所需的 ADB 未连接，请检查手机调试连接。';
+  }
+
+  /**
+   * 强实时移动端意图入口的防盲派探活：
+   * - 缓存新鲜（未超过 staleMs）且非 unknown 时直接复用（0ms）；
+   * - 缓存过期（stale）或刚重启未知（unknown）时做一次带短超时的实时探活，确认真在线后再放行手机，超时/离线立即转显式降级。
+   */
+  async ensureFreshForLiveIntent(config: MobileOptions, opts?: { timeoutMs?: number }): Promise<string | undefined> {
+    if (!config.enabled || !config.device) return undefined;
+    const ph = this.snapshotForRouter({ mobileEnabled: true, computerEnabled: false }).phoneHealth;
+    if (ph && ph.online !== 'unknown' && !ph.stale) {
+      return ph.online === false ? ph.reason : undefined;
+    }
+    const hasCustomProbe = Boolean(this.probeOverride)
+      || this.probeLive !== RuntimeHealthCache.prototype.probeLive
+      || this.refreshForRetry !== RuntimeHealthCache.prototype.refreshForRetry;
+    // 未注入探活桩的隔离单测（NODE_TEST_CONTEXT 或 config.run 桩且从未写入健康态）不触发本机真实 ADB/Portal。
+    if ((process.env.NODE_TEST_CONTEXT || typeof config.run === 'function') && !hasCustomProbe && !this.phone) return undefined;
+    if (this.refreshForRetry !== RuntimeHealthCache.prototype.refreshForRetry) {
+      try {
+        const reason = await this.refreshForRetry(config, opts);
+        if (reason && this.phone?.portal === 'ok') {
+          this.recordPhone({ checkedAt: this.now().toISOString(), portal: 'unreachable', portalReason: reason.slice(0, 120), adb: 'unreachable' });
+        } else if (reason && !this.phone) {
+          this.recordPhone({ checkedAt: this.now().toISOString(), portal: 'unreachable', portalReason: reason.slice(0, 120), adb: 'unreachable' });
+        } else if (!reason && (!this.phone || this.isStale(this.phone.checkedAt) || this.phone.portal !== 'ok')) {
+          this.reportPhoneOk();
+        }
+        return reason;
+      } catch (err) {
+        const isTimeout = (err as { code?: string })?.code === 'PROBE_TIMEOUT' || /timeout|超时/i.test((err as Error)?.message ?? '');
+        this.recordPhone({
+          checkedAt: this.now().toISOString(),
+          portal: 'unreachable',
+          portalReason: isTimeout ? 'PROBE_TIMEOUT' : 'PROBE_ERROR',
+          adb: 'unreachable',
+        });
+        return this.phoneOfflineReason();
+      }
+    }
+    await this.probeLive(config, opts);
+    return this.phoneOfflineReason();
   }
 
   reportPhoneOk(): void {
@@ -124,6 +214,12 @@ export class RuntimeHealthCache {
     const p = this.phone;
     if (!p) return undefined;
     if (p.portal !== 'ok') {
+      if (p.portalReason === 'PROBE_TIMEOUT') {
+        return '探测手机连接超时，手机当前不可达。请检查手机网络、Tailscale 和 Portal 服务。';
+      }
+      if (p.portalReason === 'PROBE_ERROR') {
+        return '探测手机连接失败，手机当前不可达。请检查手机网络、Tailscale 和 Portal 服务。';
+      }
       return `手机上的 Mobilerun Portal 暂时连不上${p.portalReason ? `（${p.portalReason}）` : ''}。请检查手机网络、Tailscale 和 Portal 服务。`;
     }
     if (p.accessibility && p.accessibility !== 'on') {

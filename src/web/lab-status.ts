@@ -5,6 +5,7 @@ import { availableFrame, validWritePreview, type Preview, type WriteCheckpoint }
 import { taskDisplayState } from '../control/store.ts';
 import { redact } from '../context/redact.ts';
 import { isValidWriteAction, writeActionLabel, type MobileWaitContext } from '../mobile/runtime.ts';
+import { isTaskDegradation } from '../router/live-intent.ts';
 import { looksLikePrivateIdentity, privateInputNotice } from '../private/inbox.ts';
 
 export const safeLabText = (text: unknown) => typeof text === 'string'
@@ -260,8 +261,11 @@ export function labStatus(app:App, sessionId:string, sessionTaskIds:Set<string>,
       ?(activeRun?.progress??latestTaskProgress(app.control.taskProgressLogs(t.id))):undefined;
     const stepCount=(state==='running'||state==='stopping')&&!hideProgress&&typeof activeRun?.stepCount==='number'&&activeRun.stepCount>0
       ?activeRun.stepCount:undefined;
+    const rawDegradation=(t.checkpoint as {degradation?:unknown}|undefined)?.degradation;
+    const degradation=isTaskDegradation(rawDegradation)?rawDegradation:undefined;
     return {id:t.id,kind:'task',taskKind:t.kind,title:safeLabText(t.title),state,rawState:t.state,sessionId:local,source:session?'lab':source??'system',
       originEventId:origin?.id,requestId:t.requestId,traceId,startedAt:t.createdAt,updatedAt:t.updatedAt,
+      ...(degradation?{degradedFrom:degradation.from,degradedReason:degradation.reason}:{}),
       step:state==='running'?(child??lookupStep??worker):t.state==='waiting_user'?wait:queue,
       ...(progress?{progress}:{}),...(stepCount?{stepCount}:{}),
       queuePosition:mobileQueue.get(t.id),waitingSince:t.state==='waiting_user'?(wait?.at??t.updatedAt):undefined,

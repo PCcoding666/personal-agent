@@ -71,11 +71,31 @@ export interface Task {
 /** 系统因手机离线自动改道前的任务。 */
 export interface MobileFallback { title: string; args: Record<string, unknown> }
 
+/** 显式记录因依赖缺失（如手机离线或暂停）而发生的降级元数据。 */
+export interface TaskDegradation {
+  from: 'mobile';
+  reason: 'phoneOffline' | 'phonePaused';
+  detail?: string;
+  appName?: string;
+  category?: 'ride_price' | 'delivery_price' | 'store_live';
+  targetKind?: 'public_lookup' | 'computer_task';
+  channel?: 'lab' | 'external';
+}
+
 /** Router 对一条候选事件的判断。 */
 export type RouterDecision =
   | { action: 'ignore'; reason?: string }
   | { action: 'reply'; text: string }
-  | { action: 'new_task'; title: string; kind: string; subscribe?: string[]; ack?: string; args?: Record<string, unknown>; mobileFallback?: MobileFallback }
+  | {
+      action: 'new_task';
+      title: string;
+      kind: string;
+      subscribe?: string[];
+      ack?: string;
+      args?: Record<string, unknown>;
+      mobileFallback?: MobileFallback;
+      degradation?: TaskDegradation;
+    }
   | { action: 'append'; taskId: string; ack?: string; args?: Record<string, unknown> };
 
 /** Worker 一次执行（从被派发到释放）的结果。 */

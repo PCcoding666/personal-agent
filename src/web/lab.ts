@@ -1,4 +1,5 @@
-import { canRestoreMobile, labMobileFallback } from './lab-retry.ts';
+import { canRestoreMobile, hasManualChannelChoice, resolveRetryMobileTarget } from './lab-retry.ts';
+import { detectRealtimeMobileIntent, isTaskDegradation } from '../router/live-intent.ts';
 import { personalRequest, importWeixin } from './lab-personal.ts';
 import { initHome, markSeen, results } from './lab-home.ts';
 import { polishTranscript } from './lab-voice-polish.ts';
@@ -13,7 +14,7 @@ import type { App } from '../app.ts';
 import type { OutboundMessage } from '../core/plugin.ts';
 import { NEARBY_SELECTION_TTL_MS } from '../control/nearby-selection.ts';
 import { activeAdbTarget } from '../mobile/transport.ts';
-import { validNearbyCard } from '../mobile/nearby.ts';
+import { nearbyDecision, validNearbyCard } from '../mobile/nearby.ts';
 import { looksLikePrivateIdentity, privateInputNotice } from '../private/inbox.ts';
 import { holdPath } from '../private/broker.ts';
 import { PRIVATE_MOBILE_EVIDENCE, PRIVATE_MOBILE_FILLED, PRIVATE_MOBILE_WAIT } from '../mobile/runtime.ts';
@@ -24,7 +25,7 @@ import { FOLLOW_UP_LIMIT, followUpDecision, followUpOptions, followUpText, type 
 import type { Guest, Principal } from '../control/access.ts';
 import { isRequestId, newRequestId } from '../control/trace.ts';
 import { LlmRouter, hasContinuationCue } from '../router/router.ts';
-import { buildFastReadOnlyPayload } from './live.ts';
+import { buildFastReadOnlyPayload, resolveFastMobileApp, resolveFastPublicLookup } from './live.ts';
 
 const exec=promisify(execFile);
 const HTML=readFileSync(new URL('./lab.html',import.meta.url),'utf8');
@@ -268,7 +269,14 @@ export class LocalLab {
     for(let cp=t.checkpoint as any;cp?.followUpOf&&depth<=FOLLOW_UP_LIMIT;depth++)cp=this.app.store.getTask(cp.followUpOf)?.checkpoint;
     const followedUp=!!this.app.store.db.prepare("SELECT 1 FROM events WHERE owner_id=? AND source=? AND external_id=?")
       .get(this.app.config.owner.id,`lab:${id}`,`followup-${taskId}`);
-    const task:FollowUpTask={kind:t.kind,state:labEndState(this.app,t),title:t.title,args:(t.checkpoint as any)?.args};
+    const cp=t.checkpoint as {degradation?:unknown;args?:Record<string,unknown>;followUpOf?:string}|undefined;
+    const degradation=isTaskDegradation(cp?.degradation)?cp.degradation:undefined;
+    const hasUncertainWrite=this.app.store.hasUncertainWrite(taskId)||this.app.store.hasIssuedMobileWrite(taskId);
+    const task:FollowUpTask={
+      kind:t.kind,state:labEndState(this.app,t),title:t.title,args:cp?.args,
+      ...(degradation?{degradedFrom:degradation.from,degradedReason:degradation.reason}:{}),
+      ...(hasUncertainWrite?{hasUncertainWrite:true}:{}),
+    };
     const options=followUpOptions(task,instruction,{
       computer:!!this.app.config.computer?.enabled,mobile:!!this.app.config.mobile.enabled,
       harness:this.app.control.runnerOrder().length>0,followedUp,depth,
@@ -466,9 +474,12 @@ export class LocalLab {
     const session=this.session(id);
     const messages=this.sessionMessages(id,events);
     if(guest)for(const m of messages)delete m.previewImage;
-    const view:any={session:{id:session.id,title:protectedText(session.title),created_at:session.created_at,updated_at:session.updated_at},messages,cases:this.app.control.cases.list(),tasks:tasks.map(t=>({id:t!.id,requestId:t!.requestId,title:protectedText(t!.title),state:t!.state,waitingFor:t!.waitingFor,result:protectedText(t!.result),waitReason:(t!.checkpoint as any)?.waitReason,canCancel:this.ownsTask(id,t!.id)&&!['done','failed','cancelled'].includes(t!.state)})),trace,runs:runs.filter(r=>traceIds.has(r.traceId)),approvals,phone,
+    const view:any={session:{id:session.id,title:protectedText(session.title),created_at:session.created_at,updated_at:session.updated_at},messages,cases:this.app.control.cases.list(),tasks:tasks.map(t=>{
+      const deg=isTaskDegradation((t!.checkpoint as any)?.degradation)?(t!.checkpoint as any).degradation:undefined;
+      return {id:t!.id,requestId:t!.requestId,title:protectedText(t!.title),state:t!.state,waitingFor:t!.waitingFor,result:protectedText(t!.result),waitReason:(t!.checkpoint as any)?.waitReason,...(deg?{degradedFrom:deg.from,degradedReason:deg.reason}:{}),canCancel:this.ownsTask(id,t!.id)&&!['done','failed','cancelled'].includes(t!.state)};
+    }),trace,runs:runs.filter(r=>traceIds.has(r.traceId)),approvals,phone,
       ...labStatus(this.app,id,new Set(tasks.map(t=>t!.id)),phone,runs,messages,guest),capabilities:{mobile:!!this.app.config.mobile.enabled,computer:!!this.app.config.computer?.enabled&&!guest,voiceAsr:Boolean(this.asrTranscribe()),liveDuplex:!guest,query:true,privateForm:true,submitBooking:false,queueTicket:false,cancelTicket:false},localOnly:true};
-    // 失败或未完成的任务卡片上的「重试」「换一种方式」「改一下再发」；管理员视图同时附带智能挑选的关键截图画廊。
+    // 失败、未完成或因手机离线/暂停降级完成的任务卡片上的「重试」「换一种方式」「改一下再发」；管理员视图同时附带智能挑选的关键截图画廊。
     const galleryByTrace=new Map<string,any[]>();
     if(!guest){
       for(const r of runs){
@@ -482,7 +493,8 @@ export class LocalLab {
         const gallery=tid?galleryByTrace.get(tid):undefined;
         if(gallery?.length) next={...next,task:{...next.task,evidenceGallery:gallery}};
       }
-      if(next.kind!=='task'||next.imported||next.task.sessionId!==id||!['failed','incomplete','blocked'].includes(next.task.state))return next;
+      const degradedDone=next.kind==='task'&&next.task?.state==='done'&&next.task?.degradedFrom==='mobile';
+      if(next.kind!=='task'||next.imported||next.task.sessionId!==id||(!['failed','incomplete','blocked'].includes(next.task.state)&&!degradedDone))return next;
       const offer=this.followUps(id,next.task.id,guest);
       return offer?{...next,followUps:offer.options,instruction:protectedText(offer.instruction)}:next;
     });
@@ -815,11 +827,21 @@ export class LocalLab {
         const hasDialogueAnaphora=hasPriorUserTurn && /(?:这家|那家|刚才|上面|这个|那个|同上|它|换一家|再查|也是|改成|换成)/u.test(trimmed);
         const canFastRoute=!guest && !nearbySelection && !resolvedAttachments.length && (this.app.ctx.router instanceof LlmRouter)
           && !this.unsettled(id) && !hasContinuationCue(trimmed) && !hasDialogueAnaphora;
+        // 强实时移动端查询（打车/外卖/到店排队/附近餐厅/单 App 只读直通）在缓存过期或刚重启 unknown 时，
+        // 先做一次带短超时的轻量实时探活，防止离线超时后或刚重启时盲派给手机卡死。
+        if(this.app.config.mobile.enabled && this.app.config.mobile.device && !this.screenPolicy()
+          && (detectRealtimeMobileIntent(trimmed) || nearbyDecision(trimmed) || (canFastRoute && resolveFastMobileApp(trimmed, 'auto')))) {
+          await this.app.control.health.ensureFreshForLiveIntent(this.app.config.mobile);
+        }
         const runtime=canFastRoute ? this.app.control.routerContext().runtimeState?.() : undefined;
         const fastPayload=canFastRoute
           ? buildFastReadOnlyPayload(trimmed, {
               mobileEnabled: this.app.config.mobile.enabled,
               mobileOnline: runtime?.phoneHealth?.online,
+              mobilePaused: runtime?.mobilePaused,
+              phoneOfflineReason: runtime?.phoneHealth?.reason,
+              computerEnabled: Boolean(runtime?.computerEnabled),
+              computerOnline: runtime?.computerHealth?.online,
               preserveLabPresets: true,
             })
           : undefined;
@@ -836,10 +858,18 @@ export class LocalLab {
         if(!option)throw new Error('这个任务现在不能这样处理，请刷新后再看');
         const text=followUpText(option,offer.instruction);
         if(guest)this.countChat(guest);
-        const fallback=option.path==='retry'&&offer.task.kind!=='mobile_task'
-          ?labMobileFallback(this.app,id,input.taskId,offer.instruction):undefined;
+        const isLlmRouter=this.app.ctx.router instanceof LlmRouter;
+        const ownerGuest=this.app.control.access.guestOfSource(`lab:${id}`);
+        const manualChoice=option.path==='retry'&&hasManualChannelChoice(this.app,id,input.taskId,offer.instruction);
+        const mobileTarget=option.path==='retry'&&offer.task.kind!=='mobile_task'
+          ?resolveRetryMobileTarget(this.app,id,input.taskId,offer.instruction,{
+            isLlmRouter,
+            guestApps:ownerGuest?.perms.apps,
+          }):undefined;
+        const fallback=mobileTarget?.fallback;
+        const wantsMobile=option.path==='retry'&&(offer.task.kind==='mobile_task'||Boolean(fallback));
         const sourceTask=fallback?{...offer.task,...fallback,kind:'mobile_task'}:offer.task;
-        if(option.path==='retry'&&sourceTask.kind==='mobile_task'){
+        if(wantsMobile){
           const mobile=this.app.config.mobile;
           const check=()=>{
             const session=this.session(id);
@@ -851,20 +881,90 @@ export class LocalLab {
             if(this.screenPolicy())throw new Denied('手机任务已暂停，请在恢复后重试。',409);
           };
           check();
-          const reason=await this.app.control.health.refreshForRetry(mobile);
-          if(reason)throw new Denied(`${reason} 连接恢复后可以再次重试。`,409);
+          let reason:string|undefined;
+          try {
+            reason=await this.app.control.health.refreshForRetry(mobile);
+          } catch (err) {
+            const msg=(err as Error)?.message||'probe_error';
+            this.app.control.health.reportPhoneFailure(`portal_timeout: ${msg}`);
+            reason='探测手机连接超时，手机当前不可达。请检查手机网络、Tailscale 和 Portal 服务。';
+          }
+          if(reason)throw new Denied(`${reason} 手机当前仍未连接，无法打开 App 查询实时信息；连接恢复后可以再次重试。`,409);
           // 探测期间可能已经被暂停、撤权或从另一窗口跟进。未通过检查不消费重试次数。
           check();
           if(!this.followUps(id,input.taskId)?.options.some(o=>o.path==='retry'))throw new Denied('任务或权限已变化，请刷新后再看。',409);
         }
-        const decision=followUpDecision(option.path,sourceTask,offer.instruction);
-        if(fallback&&decision.action==='new_task')decision.ack='已重新连上手机，改回手机查询。';
+        const protectedMobile=offer.task.kind==='mobile_task'&&Boolean(
+          offer.task.args?.writeAction||offer.task.args?.takeTicket||offer.task.args?.privateFormOnly
+          ||offer.task.args?.currentApp||offer.task.args?.scenario==='event_registration',
+        );
+        const useReroute=option.path==='retry'&&!wantsMobile&&!manualChoice&&offer.task.kind!=='run'&&!protectedMobile;
+        let followUpData:Record<string,unknown>;
+        let extraPayload:Record<string,unknown>={};
+        if(useReroute){
+          const fastPublic=resolveFastPublicLookup(offer.instruction,'auto');
+          if(isLlmRouter&&!ownerGuest&&!fastPublic&&this.app.config.mobile.enabled&&this.app.config.mobile.device&&!this.screenPolicy()){
+            // 凡可能走手机的开放式重试一律先做带短超时保护的实时探活（无论当前缓存是离线、假在线还是过期），
+            // 防止缓存假在线导致重试扑空。
+            try {
+              const reason=await this.app.control.health.refreshForRetry(this.app.config.mobile);
+              if(reason){
+                const after=this.app.control.health.snapshotForRouter({mobileEnabled:true,computerEnabled:false}).phoneHealth;
+                if(after?.online!==false){
+                  this.app.control.health.recordPhone({
+                    checkedAt:this.app.now().toISOString(),
+                    portal:'unreachable',
+                    portalReason:reason.slice(0,120),
+                    adb:'unreachable',
+                  });
+                }
+              }else{
+                const after=this.app.control.health.snapshotForRouter({mobileEnabled:true,computerEnabled:false}).phoneHealth;
+                if(!after||after.online!==true||after.stale){
+                  this.app.control.health.reportPhoneOk();
+                }
+              }
+            } catch (err) {
+              const msg=(err as Error)?.message||'probe_timeout';
+              this.app.control.health.recordPhone({
+                checkedAt:this.app.now().toISOString(),
+                portal:'unreachable',
+                portalReason:/timeout|超时/i.test(msg)?'PROBE_TIMEOUT':'PROBE_ERROR',
+                adb:'unreachable',
+              });
+            }
+          }
+          followUpData={from:input.taskId,path:option.path,instruction:offer.instruction,reroute:true};
+          if(!guest)extraPayload={liveLookup:true};
+          if(isLlmRouter&&!ownerGuest&&fastPublic){
+            extraPayload={
+              ...extraPayload,
+              liveFastPath:{
+                decision:{
+                  action:'new_task',
+                  kind:'public_lookup',
+                  title:fastPublic.title,
+                  args:{query:fastPublic.query},
+                  ack:`正在按当前状态重新判断执行方式，继续公开检索：${fastPublic.title}。`,
+                },
+              },
+            };
+          }
+        }else{
+          const decision=followUpDecision(option.path,sourceTask,offer.instruction);
+          if(option.path==='retry'&&decision.action==='new_task'){
+            if(fallback)decision.ack='已重新检测到手机在线，正在重新判断执行方式并改用手机查询。';
+            else if(offer.task.kind==='mobile_task')decision.ack='已确认手机在线，正在重新判断执行方式并用手机查询。';
+          }
+          followUpData={from:input.taskId,path:option.path,instruction:offer.instruction,decision};
+          if(!guest&&sourceTask.kind==='mobile_task')extraPayload={liveLookup:true};
+        }
         // 外部 ID 固定为来源任务：同一个任务只能重试或换路径一次，重复点击会被去重。
         const extId=`followup-${input.taskId}`;
         const existing=this.app.store.getEventByExternalId(`lab:${id}`,extId);
         const requestId=existing?.requestId ?? newRequestId();
         const pending=this.app.control.ingest({source:`lab:${id}`,externalId:extId,ownerId:this.app.config.owner.id,
-          senderId:this.app.config.owner.id,kind:'dm',text,requestId,payload:{followUp:{from:input.taskId,path:option.path,instruction:offer.instruction,decision}}});
+          senderId:this.app.config.owner.id,kind:'dm',text,requestId,payload:{...extraPayload,followUp:followUpData}});
         this.app.store.db.prepare('UPDATE lab_sessions SET updated_at=? WHERE id=?').run(this.app.now().toISOString(),id);
         void pending.catch(e=>this.app.control.log(`[${requestId}] 工作台路由失败：${e.message}`));
         res.setHeader('x-pa-request-id',requestId);json(res,202,{accepted:true,requestId});return true;

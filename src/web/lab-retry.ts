@@ -1,51 +1,124 @@
-// 只有系统因手机离线自动改道的任务才允许在「重试」时改回手机。
-// 路径、指令和参数全部来自服务端记录，客户端只提供原卡片的 ID。
+// 「重试」时的实时重新选路辅助：
+// 1. 优先恢复因手机离线/暂停降级前记录的只读手机任务；
+// 2. 若旧卡片是失败的公开检索/云电脑任务且用户未手选过特定通道，则按当前路由规则重新判断是否应走手机实时通道；
+// 3. 严格遵守只读白名单、访客权限与审批边界，不把写操作/取号/私密填表绕过确认闸门。
 import type { App } from '../app.ts';
 import type { MobileFallback } from '../core/types.ts';
 import { FOLLOW_UP_LIMIT } from '../control/follow-ups.ts';
 import { nearbyDecision } from '../mobile/nearby.ts';
 import { SCENARIO_PACKAGE } from '../mobile/runtime.ts';
+import { buildMobileFallbackFromIntent, detectRealtimeMobileIntent } from '../router/live-intent.ts';
+import { resolveFastMobileApp } from './live-fast-route.ts';
 import { labTaskOrigin } from './lab-status.ts';
 
-function legacyFallback(app:App, eventId:number, taskId:string, kind:string, instruction:string):MobileFallback|undefined {
-  // 旧版没有保存原手机参数。只恢复能由固定规则完整重建的附近餐厅查询，
-  // 且必须有同一事件、同一任务的首条自动降级回执。不能把任意网页查询改派给手机。
-  const nearby=nearbyDecision(instruction);
-  if(nearby?.action!=='new_task'||nearby.kind!=='mobile_task'||!nearby.args)return;
-  const ack=app.store.db.prepare(`SELECT json_extract(m.body,'$.text') AS text
+function legacyFallback(app: App, eventId: number, taskId: string, kind: string, instruction: string): MobileFallback | undefined {
+  // 旧版没有保存原手机参数。仅对同一事件、同一任务带有自动降级回执的旧卡片重建。
+  const ack = app.store.db.prepare(`SELECT json_extract(m.body,'$.text') AS text
     FROM execution_trace_messages em JOIN messages m ON m.id=em.message_id
     WHERE em.event_id=? AND json_extract(m.body,'$.taskId')=? ORDER BY m.id LIMIT 1`)
-    .get(eventId,taskId) as {text?:string}|undefined;
-  const suffix=kind==='computer_task'?'），已为你改用云电脑浏览器查询。':'），先为你改用公开网页检索。';
-  if(ack?.text?.startsWith('手机当前不可用（')&&ack.text.endsWith(suffix))return {title:nearby.title,args:nearby.args};
+    .get(eventId, taskId) as { text?: string } | undefined;
+  const suffix = kind === 'computer_task' ? '已为你改用云电脑浏览器查询。' : '先为你改用公开网页检索。';
+  if (!ack?.text?.startsWith('手机当前不可用（') || !ack.text.endsWith(suffix)) return;
+  const nearby = nearbyDecision(instruction);
+  if (nearby?.action === 'new_task' && nearby.kind === 'mobile_task' && nearby.args) {
+    return { title: nearby.title, args: nearby.args };
+  }
+  const realtime = detectRealtimeMobileIntent(instruction);
+  if (realtime) return buildMobileFallbackFromIntent(instruction, realtime);
 }
 
-export function labMobileFallback(app:App, session:string, taskId:string, instruction:string):MobileFallback|undefined {
-  for(let depth=0;depth<FOLLOW_UP_LIMIT;depth++){
-    const task=app.store.getTask(taskId);
-    const origin=labTaskOrigin(app,taskId);
-    if(!task||!['public_lookup','computer_task'].includes(task.kind)||origin?.source!=='lab:'+session)return;
-    const event=app.store.getEvent(origin.id);
-    if(!event||event.taskId!==taskId)return;
-    const cp=task.checkpoint as {followUpOf?:string;mobileFallback?:MobileFallback;args?:Record<string,unknown>}|undefined;
-    const link=(event.payload as {followUp?:{from:string;path:string;instruction:string}}|undefined)?.followUp;
-    if(link||cp?.followUpOf){
-      if(link?.path!=='retry'||!link.from||link.from!==cp?.followUpOf||link.instruction!==instruction)return;
-      taskId=link.from;
+/** 追溯本次重试链，判断用户是否曾明确点击过「改用公开网页检索/云电脑/手机/编程助手」等手选通道。 */
+export function hasManualChannelChoice(app: App, session: string, taskId: string, instruction: string): boolean {
+  let currentId = taskId;
+  for (let depth = 0; depth < FOLLOW_UP_LIMIT; depth++) {
+    const task = app.store.getTask(currentId);
+    const origin = labTaskOrigin(app, currentId);
+    if (!task || origin?.source !== 'lab:' + session) return false;
+    const event = app.store.getEvent(origin.id);
+    if (!event || event.taskId !== currentId) return false;
+    const cp = task.checkpoint as { followUpOf?: string } | undefined;
+    const link = (event.payload as { followUp?: { from?: string; path?: string; instruction?: string } } | undefined)?.followUp;
+    if (!link && !cp?.followUpOf) return false;
+    if (link?.path && link.path !== 'retry') return true;
+    if (!link?.from || link.from !== cp?.followUpOf || link.instruction !== instruction) return false;
+    currentId = link.from;
+  }
+  return false;
+}
+
+export function labMobileFallback(app: App, session: string, taskId: string, instruction: string): MobileFallback | undefined {
+  let currentId = taskId;
+  for (let depth = 0; depth < FOLLOW_UP_LIMIT; depth++) {
+    const task = app.store.getTask(currentId);
+    const origin = labTaskOrigin(app, currentId);
+    if (!task || !['public_lookup', 'computer_task'].includes(task.kind) || origin?.source !== 'lab:' + session) return;
+    const event = app.store.getEvent(origin.id);
+    if (!event || event.taskId !== currentId) return;
+    const cp = task.checkpoint as { followUpOf?: string; mobileFallback?: MobileFallback; args?: Record<string, unknown> } | undefined;
+    const link = (event.payload as { followUp?: { from: string; path: string; instruction: string } } | undefined)?.followUp;
+    if (link || cp?.followUpOf) {
+      if (link?.path !== 'retry' || !link.from || link.from !== cp?.followUpOf || link.instruction !== instruction) return;
+      currentId = link.from;
       continue;
     }
-    if(event.text!==instruction)return;
-    if(cp?.mobileFallback)return cp.mobileFallback;
-    const goal=task.kind==='computer_task'?cp?.args?.goal:cp?.args?.query;
-    if(goal===instruction)return legacyFallback(app,origin.id,taskId,task.kind,instruction);
+    if (event.text !== instruction) return;
+    if (cp?.mobileFallback) return cp.mobileFallback;
+    const goal = task.kind === 'computer_task' ? cp?.args?.goal : cp?.args?.query;
+    if (goal === instruction) return legacyFallback(app, origin.id, currentId, task.kind, instruction);
   }
 }
 
-export function canRestoreMobile({args}:MobileFallback, guestApps?:readonly string[]):boolean {
-  if(!args||args.takeTicket||args.writeAction||args.privateFormOnly||args.currentApp||args.scenario==='event_registration'||args.scenario==='meituan_waima')return false;
-  const pkg=Object.hasOwn(SCENARIO_PACKAGE,String(args.scenario))?SCENARIO_PACKAGE[String(args.scenario)]:undefined;
-  if(!pkg&&args.scenario!=='generic_mobile')return false;
-  if(!guestApps)return true;
-  const target=pkg??args.expectedPackage;
-  return typeof target==='string'&&guestApps.includes(target)&&!args.switchAppNames;
+export interface RetryMobileTarget {
+  fallback: MobileFallback;
+  source: 'degraded_fallback' | 'reroute_rule';
+}
+
+/**
+ * 为失败或降级任务的「重试」重新判断移动端路由目标：
+ * - 若有显式/历史降级记录，优先恢复；
+ * - 若无降级记录且用户未手选网页通道，则按最新路由规则（附近餐厅 / 强实时查价 / 管理员快轨单 App）重新判定。
+ */
+export function resolveRetryMobileTarget(
+  app: App,
+  session: string,
+  taskId: string,
+  instruction: string,
+  opts: { isLlmRouter: boolean; guestApps?: readonly string[] },
+): RetryMobileTarget | undefined {
+  if (hasManualChannelChoice(app, session, taskId, instruction)) return undefined;
+  const saved = labMobileFallback(app, session, taskId, instruction);
+  if (saved) return { fallback: saved, source: 'degraded_fallback' };
+
+  const task = app.store.getTask(taskId);
+  if (!task || !['public_lookup', 'computer_task'].includes(task.kind)) return undefined;
+
+  const trimmed = instruction.trim();
+  if (!trimmed) return undefined;
+
+  let candidate: MobileFallback | undefined;
+  const nearby = nearbyDecision(trimmed);
+  if (nearby?.action === 'new_task' && nearby.kind === 'mobile_task' && nearby.args) {
+    candidate = { title: nearby.title, args: nearby.args };
+  }
+  if (!candidate) {
+    const realtime = detectRealtimeMobileIntent(trimmed);
+    if (realtime) candidate = buildMobileFallbackFromIntent(trimmed, realtime);
+  }
+  if (!candidate && opts.isLlmRouter && !opts.guestApps) {
+    const fastApp = resolveFastMobileApp(trimmed, 'auto');
+    if (fastApp) candidate = buildMobileFallbackFromIntent(trimmed, { appName: fastApp.name, expectedPackage: fastApp.pkg });
+  }
+  if (!candidate) return undefined;
+  // 访客未获授权的 App 不由规则主动改派给手机；有显式降级记录的访客权限变化则在上方 degraded_fallback 路径显式拦截。
+  if (opts.guestApps && !canRestoreMobile(candidate, opts.guestApps)) return undefined;
+  return { fallback: candidate, source: 'reroute_rule' };
+}
+
+export function canRestoreMobile({ args }: MobileFallback, guestApps?: readonly string[]): boolean {
+  if (!args || args.takeTicket || args.writeAction || args.privateFormOnly || args.currentApp || args.scenario === 'event_registration' || args.scenario === 'meituan_waima') return false;
+  const pkg = Object.hasOwn(SCENARIO_PACKAGE, String(args.scenario)) ? SCENARIO_PACKAGE[String(args.scenario)] : undefined;
+  if (!pkg && args.scenario !== 'generic_mobile') return false;
+  if (!guestApps) return true;
+  const target = pkg ?? args.expectedPackage;
+  return typeof target === 'string' && guestApps.includes(target) && !args.switchAppNames;
 }
