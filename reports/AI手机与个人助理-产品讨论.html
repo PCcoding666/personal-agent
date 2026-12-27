@@ -1,0 +1,671 @@
+<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="color-scheme" content="light">
+<meta name="description" content="从真实家庭委托出发，讨论主 AI 的商业激励、用户付费、跨端协作和厂商采购条件。">
+<title>AI 会用手机了，用户愿意把什么事交给它？ · 产品策略讨论</title>
+<style>:root{--paper:#f8f8f2;--ink:#102f28;--green:#00664e;--dim:#475e55;--pale:#e3efe4;--line:#b9c9be;--lime:#cefa7a;--dark:#0b392e;--bar:62px;--font:"PingFang SC","Microsoft YaHei","Noto Sans CJK SC","Hiragino Sans GB",sans-serif;--num:"Helvetica Neue",Arial,sans-serif}
+*{box-sizing:border-box}
+html,body{padding:0;margin:0;background:#e6ebe5;color:var(--ink);font:400 24px/1.55 var(--font);font-synthesis:weight;-webkit-font-smoothing:antialiased}
+button{font:inherit;color:inherit;background:none;border:0;cursor:pointer;padding:0;display:flex;align-items:center;justify-content:center}
+button:focus-visible,a:focus-visible{outline:3px solid #ed9440;outline-offset:3px}
+button:disabled{opacity:.31;cursor:default}
+svg{display:block;flex-shrink:0}
+.ic{height:1.1em;width:1.1em;vertical-align:middle;display:inline-block}
+h1,h2,h3,p,blockquote,ol{margin:0}
+h1,h2,h3,strong,b{font-weight:650}
+em,i{font-style:normal}
+em{color:var(--green)}
+a{color:var(--green);text-decoration:underline;text-underline-offset:5px}
+a .ic{width:.9em;height:.9em;margin-left:4px}
+::selection{background:#c0e686;color:#112f29}
+main{display:flex;flex-direction:column;align-items:center;gap:28px;padding:24px 0}
+.frame{position:relative;width:1440px;height:810px;flex:none}
+.page{width:1440px;height:810px;background:var(--paper);position:relative;transform-origin:left top;padding:0 78px;color:var(--ink);isolation:isolate;overflow:hidden}
+.mast{display:flex;align-items:center;gap:19px;height:91px;border-bottom:1.4px solid var(--line);font-size:20px;font-weight:600;letter-spacing:.015em}
+.mast span{display:flex;align-items:center}
+.mast span:first-child i{width:1.5px;background:var(--line);height:18px;margin:0 16px}
+.symbol{width:34px;height:24px;color:var(--green);margin-right:14px}
+.mast .section{margin-left:auto;font-weight:500;color:var(--dim);font-size:19px}
+.counter,.footCount{font-variant-numeric:tabular-nums;font-family:var(--num)}
+.counter{font-size:19px;font-weight:500;gap:10px}
+.counter i{font-weight:400;color:var(--dim);opacity:.65}
+.body{padding-top:44px}
+h2{font-size:54px;line-height:1.23;letter-spacing:-1.95px;font-weight:680}
+.lead{font-size:25px;color:var(--dim);line-height:1.52;margin-top:17px}
+h3{font-size:30px;line-height:1.4;letter-spacing:-.5px}
+p{color:var(--dim)}
+strong{color:var(--ink)}
+.kicker,.key>span,.bigline span,.proposal>span{font-size:20px;font-weight:630;color:var(--green);letter-spacing:.03em}
+.key{display:flex;align-items:baseline;border-top:2px solid var(--green);padding:23px 0 0;gap:34px;line-height:1.5}
+.key>span{flex:none;white-space:nowrap}
+.key>div{font-size:26px;font-weight:570;letter-spacing:-.22px}
+.note{color:var(--dim);font-size:18px;line-height:1.5;margin-top:22px}
+.deep{--paper:#0d392f;--green:#cbf779;--dim:#c9dbd2;--ink:#f6f8ef;--line:#557569}
+.deep .key{border-top:1.6px solid var(--line)}
+.deep .key>div{font-weight:470;font-size:24px}
+.deep .note{color:#b4cdc2}
+.cover .body{padding-top:0}
+.cover .mast{border:0}
+.cover .mast .section{visibility:hidden}
+.coverText{position:relative;z-index:1;padding-top:46px;max-width:729px}
+.cover .kicker{display:flex;align-items:center;gap:17px;font-size:21px}
+.kicker i,.sign span{width:32px;height:2px;background:currentColor}
+h1{font-size:82px;line-height:1.18;letter-spacing:-3.8px;font-weight:720;margin-top:44px}
+.cover h1 em{position:relative;display:inline-block}
+.cover h1 em:after{content:"";position:absolute;left:1%;bottom:4%;height:21%;width:91%;z-index:-1;background:var(--lime);transform:rotate(-1.7deg)}
+.coverText p{font-size:27px;max-width:635px;margin-top:42px;line-height:1.66;color:#2b4940}
+.sign{display:flex;align-items:center;gap:16px;color:var(--dim);font-size:19px;position:absolute;top:627px}
+.sign span{height:1px;width:34px}
+.heroArt{position:absolute;right:32px;top:95px;width:668px;}
+.splitIntro{display:grid;grid-template-columns:43% 1fr;margin:55px 0 56px;gap:66px}
+.stat{border-right:1px solid var(--line);display:flex;flex-direction:column;justify-content:center;position:relative}
+.number{font:560 202px/.99 var(--num);color:var(--green);letter-spacing:-.08em;margin:5px 0 19px}
+.number span{font-size:.62em;letter-spacing:-.05em;padding-left:8px}
+.stat h3{font-size:29px}
+.stat p{font-size:19px;margin-top:10px}
+.introRight h3{font-size:26px;color:var(--green);margin-bottom:8px}
+.introRight p{font-size:24px;line-height:1.56;max-width:660px}
+.introRight h3:nth-of-type(2){margin-top:30px}
+.introRight ol{list-style:none;counter-reset:n;padding:0}
+.introRight li{font-size:25px;line-height:1.93;counter-increment:n;font-weight:530;display:flex;align-items:baseline;gap:18px}
+.introRight li:before{content:counter(n,decimal-leading-zero);font:500 19px var(--num);color:var(--green)}
+.travel{display:grid;grid-template-columns:1fr 1.13fr 1fr;gap:0;margin-top:55px}
+.trip{padding:37px 33px 40px;background:#e4eee4}
+.trip h3{margin:21px 0 13px;font-size:30px}
+.trip p{font-size:23px;line-height:1.57}
+.trip.middle{background:var(--dark);color:var(--paper)}
+.trip.middle p{color:#deece2}
+.trip.middle .kicker,.trip.middle strong{color:var(--lime)}
+.ribbon{display:flex;justify-content:space-between;align-items:center;margin:32px 0 34px;height:2px;background:var(--green)}
+.ribbon i{border-radius:50%;background:var(--green);width:13px;height:13px}
+.ribbon i:nth-child(2){width:23px;height:23px;border:5px solid var(--green);background:var(--lime)}
+.bigline{display:flex;align-items:baseline;gap:32px}
+.bigline b{font-size:30px;line-height:1.45}
+.behavior .note{margin-top:26px}
+.caseGrid{display:grid;grid-template-columns:45% 1fr;gap:60px;margin:57px 0 52px}
+.voice{border-right:1px solid var(--line);padding-right:58px;display:flex;justify-content:center;align-items:start;flex-direction:column}
+.voice blockquote{font-family:"Songti SC","STSong","SimSun",serif;font-size:43px;font-weight:600;line-height:1.5;letter-spacing:.025em;margin:30px 0 27px;text-indent:-.48em}
+.voice small{font-size:18px;line-height:1.7;color:var(--dim)}
+.story{display:flex;flex-direction:column;gap:27px}
+.story>div{display:flex;gap:26px}
+.story b{font:500 20px/2.05 var(--num);color:var(--green)}
+.story h3{font-size:28px;margin-bottom:5px}
+.story p{font-size:23px;line-height:1.54}
+.table{margin:40px 0 40px}
+.row{display:grid;align-items:center;border-bottom:1.5px solid var(--line);grid-template-columns:23% 38% 39%}
+.row>div{padding:26px 26px 26px 0;font-size:24px;line-height:1.5}
+.row>div:first-child{font-weight:630;color:var(--green)}
+.row>div:last-child{padding-right:0}
+.row.thead{border-top:2px solid var(--green);border-bottom:1px solid var(--line)}
+.row.thead>div,.deep .row.thead>div{font-size:19px;color:var(--dim);font-weight:540;padding:15px 20px 15px 0}
+.matrix{margin:44px 0 36px}
+.matrix .row{grid-template-columns:22% 37% 41%;align-items:stretch}
+.matrix .row>div{display:flex;align-items:center;padding:27px 25px}
+.matrix .row>div:first-child{padding-left:0;font-size:24px}
+.matrix .row.thead>div{font-size:20px;padding:14px 25px}
+.matrix .row.thead>div:first-child{padding-left:0}
+.matrix .row>div+div{border-left:1px solid var(--line)}
+.matrix .row:last-child>div:last-child{background:#dff1d5}
+.decision{display:flex;gap:29px;align-items:baseline}
+.decision span{flex:none;color:var(--green);font-size:21px;font-weight:630}
+.decision p{font-size:26px;line-height:1.58}
+.authority .note{margin-top:30px}
+.callout{display:flex;align-items:center;gap:20px;margin-top:36px;padding:22px 32px;background:var(--dark);color:#f7fded}
+.callout .ic{color:var(--lime);width:35px;height:35px}
+.callout b{font-weight:570;font-size:22px;color:var(--lime)}
+.callout span{font-size:29px}
+.exercise{display:grid;grid-template-columns:32% 1fr;gap:48px;margin:38px 0 44px}
+.questions small{font-size:19px;color:var(--dim)}
+.option{border-bottom:1px solid var(--line);width:100%;justify-content:start;gap:20px;font-size:24px;padding:15px 19px;line-height:1.5}
+.option:first-of-type{margin-top:13px;border-top:1px solid var(--line)}
+.option span{font:500 19px var(--num);opacity:.7}
+.option b{font-weight:530}
+.option .ic{margin-left:auto}
+.option:hover{background:var(--pale)}
+.option[aria-pressed=true]{background:var(--lime);border-color:var(--lime)}
+.replies{display:flex;align-items:center}
+.response{display:none;width:100%}
+.response.show{display:block;animation:appear .2s ease-out}
+.req{font-size:31px;line-height:1.52;font-weight:590;min-height:67px}
+.reply{display:flex;align-items:center;gap:18px;margin:18px 0 15px}
+.reply span{font-size:20px;background:var(--green);color:#fff;padding:5px 14px;white-space:nowrap}
+.reply strong{font-size:25px;font-weight:610}
+.response p{font-size:24px}
+.interactive .key{padding-top:19px}
+.interactive .key>div{font-size:24px}
+.interactive .note{margin-top:14px}
+@keyframes appear{from{opacity:.45;transform:translateY(4px)}to{opacity:1;transform:none}}
+.tasks{margin:32px 0 28px}
+.tasks .row{grid-template-columns:20% 38% 42%}
+.tasks .row:not(.thead)>div{font-size:23px;padding:19px 36px 19px 0}
+.tasks .row:not(.thead)>div:last-child{padding-right:2px}
+.tasks b{font-size:26px;vertical-align:middle}
+.tasks .ic{margin-right:15px;width:30px;height:30px}
+.tasks small{display:block;font-size:18px;color:var(--dim);font-weight:440;margin:4px 0 0 45px}
+.frequency .key>div{font-size:25px}
+.compare{display:grid;grid-template-columns:1fr 1fr;margin:41px 0 38px}
+.compare section{padding:0 49px 0 0}
+.compare section+section{padding:0 0 0 49px;border-left:1px solid var(--line)}
+.compare h3{font-size:32px;margin-top:12px}
+.compare p{font-size:23px;line-height:1.5}
+.schema{display:flex;align-items:center;gap:15px;justify-content:space-between;height:133px;color:var(--green)}
+.schema span,.schema .device{display:flex;align-items:center;gap:10px;font-size:22px;font-weight:540}
+.schema>.ic{width:32px;height:32px;stroke-width:1.45}
+.schema .device{background:#e1ede0;border:1px dashed #347761;padding:10px 14px;color:var(--ink);gap:12px}
+.schema .device strong{display:block;background:var(--green);padding:9px 22px;color:#fff;font-weight:560}
+.compare section+section .device{padding:0;border:none}
+.compare section+section .device strong{background:#ccf776;color:var(--ink);padding:15px 22px}
+.twice{display:grid;gap:9px}
+.position .key>div{font-size:24px}
+.refs{display:flex;align-items:center;gap:28px;flex-wrap:wrap;margin-top:24px}
+.refs span{margin-left:auto}
+.flow{display:grid;grid-template-columns:repeat(4,1fr);gap:31px;margin:43px 0 35px}
+.flow section{position:relative}
+.flow section:not(:last-child):before{content:"";position:absolute;left:72px;right:0;height:1px;background:var(--green);top:31px}
+.flow section:not(:last-child):after{content:"";position:absolute;right:1px;top:26px;width:10px;height:10px;border-top:1px solid var(--green);border-right:1px solid var(--green);transform:rotate(45deg)}
+.flow span{display:flex;align-items:center;justify-content:center;border-radius:100%;width:62px;height:62px;border:1.5px solid var(--green);background:#e2eee0;color:var(--green)}
+.flow .ic{width:32px;height:32px}
+.flow small{color:var(--green);font-size:19px;font-weight:550;display:block;margin-top:20px}
+.flow h3{font-size:27px;margin:7px 0 11px}
+.flow p{font-size:22px;line-height:1.55;padding-right:5px}
+.flow .strong span{background:var(--lime);color:var(--ink)}
+.splitTest{display:flex;align-items:center;gap:51px;background:var(--pale);padding:18px 30px}
+.splitTest strong{font-size:26px}
+.splitTest p{font-size:23px;line-height:1.75;color:var(--ink)}
+.splitTest b{color:var(--green)}
+.biz{margin:32px 0 28px}
+.biz .row{grid-template-columns:21% 34% 45%}
+.biz .row:not(.thead)>div{padding:18px 30px 18px 0;font-size:23px}
+.biz .row:not(.thead)>div:first-child{font-size:25px}
+.biz .row>div:last-child{padding-right:0}
+.business .key{padding-top:18px}
+.business .note{margin-top:20px}
+.exp{display:grid;grid-template-columns:1fr 1fr;gap:60px;margin:36px 0 27px}
+.exp section{display:flex;flex-direction:column}
+.exp h3{font-size:30px;margin:13px 0 16px}
+.exp section>p{font-size:23px;line-height:1.64}
+.steps{display:grid;gap:6px;font-size:22px}
+.steps b{display:inline-flex;justify-content:center;align-items:center;background:#dbecd8;color:var(--green);font:560 18px var(--num);width:32px;height:32px;margin-right:15px}
+.metric{background:#e3eee2;padding:19px 24px;line-height:1.55;font-size:21px;margin-top:auto;color:var(--dim);min-height:143px}
+.steps+.metric{margin-top:20px}
+.metric b{display:block;font-size:23px;color:var(--green);margin-bottom:4px}
+.validate .key>div{font-size:22px;line-height:1.58}
+.proposal{display:flex;align-items:baseline;gap:43px;padding:25px 36px;margin:35px 0 16px;background:var(--lime)}
+.proposal>span{color:var(--ink);font-size:22px;font-weight:580}
+.proposal h3{font-size:32px;line-height:1.45;letter-spacing:-.3px}
+.line{display:grid;grid-template-columns:7% 28% 1fr;align-items:center;padding:18px 0;border-bottom:1px solid var(--line)}
+.line strong{font-size:27px}
+.line p{font-size:23px;line-height:1.5}
+.serial{font:530 25px var(--num);color:var(--green)}
+.endline{font-weight:560;font-size:21px;color:var(--green);display:flex;gap:24px;align-items:center;margin-top:25px}
+.endline i{width:58px;height:1.5px;background:currentColor}
+.tools{display:none}
+dialog{color:var(--ink);width:min(95vw,600px);max-height:90dvh;border:1px solid var(--line);background:var(--paper);border-radius:12px;padding:18px 28px 23px;box-shadow:0 12px 50px #0321151c}
+dialog::backdrop{background:#05291f75}
+.tocHead{display:flex;align-items:center;justify-content:space-between;padding:5px 0 12px}
+.tocHead button{width:35px;height:35px}
+.tocRows button{justify-content:start;width:100%;font-size:17px;border-top:1px solid #d1dcd1;gap:19px;padding:10px 8px;text-align:left}
+.tocRows button .ic{margin-left:auto}
+.tocRows button[aria-current=true]{background:var(--pale)}
+.tocRows button:hover,.tocHead button:hover{background:var(--lime)}
+.tocRows em{font-family:var(--num);font-size:16px}
+dialog p{font-size:14px;margin-top:15px;text-align:center}
+@media screen{
+ .ready .tools{position:fixed;display:flex;z-index:8;left:0;right:0;bottom:0;gap:9px;align-items:center;padding:0 clamp(15px,3vw,62px) env(safe-area-inset-bottom);height:var(--bar);font-size:15px;font-weight:500;background:#fbfcf8;border-top:1px solid #dbe4d9;color:#214037}
+ .tools>button{font-size:15px;font-weight:520;height:38px;padding:0 11px;gap:8px;border-radius:7px;flex:none}
+ .tools>button:hover:not(:disabled){background:#e4efdf}
+ .tools>button .ic{height:20px;width:20px}
+ .tools i{width:1px;height:22px;background:var(--line);margin:0 8px}
+ #next{background:var(--dark);color:white;padding:0 14px}
+ #next:hover:not(:disabled){background:var(--green)}
+ #track{display:flex;gap:5px;margin:0 auto;flex:1;max-width:min(40vw,660px);align-items:center}
+ #track button{flex:1;height:32px;position:relative}
+ #track button:before{content:"";background:#d4e0d5;height:4px;width:100%;border-radius:2px}
+ #track button.before:before{background:#85af96}
+ #track button[aria-current=true]:before,#track button:hover:before{background:var(--green);height:6px}
+ .footCount{font-size:15px;color:var(--dim);margin:0 6px 0 18px;white-space:nowrap}
+ .footCount span{font-weight:650;color:var(--ink)}
+ .ready main{padding:0 0 var(--bar);gap:0}
+ .ready .frame{width:var(--pw);height:var(--ph)}
+ .ready .page{transform:scale(var(--factor))}
+ .ready.present{overflow:hidden;background:var(--paper)}
+ .present main{height:100dvh;justify-content:center}
+ .present .frame:not(.active){display:none}
+ .present .frame.active article{animation:ink .24s ease-out}
+ .present.dark{background:#0d392f}
+ .reading main{padding:20px 0 calc(32px + var(--bar));gap:20px}
+ .reading .frame{box-shadow:0 3px 16px #102f2811}
+ .ready:fullscreen{width:100%;height:100%;background:var(--paper)}
+ @keyframes ink{from{opacity:.68}to{opacity:1}}
+}
+@media screen and (max-width:930px){
+ #track{display:none}
+ .footCount{margin-left:auto}
+}
+@media screen and (max-width:760px) and (orientation:portrait),screen and (max-width:610px){
+ :root{--bar:calc(57px + env(safe-area-inset-bottom))}
+ body{font-size:17px}
+ .ready main, main{padding:0 0 var(--bar);gap:9px}
+ .ready .page,.page{transform:none;width:100%;height:auto;padding:0 6vw 34px}
+ .ready .frame,.frame{width:100%;height:auto;box-shadow:none}
+ .mast{height:62px;gap:10px;font-size:13px;letter-spacing:0}
+ .mast span:first-child i{margin:0 9px;height:13px}
+ .symbol{width:23px;margin-right:8px}
+ .mast .section{display:none}
+ .mast .counter{font-size:13px;gap:6px;margin-left:auto}
+ .body{padding-top:23px}
+ h2{font-size:clamp(28px,6.5vw,40px);line-height:1.35;letter-spacing:-.7px}
+ .lead{font-size:17px;line-height:1.7;margin-top:14px}
+ .page h3,.introRight h3,.story h3,.trip h3,.flow h3,.exp h3,.compare h3{font-size:21px;line-height:1.45}
+ .page p:not(.note),.response p,.introRight p,.introRight li,.row:not(.thead)>div,.biz .row:not(.thead)>div,.tasks .row:not(.thead)>div,.matrix .row>div:first-child,.decision p,.metric,.steps,.line p{font-size:17px;line-height:1.7}
+ .kicker,.key>span,.bigline span,.proposal>span,.cover .kicker,.decision span,.introRight h3{font-size:15px}
+ .key,.bigline,.decision,.proposal,.splitTest{gap:9px;flex-direction:column;align-items:start}
+ .key{padding-top:17px}
+ .page .key>div,.bigline b{font-size:18px;line-height:1.65}
+ .note,.refs,.voice small,.questions small,.flow small{font-size:14px}
+ .cover .body{display:flex;flex-direction:column}
+ .coverText{padding-top:14px;max-width:none}
+ h1{font-size:clamp(33px,9.5vw,59px);line-height:1.25;letter-spacing:-1.2px;margin-top:24px}
+ .coverText p{margin-top:20px}
+ .sign{position:static;font-size:14px;margin-top:16px}
+ .heroArt{position:static;align-self:center;width:min(92%,360px);margin:12px 0 -12px}
+ .splitIntro,.caseGrid,.travel,.exercise,.compare,.flow,.exp{grid-template-columns:1fr;margin:27px 0;gap:23px}
+ .stat,.voice{padding:0 0 22px;border:0;border-bottom:1px solid var(--line)}
+ .number{font-size:115px;margin:0 0 8px}
+ .introRight h3:nth-of-type(2){margin-top:18px}
+ .introRight li{gap:11px;margin-top:8px}
+ .introRight li:before{font-size:13px}
+ .travel{gap:0}
+ .trip{padding:20px 22px}
+ .trip h3,.compare h3,.exp h3{margin:6px 0 10px}
+ .ribbon{display:none}
+ .voice blockquote{font-size:27px;margin:16px 0 15px}
+ .story{gap:19px}
+ .story>div{gap:14px}
+ .story b{font-size:16px}
+ .table{margin:24px 0;border-top:1px solid var(--line)}
+ .row,.tasks .row,.biz .row,.matrix .row{display:block;padding:15px 0 17px}
+ .row.thead,.matrix .row.thead{display:none}
+ .table .row:not(.thead)>div,.table .row:not(.thead)>div:first-child{display:block;border:none;padding:5px 2px;font-size:17px;line-height:1.65}
+ .table .row:not(.thead)>div:first-child,.tasks b{font-size:20px}
+ .tasks small{font-size:14px;display:inline-block;margin:0 0 0 16px;vertical-align:middle}
+ .tasks .ic{width:22px;height:22px}
+ .row:not(.thead)>div+div:before{content:attr(data-label);font-size:14px;color:var(--dim);display:block;margin-bottom:2px;font-weight:600}
+ .matrix .row:last-child>div:last-child{padding:8px 12px}
+ .callout{padding:15px;flex-wrap:wrap;gap:8px;margin-top:20px}
+ .callout .ic{width:23px;height:23px}
+ .callout b{font-size:16px}
+ .callout span,.req{font-size:19px;line-height:1.63}
+ .option{padding:11px 15px;font-size:17px}
+ .option span{font-size:15px}
+ .req{min-height:0}
+ .reply{margin:14px 0 11px;gap:9px}
+ .reply span{font-size:14px;padding:3px 8px}
+ .reply strong{font-size:16px}
+ .compare section{padding:0}
+ .compare section+section{padding:20px 0 0;border-left:0;border-top:1px solid var(--line)}
+ .schema{height:97px;gap:4px}
+ .schema span,.schema .device{font-size:14px;gap:4px}
+ .schema .device{padding:6px 5px}
+ .schema .device strong,.compare section+section .device strong{padding:6px 10px}
+ .schema>.ic{width:17px;height:17px}
+ .refs{gap:9px}
+ .refs span{margin-left:0}
+ .flow section{padding-left:60px}
+ .flow section:not(:last-child):before{width:1px;top:54px;left:22px;height:calc(100% - 42px);background:var(--line)}
+ .flow section:not(:last-child):after{display:none}
+ .flow span{position:absolute;left:0;width:44px;height:44px}
+ .flow .ic{width:23px;height:23px}
+ .flow small{margin-top:0}
+ .flow h3{margin:3px 0 7px}
+ .flow p{padding-right:0}
+ .splitTest,.metric,.proposal{padding:16px 18px}
+ .splitTest strong,.metric b{font-size:18px}
+ .metric{min-height:0;margin-top:13px}
+ .steps b{width:25px;height:25px;margin-right:7px;font-size:16px}
+ .proposal{margin:22px 0 10px}
+ .proposal br{display:none}
+ .page .proposal h3{font-size:19px}
+ .line{display:grid;grid-template-columns:32px 1fr;padding:18px 0}
+ .line strong,.line b{font-size:19px}
+ .line p{grid-column:1/-1;margin-top:7px}
+ .endline{font-size:16px;display:block}
+ .endline i{display:block;margin:10px 0}
+ .ready .tools{gap:6px;padding-left:12px;padding-right:12px}
+ .tools>button{padding:0 8px}
+ #swap,#print,#fs,.tools i,dialog p{display:none}
+ dialog{padding:12px 14px}
+ .tocRows button{font-size:15px;gap:13px}
+}
+@media screen and (max-height:540px) and (min-width:611px){
+ :root{--bar:40px}
+ .tools>button{height:32px}
+}
+@media(prefers-reduced-motion:reduce){*,*::after,*::before{animation:none!important;scroll-behavior:auto!important}}
+@page{size:15in 8.4375in;margin:0}
+@media print{
+ *{print-color-adjust:exact;-webkit-print-color-adjust:exact;animation:none!important}
+ html,body,main{background:white!important;margin:0!important;padding:0!important;height:auto!important;display:block!important;overflow:visible!important}
+ .tools,dialog,.questions{display:none!important}
+ .frame{display:block!important;width:1440px!important;height:810px!important;break-after:page;page-break-after:always}
+ .frame:last-child{break-after:auto;page-break-after:auto}
+ .page{transform:none!important}
+ .exercise{display:block;margin:25px 0}.interactive .callout{margin-top:23px}.interactive .note{margin-top:10px}
+ .replies{display:grid;grid-template-columns:repeat(3,1fr);align-items:start;gap:34px}
+ .response{display:block;border-top:1px solid var(--line);padding-top:14px}
+ .req{font-size:23px;min-height:83px}
+ .reply{flex-direction:column;align-items:start;gap:10px;margin:8px 0}
+ .reply span{font-size:18px}
+ .reply strong{font-size:22px}
+ .response p{font-size:20px}
+}
+.incentives .lead,.principal .lead{font-size:24px;letter-spacing:-.24px}
+.incentives .mandate{display:flex;gap:27px;align-items:baseline;margin:27px 0 25px;padding:18px 26px;background:var(--pale);font-size:24px}
+.mandate b{color:var(--green);flex:none;font-size:21px}
+.experiment{display:flex;gap:10px;align-items:center;margin:0 0 17px}
+.experiment span{font-size:19px;color:var(--dim);padding-right:13px}
+.experiment button{border:1px solid var(--line);padding:6px 21px;font-size:20px;font-weight:570;line-height:1.5}
+.experiment button[aria-pressed="true"]{background:var(--lime);border-color:#aed760}
+.experiment button:hover{border-color:var(--green)}
+.offerView{display:none;grid-template-columns:1.17fr 1fr;gap:38px;align-items:stretch;margin-bottom:27px}
+.offerView.visible{display:grid}
+.offer{display:grid;grid-template-columns:38% 31% 31%;border-bottom:1px solid var(--line);font-size:22px;padding:9px 18px;align-items:center}
+.offer:not(.firstrow) span{font:550 24px/1.34 var(--num);font-variant-numeric:tabular-nums}
+.offer span:nth-child(n+2){text-align:right}
+.offer.firstrow{font-size:18px;color:var(--dim);padding-top:2px;padding-bottom:9px}
+.offer.better{color:var(--green);background:var(--pale)}
+.conclusion{padding:17px 29px;background:var(--dark);color:white;display:flex;flex-direction:column;justify-content:center}
+.conclusion small{font-size:18px;color:#d2e8dc}
+.conclusion h3{font-size:32px;color:var(--lime);margin:3px 0 6px}
+.conclusion p{font-size:22px;color:var(--paper);line-height:1.47}
+.incentives .key{padding-top:18px}
+.incentives .note{margin-top:17px}
+.offerPrint{display:none}
+.offerPrint table{width:100%;font-size:22px;border-collapse:collapse;margin:27px auto 37px}
+.offerPrint td,.offerPrint th{text-align:left;padding:12px;border-bottom:1px solid var(--line)}
+.offerPrint td:last-child,.offerPrint th{color:var(--green);font-weight:610}
+.trust{display:grid;grid-template-columns:repeat(3,1fr);margin:52px 0 51px}
+.trust section{padding:0 36px;border-left:1px solid var(--line)}
+.trust section:first-child{padding-left:0;border:0}
+.trust section:last-child{padding-right:0}
+.trust h3{margin:25px 0 14px;font-size:30px}
+.trust p{font-size:23px;line-height:1.62}
+.principal .key>div{font-weight:600;font-size:26px}
+.principal .note{margin-top:24px}
+@media print{
+ .offerLive{display:none}
+ .offerPrint{display:block}
+}
+@media screen and (max-width:760px) and (orientation:portrait),screen and (max-width:610px){
+ .incentives .mandate{display:block;padding:15px 17px;font-size:17px;margin:21px 0}
+ .mandate b{display:block;font-size:16px;margin-bottom:4px}
+ .experiment{gap:4px;flex-wrap:wrap;margin-bottom:16px}
+ .experiment span{flex-basis:100%;font-size:15px}
+ .experiment button{font-size:14px;line-height:1.5;padding:8px 5px;flex-grow:1}
+ .offerView{grid-template-columns:1fr;gap:15px;margin-bottom:23px}
+ .offer,.offer.firstrow{padding:8px 7px;font-size:16px}
+ .offer.firstrow{font-size:14px}
+ .offer:not(.firstrow) span{font-size:17px}
+ .conclusion{padding:16px 19px}
+ .conclusion small{font-size:15px}
+ .trust{display:block;margin:20px 0}
+ .trust section,.trust section:first-child{padding:13px 0 16px;border:0}
+ .trust section+section{border-top:1px solid var(--line)}
+ .trust h3{margin:5px 0 9px}
+ .principal .key>div{font-size:18px}
+}
+</style></head><body><main><div class="frame" id="p1"><article aria-label="第1页 我们为什么做这件事" class="page cover"><div class="mast"><span><svg class="symbol" viewBox="0 0 40 28" fill="none" aria-hidden="true"><path d="M2 14h8c9 0 9-9 18-9h6M10 14c9 0 9 9 18 9h6" stroke="currentColor" stroke-width="3.5"/><circle cx="34" cy="5" r="4.5" fill="currentColor"/><circle cx="34" cy="23" r="4.5" fill="currentColor"/></svg> AI 手机 <i></i> 产品策略讨论</span><span class="section">议题</span><span class="counter">01 <i>/</i> 14</span></div><div class="body">
+<div class="coverText">
+ <div class="kicker">手机行业解决方案 <i></i> 产品策略讨论稿</div>
+ <h1>AI 会用手机了，<br>用户愿意把什么事<br><em>交给它？</em></h1>
+ <p>从一次保险续保经历出发，讨论主 AI 代表谁的利益，手机能帮上什么忙，我们该投什么。</p>
+ <div class="sign">2026 年 12 月 19 日 <span></span> 内部讨论</div>
+</div><svg class="heroArt" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 662 682" fill="none" role="img" aria-label="一部手机把查信息、做选择和确认结果串成同一项委托">
+<defs>
+ <pattern id="mesh" width="16" height="16" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r="1.25" fill="#153e35" opacity=".27"/></pattern>
+ <pattern id="hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(34)"><path d="M0 0V6" stroke="#0d352d" stroke-width="1.6"/></pattern>
+</defs>
+<circle cx="333" cy="346" r="291" fill="#dbeddb"/>
+<circle cx="333" cy="346" r="291" fill="url(#mesh)"/>
+<circle cx="333" cy="346" r="313" stroke="#406458" stroke-opacity=".45" stroke-dasharray="4 9"/>
+<g stroke="#13352e" stroke-width="2"><path d="M32 136h20m-10-10v20M593 557h20m-10-10v20M543 57h18m-9-9v18M82 570h20m-10-10v20"/></g>
+<g transform="rotate(14 338 341)" stroke="#10392f" stroke-width="4.3" stroke-linejoin="round">
+ <rect x="185" y="80" width="294" height="545" rx="47" fill="url(#hatch)" transform="translate(17 17)" stroke="none"/>
+ <rect x="180" y="70" width="294" height="545" rx="47" fill="#123c31"/>
+ <rect x="190" y="59" width="294" height="545" rx="47" fill="#f6f6ec"/>
+ <rect x="204" y="73" width="266" height="516" rx="35" fill="#00634f" stroke-width="3"/>
+ <rect x="294" y="87" width="86" height="19" rx="9.5" fill="#0d2f29" stroke="none"/>
+ <circle cx="366" cy="96" r="3" fill="#afdc9a" stroke="none"/>
+ <path d="M189 173v40m0 15v39m296-33v65" stroke-width="7" stroke-linecap="round"/>
+ <path d="M278 570h116" stroke="#f8f8ed" stroke-width="6" stroke-linecap="round"/>
+ <g stroke="#a3ceaf" stroke-width="1.4" opacity=".48">
+  <circle cx="337" cy="316" r="111"/><circle cx="337" cy="316" r="91"/><circle cx="337" cy="316" r="68"/>
+  <path d="M337 139v359M222 316h229" stroke-dasharray="4 7"/>
+ </g>
+ <path d="M337 249v-53q0-16 16-16h58" stroke="#cff575" stroke-width="5" stroke-linecap="round"/>
+ <path d="M332 386v30q0 23 24 23h22q23 0 23 23v30m-69-106v30q0 23-24 23h-26q-23 0-23 23v30" stroke="#c5e6cb" stroke-width="4" stroke-dasharray="9 6"/>
+ <circle cx="259" cy="502" r="15" fill="#f3f6e9"/><circle cx="401" cy="502" r="15" fill="#ccf775"/>
+ <circle cx="337" cy="316" r="68" fill="#c9fa78"/>
+ <path d="M320 329c-20-11-21-47 14-47 30 0 37 27 23 43-8 9-17 9-17 24" stroke-width="12" stroke-linecap="round" transform="translate(1 -6)"/>
+ <circle cx="341" cy="361" r="7" fill="#10392f" stroke="none"/>
+</g>
+<g stroke="#10392f" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
+ <path d="M266 306C198 291 152 285 91 240" stroke-dasharray="8 10"/>
+ <path d="M418 352q124 51 122 111" stroke-dasharray="8 10"/>
+ <g transform="rotate(-10 120 196)">
+ <rect x="46" y="136" width="151" height="135" rx="21" fill="#14382e"/>
+ <rect x="50" y="129" width="151" height="135" rx="21" fill="#fbfcf3"/>
+ <path d="M91 184h67v13q0 33-33 33t-34-33z" fill="#c9f676"/>
+ <path d="M158 186h6q14 0 12 13t-22 14M85 231h81M117 171c5-7-6-9-1-16m19 16c5-7-6-9-1-16"/>
+ </g>
+ <g transform="rotate(8 536 205)">
+ <path d="M469 116h127q15 0 15 15v74q0 15-15 15h-71l-39 31v-31h-17q-15 0-15-15v-74q0-15 15-15" fill="#13382d"/>
+ <path d="M474 109h127q15 0 15 15v74q0 15-15 15h-71l-39 31v-31h-17q-15 0-15-15v-74q0-15 15-15" fill="#c9f676"/>
+ <path d="M493 161h.1m42 0h.1m42 0h.1" stroke-width="16"/>
+ </g>
+ <g transform="rotate(-8 498 480)">
+ <rect x="421" y="413" width="158" height="137" rx="22" fill="#10392f"/>
+ <rect x="427" y="406" width="158" height="137" rx="22" fill="#f7f9ef"/>
+ <circle cx="506" cy="475" r="44" fill="#c9f676"/><path d="m482 475 15 15 33-35" stroke-width="9"/>
+ </g>
+</g></svg></div></article></div><div class="frame" id="p2"><article aria-label="第2页 成功率与使用意愿" class="page origin"><div class="mast"><span><svg class="symbol" viewBox="0 0 40 28" fill="none" aria-hidden="true"><path d="M2 14h8c9 0 9-9 18-9h6M10 14c9 0 9 9 18 9h6" stroke="currentColor" stroke-width="3.5"/><circle cx="34" cy="5" r="4.5" fill="currentColor"/><circle cx="34" cy="23" r="4.5" fill="currentColor"/></svg> AI 手机 <i></i> 产品策略讨论</span><span class="section">起点</span><span class="counter">02 <i>/</i> 14</span></div><div class="body"><h2>假设手机操作几乎不出错，用户就会常用吗？</h2>
+<div class="splitIntro">
+ <div class="stat">
+  <div class="kicker">思想实验</div><div class="number">99<span>%</span></div>
+  <h3>手机界面操作成功率</h3>
+  <p>假设值，未引用任何项目的实测数据。</p>
+ </div>
+ <div class="introRight">
+ <h3>一线观察</h3>
+ <p>参与手机厂商的 GUI 项目时，我感到商业化进展低于预期。原因可能在用户需求、使用体验或采购环节，有待核实。</p>
+ <h3>三个值得拆开的问题</h3>
+ <ol><li>替用户省下几次点击，能少多少麻烦？</li><li>主 AI 替谁做选择？用户还愿意再委托吗？</li><li>相比已有方案，厂商愿意为哪项改善付费？</li></ol>
+ </div>
+</div><div class="key"><span>初步建议</span><div>从已有操作能力倒推场景，容易高估需求。先找用户确实想交出去的事，再决定扩展哪些 App。</div></div></div></article></div><div class="frame" id="p3"><article aria-label="第3页 使用时长与决策权" class="page behavior"><div class="mast"><span><svg class="symbol" viewBox="0 0 40 28" fill="none" aria-hidden="true"><path d="M2 14h8c9 0 9-9 18-9h6M10 14c9 0 9 9 18 9h6" stroke="currentColor" stroke-width="3.5"/><circle cx="34" cy="5" r="4.5" fill="currentColor"/><circle cx="34" cy="23" r="4.5" fill="currentColor"/></svg> AI 手机 <i></i> 产品策略讨论</span><span class="section">用户行为</span><span class="counter">03 <i>/</i> 14</span></div><div class="body"><h2>用户还在刷手机，谁在影响最后的选择？</h2><p class="lead">我们先从“内容消费”和“决策”两类需求看手机使用。以规划一次旅行为例。</p>
+<div class="travel">
+ <div class="trip"><div class="kicker">01　内容消费</div><h3>刷到北海道的雪景</h3><p>逛攻略本身就有乐趣。原本没打算出行的人，也可能在这里产生旅行意愿。</p></div>
+ <div class="trip middle"><div class="kicker">02　委托判断</div><h3>“春节带孩子去哪儿？”</h3><p>用户请最常用的个人助手结合预算、假期和偏好做推荐。下文称它为<strong>主 AI</strong>。</p></div>
+ <div class="trip"><div class="kicker">03　回到手机</div><h3>再去看酒店实拍</h3><p>有人来核对 AI 的建议，有人在看完照片后改了主意。只看打开哪个 App，很难区分两种行为。</p></div>
+</div>
+<div class="ribbon"><i></i><i></i><i></i></div>
+<div class="bigline"><span>待验证的判断</span><b>一个 App 可能占据最多使用时间，另一个助手却影响了下单。</b></div>
+<p class="note">旅行情境为举例。这里暂不讨论个人上下文由谁持有，也不预设主 AI 最终属于哪一端。</p></div></article></div><div class="frame" id="p4"><article aria-label="第4页 一次已发生的委托" class="page case deep"><div class="mast"><span><svg class="symbol" viewBox="0 0 40 28" fill="none" aria-hidden="true"><path d="M2 14h8c9 0 9-9 18-9h6M10 14c9 0 9 9 18 9h6" stroke="currentColor" stroke-width="3.5"/><circle cx="34" cy="5" r="4.5" fill="currentColor"/><circle cx="34" cy="23" r="4.5" fill="currentColor"/></svg> AI 手机 <i></i> 产品策略讨论</span><span class="section">用户证据</span><span class="counter">04 <i>/</i> 14</span></div><div class="body"><h2>一件已经想清楚的事，为什么还要请人帮忙？</h2>
+<div class="caseGrid">
+ <div class="voice">
+  <div class="kicker">真实经历　/　保险续保</div>
+  <blockquote>“在这之前，我是不知道这么个流程的。至少他要告诉我有那么个流程。”</blockquote>
+  <small>12 月 18 日访谈节选　03:54 左右<br>据原声整理，略去语气词，已匿名</small>
+ </div>
+ <div class="story">
+   <div><b>01</b><section><h3>目标很清楚</h3><p>当事人没看到旧号码上的提醒，想变更手机号、续保并处理上年的还款。</p></section></div>
+   <div><b>02</b><section><h3>家人帮着问了两天</h3><p>要联系谁、从哪里办、需要本人做什么，光弄清流程就要反复沟通。</p></section></div>
+   <div><b>03</b><section><h3>本人可以接手认证</h3><p>对方发来短信链接，需要本人点开并完成人脸认证。当事人表示，事情已经办妥。</p></section></div>
+ </div>
+</div><div class="key"><span>证据边界</span><div>这个案例说明有人愿意请家人代为沟通。是否愿意授权 AI、是否愿意付费，仍需验证。</div></div></div></article></div><div class="frame" id="p5"><article aria-label="第5页 决策与授权" class="page authority"><div class="mast"><span><svg class="symbol" viewBox="0 0 40 28" fill="none" aria-hidden="true"><path d="M2 14h8c9 0 9-9 18-9h6M10 14c9 0 9 9 18 9h6" stroke="currentColor" stroke-width="3.5"/><circle cx="34" cy="5" r="4.5" fill="currentColor"/><circle cx="34" cy="23" r="4.5" fill="currentColor"/></svg> AI 手机 <i></i> 产品策略讨论</span><span class="section">委托边界</span><span class="counter">05 <i>/</i> 14</span></div><div class="body"><h2>替我拿主意，和替我去办，可以分开</h2><p class="lead">用户可以自己定目标，让 AI 判断过程中下一步怎么走。它能否直接执行，还要看用户给了什么授权。</p><div class="table matrix"><div class="row thead"><div>同一顿晚饭</div><div>人自己完成预订</div><div>人授权 AI 完成预订</div></div><div class="row "><div>人选餐厅</div><div>我挑好店，自己订。</div><div>这家店我已经选好，帮我订四人桌。</div></div><div class="row "><div>AI 给出主推方案</div><div>你推荐一家，讲清理由。我认可后自己订。</div><div>你推荐一家，等我同意，再去订。</div></div></div>
+<div class="decision"><span>讨论中的倾向</span><p>让 AI 筛出三家，或主推一家并解释理由。<strong>用户保留最终选择权。</strong></p></div>
+<p class="note">待验证的假设是，用户更愿意把跑腿和过程判断交出去。确认后授权预订，并没有进一步让渡选店权。</p></div></article></div><div class="frame" id="p6"><article aria-label="第6页 满位了，算办成了吗" class="page interactive"><div class="mast"><span><svg class="symbol" viewBox="0 0 40 28" fill="none" aria-hidden="true"><path d="M2 14h8c9 0 9-9 18-9h6M10 14c9 0 9 9 18 9h6" stroke="currentColor" stroke-width="3.5"/><circle cx="34" cy="5" r="4.5" fill="currentColor"/><circle cx="34" cy="23" r="4.5" fill="currentColor"/></svg> AI 手机 <i></i> 产品策略讨论</span><span class="section">现场推演</span><span class="counter">06 <i>/</i> 14</span></div><div class="body"><h2>餐厅满位了，这通电话算办成了吗？</h2>
+<div class="callout"><svg class="ic" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 3H4a1.4 1.4 0 0 0-1.4 1.6C3.5 13.8 10.1 20.4 19.4 21a1.5 1.5 0 0 0 1.6-1.5V16l-5-2-2.3 2.2c-3-1.7-4.5-3.2-6-6L10 8z"/></svg><b>店员回复</b><span>“六点满了，七点有四人桌，需要付订金。”</span></div>
+<div class="exercise">
+ <div class="questions"><small>切换用户最初的委托</small><button type="button" class="option" data-case="0" aria-pressed="true" aria-controls="resp0"><span>01</span><b>只问空位</b><svg class="ic" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></button><button type="button" class="option" data-case="1" aria-pressed="false" aria-controls="resp1"><span>02</span><b>指定预订</b><svg class="ic" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></button><button type="button" class="option" data-case="2" aria-pressed="false" aria-controls="resp2"><span>03</span><b>有条件地找店</b><svg class="ic" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></button></div>
+ <div class="replies" aria-live="polite"><section class="response show" id="resp0"><div class="req">“帮我问这家店，今晚六点还有四人桌吗？”</div><div class="reply"><span>已交付</span><strong>把问到的事实带回来</strong></div><p>六点已满。七点有桌，需付订金。用户要的是确切答复，到这里就可以结束。</p></section><section class="response" id="resp1"><div class="req">“帮我订这家店今晚六点的四人桌。”</div><div class="reply"><span>待用户决定</span><strong>换时间和付订金都要再问</strong></div><p>目标尚未达成。先问清订金金额和退订条件，再让用户决定是否改到七点。</p></section><section class="response" id="resp2"><div class="req">“附近找四人桌，六到七点都行，不收订金就帮我订。”</div><div class="reply"><span>继续办理</span><strong>在原条件内找下一家</strong></div><p>这家店的七点档要付订金，不符合条件。继续找附近免订金的餐厅，无需先把问题退给用户。</p></section></div>
+</div><div class="key"><span>验收原则</span><div>先把用户要的结果和允许变更的条件说清楚，才能判断 AI 该交付、该追问，还是该继续。</div></div><p class="note">由访谈中的电话订位设想改编，时间、人数和店员回复均为演示设定。</p></div></article></div><div class="frame" id="p7"><article aria-label="第7页 低频事务能否带来复用" class="page frequency"><div class="mast"><span><svg class="symbol" viewBox="0 0 40 28" fill="none" aria-hidden="true"><path d="M2 14h8c9 0 9-9 18-9h6M10 14c9 0 9 9 18 9h6" stroke="currentColor" stroke-width="3.5"/><circle cx="34" cy="5" r="4.5" fill="currentColor"/><circle cx="34" cy="23" r="4.5" fill="currentColor"/></svg> AI 手机 <i></i> 产品策略讨论</span><span class="section">需求假设</span><span class="counter">07 <i>/</i> 14</span></div><div class="body"><h2>低频的麻烦事，能累积成高频委托吗？</h2><p class="lead">选场景时，可以先问用户在什么情况下真的请过人帮忙，或者因为嫌麻烦一直没办。</p><div class="table tasks"><div class="row thead"><div>场景与依据</div><div>用户可能愿意交出去的部分</div><div>什么情况下自己做反而更快？</div></div><div class="row "><div><svg class="ic" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9h13v4a6 6 0 0 1-6 6h-1a6 6 0 0 1-6-6zM17 9h2a3 3 0 0 1 0 6h-2M7 3l1 2m4-2 1 2M3 22h16"/></svg><b>日常咖啡</b><small>访谈设想</small></div><div>按口味、天气和步行距离选店点单。</div><div>每次都得重新交代冰热、杯型和门店，历史订单却可以一键复购。</div></div><div class="row "><div><svg class="ic" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 3H4a1.4 1.4 0 0 0-1.4 1.6C3.5 13.8 10.1 20.4 19.4 21a1.5 1.5 0 0 0 1.6-1.5V16l-5-2-2.3 2.2c-3-1.7-4.5-3.2-6-6L10 8z"/></svg><b>电话订位</b><small>访谈设想</small></div><div>等人接听，问清空位、时间和订金条件，给一个准信。</div><div>App 已直接展示空位，或者用户仍要再打一遍电话核实。</div></div><div class="row "><div><svg class="ic" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 3h9l5 5v13H5zM14 3v6h5M8 12h8M8 16h5"/></svg><b>保险续保</b><small>有人代问</small></div><div>问清流程、跟进进度，在需要本人认证时再提醒。</div><div>用户需要持续转述客服回复、来回找材料，完成认证后还得从头跟。</div></div></div><div class="key"><span>关键假设</span><div>当售后、预约、续保轮番出现，同一个人会不会反复找同一个 AI？</div></div></div></article></div><div class="frame" id="p8"><article aria-label="第8页 主 AI 到底替谁做选择？" class="page incentives"><div class="mast"><span><svg class="symbol" viewBox="0 0 40 28" fill="none" aria-hidden="true"><path d="M2 14h8c9 0 9-9 18-9h6M10 14c9 0 9 9 18 9h6" stroke="currentColor" stroke-width="3.5"/><circle cx="34" cy="5" r="4.5" fill="currentColor"/><circle cx="34" cy="23" r="4.5" fill="currentColor"/></svg> AI 手机 <i></i> 产品策略讨论</span><span class="section">利益冲突</span><span class="counter">08 <i>/</i> 14</span></div><div class="body">
+<h2>平台的 AI，会建议我去别家买吗？</h2>
+<p class="lead">如果平台靠广告或交易佣金赚钱，就有动力把流量留在站内。当别家更划算时，双方的利益就可能冲突。</p>
+<div class="mandate"><b>酒店比价</b><span>“同一家酒店、同房型、同权益，原单能免费取消。只看总价，帮我判断要不要换。”</span></div>
+<div class="offerLive">
+ <div class="experiment"><span>切换假设</span><button type="button" aria-pressed="true" data-offer="0" aria-controls="view0">A 付佣金</button><button type="button" aria-pressed="false" data-offer="1" aria-controls="view1">改由 B 付佣金</button><button type="button" aria-pressed="false" data-offer="2" aria-controls="view2">原订单更便宜</button></div>
+ <div aria-live="polite"><div class="offerView visible" id="view0"><div class="quotes"><div class="offer firstrow"><span>可选方案</span><span>用户总价</span><span>推荐方佣金</span></div><div class="offer"><b>渠道 A</b><span>¥520</span><span>¥40</span></div><div class="offer better"><b>渠道 B</b><span>¥460</span><span>¥0</span></div><div class="offer"><b>原订单</b><span>¥500</span><span>¥0</span></div></div><div class="conclusion"><small>按用户目标</small><h3>建议去 B 订</h3><p>B 比原订单省 40 元。选 A，推荐方能赚 40 元，用户却比原来多花 20 元。</p></div></div><div class="offerView" id="view1"><div class="quotes"><div class="offer firstrow"><span>可选方案</span><span>用户总价</span><span>推荐方佣金</span></div><div class="offer"><b>渠道 A</b><span>¥520</span><span>¥0</span></div><div class="offer better"><b>渠道 B</b><span>¥460</span><span>¥40</span></div><div class="offer"><b>原订单</b><span>¥500</span><span>¥0</span></div></div><div class="conclusion"><small>按用户目标</small><h3>仍然推荐 B</h3><p>两家房价都没变，用户的要求也没变。即使佣金换了方向，推荐也应该保持不变。</p></div></div><div class="offerView" id="view2"><div class="quotes"><div class="offer firstrow"><span>可选方案</span><span>用户总价</span><span>推荐方佣金</span></div><div class="offer"><b>渠道 A</b><span>¥520</span><span>¥0</span></div><div class="offer"><b>渠道 B</b><span>¥460</span><span>¥40</span></div><div class="offer better"><b>原订单</b><span>¥420</span><span>¥0</span></div></div><div class="conclusion"><small>按用户目标</small><h3>保留原订单</h3><p>现在改订至少多花 40 元。即使 B 愿意给佣金，建议用户不交易也应算成功。</p></div></div></div>
+</div>
+<div class="offerPrint"><table><thead><tr><th>情境</th><th>A 总价 / 佣金</th><th>B 总价 / 佣金</th><th>原订单</th><th>按用户目标</th></tr></thead><tbody><tr><td>A 付佣金</td><td>¥520 / ¥40</td><td>¥460 / ¥0</td><td>¥500</td><td>推荐 B，省 40 元</td></tr><tr><td>改由 B 付佣金</td><td>¥520 / ¥0</td><td>¥460 / ¥40</td><td>¥500</td><td>仍然推荐 B，省 40 元</td></tr><tr><td>原订单更便宜</td><td>¥520 / ¥0</td><td>¥460 / ¥40</td><td>¥420</td><td>保留原单，不产生新交易</td></tr></tbody></table></div>
+<div class="key"><span>冲突检验</span><div>只换佣金，推荐应该不变。原订单最便宜时，助手就该建议不换。</div></div>
+<p class="note">情境推演，金额为假设，均含税费。佣金由渠道付给推荐方。这里不评价任何具体平台的实际排序。</p></div></article></div><div class="frame" id="p9"><article aria-label="第9页 用户出钱，谁定规则？" class="page principal deep"><div class="mast"><span><svg class="symbol" viewBox="0 0 40 28" fill="none" aria-hidden="true"><path d="M2 14h8c9 0 9-9 18-9h6M10 14c9 0 9 9 18 9h6" stroke="currentColor" stroke-width="3.5"/><circle cx="34" cy="5" r="4.5" fill="currentColor"/><circle cx="34" cy="23" r="4.5" fill="currentColor"/></svg> AI 手机 <i></i> 产品策略讨论</span><span class="section">商业模式</span><span class="counter">09 <i>/</i> 14</span></div><div class="body">
+<h2>用户自付 Token 费用，PA 就能代表用户吗？</h2>
+<p class="lead">如果个人助手（PA）靠服务用户获得收入，即使建议用户不下单，它也能赚钱。这需要三个条件。</p>
+<div class="trust">
+<section><div class="kicker">01　谁付钱</div><h3>算力和服务分开看</h3><p>用户自付 Token，钱可能全给了模型方。PA 可以直接向用户收服务费，放弃与推荐结果挂钩的分佣。</p></section>
+<section><div class="kicker">02　谁决定排序</div><h3>用户设标准，助手照办</h3><p>只看总价还是优先可退改，由用户决定。不付佣金的渠道也应参与比较，没查到的要说清楚。</p></section>
+<section><div class="kicker">03　谁控制成本</div><h3>让助手知道何时该停</h3><p>按用量赚差价也会鼓励多用 Token。用户设预算，超额前先征求同意，事后列明用量和费用。</p></section>
+</div>
+<div class="key"><span>新机会</span><div>我们能否提供一个用户愿意自己付费的买方助手，即使最好的建议是“别买”？</div></div>
+<p class="note">验证办法　把同一组报价交给 PA，先交换佣金，再撤掉佣金。检查候选是否仍然齐全、推荐是否仍按用户要求排序。</p></div></article></div><div class="frame" id="p10"><article aria-label="第10页 豆包手机与 Personal Agent" class="page position"><div class="mast"><span><svg class="symbol" viewBox="0 0 40 28" fill="none" aria-hidden="true"><path d="M2 14h8c9 0 9-9 18-9h6M10 14c9 0 9 9 18 9h6" stroke="currentColor" stroke-width="3.5"/><circle cx="34" cy="5" r="4.5" fill="currentColor"/><circle cx="34" cy="23" r="4.5" fill="currentColor"/></svg> AI 手机 <i></i> 产品策略讨论</span><span class="section">产品定位</span><span class="counter">10 <i>/</i> 14</span></div><div class="body"><h2>手机里的助手，和助手手里的手机</h2><p class="lead">豆包手机助手与我们的 Personal Agent（PA）都在探索 AI 办事。两条路径的出发点不同。</p>
+<div class="compare">
+ <section>
+  <div class="kicker">豆包手机助手　/　公开路径</div>
+  <h3>从用户正在用的手机出发</h3>
+  <div class="schema"><span><svg class="ic" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 1 1 16 0"/></svg>用户</span><svg class="ic" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16m-6-6 6 6-6 6"/></svg><div class="device"><svg class="ic" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 3h10a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zM10 6h4M11 18h2"/></svg>手机系统 <strong>豆包</strong></div><svg class="ic" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16m-6-6 6 6-6 6"/></svg><span>应用</span></div>
+  <p>豆包与手机厂商在系统层合作。助手可以理解当前屏幕、检索记忆，并通过应用接口或操作界面办事。</p>
+ </section>
+ <section>
+  <div class="kicker">Personal Agent　/　验证设想</div>
+  <h3>从用户交代的整件事出发</h3>
+  <div class="schema"><span><svg class="ic" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 1 1 16 0"/></svg>用户</span><svg class="ic" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16m-6-6 6 6-6 6"/></svg><div class="device"><strong>主 AI</strong></div><svg class="ic" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="4" cy="12" r="2"/><circle cx="20" cy="5" r="2"/><circle cx="20" cy="19" r="2"/><path d="M6 12h1q4 0 5-3t6-4M7 12q4 0 5 3t6 4"/></svg><div class="twice"><span><svg class="ic" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 3h10a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zM10 6h4M11 18h2"/></svg>手机</span><span><svg class="ic" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4h18v13H3zM8 21h8m-4 0v-4"/></svg>电脑</span></div></div>
+  <p>PA 能调用电脑和安卓手机。我们想用它验证，主 AI 能否跨设备办完一件事，只在需要本人时才打断用户。</p>
+ </section>
+</div><div class="key"><span>项目价值</span><div>即使豆包能可靠操作手机，PA 仍能帮我们验证，主 AI 多了一台手机究竟能多办什么事。</div></div><div class="note refs"><a href="https://o.doubao.com/APP_Docs/overview" target="_blank" rel="noopener noreferrer">豆包手机助手 · 应用接入指南<svg class="ic" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 18 18 6M7 6h11v11"/></svg></a><a href="https://m.21jingji.com/article/20260914/herald/9a9cd343b0ba8ce2bfde2b5705ee6f18.html" target="_blank" rel="noopener noreferrer">21 世纪经济报道 · 消费者版发布<svg class="ic" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 18 18 6M7 6h11v11"/></svg></a><span>仅比较产品思路，未做同条件性能测试。</span></div></div></article></div><div class="frame" id="p11"><article aria-label="第11页 手机贡献了哪一步" class="page increment"><div class="mast"><span><svg class="symbol" viewBox="0 0 40 28" fill="none" aria-hidden="true"><path d="M2 14h8c9 0 9-9 18-9h6M10 14c9 0 9 9 18 9h6" stroke="currentColor" stroke-width="3.5"/><circle cx="34" cy="5" r="4.5" fill="currentColor"/><circle cx="34" cy="23" r="4.5" fill="currentColor"/></svg> AI 手机 <i></i> 产品策略讨论</span><span class="section">跨端价值</span><span class="counter">11 <i>/</i> 14</span></div><div class="body"><h2>把手机拿掉，这件事会卡在哪一步？</h2><p class="lead">以变更保单手机号为例。短信链接和本人认证来自当事人描述，其余环节为产品推演。</p>
+<div class="flow">
+ <section><span><svg class="ic" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4h18v13H3zM8 21h8m-4 0v-4"/></svg></span><small>电脑或服务接口</small><h3>查清办理要求</h3><p>若已有公开流程或客服可问，电脑也可能办到。</p></section>
+ <section><span><svg class="ic" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 3h10a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zM10 6h4M11 18h2"/></svg></span><small>PA 可操作的手机</small><h3>核对账号状态</h3><p>如果进度仅在已登录的 App 内可查，手机可能补上这一环。</p></section>
+ <section class="strong"><span><svg class="ic" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 1 1 16 0"/></svg></span><small>用户本人的设备</small><h3>接收链接，亲自认证</h3><p>另一台手机不一定能收到这条短信。本人认证仍由用户完成。</p></section>
+ <section><span><svg class="ic" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 10a6 6 0 0 1 12 0c0 6 3 7 3 7H3s3-1 3-7m4 10a3 3 0 0 0 4 0M12 2v2"/></svg></span><small>主 AI 持续跟进</small><h3>核实变更是否生效</h3><p>用户接手一次后，谁负责回来查结果？这决定了还要不要自己惦记。</p></section>
+</div>
+<div class="splitTest"><strong>手机只承担其中几步</strong><p><b>多给 AI 一台手机</b>，能否访问原本拿不到的信息？<br><b>再给它系统能力</b>，能否减少转述、提醒和接手的成本？</p></div>
+<p class="note">要区分账号、服务接口、系统权限和本人身份的作用。依赖本人完成的步骤应单独记录。</p></div></article></div><div class="frame" id="p12"><article aria-label="第12页 哪里值得投入" class="page business deep"><div class="mast"><span><svg class="symbol" viewBox="0 0 40 28" fill="none" aria-hidden="true"><path d="M2 14h8c9 0 9-9 18-9h6M10 14c9 0 9 9 18 9h6" stroke="currentColor" stroke-width="3.5"/><circle cx="34" cy="5" r="4.5" fill="currentColor"/><circle cx="34" cy="23" r="4.5" fill="currentColor"/></svg> AI 手机 <i></i> 产品策略讨论</span><span class="section">商业判断</span><span class="counter">12 <i>/</i> 14</span></div><div class="body"><h2>厂商拥有系统权限，我们能提供什么？</h2><p class="lead">即使用户愿意委托、手机也确实有用，厂商仍然可以自研，或直接与应用方合作。</p><div class="table biz"><div class="row thead"><div>候选能力</div><div>厂商已有或可能掌握的条件</div><div>我们需要单独证明的增量</div></div><div class="row "><div>识别办理时机</div><div>经授权的系统事件、当前页面和通知。</div><div>判断何时提醒，同时减少误报和遗漏。</div></div><div class="row "><div>按用户条件排序</div><div>自有服务、合作渠道和应用入口。</div><div>同样的候选集合下，能否识别更合适的外部选项，并解释何时保留原订单？</div></div><div class="row "><div>本人接手后继续</div><div>设备侧身份确认、应用状态和回执。</div><div>用户认证后能接着查结果，减少重复说明、催办和返工。</div></div></div><div class="key"><span>采购判断</span><div>让厂商拿现有方案做对照。若同样权限下没有可量化的改善，就缺少单独采购的理由。</div></div><p class="note">如果把用户推荐给别家会减少厂商的分发收入，什么收益能让厂商仍愿意采购？</p></div></article></div><div class="frame" id="p13"><article aria-label="第13页 如何用真实任务做对照" class="page validate"><div class="mast"><span><svg class="symbol" viewBox="0 0 40 28" fill="none" aria-hidden="true"><path d="M2 14h8c9 0 9-9 18-9h6M10 14c9 0 9 9 18 9h6" stroke="currentColor" stroke-width="3.5"/><circle cx="34" cy="5" r="4.5" fill="currentColor"/><circle cx="34" cy="23" r="4.5" fill="currentColor"/></svg> AI 手机 <i></i> 产品策略讨论</span><span class="section">验证设计</span><span class="counter">13 <i>/</i> 14</span></div><div class="body"><h2>先用真实委托，验证手机到底多帮了多少</h2><p class="lead">建议用四周做一轮探索。比较时尽量保持账号、授权与起始信息一致，差异单独标明。</p>
+<div class="exp">
+ <section><div class="kicker">01　看同一个人会不会再用</div>
+ <h3>先记下真实发生的事</h3>
+ <p>记录请人代办、嫌麻烦拖着和真交给 AI 的事。与自己办相比，算上交代、授权、核对、返工，用户究竟省了多少时间？</p>
+ <div class="metric"><b>分开记录免费复用和自费复用</b>每人每周主动委托几次？看到真实账单后，有多少人又自费委托了一次？</div>
+ </section>
+ <section><div class="kicker">02　同一个任务，逐层加能力</div>
+ <h3>同一任务，固定模型与验收标准</h3>
+ <div class="steps"><span><b>A</b> 电脑和可用的服务接口</span><span><b>B</b> 在 A 上增加一台普通手机</span><span><b>C</b> 在 B 上增加可获得的系统能力</span></div>
+ <div class="metric"><b>分别比较 B 与 A、C 与 B</b>看按原约定办成的比例、本人投入分钟数、接手次数和单次服务成本。</div>
+ </section>
+</div><div class="key"><span>验证边界</span><div>只统计真实的个人只读委托。自费看实际支付，模拟报价与回放均不算。未取得的权限单列。</div></div></div></article></div><div class="frame" id="p14"><article aria-label="第14页 今天希望定下什么" class="page closing"><div class="mast"><span><svg class="symbol" viewBox="0 0 40 28" fill="none" aria-hidden="true"><path d="M2 14h8c9 0 9-9 18-9h6M10 14c9 0 9 9 18 9h6" stroke="currentColor" stroke-width="3.5"/><circle cx="34" cy="5" r="4.5" fill="currentColor"/><circle cx="34" cy="23" r="4.5" fill="currentColor"/></svg> AI 手机 <i></i> 产品策略讨论</span><span class="section">会议决策</span><span class="counter">14 <i>/</i> 14</span></div><div class="body"><h2>下一轮，先验证哪件事值得交给 AI？</h2>
+<div class="proposal"><span>建议</span><h3>先验证用户是否愿意为自己的 PA 付费，再看手机能多帮多少忙。<br>保留现有 GUI 能力，再按验证结果决定是否扩展 App 覆盖。</h3></div>
+<div class="choices">
+<div class="line"><b class="serial">01</b><strong>选哪些任务？</strong><p>用酒店比价检验排序，用日常选购和售后查询观察复用。电话问位、保险办理先做脱敏回放。</p></div><div class="line"><b class="serial">02</b><strong>用什么决定继续？</strong><p>看用户是否再次自费委托。再看加入手机后能否办成更多事，或让用户少花时间。</p></div><div class="line"><b class="serial">03</b><strong>何时谈厂商试点？</strong><p>先确认厂商接受按用户目标排序，再用同等权限对比现有方案，核算少接手、少返工能否抵过集成成本。</p></div></div>
+<div class="endline">会上请确定 <i></i> 首批任务　 /　排序规则与付费方式　 /　复盘时间和负责人</div></div></article></div></main>
+<nav aria-label="演示工具" class="tools">
+ <button id="tocOpen" title="目录 (M)" aria-label="打开目录"><svg class="ic" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 6h13M8 12h13M8 18h13M3 6h.4M3 12h.4M3 18h.4"/></svg><span>目录</span></button>
+ <button id="swap" title="切换连续阅读与演示 (R)"><svg class="ic" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 3h16v18H4zM8 8h8M8 12h8M8 16h5"/></svg><span>连续阅读</span></button>
+ <div id="track"><button data-index="1" aria-label="第1页 我们为什么做这件事" title="我们为什么做这件事"></button><button data-index="2" aria-label="第2页 成功率与使用意愿" title="成功率与使用意愿"></button><button data-index="3" aria-label="第3页 使用时长与决策权" title="使用时长与决策权"></button><button data-index="4" aria-label="第4页 一次已发生的委托" title="一次已发生的委托"></button><button data-index="5" aria-label="第5页 决策与授权" title="决策与授权"></button><button data-index="6" aria-label="第6页 满位了，算办成了吗" title="满位了，算办成了吗"></button><button data-index="7" aria-label="第7页 低频事务能否带来复用" title="低频事务能否带来复用"></button><button data-index="8" aria-label="第8页 主 AI 到底替谁做选择？" title="主 AI 到底替谁做选择？"></button><button data-index="9" aria-label="第9页 用户出钱，谁定规则？" title="用户出钱，谁定规则？"></button><button data-index="10" aria-label="第10页 豆包手机与 Personal Agent" title="豆包手机与 Personal Agent"></button><button data-index="11" aria-label="第11页 手机贡献了哪一步" title="手机贡献了哪一步"></button><button data-index="12" aria-label="第12页 哪里值得投入" title="哪里值得投入"></button><button data-index="13" aria-label="第13页 如何用真实任务做对照" title="如何用真实任务做对照"></button><button data-index="14" aria-label="第14页 今天希望定下什么" title="今天希望定下什么"></button></div>
+ <div class="footCount"><span id="pageNo">01</span> / 14</div>
+ <button id="prev" title="上一页 (←)" aria-label="上一页"><svg class="ic" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12H4m6-6-6 6 6 6"/></svg></button>
+ <button id="next" title="下一页 (→)" aria-label="下一页"><svg class="ic" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></button>
+ <i></i>
+ <button id="print" title="打印或另存 PDF (P)" aria-label="打印或另存 PDF"><svg class="ic" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9V3h12v6M6 18H3V9h18v9h-3M6 15h12v6H6zM17 12h1"/></svg></button>
+ <button id="fs" title="全屏 (F)" aria-label="进入全屏"><svg class="ic" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9V4h5m6 0h5v5m0 6v5h-5M4 15v5h5"/></svg></button>
+</nav>
+<dialog id="index" aria-label="目录"><div class="tocHead"><b>讨论目录</b><button id="shut" aria-label="关闭目录"><svg class="ic" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m5 5 14 14M5 19 19 5"/></svg></button></div>
+<div class="tocRows"><button data-index="1" type="button"><em>01</em><span>我们为什么做这件事</span><svg class="ic" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></button><button data-index="2" type="button"><em>02</em><span>成功率与使用意愿</span><svg class="ic" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></button><button data-index="3" type="button"><em>03</em><span>使用时长与决策权</span><svg class="ic" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></button><button data-index="4" type="button"><em>04</em><span>一次已发生的委托</span><svg class="ic" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></button><button data-index="5" type="button"><em>05</em><span>决策与授权</span><svg class="ic" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></button><button data-index="6" type="button"><em>06</em><span>满位了，算办成了吗</span><svg class="ic" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></button><button data-index="7" type="button"><em>07</em><span>低频事务能否带来复用</span><svg class="ic" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></button><button data-index="8" type="button"><em>08</em><span>主 AI 到底替谁做选择？</span><svg class="ic" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></button><button data-index="9" type="button"><em>09</em><span>用户出钱，谁定规则？</span><svg class="ic" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></button><button data-index="10" type="button"><em>10</em><span>豆包手机与 Personal Agent</span><svg class="ic" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></button><button data-index="11" type="button"><em>11</em><span>手机贡献了哪一步</span><svg class="ic" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></button><button data-index="12" type="button"><em>12</em><span>哪里值得投入</span><svg class="ic" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></button><button data-index="13" type="button"><em>13</em><span>如何用真实任务做对照</span><svg class="ic" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></button><button data-index="14" type="button"><em>14</em><span>今天希望定下什么</span><svg class="ic" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></button></div><p>← → 翻页　·　F 全屏　·　R 切换阅读　·　P 打印</p></dialog>
+<script>
+const icons={"fit": "<svg class=\"ic\" aria-hidden=\"true\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M4 9V4h5m6 0h5v5m0 6v5h-5M4 15v5h5\"/></svg>", "shrink": "<svg class=\"ic\" aria-hidden=\"true\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M9 4v5H4m16 0h-5V4M4 15h5v5m6 0v-5h5\"/></svg>", "read": "<svg class=\"ic\" aria-hidden=\"true\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M4 3h16v18H4zM8 8h8M8 12h8M8 16h5\"/></svg>", "deck": "<svg class=\"ic\" aria-hidden=\"true\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M2 4h20v13H2zM8 21l4-4 4 4\"/></svg>"};
+(()=>{
+const $=s=>document.querySelector(s), $$=s=>Array.from(document.querySelectorAll(s));
+const body=document.body, frames=$$('.frame'), count=frames.length;
+const small=matchMedia('(max-width:760px) and (orientation:portrait), (max-width:610px)');
+let reading=false, cur=0, lock=false, settle, anim;
+const getHash=()=>Math.max(0,Math.min(count-1,(parseInt(location.hash.slice(2))||1)-1));
+const continuous=()=>reading||small.matches;
+const menu=$('#index');
+function resize(){
+ body.classList.toggle('reading',continuous());body.classList.toggle('present',!continuous());
+ const fit=continuous()?Math.min(1,(innerWidth-36)/1440):Math.min(innerWidth/1440,(innerHeight-$('.tools').offsetHeight)/810);
+ for(const [k,v] of Object.entries({factor:fit,pw:1440*fit+'px',ph:810*fit+'px'}))body.style.setProperty('--'+k,v);
+ $('#swap').innerHTML=reading?icons.deck+'<span>逐页演示</span>':icons.read+'<span>连续阅读</span>';
+}
+function sync(index){
+ cur=Math.max(0,Math.min(count-1,index));
+ frames.forEach((e,j)=>e.classList.toggle('active',j===cur));
+ body.classList.toggle('dark',!!frames[cur].querySelector('.deep'));
+ $('#pageNo').textContent=String(cur+1).padStart(2,'0');
+ $('#prev').disabled=!cur;$('#next').disabled=cur===count-1;
+ $$('[data-index]').forEach(e=>{e.setAttribute('aria-current',Number(e.dataset.index)===cur+1?'true':'false');e.classList.toggle('before',Number(e.dataset.index)<cur+1)});
+ try{history.replaceState(null,'','#p'+(cur+1))}catch{}
+}
+function go(i){
+ lock=true;clearTimeout(settle);
+ sync(i);
+ if(continuous())frames[cur].scrollIntoView({block:'start',behavior:'instant'});else window.scrollTo(0,0);
+ settle=setTimeout(()=>{lock=false},85);
+}
+function full(){
+ const on=!!(document.fullscreenElement||document.webkitFullscreenElement);
+ const act=on?(document.exitFullscreen||document.webkitExitFullscreen):(document.documentElement.requestFullscreen||document.documentElement.webkitRequestFullscreen);
+ if(act){const r=act.call(on?document:document.documentElement);if(r&&r.catch)r.catch(()=>{$('#fs').hidden=true})}
+}
+function fullLabel(){
+ const on=!!(document.fullscreenElement||document.webkitFullscreenElement);
+ $('#fs').innerHTML=on?icons.shrink:icons.fit;$('#fs').setAttribute('aria-label',on?'退出全屏':'进入全屏');
+}
+if(!document.fullscreenEnabled&&!document.webkitFullscreenEnabled)$('#fs').style.display='none';
+document.addEventListener('fullscreenchange',fullLabel);document.addEventListener('webkitfullscreenchange',fullLabel);
+$('#prev').onclick=()=>go(cur-1);$('#next').onclick=()=>go(cur+1);
+$('#fs').onclick=full;$('#print').onclick=()=>window.print();
+$('#swap').onclick=()=>{reading=!reading;resize();go(cur)};
+$('#tocOpen').onclick=()=>{menu.showModal();menu.querySelector('[aria-current="true"]').focus({preventScroll:true})};
+$('#shut').onclick=()=>menu.close();
+menu.addEventListener('click',e=>{if(e.target===menu)menu.close()});
+$$('[data-index]').forEach(b=>b.onclick=()=>{if(menu.open)menu.close();go(Number(b.dataset.index)-1)});
+$$('.option').forEach(b=>b.onclick=()=>{
+ $$('.option').forEach(e=>e.setAttribute('aria-pressed',String(e===b)));
+ $$('.response').forEach(e=>e.classList.toggle('show',e.id==='resp'+b.dataset.case));
+});
+$$('[data-offer]').forEach(b=>b.onclick=()=>{
+ $$('[data-offer]').forEach(other=>other.setAttribute('aria-pressed',String(other===b)));
+ $$('.offerView').forEach(view=>view.classList.toggle('visible',view.id===b.getAttribute('aria-controls')));
+});
+$$('.table').forEach(t=>{
+ const heads=Array.from(t.querySelectorAll('.thead>div')).map(el=>el.textContent);
+ t.querySelectorAll('.row:not(.thead)').forEach(r=>Array.from(r.children).forEach((c,i)=>c.dataset.label=heads[i]));
+});
+addEventListener('scroll',()=>{
+ if(lock||!continuous())return;
+ cancelAnimationFrame(anim);
+ anim=requestAnimationFrame(()=>{
+  if(lock||!continuous())return;
+  let k=0;
+  frames.forEach((f,i)=>{if(f.getBoundingClientRect().top<innerHeight*.4)k=i});
+  if(scrollY+innerHeight>=document.documentElement.scrollHeight-4)k=count-1;
+  if(k!==cur)sync(k);
+ });
+},{passive:true});
+addEventListener('resize',()=>{const was=body.classList.contains('present');resize();if(was===continuous())go(cur)});
+addEventListener('hashchange',()=>go(getHash()));
+addEventListener('keydown',e=>{
+ if(e.metaKey||e.ctrlKey||e.altKey||menu.open)return;
+ const k=e.key.toLowerCase();
+ if(k===' '&&e.target.closest('a,button'))return;
+ if(['arrowright','pagedown'].includes(k)||(!continuous()&&['arrowdown',' '].includes(k)))go(cur+1);
+ else if(['arrowleft','pageup'].includes(k)||(!continuous()&&k==='arrowup'))go(cur-1);
+ else if(k==='home')go(0);else if(k==='end')go(count-1);else if(k==='m')$('#tocOpen').click();
+ else if(k==='r'&&!small.matches)$('#swap').click();else if(k==='f')full();
+ else if(k==='p')window.print();else return;
+ e.preventDefault();
+});
+let touch;
+addEventListener('touchstart',e=>{touch=e.touches.length===1?e.touches[0]:null},{passive:true});
+addEventListener('touchend',e=>{if(!touch||menu.open||continuous())return;const dx=e.changedTouches[0].clientX-touch.clientX,dy=e.changedTouches[0].clientY-touch.clientY;if(Math.abs(dx)>72&&Math.abs(dx)>Math.abs(dy)*1.8)go(cur+(dx<0?1:-1));touch=null},{passive:true});
+const initial=getHash();body.classList.add('ready');resize();go(initial);
+})();
+</script></body></html>
