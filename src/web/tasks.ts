@@ -10,6 +10,7 @@ import {looksLikePrivateIdentity,privateInputNotice} from '../private/inbox.ts';
 import {holdPath} from '../private/broker.ts';
 import {PRIVATE_MOBILE_EVIDENCE,PRIVATE_MOBILE_FILLED,PRIVATE_MOBILE_WAIT} from '../mobile/runtime.ts';
 import {parseJsonlRows, safeJsonObject as parsed} from '../mobile/artifacts.ts';
+import {isTaskDegradation} from '../router/live-intent.ts';
 
 // Inline the two shared static assets at startup to preserve the trace viewer's
 // offline/inline-only content policy without opening any extra source origins.
@@ -110,8 +111,11 @@ export class TaskTraces {
     const list=evs??this.events(row.id);
     const l=link??this.link(row.id);
     const requestId=isRequestId(row.request_id)?row.request_id:list.map(e=>this.eventRequestId(e)).find(Boolean);
+    const cp=typeof row.checkpoint==='string'?parsed(row.checkpoint):undefined;
+    const degradation=isTaskDegradation(cp?.degradation)?cp.degradation:undefined;
     return {id:row.id,...(requestId?{requestId}:{}),...(l.coverage==='recorded'&&l.traceId?{traceId:l.traceId}:{}),
       title:this.text(row.title),kind:code(row.kind),state:code(row.state),displayState:code(row.display_state ?? row.state),origin:code(row.origin),
+      ...(degradation?{degradedFrom:degradation.from,degradedReason:degradation.reason}:{}),
       sources:[...new Set(list.map(e=>this.text(e.source)))],createdAt:row.created_at,updatedAt:row.updated_at,
       waitingFor:this.text(row.waiting_for),result:this.text(row.result),wakeAt:row.wake_at,
       elapsedMs:Math.max(0,(TERMINAL.has(row.state)?Date.parse(row.updated_at):Date.now())-Date.parse(row.created_at))};

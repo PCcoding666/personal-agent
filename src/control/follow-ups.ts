@@ -15,6 +15,11 @@ export interface FollowUpTask {
   state: string;
   title: string;
   args?: Record<string, unknown>;
+  /** 任务是否因手机离线/暂停而降级执行；降级完成后的任务仍允许点「重试」改查实时价。 */
+  degradedFrom?: 'mobile';
+  degradedReason?: 'phoneOffline' | 'phonePaused';
+  /** 任务已产生不确定或已发出的写操作，禁止通过重试重复提交。 */
+  hasUncertainWrite?: boolean;
 }
 export interface FollowUpEnv {
   computer: boolean;
@@ -53,11 +58,16 @@ const LABEL: Record<Exclude<FollowUpPath, 'phone'>, string> = {
 };
 
 export function followUpOptions(task: FollowUpTask, instruction: string, env: FollowUpEnv): FollowUpOption[] {
-  // 只给失败、未完成的任务；被拦下的（交易、下单、越权）只能改了指令再发。
-  if (!['failed', 'incomplete'].includes(task.state)) return [];
+  if (task.hasUncertainWrite) return [];
+  const degradedDone = task.state === 'done' && task.degradedFrom === 'mobile';
+  // 只给失败、未完成或因手机离线/暂停降级完成的任务；被拦下的（交易、下单、越权）只能改了指令再发。
+  if (!['failed', 'incomplete'].includes(task.state) && !degradedDone) return [];
   if (env.followedUp || env.depth >= FOLLOW_UP_LIMIT || !instruction.trim()) return [];
   const guest = env.guest;
   if (guest && !guest.task) return [];
+  if (degradedDone) {
+    return env.mobile ? [{ path: 'retry', label: LABEL.retry }] : [];
+  }
   const args = task.args ?? {};
   const options: FollowUpOption[] = [];
   const add = (path: Exclude<FollowUpPath, 'phone'>, slower = false) => options.push({ path, label: LABEL[path], ...(slower ? { slower } : {}) });
@@ -113,7 +123,7 @@ export function followUpDecision(path: FollowUpPath, task: FollowUpTask, instruc
           if (!text.toLowerCase().includes(appName.toLowerCase())) args.privateViewOnly = true;
         }
       }
-      return { action: 'new_task', kind: task.kind, title: task.title, args, ack: '好的，按原来的方式再试一次。' };
+      return { action: 'new_task', kind: task.kind, title: task.title, args, ack: '好的，正在按当前状态重新判断执行方式并重试。' };
     }
     case 'computer':
       return { action: 'new_task', kind: 'computer_task', title: `云电脑：${short}`, args: { goal: text }, ack: '好的，改在云电脑的浏览器里查，完成后把结论和来源发给你。' };

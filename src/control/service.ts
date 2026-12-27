@@ -1,6 +1,7 @@
 // 控制服务：持有状态与权限。负责事件落库去重、过滤、订阅直通、调用 Router、
 // 按槽位派发 Worker、检查点、审批、操作记录、工作目录操作权互斥、消息发送。
-import type { InboundEvent, StoredEvent, Task, WorkerOutcome, RouterDecision } from '../core/types.ts';
+import type { InboundEvent, MobileFallback, StoredEvent, Task, TaskDegradation, WorkerOutcome, RouterDecision } from '../core/types.ts';
+import { formatDegradedFailure, formatDegradedResult, isTaskDegradation } from '../router/live-intent.ts';
 import { existsSync, readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
@@ -186,6 +187,7 @@ export class ControlService {
       trackedCases:()=>guest?[]:this.cases.list(),
       preferences:()=>guest?undefined:recordPreferenceRead(this.store.db,this.config.owner.id,this.now(),this.preferences.loadForRouter()),
       runtimeState:()=>({observedAt:this.now().toISOString(),routerModel:guest?'PA':this.config.router.model,mobileModel:guest?'PA':this.config.mobile.model||this.config.worker.model,mobileEnabled:this.config.mobile.enabled,
+        mobilePaused:this.isMobilePaused(),
         mobileVision:this.config.mobile.vision===true,
         computerEnabled:!guest&&this.config.computer.enabled,...(guest?{allowedMobileApps:guest.perms.apps}:{}),
         ...this.health.snapshotForRouter({mobileEnabled:this.config.mobile.enabled,computerEnabled:!guest&&this.config.computer.enabled,guestApps:guest?.perms.apps}),
@@ -247,19 +249,24 @@ export class ControlService {
     return new Map(this.queuedMobileTasks().map((task,index) => [task.id,index+1]));
   }
 
+  private isMobilePaused(): boolean {
+    const mobile = this.config.mobile;
+    if (!mobile.enabled || (!mobile.controlFile && !mobile.artifactsDir)) return false;
+    if (mobile.artifactsDir && existsSync(holdPath(mobile))) return true;
+    const controlPath = mobile.controlFile ?? (mobile.artifactsDir ? join(mobile.artifactsDir, '..', 'control.json') : undefined);
+    if (!controlPath) return false;
+    try {
+      return JSON.parse(readFileSync(controlPath, 'utf8')).paused === true;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code !== 'ENOENT';
+    }
+  }
+
   private mobileWaitReason(task: Task): MobileWait | undefined {
     if (!usesMobileNow(task)) return;
     if (task.wakeAt && task.wakeAt>this.now().toISOString()) return 'mobile_busy';
     if ([...this.running].some(id => id!==task.id && usesMobileNow(this.store.getTask(id)))) return 'mobile_busy';
-    const mobile=this.config.mobile;
-    if (mobile.enabled) {
-      if (existsSync(holdPath(mobile))) return 'mobile_paused';
-      try {
-        if (JSON.parse(readFileSync(mobile.controlFile??join(mobile.artifactsDir,'..','control.json'),'utf8')).paused===true) return 'mobile_paused';
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code!=='ENOENT') return 'mobile_paused';
-      }
-    }
+    if (this.isMobilePaused()) return 'mobile_paused';
     const otherWaiting=this.store.activeTasks(task.ownerId).some(other => other.id!==task.id &&
       usesMobileNow(other) && other.state==='waiting_user' &&
       (other.checkpoint as {holdMobileQueue?:boolean}|undefined)?.holdMobileQueue===true && !this.closeRevokedGuestTask(other));
@@ -618,25 +625,32 @@ export class ControlService {
     // 工作台的「重试」「换一种方式」或全双工前脑只读直通：任务已按确定性规则定好，不再经过慢模型 Router。仅认本机管理员 lab: 事件。
     // 全双工前脑拆出的独立只读任务（mobile_task / public_lookup）允许在同一事件已有其他任务时并发入队，不阻塞在慢路由上。
     const followUp = ev.kind === 'dm' && ev.source.startsWith('lab:') ? followUpPayload(ev.payload) : undefined;
-    const fastPath = !followUp && ev.kind === 'dm' && ev.source.startsWith('lab:') && !this.access.guestOfSource(ev.source)
+    const fastPath = (!followUp || followUp.reroute) && ev.kind === 'dm' && ev.source.startsWith('lab:') && !this.access.guestOfSource(ev.source)
       ? liveFastPathPayload(ev.payload)
       : undefined;
     let decision: RouterDecision;
     try {
-      const selection = ev.kind === 'dm' ? nearbySelectionDecision(this.store.db, ev, this.now(), this.weixinBinding()) : undefined;
-      decision = followUp?.decision ?? fastPath ?? selection ?? await router.decide(ev, this.tasksForEvent(ev), this.routerContext(ev));
+      const routeEv = followUp?.reroute ? { ...ev, text: followUp.instruction } : ev;
+      const selection = !followUp && ev.kind === 'dm' ? nearbySelectionDecision(this.store.db, ev, this.now(), this.weixinBinding()) : undefined;
+      decision = followUp?.decision ?? fastPath ?? selection ?? await router.decide(routeEv, followUp?.reroute ? [] : this.tasksForEvent(ev), this.routerContext(routeEv));
+      if (followUp?.reroute && decision.action === 'new_task' && !decision.ack) {
+        decision = { ...decision, ack: '正在按当前状态重新判断执行方式并重试。' };
+      }
       // 重试沿用的是当初已经核对过的报名入口，不再按这次的显示文字重新核对。
-      if (!followUp && (decision.action === 'new_task' || decision.action === 'append') && decision.args?.scenario === 'event_registration') {
+      if ((!followUp || followUp.reroute) && (decision.action === 'new_task' || decision.action === 'append') && decision.args?.scenario === 'event_registration') {
         const prevUrl = decision.action === 'append'
           ? String(((this.store.getTask(decision.taskId)?.checkpoint as any)?.args?.registrationTarget as {url?:string}|undefined)?.url ?? '')
           : '';
         const url = String((decision.args.registrationTarget as {url?:string})?.url ?? prevUrl);
-        const explicit: string[] = ev.text.match(/https:\/\/[^\s<>()\[\]，。；、！？“”【】]+/gi) ?? [];
-        if (!url || (!explicit.includes(url) && this.routerContext(ev).recentRegistrationPage?.() !== url && (!prevUrl || url !== prevUrl))) {
-          decision = { action: 'new_task', kind: 'public_lookup', title: '核对官方报名入口', args: { query: ev.text }, ack: '我先核对这次报名的官方网站。' };
+        const explicit: string[] = routeEv.text.match(/https:\/\/[^\s<>()\[\]，。；、！？“”【】]+/gi) ?? [];
+        if (!url || (!explicit.includes(url) && this.routerContext(routeEv).recentRegistrationPage?.() !== url && (!prevUrl || url !== prevUrl))) {
+          decision = { action: 'new_task', kind: 'public_lookup', title: '核对官方报名入口', args: { query: routeEv.text }, ack: '我先核对这次报名的官方网站。' };
         }
       }
-      if(routeSpan) this.trace.end(routeSpan);
+      const routeReason = decision.action === 'new_task' && decision.degradation
+        ? `degraded_from_mobile:${decision.degradation.reason}`
+        : 'ok';
+      if(routeSpan) this.trace.end(routeSpan, 'success', routeReason);
     } catch (err) {
       if(routeSpan) this.trace.end(routeSpan,'error','router_error');
       // Router 出错时事件保持 new，重启或下次恢复时会重试；同时告知用户
@@ -671,6 +685,7 @@ export class ControlService {
           this.store.updateTask(task.id,{checkpoint:{
             args:decision.args,traceId,...(reqId?{requestId:reqId}:{}),...(followUp?{followUpOf:followUp.from}:{}),
             ...(decision.mobileFallback?{mobileFallback:decision.mobileFallback}:{}),
+            ...(decision.degradation?{degradation:decision.degradation}:{}),
           }});
           this.store.enqueueForTask(task.id,ev.id);
           this.store.setEventStatus(ev.id,'delivered',task.id);
@@ -1116,16 +1131,33 @@ export class ControlService {
         if (!checkpoint.mobileBusyNotified) await this.send(task.ownerId,{type:'text',text:this.mobileQueueAck(task),taskId:task.id,requestId:task.requestId,data:quietFor(task)});
         break;
       }
-      case 'done':
+      case 'done': {
         if (o.nearbyCard && await this.finishNearbyTask(task, o.summary, o.nearbyCard)) break;
-        this.store.updateTask(task.id, { state: 'done', outcome:o.outcome, result: o.summary, checkpoint: undefined, waitingFor:undefined, wakeAt:undefined }, true);
+        const currentCp = (this.store.getTask(task.id)?.checkpoint ?? task.checkpoint) as Record<string, unknown> | undefined;
+        const degradation = isTaskDegradation(currentCp?.degradation) ? currentCp.degradation : undefined;
+        const summary = degradation ? formatDegradedResult(o.summary, degradation) : o.summary;
+        const terminalCheckpoint = degradation
+          ? {
+              degradation,
+              ...(currentCp?.mobileFallback ? { mobileFallback: currentCp.mobileFallback } : {}),
+              ...(currentCp?.followUpOf ? { followUpOf: currentCp.followUpOf } : {}),
+              ...(currentCp?.args ? { args: currentCp.args } : {}),
+            }
+          : undefined;
+        this.store.updateTask(task.id, { state: 'done', outcome:o.outcome, result: summary, checkpoint: terminalCheckpoint, waitingFor:undefined, wakeAt:undefined }, true);
         this.store.unsubscribeTask(task.id);
-        await this.send(task.ownerId, { type: 'text', text: o.summary, taskId: task.id, requestId: task.requestId, data: quietFor(task) });
+        await this.send(task.ownerId, { type: 'text', text: summary, taskId: task.id, requestId: task.requestId, data: quietFor(task) });
         break;
-      case 'failed':
-        this.store.updateTask(task.id, { state: 'failed', outcome:o.outcome, result: o.error }, true);
-        await this.send(task.ownerId, { type: 'text', text: o.traceStatus==='incomplete' ? o.error : `任务「${task.title}」失败：${o.error}`, taskId: task.id, requestId: task.requestId, data: quietFor(task) });
+      }
+      case 'failed': {
+        const currentCp = (this.store.getTask(task.id)?.checkpoint ?? task.checkpoint) as Record<string, unknown> | undefined;
+        const degradation = isTaskDegradation(currentCp?.degradation) ? currentCp.degradation : undefined;
+        const errorText = degradation ? formatDegradedFailure(o.error, degradation) : o.error;
+        this.store.updateTask(task.id, { state: 'failed', outcome:o.outcome, result: errorText }, true);
+        const outboundText = o.traceStatus==='incomplete' || degradation ? errorText : `任务「${task.title}」失败：${errorText}`;
+        await this.send(task.ownerId, { type: 'text', text: outboundText, taskId: task.id, requestId: task.requestId, data: quietFor(task) });
         break;
+      }
       case 'waiting_event':
         this.store.updateTask(task.id, { state: 'waiting_event', checkpoint: o.checkpoint, waitingFor: 'event', wakeAt: o.wakeAt }, true);
         break;
@@ -1664,11 +1696,51 @@ export class ControlService {
 }
 
 /** 工作台写进事件的重试/换路径信息；形状不对就当作普通指示交给 Router。 */
-function followUpPayload(payload: unknown): { from: string; decision: RouterDecision & { action: 'new_task' } } | undefined {
-  const f = (payload as { followUp?: { from?: unknown; decision?: any } } | undefined)?.followUp;
+function followUpPayload(payload: unknown):
+  | { from: string; decision: RouterDecision & { action: 'new_task' }; reroute?: false }
+  | { from: string; reroute: true; instruction: string; decision?: undefined }
+  | undefined {
+  const f = (payload as { followUp?: { from?: unknown; decision?: any; reroute?: unknown; instruction?: unknown } } | undefined)?.followUp;
+  if (typeof f?.from !== 'string' || !f.from.trim()) return undefined;
+  if (f.reroute === true && typeof f.instruction === 'string' && f.instruction.trim()) {
+    return { from: f.from, reroute: true, instruction: f.instruction.trim() };
+  }
   const d = f?.decision;
-  if (typeof f?.from !== 'string' || d?.action !== 'new_task' || typeof d.kind !== 'string' || typeof d.title !== 'string') return undefined;
+  if (d?.action !== 'new_task' || typeof d.kind !== 'string' || typeof d.title !== 'string') return undefined;
   return { from: f.from, decision: d };
+}
+
+function sanitizeFastMobileFallback(raw: unknown): MobileFallback | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const f = raw as { title?: unknown; args?: Record<string, unknown> };
+  if (typeof f.title !== 'string' || !f.title.trim()) return undefined;
+  const args = f.args;
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return undefined;
+  if (args.scenario !== 'generic_mobile') return undefined;
+  if (args.writeAction !== undefined || args.takeTicket === true || args.privateFormOnly === true || args.currentApp === true) return undefined;
+  if (typeof args.goal !== 'string' || !args.goal.trim()) return undefined;
+  if (typeof args.appName !== 'string' || !args.appName.trim()) return undefined;
+  if (typeof args.expectedPackage !== 'string' || !/^[a-zA-Z0-9_]+(\.[a-zA-Z0-9_]+)+$/.test(args.expectedPackage)) return undefined;
+  return {
+    title: f.title.trim().slice(0, 48),
+    args: {
+      goal: args.goal.trim(),
+      scenario: 'generic_mobile',
+      appName: args.appName.trim(),
+      expectedPackage: args.expectedPackage.trim(),
+      ...(args.visionMode === 'on_demand' ? { visionMode: 'on_demand' } : {}),
+    },
+  };
+}
+
+function sanitizeFastDegradation(raw: unknown): TaskDegradation | undefined {
+  if (!isTaskDegradation(raw)) return undefined;
+  return {
+    from: 'mobile',
+    reason: raw.reason,
+    ...(typeof raw.detail === 'string' && raw.detail.trim() ? { detail: raw.detail.trim().slice(0, 180) } : {}),
+    ...(typeof raw.appName === 'string' && raw.appName.trim() ? { appName: raw.appName.trim().slice(0, 32) } : {}),
+  };
 }
 
 /** 全双工前脑只读直通参数（仅限本机管理员 lab: 事件，跳过慢 Router，保留全部审批、队列与私密护栏）。 */
@@ -1683,11 +1755,32 @@ function liveFastPathPayload(payload: unknown): (RouterDecision & { action: 'new
   if (d.kind === 'public_lookup') {
     if (typeof args.query !== 'string' || !args.query.trim()) return undefined;
     if (looksLikePrivateIdentity(args.query)) return undefined;
+    const degradation = sanitizeFastDegradation(d.degradation);
+    const mobileFallback = degradation ? sanitizeFastMobileFallback(d.mobileFallback) : undefined;
     return {
       action: 'new_task',
       kind: 'public_lookup',
       title: d.title.trim().slice(0, 48),
       args: { query: args.query.trim() },
+      ...(mobileFallback ? { mobileFallback } : {}),
+      ...(degradation ? { degradation } : {}),
+      ...(typeof d.ack === 'string' && d.ack.trim() ? { ack: d.ack.trim() } : {}),
+    };
+  }
+
+  if (d.kind === 'computer_task') {
+    const degradation = sanitizeFastDegradation(d.degradation);
+    if (!degradation) return undefined;
+    if (typeof args.goal !== 'string' || !args.goal.trim()) return undefined;
+    if (looksLikePrivateIdentity(args.goal)) return undefined;
+    const mobileFallback = sanitizeFastMobileFallback(d.mobileFallback);
+    return {
+      action: 'new_task',
+      kind: 'computer_task',
+      title: d.title.trim().slice(0, 48),
+      args: { goal: args.goal.trim() },
+      ...(mobileFallback ? { mobileFallback } : {}),
+      degradation,
       ...(typeof d.ack === 'string' && d.ack.trim() ? { ack: d.ack.trim() } : {}),
     };
   }

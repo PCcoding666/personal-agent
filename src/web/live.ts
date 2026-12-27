@@ -2254,13 +2254,15 @@ export class LiveWorkbench {
         this.touchSession(validSid, goal);
       }
       // 方案 A：明确只读单 App 手机查询、已授权微信两阶段发信或纯公开网页查询（天气等）直接透传结构化参数，跳过慢 Router（保留完整两阶段核对、审批与私密护栏）
-      const wechatSend = this.app.config.mobile.enabled && validSid && isWeChatSendRequest(goal, explicitApp);
+      const runtime = validSid ? this.app.control.routerContext().runtimeState?.() : undefined;
+      const mobileOffline = Boolean(runtime?.phoneHealth && runtime.phoneHealth.online === false && !runtime.phoneHealth.stale);
+      const mobilePaused = Boolean(runtime?.mobilePaused);
+      const wechatSend = this.app.config.mobile.enabled && !mobileOffline && !mobilePaused && validSid && isWeChatSendRequest(goal, explicitApp);
       const fastApp = !wechatSend && this.app.config.mobile.enabled && validSid
         ? resolveFastMobileApp(goal, target, explicitApp)
         : undefined;
       const fastLookup = !wechatSend && !fastApp && validSid ? resolveFastPublicLookup(goal, target) : undefined;
       const cleanWechatGoal = stripAppTitlePrefix(goal, '微信发信');
-      const cleanFastGoal = fastApp ? stripAppTitlePrefix(goal, fastApp.name) : goal;
       const fastPayload = wechatSend
         ? {
             liveFastPath: {
@@ -2280,23 +2282,17 @@ export class LiveWorkbench {
             },
           }
         : fastApp
-        ? {
-            liveFastPath: {
-              decision: {
-                action: 'new_task',
-                kind: 'mobile_task',
-                title: `${fastApp.name}：${cleanFastGoal.replace(/\s+/g, ' ').slice(0, 26)}`,
-                args: {
-                  goal: `${cleanFastGoal}（只读查询，不预订、不下单、不付款）`,
-                  scenario: 'generic_mobile',
-                  appName: fastApp.name,
-                  expectedPackage: fastApp.pkg,
-                  visionMode: 'on_demand',
-                },
-                ack: `正在用手机${fastApp.name}直通查询（已跳过慢路由）。`,
-              },
-            },
-          }
+        ? buildFastReadOnlyPayload(goal, {
+            mobileEnabled: true,
+            mobileOnline: mobileOffline ? false : runtime?.phoneHealth?.online,
+            mobilePaused,
+            phoneOfflineReason: runtime?.phoneHealth?.reason,
+            computerEnabled: Boolean(runtime?.computerEnabled),
+            computerOnline: runtime?.computerHealth?.online,
+            preserveLabPresets: false,
+            target,
+            explicitAppName: explicitApp,
+          })
         : fastLookup
           ? {
               liveFastPath: {

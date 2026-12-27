@@ -66,6 +66,7 @@ export interface RouterContext {
     routerModel: string;
     mobileModel: string;
     mobileEnabled: boolean;
+    mobilePaused?: boolean;
     mobileVision?: boolean;
     computerEnabled?: boolean;
     allowedMobileApps?: string[];

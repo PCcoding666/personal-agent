@@ -1,7 +1,21 @@
 // 全双工工作台与 /lab 共享的 0ms 确定性只读直通路由器（纯函数，无状态）：
 // 将高确定性单 App 只读查询与公开网页查询跳过慢 Router 直通对应通道，同时严格拦截写入/私密/跨应用请求。
+import type { TaskDegradation } from '../core/types.ts';
 import { looksLikePrivateIdentity } from '../private/inbox.ts';
+import {
+  DELIVERY_QUERY_HINT_RE,
+  DINING_QUERY_HINT_RE,
+  FAST_MOBILE_UNSAFE_RE,
+  FAST_READONLY_SUFFIX_RE,
+  IMPLICIT_DINING_MOBILE_RE,
+  ROUTE_QUERY_HINT_RE,
+  STORE_LIVE_HINT_RE,
+  buildMobileFallbackFromIntent,
+  formatDegradedAck,
+  stripAppTitlePrefix,
+} from '../router/live-intent.ts';
 import { isTaskStatusQuery, isWeChatSendRequest } from './live-sidecar.ts';
+export { FAST_MOBILE_UNSAFE_RE, FAST_READONLY_SUFFIX_RE, stripAppTitlePrefix } from '../router/live-intent.ts';
 
 export const FAST_MOBILE_APPS: ReadonlyArray<readonly [RegExp, string, string]> = [
   [/美团/u, '美团', 'com.sankuai.meituan'],
@@ -21,28 +35,12 @@ export const FAST_MOBILE_APPS: ReadonlyArray<readonly [RegExp, string, string]> 
   [/\bqq\b/iu, 'QQ', 'com.tencent.mobileqq'],
   [/饿了么/u, '饿了么', 'me.ele'],
   [/盒马/u, '盒马', 'com.wudaokou.hippo'],
+  [/小象超市/u, '小象超市', 'com.meituan.retail.v.android'],
   [/拼多多/u, '拼多多', 'com.xunmeng.pinduoduo'],
   [/飞猪/u, '飞猪', 'com.taobao.trip'],
   [/去哪儿/u, '去哪儿', 'com.Qunar'],
 ];
 
-// 涉及写入、下单、订座、取号、私密填写、发消息、跨多 App 协作的任务不走直通，一律交完整 Router 处理
-export const FAST_MOBILE_UNSAFE_RE = /(?:付款|支付|下(?:一?个)?单|结算|提交订单|买单|加购|购物车|订(?:一?[个张桌间])?(?:座|位|桌|房|单)|预订|预定|预约|取号|排号|(?:取|排|拿)(?:一?[个张]|(?:\d+|[一二两三四五六七八九十]+)人?){1,2}(?:排队)?号|报名|填表|登录|注册|发(?:送)?(?:一?[个条句])?(?:消息|信息|微信|短信)|发给|发送给|评论|点赞|收藏|转发|私密|身份证|手机号|银行卡|密码|验证码|云电脑|codex|claude|dsh|代码|仓库|git)/iu;
-export const FAST_READONLY_SUFFIX_RE = /（只读查询，不预订、不下单、不付款）\s*$/u;
-
-export function stripAppTitlePrefix(text: string, appName?: string): string {
-  let out = text.trim();
-  if (appName) {
-    const escaped = appName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const re = new RegExp(`^(?:${escaped}：\\s*)+`, 'u');
-    out = out.replace(re, '');
-  }
-  return out.replace(/^(?:微信发信：|\S{2,6}地图：)\s*(?=\S{2,6}地图：)/u, '').trim();
-}
-
-const ROUTE_QUERY_HINT_RE = /(?:交通路线|最短的?路[线径]|最快的?路[线径]|怎么去|怎么走|导航去|坐地铁|打车去|公交路线|地铁和打车|地铁.{0,8}打车|打车.{0,8}地铁|交通方式|通勤|从.{0,10}(?:当前|现在).{0,4}位置.{0,4}去|(?:去|到)[^，,。！？\s]{1,18}(?:比较方便|方便吗|怎么最方便|要多久|多长时间|要多长时间|几分钟|坐什么车|怎么坐车|打车.{0,4}多少钱|坐地铁))/u;
-const DINING_QUERY_HINT_RE = /(?:餐厅|粤菜|顺德菜|川菜|湘菜|火锅|潮汕|烧烤|日料|茶餐厅|招牌菜|菜单|附近美食|评分最高)/u;
-const IMPLICIT_DINING_MOBILE_RE = /(?:附近.{0,12}(?:餐厅|菜|美食|火锅|评分)|招牌菜|差评|人均\s*\d+)/u;
 const PRESET_MOBILE_SCENARIO_RE = /(?:排队|排多久|等位|几桌|矿泉水|报名)/u;
 const SIMPLE_NEARBY_CARD_RE = /附近/u;
 const COMPLEX_DINING_FILTER_RE = /(?:评分|人均|预算|\d+\s*元|招牌菜|差评|评价|包间|停车|聚餐|[市省区县路街站店馆城湾港园场院楼](?:附近))/u;
@@ -50,32 +48,62 @@ const FAST_PUBLIC_LOOKUP_RE = /(?:天气|气温|降雨|下雨|下雪|降雪|下�
 
 export function buildFastReadOnlyPayload(
   goal: string,
-  opts: { mobileEnabled: boolean; mobileOnline?: boolean | 'unknown'; preserveLabPresets?: boolean },
+  opts: {
+    mobileEnabled: boolean;
+    mobileOnline?: boolean | 'unknown';
+    mobilePaused?: boolean;
+    phoneOfflineReason?: string;
+    computerEnabled?: boolean;
+    computerOnline?: boolean | 'unknown';
+    preserveLabPresets?: boolean;
+    target?: string;
+    explicitAppName?: string;
+  },
 ): { liveFastPath: { decision: Record<string, unknown> } } | undefined {
   const trimmed = goal.trim();
   if (!trimmed) return undefined;
-  if (opts.mobileEnabled && opts.mobileOnline !== false) {
+  const target = opts.target ?? 'auto';
+  if (opts.mobileEnabled) {
     const skipForPreset = opts.preserveLabPresets && (
       PRESET_MOBILE_SCENARIO_RE.test(trimmed)
       || (SIMPLE_NEARBY_CARD_RE.test(trimmed) && DINING_QUERY_HINT_RE.test(trimmed) && !COMPLEX_DINING_FILTER_RE.test(trimmed))
     );
-    const fastApp = !skipForPreset ? resolveFastMobileApp(trimmed, 'auto') : undefined;
+    const fastApp = !skipForPreset ? resolveFastMobileApp(trimmed, target, opts.explicitAppName) : undefined;
     if (fastApp) {
-      const cleanFastGoal = stripAppTitlePrefix(trimmed, fastApp.name);
+      const mobileFallback = buildMobileFallbackFromIntent(trimmed, { appName: fastApp.name, expectedPackage: fastApp.pkg });
+      const phoneUnavailable = opts.mobileOnline === false || opts.mobilePaused === true;
+      if (!phoneUnavailable) {
+        return {
+          liveFastPath: {
+            decision: {
+              action: 'new_task',
+              kind: 'mobile_task',
+              title: mobileFallback.title,
+              args: mobileFallback.args,
+              ack: `正在用手机${fastApp.name}直通查询（已跳过慢路由）。`,
+            },
+          },
+        };
+      }
+      const degradation: TaskDegradation = {
+        from: 'mobile',
+        reason: opts.mobilePaused ? 'phonePaused' : 'phoneOffline',
+        ...(opts.phoneOfflineReason ? { detail: opts.phoneOfflineReason } : {}),
+        appName: fastApp.name,
+      };
+      const short = trimmed.replace(/\s+/g, ' ').slice(0, 24);
+      const useComputer = Boolean(opts.computerEnabled && opts.computerOnline !== false);
+      const targetKind = useComputer ? 'computer_task' : 'public_lookup';
       return {
         liveFastPath: {
           decision: {
             action: 'new_task',
-            kind: 'mobile_task',
-            title: `${fastApp.name}：${cleanFastGoal.replace(/\s+/g, ' ').slice(0, 26)}`,
-            args: {
-              goal: `${cleanFastGoal}${FAST_READONLY_SUFFIX_RE.test(cleanFastGoal) ? '' : '（只读查询，不预订、不下单、不付款）'}`,
-              scenario: 'generic_mobile',
-              appName: fastApp.name,
-              expectedPackage: fastApp.pkg,
-              visionMode: 'on_demand',
-            },
-            ack: `正在用手机${fastApp.name}直通查询（已跳过慢路由）。`,
+            kind: targetKind,
+            title: useComputer ? `云电脑：${short}` : `查询：${short}`,
+            args: useComputer ? { goal: trimmed } : { query: trimmed },
+            mobileFallback,
+            degradation,
+            ack: formatDegradedAck(degradation, targetKind),
           },
         },
       };
@@ -108,8 +136,9 @@ export function resolveFastMobileApp(goal: string, target: string, explicitAppNa
   const hits = FAST_MOBILE_APPS.filter(([re]) => re.test(goal));
   if (hits.length === 1) return { name: hits[0][1], pkg: hits[0][2] };
   if (hits.length > 1) return undefined;
-  // 未显式说 App 名时，高确定性单 App 场景（交通/通勤对比 → 高德地图，附近餐厅/招牌菜/差评 → 美团）直接走直通
+  // 未显式说 App 名时，高确定性单 App 场景（交通/打车实时价 → 高德地图，外卖/闪购实时价、附近餐厅/招牌菜/差评 → 美团）直接走直通
   if (ROUTE_QUERY_HINT_RE.test(goal)) return { name: '高德地图', pkg: 'com.autonavi.minimap' };
+  if (DELIVERY_QUERY_HINT_RE.test(goal)) return { name: '美团', pkg: 'com.sankuai.meituan' };
   if (DINING_QUERY_HINT_RE.test(goal) && (target === 'mobile' || IMPLICIT_DINING_MOBILE_RE.test(goal))) {
     return { name: '美团', pkg: 'com.sankuai.meituan' };
   }
@@ -120,7 +149,7 @@ export function resolveFastPublicLookup(goal: string, target: string): { query: 
   if (target === 'mobile' || target === 'computer' || target === 'harness') return undefined;
   if (FAST_MOBILE_UNSAFE_RE.test(goal.replace(/\s+/gu, '')) || isTaskStatusQuery(goal) || looksLikePrivateIdentity(goal)) return undefined;
   if (FAST_MOBILE_APPS.some(([re]) => re.test(goal))) return undefined;
-  if (ROUTE_QUERY_HINT_RE.test(goal) || DINING_QUERY_HINT_RE.test(goal)) return undefined;
+  if (ROUTE_QUERY_HINT_RE.test(goal) || DELIVERY_QUERY_HINT_RE.test(goal) || DINING_QUERY_HINT_RE.test(goal) || STORE_LIVE_HINT_RE.test(goal)) return undefined;
   if (!FAST_PUBLIC_LOOKUP_RE.test(goal)) return undefined;
   const query = goal.replace(/\s+/g, ' ').trim();
   if (!query) return undefined;

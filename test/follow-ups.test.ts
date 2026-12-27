@@ -244,29 +244,47 @@ test('手机自动降级后每次重试都实测，离线保留原卡，恢复�
   }finally{await f.close();}
 });
 
-test('旧卡片沿连续重试追溯首条自动降级回执，不能凭查询文案猜测手机任务',async t=>{
+test('旧公开检索卡片点重试按最新规则重新选路：实时类改走手机，普通公开知识不误探测手机',async t=>{
   const f=await fixture();try{
     const {app}=f;
     const {s,first,retry}=await offlineNearby(f);
+    // 模拟修复前旧卡片：既没有 mobileFallback 也没有降级回执
     const cp=app.store.getTask(first)!.checkpoint as any;
     delete cp.mobileFallback;
+    delete cp.degradation;
     app.store.updateTask(first,{checkpoint:cp});
     const ack=app.store.db.prepare("SELECT id,body FROM messages WHERE json_extract(body,'$.taskId')=? ORDER BY id LIMIT 1").get(first) as any;
-    const setAck=(value:string)=>app.store.db.prepare('UPDATE messages SET body=? WHERE id=?').run(value,ack.id);
-    setAck(JSON.stringify({...JSON.parse(ack.body),text:'直接查公开资料。'}));
-    const probe=t.mock.method(app.control.health,'refreshForRetry',async()=>undefined);
+    app.store.db.prepare('UPDATE messages SET body=? WHERE id=?').run(JSON.stringify({...JSON.parse(ack.body),text:'直接查公开资料。'}),ack.id);
+    let online=false;
+    const probe=t.mock.method(app.control.health,'refreshForRetry',async()=>online?undefined:'Portal 仍离线');
+    // 手机仍离线时：拒绝静默跑旧公开检索，明确提示离线
+    const offlineResp=await retry(first);
+    assert.equal(offlineResp.status,409);
+    assert.match(offlineResp.body.error,/手机当前仍未连接/);
+    assert.equal(probe.mock.callCount(),1);
+    // 手机恢复在线后：旧卡片重新选路到美团手机任务，且回执不再说「按原来的方式再试一次」
+    online=true;
     assert.equal((await retry(first)).status,202);
     await app.control.idle();
     const [,second]=await f.tasksOf(s);
-    assert.equal(app.store.getTask(second)!.kind,'public_lookup');
-    assert.equal(probe.mock.callCount(),0);
-    setAck(ack.body); // 重建修复前已经连续失败两次的旧对话
-    assert.equal((await retry(second)).status,202);
+    assert.equal(app.store.getTask(second)!.kind,'mobile_task');
+    assert.equal((app.store.getTask(second)!.checkpoint as any).args.nearbyQuery,'粤菜');
+    assert.equal((app.store.getTask(second)!.checkpoint as any).followUpOf,first);
+    assert.equal(probe.mock.callCount(),2);
+    const msgs=(await f.call(`/api/lab/sessions/${s}`)).body.messages as any[];
+    assert.ok(!msgs.some(m=>String(m.text||'').includes('按原来的方式再试一次')));
+
+    // 普通公开知识查询（非实时移动端诉求）重试时保持 public_lookup，不误探测手机
+    const s2=(await f.call('/api/lab/sessions',{data:{}})).body.id;
+    assert.equal((await f.call(`/api/lab/sessions/${s2}/chat`,{data:{text:'帮我查一下今年AI大会的官网票价',clientId:'pub-only-01'}})).status,202);
     await app.control.idle();
-    const [,,third]=await f.tasksOf(s);
-    assert.equal(app.store.getTask(third)!.kind,'mobile_task');
-    assert.equal((app.store.getTask(third)!.checkpoint as any).args.nearbyQuery,'粤菜');
-    assert.equal(probe.mock.callCount(),1);
+    const [pubFirst]=await f.tasksOf(s2);
+    assert.equal(app.store.getTask(pubFirst)!.kind,'public_lookup');
+    assert.equal((await f.call(`/api/lab/sessions/${s2}/followup`,{data:{taskId:pubFirst,path:'retry'}})).status,202);
+    await f.app.control.idle();
+    const [,pubSecond]=await f.tasksOf(s2);
+    assert.equal(app.store.getTask(pubSecond)!.kind,'public_lookup');
+    assert.equal(probe.mock.callCount(),2);
   }finally{await f.close();}
 });
 
