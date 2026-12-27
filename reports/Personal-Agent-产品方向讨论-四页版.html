@@ -31,12 +31,28 @@ figure{height:810px;overflow:hidden}figure img{display:block;height:100%;width:1
 .last .agreed{margin-top:34px;max-width:1210px;font-size:29px}.last h3{color:var(--green);font-weight:600;font-size:25px;letter-spacing:0}
 .debate{margin-top:55px}.deb{display:grid;grid-template-columns:186px auto;align-items:center;gap:26px;min-height:78px;border-bottom:1px solid var(--line)}
 .deb h4{font-size:25px}.deb p{font-size:25px}.last .final{font-size:33px;line-height:1.4;margin-top:48px;color:var(--lime);font-weight:600}
+.call10010 h2{font-size:47px}
+.kpis{display:grid;grid-template-columns:repeat(6,1fr);margin-top:18px;background:var(--dark);color:#fafffa;padding:14px 22px;gap:14px}
+.kpis>div{border-left:1px solid #356357;padding-left:15px}.kpis>div:first-child{border-left:0;padding-left:0}
+.kpis b{display:block;font-size:25px;line-height:1.15;color:var(--lime);font-weight:650}.kpis span{display:block;font-size:15px;color:#cde4da;margin-top:4px;line-height:1.3}
+.threecol{display:grid;grid-template-columns:1fr 1fr 1.24fr;gap:24px;margin-top:20px}
+.card{background:#eef5f0;border-top:3px solid var(--green);padding:18px 20px 20px;display:flex;flex-direction:column}
+.card.hi{background:#e7f3de;border-top-color:var(--dark)}
+.card small{font-size:16px;font-weight:650;color:var(--green);letter-spacing:.02em}
+.card h3{font-size:23px;margin:5px 0 9px;color:var(--ink)}
+.card p{font-size:18px;line-height:1.58;color:var(--text)}
+.card ul{list-style:none;margin:10px 0 0;padding:10px 0 0;border-top:1px solid #c0d4c7;display:grid;gap:6px}
+.card li{font-size:16px;line-height:1.45;color:var(--ink);display:flex;gap:10px;align-items:baseline}
+.card li b{font-size:15px;color:var(--green);min-width:74px;flex:none}
+.thesis{margin-top:20px;padding:14px 20px;background:#eef5f0;border-left:4px solid var(--green);font-size:20.5px;line-height:1.55;color:var(--ink);font-weight:550}
+.thesis strong{color:var(--green)}
 nav{height:var(--nav);background:white;display:grid;align-items:center;grid-template-columns:1fr auto 1fr;padding:0 22px;font-size:15px}nav>div{display:flex;align-items:center;gap:15px}nav>div:last-child{justify-content:end}nav button{padding:7px 11px;border:0;background:none;font:inherit;cursor:pointer;color:var(--ink)}button:hover{background:#e6f2e9}button:disabled{opacity:.3;cursor:default}
 #prev,#next{font-size:23px}#page{min-width:44px;text-align:center}:fullscreen{--nav:0px}:fullscreen nav{display:none}
 @media screen and (max-width:800px) and (orientation:portrait){
 main{display:block;overflow:auto}#paper{width:auto;height:auto;transform:none!important}
 section{width:100%;height:auto;min-height:calc(100dvh - var(--nav));padding:0 6vw 20px;overflow:visible}.cover{padding:0}.front,.twocol,.charts,.row,.deb{display:block}.intro{padding:29px 6vw 25px}h1{margin-top:34px;font-size:26px}h1 span{font-size:43px}.intro p,.intro h3{margin-top:20px;font-size:18px}.intro h3{font-size:22px}.intro>div,time{font-size:14px}time{margin-top:32px}figure{height:72vw}header{font-size:14px;height:70px}h2{font-size:28px;text-wrap:balance}.suites,.tests,.examples,.charts,.debate,.last .agreed{margin-top:26px}.suites h3 strong{font-size:38px}.suites h3,.chart h3,.examples h3,.last h3{font-size:20px}.suites>div+div,.examples>div+div,.charts>div+div{margin-top:23px}.suites p,.row p,.examples p,.deb p,.last .agreed,.lead{font-size:17px;line-height:1.54;margin-top:8px}
 .row,.deb{padding:14px 0;min-height:0}.row h3,.deb h4{font-size:17px}.ask,.last .final{font-size:21px;line-height:1.55;margin-top:24px}.chart h3{margin-bottom:12px}.bar{grid-template-columns:77px 1fr 57px;font-size:15px;gap:8px;margin:9px 0}.bar b{font-size:19px}.bar small{font-size:13px}.bar label{height:22px}.examples{padding-top:21px}footer{position:static;font-size:12px;align-items:end;margin-top:28px}footer b{font-size:13px}
+.call10010 h2{font-size:26px}.kpis{grid-template-columns:repeat(2,1fr);padding:12px 14px;gap:10px}.kpis>div{border-left:0;padding-left:0;border-top:1px solid #356357;padding-top:8px}.kpis>div:nth-child(-n+2){border-top:0;padding-top:0}.kpis b{font-size:20px}.kpis span{font-size:12.5px}.threecol{grid-template-columns:1fr;gap:14px}.card{padding:15px 16px}.card h3{font-size:19px}.card p,.card li{font-size:15.5px;line-height:1.55}.thesis{font-size:16.5px;padding:12px 14px}
 }
 @media screen and (max-width:780px){nav{display:flex;justify-content:space-between;padding:0 9px;font-size:14px}nav>div{gap:4px}nav>span,#print{display:none}}
 @media screen and (max-height:510px) and (orientation:landscape){:root{--nav:40px}nav button{padding:0 8px}}
@@ -64,7 +80,7 @@ section{width:100%;height:auto;min-height:calc(100dvh - var(--nav));padding:0 6v
 <div class="row"><h3>换执行环境</h3><p>同版自研框架、同一模型，主屏通过 <b>31/39</b>，后台虚拟屏通过 <b>34/40</b>。</p></div>
 </div>
 <p class="ask">衡量 PA 的能力，需要一起看模型、执行框架和运行环境。</p>
-<footer><span>以上对照均来自 11 月至 12 月的真机实验。主屏有 1 题未能评分。各轮配置有差异，无法单独归因。</span><b>02 / 04</b></footer>
+<footer><span>以上对照均来自 11 月至 12 月的真机实验。主屏有 1 题未能评分。各轮配置有差异，无法单独归因。</span><b>02 / 05</b></footer>
 </section>
 <section><header><span>产品问题与实践</span><span>Personal Agent</span></header>
 <h2>用户会等结果，还是交代完就离开？</h2>
@@ -82,7 +98,25 @@ section{width:100%;height:auto;min-height:calc(100dvh - var(--nav));padding:0 6v
 <div><h3>本地原型尝试实时交互</h3><p>语音助手马上接话，电脑在后台操作手机。现场查路线时，助手返回了部分地铁信息，没能给出打车结果。</p></div>
 <div><h3>云端原型尝试异步委托</h3><p>用户从网页交代任务，云端保留会话，按需调用云电脑或远程手机，让任务在用户离开后继续执行。</p></div>
 </div>
-<footer><span>图中两轮均为本地自研框架、Qwen4-Max 和虚拟屏。代码、步数策略与裁判不同。90 秒仅作参照，只计手机执行耗时。</span><b>03 / 04</b></footer>
+<footer><span>图中两轮均为本地自研框架、Qwen4-Max 和虚拟屏。代码、步数策略与裁判不同。90 秒仅作参照，只计手机执行耗时。</span><b>03 / 05</b></footer>
+</section>
+<section class="call10010"><header><span>真实语音实证</span><span>Personal Agent</span></header>
+<h2>10010 真实通话：不越权，也不空手挂断</h2>
+<div class="kpis">
+<div><b>381 秒</b><span>全程 6 分 21 秒实测</span></div>
+<div><b>10 次</b><span>实时语音自然打断</span></div>
+<div><b>61 条</b><span>双声道清晰转写</span></div>
+<div><b>197s 按 5</b><span>晚间分流自主转人工</span></div>
+<div><b>263.8 秒</b><span>穿过 4 分钟导航接通</span></div>
+<div><b>48h 工单</b><span>专员回电核实违约金</span></div>
+</div>
+<div class="threecol">
+<div class="card"><small>01 · 拨号前立契约</small><h3>先定红线，再强制审批</h3><p>工作台先弹出强制人工审批卡，明确写死目标（取消某地融合宽带，69 元降至 ≤39 元纯手机套餐）与授权红线：仅确认零违约金、无新增合约且月租 ≤39 元时同意；遇验证码、服务密码、违约金或超界条件立即停办。机主同意后才拨出。</p></div>
+<div class="card"><small>02 · 免线免蓝牙 + 可观测</small><h3>手机静默接管，过程全程可见</h3><p>手机免插电脑、免配对蓝牙，单 APK 在后台静默接管双向语音；电脑工作台实时滚动通话计时、双边脱敏字幕与按键动作，随时一键挂断，消除“后台黑盒”。</p></div>
+<div class="card hi"><small>03 · 多轮对抗与次优闭环</small><h3>顶住挽留，拿回可落地工单</h3><p>面对真人客服“宽带优惠建议保留”挽留不被带偏，两次追问违约金红线；识别销户与免违约金超出普通坐席权限后，既不越权拍板，也不空手挂断。</p><ul><li><b>197.0s</b><span>晚间紧急分流不早挂，自主按 5 转人工</span></li><li><b>302–325s</b><span>两次追问违约金与隐性费用，守住红线</span></li><li><b>359.4s</b><span>锁定 48 小时专员回电工单，礼貌挂断归档</span></li></ul></div>
+</div>
+<p class="thesis"><strong>产品与架构判断：</strong>真实世界里大量高频事务受限于机构权限和实名核验，好的 Personal Agent 不是假装能一口气全自动办完，而是能在严格护栏内替人打穿前 90% 耗心力的脏活（过导航、等转接、顶挽留、挖条款），直接把<strong>「工单已建、专员回电」的最后一公里可决策结果</strong>交回给人。</p>
+<footer><span>基于 12 月 27 日中国联通 10010 真实公网通话实证（双声道录音与转写已归档），地址、余额及个人信息已彻底脱敏。</span><b>04 / 05</b></footer>
 </section>
 <section class="dark last"><header><span>共识与分歧</span><span>Personal Agent</span></header>
 <h2>我们认同 PA 应该优先维护用户利益</h2>
@@ -93,21 +127,21 @@ section{width:100%;height:auto;min-height:calc(100dvh - var(--nav));padding:0 6v
 <div class="deb"><h4>交付方式</h4><p>优先开放执行框架，让用户自选模型并按用量付费，还是先提供托管服务？</p></div>
 </div>
 <p class="final">下一阶段，我们优先做好哪类委托？资源先投在哪里？</p>
-<footer><span>与管理层讨论产品方向和投入重点</span><b>04 / 04</b></footer>
+<footer><span>与管理层讨论产品方向和投入重点</span><b>05 / 05</b></footer>
 </section>
 </div></main>
-<nav aria-label="翻页"><span>Personal Agent 评测与产品方向</span><div><button id="prev" aria-label="上一页">←</button><span id="page" aria-live="polite">1 / 4</span><button id="next" aria-label="下一页">→</button></div><div><button id="print">打印</button><button id="full">全屏</button></div></nav>
+<nav aria-label="翻页"><span>Personal Agent 评测与产品方向</span><div><button id="prev" aria-label="上一页">←</button><span id="page" aria-live="polite">1 / 5</span><button id="next" aria-label="下一页">→</button></div><div><button id="print">打印</button><button id="full">全屏</button></div></nav>
 <script>
 const q=s=>document.querySelector(s),pages=[...document.querySelectorAll('section')],m=q('main');let n=0;
 function fit(){q('#paper').style.transform='scale('+Math.min(m.clientWidth/1440,m.clientHeight/810)+')'}
-function go(i){n=Math.max(0,Math.min(pages.length-1,i));pages.forEach((p,k)=>p.classList.toggle('on',n===k));q('#page').textContent=(n+1)+' / 4';q('#prev').disabled=n===0;q('#next').disabled=n===pages.length-1;m.scrollTop=0}
+function go(i){n=Math.max(0,Math.min(pages.length-1,i));pages.forEach((p,k)=>p.classList.toggle('on',n===k));q('#page').textContent=(n+1)+' / '+pages.length;q('#prev').disabled=n===0;q('#next').disabled=n===pages.length-1;m.scrollTop=0}
 q('#prev').onclick=()=>go(n-1);q('#next').onclick=()=>go(n+1);q('#print').onclick=()=>print();
 function full(){if(document.fullscreenElement)document.exitFullscreen();else document.documentElement.requestFullscreen?.().catch(()=>{})}
 q('#full').onclick=full;if(!document.fullscreenEnabled)q('#full').hidden=true;
 addEventListener('keydown',e=>{if(e.ctrlKey||e.metaKey||e.altKey)return;if(e.key===' '&&e.target instanceof HTMLButtonElement)return;
 if(['ArrowRight','ArrowDown','PageDown',' '].includes(e.key)){e.preventDefault();go(n+1)}
 if(['ArrowLeft','ArrowUp','PageUp'].includes(e.key)){e.preventDefault();go(n-1)}
-if(e.key==='Home')go(0);if(e.key==='End')go(3);if(e.key==='f')full()});
+if(e.key==='Home')go(0);if(e.key==='End')go(pages.length-1);if(e.key==='f')full()});
 let x=0,y=0;m.addEventListener('touchstart',e=>{x=e.touches[0].clientX;y=e.touches[0].clientY},{passive:true});
 m.addEventListener('touchend',e=>{let dx=e.changedTouches[0].clientX-x,dy=e.changedTouches[0].clientY-y;if(Math.abs(dx)>55&&Math.abs(dx)>Math.abs(dy)*1.5)go(n+(dx<0?1:-1))},{passive:true});
 m.onclick=e=>{if(document.fullscreenElement&&!window.getSelection().toString())go(n+(e.clientX<innerWidth*.32?-1:1))};
