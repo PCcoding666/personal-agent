@@ -26,6 +26,7 @@ import {
   type VisualEvidenceItem,
 } from './mobile-evidence.ts';
 import { isTaskStatusQuery, isSendStatusQuery, isWeChatSendRequest, isLookupReply, isResumeConfirmation, isApprovalConfirmation, looksLikeTaskRefinement, LiveSidecarRouter, type SidecarDecision, type SidecarDraft } from './live-sidecar.ts';
+import { detectRealtimeMobileIntent } from '../router/live-intent.ts';
 import {
   ACTION_INTENT_RE,
   FAST_READONLY_SUFFIX_RE,
@@ -2254,14 +2255,21 @@ export class LiveWorkbench {
         this.touchSession(validSid, goal);
       }
       // 方案 A：明确只读单 App 手机查询、已授权微信两阶段发信或纯公开网页查询（天气等）直接透传结构化参数，跳过慢 Router（保留完整两阶段核对、审批与私密护栏）
-      const runtime = validSid ? this.app.control.routerContext().runtimeState?.() : undefined;
-      const mobileOffline = Boolean(runtime?.phoneHealth && runtime.phoneHealth.online === false && !runtime.phoneHealth.stale);
-      const mobilePaused = Boolean(runtime?.mobilePaused);
-      const wechatSend = this.app.config.mobile.enabled && !mobileOffline && !mobilePaused && validSid && isWeChatSendRequest(goal, explicitApp);
-      const fastApp = !wechatSend && this.app.config.mobile.enabled && validSid
+      const initialWechat = this.app.config.mobile.enabled && validSid && isWeChatSendRequest(goal, explicitApp);
+      const initialFastApp = !initialWechat && this.app.config.mobile.enabled && validSid
         ? resolveFastMobileApp(goal, target, explicitApp)
         : undefined;
-      const fastLookup = !wechatSend && !fastApp && validSid ? resolveFastPublicLookup(goal, target) : undefined;
+      const preRuntime = validSid ? this.app.control.routerContext().runtimeState?.() : undefined;
+      if (this.app.config.mobile.enabled && this.app.config.mobile.device && validSid && !preRuntime?.mobilePaused
+        && (initialWechat || initialFastApp || detectRealtimeMobileIntent(goal))) {
+        await this.app.control.health.ensureFreshForLiveIntent(this.app.config.mobile);
+      }
+      const runtime = validSid ? this.app.control.routerContext().runtimeState?.() : undefined;
+      const mobileOffline = Boolean(runtime?.phoneHealth && runtime.phoneHealth.online === false);
+      const mobilePaused = Boolean(runtime?.mobilePaused);
+      const wechatSend = initialWechat && !mobileOffline && !mobilePaused;
+      const fastApp = !wechatSend && !initialWechat ? initialFastApp : undefined;
+      const fastLookup = !wechatSend && !initialWechat && !fastApp && validSid ? resolveFastPublicLookup(goal, target) : undefined;
       const cleanWechatGoal = stripAppTitlePrefix(goal, '微信发信');
       const fastPayload = wechatSend
         ? {

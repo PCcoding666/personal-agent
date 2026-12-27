@@ -8,8 +8,13 @@ export const FAST_MOBILE_UNSAFE_RE =
 
 export const FAST_READONLY_SUFFIX_RE = /（只读查询，不预订、不下单、不付款）\s*$/u;
 
-export const ROUTE_QUERY_HINT_RE =
-  /(?:交通路线|最短的?路[线径]|最快的?路[线径]|怎么去|怎么走|导航去|坐地铁|打车去|公交路线|地铁和打车|地铁.{0,8}打车|打车.{0,8}地铁|交通方式|通勤|从.{0,10}(?:当前|现在).{0,4}位置.{0,4}去|(?:去|到)[^，,。！？\s]{1,18}(?:比较方便|方便吗|怎么最方便|要多久|多长时间|要多长时间|几分钟|坐什么车|怎么坐车|(?:打车|网约车|滴滴|快车|专车|出租车).{0,6}(?:多少钱|大概多少|什么价|费用|车费|要多少)|坐地铁)|(?:打车|网约车|滴滴|快车|专车|出租车)(?:去|到)[^，,。！？\s]{1,18}.{0,8}(?:多少钱|大概多少|什么价|费用|车费|贵不贵|要多少))/u;
+const TAXI_WORD = '(?:打(?:个|辆)?车|打的|叫(?:个|辆)?车|网约车|滴滴|快车|专车|出租车)';
+const PRICE_ASK = '(?:多少钱|大概多少|什么价|价格|价钱|费用|车费|贵不贵|几块钱|要多少|要花多少|卖多少)';
+
+export const ROUTE_QUERY_HINT_RE = new RegExp(
+  `(?:交通路线|最短的?路[线径]|最快的?路[线径]|怎么去|怎么走|导航去|坐地铁|${TAXI_WORD}去|公交路线|地铁和打车|地铁.{0,8}打车|打车.{0,8}地铁|交通方式|通勤|从.{0,10}(?:当前|现在).{0,4}位置.{0,4}去|(?:去|到)[^，,。！？\\s]{1,18}(?:比较方便|方便吗|怎么最方便|要多久|多长时间|要多长时间|几分钟|坐什么车|怎么坐车|${TAXI_WORD}.{0,6}${PRICE_ASK}|坐地铁)|${TAXI_WORD}(?:去|到)[^，,。！？\\s]{1,18}.{0,10}${PRICE_ASK})`,
+  'u',
+);
 
 export const DINING_QUERY_HINT_RE =
   /(?:餐厅|粤菜|顺德菜|川菜|湘菜|火锅|潮汕|烧烤|日料|茶餐厅|招牌菜|菜单|附近美食|评分最高)/u;
@@ -17,8 +22,10 @@ export const DINING_QUERY_HINT_RE =
 export const IMPLICIT_DINING_MOBILE_RE =
   /(?:附近.{0,12}(?:餐厅|菜|美食|火锅|评分)|招牌菜|差评|人均\s*\d+)/u;
 
-export const DELIVERY_QUERY_HINT_RE =
-  /(?:(?:外卖|闪购|跑腿|配送费|起送价|满减).{0,16}(?:多少钱|大概多少|什么价|价格|价钱|费用|贵不贵|便宜|对比|比价)|(?:点|买|叫).{0,14}外卖.{0,12}(?:多少钱|大概多少|什么价|价格|费用|贵不贵)|(?:多少钱|大概多少|什么价).{0,8}(?:外卖|配送费|闪购))/u;
+export const DELIVERY_QUERY_HINT_RE = new RegExp(
+  `(?:(?:外卖|闪购|跑腿|配送费|起送价|满减).{0,16}(?:${PRICE_ASK}|便宜|对比|比价)|(?:点|买|叫).{0,14}外卖.{0,12}${PRICE_ASK}|${PRICE_ASK}.{0,8}(?:外卖|配送费|闪购)|(?:点|买|叫)(?:一?[杯份碗个单])?[^，,。！？\\s]{0,10}(?:奶茶|咖啡|喜茶|霸王茶姬|瑞幸|星巴克|蜜雪冰城|奈雪|一点点|茶百道|古茗|麦当劳|肯德基|汉堡王|必胜客|塔斯汀|炸鸡|麻辣烫|夜宵).{0,10}${PRICE_ASK}|(?:盒马|小象超市|叮咚买菜|美团买菜|美团闪购|美团外卖|饿了么).{0,18}(?:${PRICE_ASK}|有货吗|还有货|多久送到|配送))`,
+  'u',
+);
 
 export const STORE_LIVE_HINT_RE =
   /(?:(?:排队|排多久|等位|几桌|叫号|现在排)|(?:到店价|门店(?:实时)?价|店里(?:现在)?(?:多少钱|什么价)|团购(?:多少钱|大概多少|什么价|价))|(?:附近.{0,12}(?:餐厅|菜|美食|火锅|烧烤|日料|早茶|茶餐厅|评分)|招牌菜|差评|人均\s*\d+))/u;
@@ -45,7 +52,7 @@ export function stripAppTitlePrefix(text: string, appName?: string): string {
   return out.replace(/^(?:微信发信：|\S{2,6}地图：)\s*(?=\S{2,6}地图：)/u, '').trim();
 }
 
-/** 识别打车/出行实时价、外卖/闪购实时价、到店排队/门店实时价/附近餐厅等强实时移动端诉求。 */
+/** 识别打车/出行实时价、外卖/闪购/即时零售实时价、到店排队/门店实时价/附近餐厅等强实时移动端诉求。 */
 export function detectRealtimeMobileIntent(text: string): RealtimeMobileIntent | undefined {
   const trimmed = text.trim();
   if (!trimmed) return undefined;
@@ -68,6 +75,9 @@ export function detectRealtimeMobileIntent(text: string): RealtimeMobileIntent |
     }
     if (/小象超市/u.test(trimmed) && !/美团|饿了么/u.test(trimmed)) {
       return { category: 'delivery_price', appName: '小象超市', expectedPackage: 'com.meituan.retail.v.android' };
+    }
+    if (/叮咚买菜/u.test(trimmed) && !/美团|饿了么/u.test(trimmed)) {
+      return { category: 'delivery_price', appName: '叮咚买菜', expectedPackage: 'com.yaya.zone' };
     }
     return { category: 'delivery_price', appName: '美团', expectedPackage: 'com.sankuai.meituan' };
   }
@@ -104,6 +114,9 @@ export function isTaskDegradation(value: unknown): value is TaskDegradation {
   if (v.reason !== 'phoneOffline' && v.reason !== 'phonePaused') return false;
   if (v.detail !== undefined && typeof v.detail !== 'string') return false;
   if (v.appName !== undefined && typeof v.appName !== 'string') return false;
+  if (v.category !== undefined && !['ride_price', 'delivery_price', 'store_live'].includes(String(v.category))) return false;
+  if (v.targetKind !== undefined && !['public_lookup', 'computer_task'].includes(String(v.targetKind))) return false;
+  if (v.channel !== undefined && !['lab', 'external'].includes(String(v.channel))) return false;
   return true;
 }
 
@@ -112,29 +125,46 @@ function appMention(appName?: string): string {
   return clean ? `「${clean}」` : ' App ';
 }
 
+function wordingFor(degradation: TaskDegradation) {
+  const isStoreLive = degradation.category === 'store_live';
+  const isComputer = degradation.targetKind === 'computer_task';
+  const isExternal = degradation.channel === 'external';
+  const capability = isStoreLive ? '查询当前排队或门店实时状态' : '查询实时价格';
+  const sourceLabel = isComputer
+    ? '云电脑浏览器参考结果'
+    : (isStoreLive ? '公开网页参考信息' : '公开网页参考估算');
+  const notLive = isStoreLive ? '并非当前实时排队或门店状态' : '并非实时报价';
+  const retryGoal = isStoreLive ? '改查实时状态' : '改查实时价';
+  const retryAction = isExternal
+    ? (degradation.reason === 'phonePaused' ? `恢复手机后重新发我一次即可${retryGoal}` : `连上手机后重新发我一次即可${retryGoal}`)
+    : (degradation.reason === 'phonePaused' ? `恢复手机后点「重试」可${retryGoal}` : `连上手机后点「重试」可${retryGoal}`);
+  return { capability, sourceLabel, notLive, retryAction };
+}
+
 export function formatDegradedAck(
   degradation: TaskDegradation,
   targetKind: 'public_lookup' | 'computer_task',
 ): string {
   const app = appMention(degradation.appName);
+  const { capability } = wordingFor({ ...degradation, targetKind });
   const channelText = targetKind === 'computer_task'
     ? '已为你改用云电脑浏览器查询。'
     : '先为你改用公开网页检索。';
   if (degradation.reason === 'phonePaused') {
-    return `手机当前不可用（手机任务已暂停），无法打开${app}查询实时价格，${channelText}`;
+    return `手机当前不可用（手机任务已暂停），无法打开${app}${capability}，${channelText}`;
   }
   const detail = degradation.detail?.trim();
   const reasonText = detail ? `未连接/不在线，${detail}` : '未连接/不在线';
-  return `手机当前不可用（${reasonText}），无法打开${app}查询实时价格，${channelText}`;
+  return `手机当前不可用（${reasonText}），无法打开${app}${capability}，${channelText}`;
 }
 
 export function formatDegradedResult(summary: string, degradation: TaskDegradation): string {
   const trimmed = summary.trim();
   if (/^(?:手机离线|手机当前(?:已暂停|未连接|不可用))/.test(trimmed)) return trimmed;
   const app = appMention(degradation.appName);
-  const prefix = degradation.reason === 'phonePaused'
-    ? `手机当前已暂停，无法打开${app}查询实时价格。以下仅为公开网页参考估算，并非实时报价；恢复手机后点「重试」可改查实时价。`
-    : `手机离线，无法打开${app}查询实时价格。以下仅为公开网页参考估算，并非实时报价；连上手机后点「重试」可改查实时价。`;
+  const { capability, sourceLabel, notLive, retryAction } = wordingFor(degradation);
+  const lead = degradation.reason === 'phonePaused' ? '手机当前已暂停' : '手机离线';
+  const prefix = `${lead}，无法打开${app}${capability}。以下仅为${sourceLabel}，${notLive}；${retryAction}。`;
   return trimmed ? `${prefix}\n\n${trimmed}` : prefix;
 }
 
@@ -142,9 +172,8 @@ export function formatDegradedFailure(error: string, degradation: TaskDegradatio
   const trimmed = error.trim();
   if (/^(?:手机离线|手机当前(?:已暂停|未连接|不可用))/.test(trimmed)) return trimmed;
   const app = appMention(degradation.appName);
+  const { capability, sourceLabel, retryAction } = wordingFor(degradation);
   const suffix = trimmed ? `（${trimmed}）` : '';
-  if (degradation.reason === 'phonePaused') {
-    return `手机当前已暂停，无法打开${app}查询实时价格；改用公开网页参考检索也未完成${suffix}。恢复手机后点「重试」可改查实时价。`;
-  }
-  return `手机当前未连接/不在线，无法打开${app}查询实时价格；改用公开网页参考检索也未完成${suffix}。连上手机后点「重试」可改查实时价。`;
+  const lead = degradation.reason === 'phonePaused' ? '手机当前已暂停' : '手机当前未连接/不在线';
+  return `${lead}，无法打开${app}${capability}；改用${sourceLabel}也未完成${suffix}。${retryAction}。`;
 }

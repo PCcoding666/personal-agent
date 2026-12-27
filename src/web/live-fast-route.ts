@@ -11,6 +11,7 @@ import {
   ROUTE_QUERY_HINT_RE,
   STORE_LIVE_HINT_RE,
   buildMobileFallbackFromIntent,
+  detectRealtimeMobileIntent,
   formatDegradedAck,
   stripAppTitlePrefix,
 } from '../router/live-intent.ts';
@@ -36,6 +37,7 @@ export const FAST_MOBILE_APPS: ReadonlyArray<readonly [RegExp, string, string]> 
   [/饿了么/u, '饿了么', 'me.ele'],
   [/盒马/u, '盒马', 'com.wudaokou.hippo'],
   [/小象超市/u, '小象超市', 'com.meituan.retail.v.android'],
+  [/叮咚买菜/u, '叮咚买菜', 'com.yaya.zone'],
   [/拼多多/u, '拼多多', 'com.xunmeng.pinduoduo'],
   [/飞猪/u, '飞猪', 'com.taobao.trip'],
   [/去哪儿/u, '去哪儿', 'com.Qunar'],
@@ -85,15 +87,19 @@ export function buildFastReadOnlyPayload(
           },
         };
       }
+      const short = trimmed.replace(/\s+/g, ' ').slice(0, 24);
+      const useComputer = Boolean(opts.computerEnabled && opts.computerOnline !== false);
+      const targetKind = useComputer ? 'computer_task' : 'public_lookup';
+      const category = detectRealtimeMobileIntent(trimmed)?.category;
       const degradation: TaskDegradation = {
         from: 'mobile',
         reason: opts.mobilePaused ? 'phonePaused' : 'phoneOffline',
         ...(opts.phoneOfflineReason ? { detail: opts.phoneOfflineReason } : {}),
         appName: fastApp.name,
+        ...(category ? { category } : {}),
+        targetKind,
+        channel: 'lab',
       };
-      const short = trimmed.replace(/\s+/g, ' ').slice(0, 24);
-      const useComputer = Boolean(opts.computerEnabled && opts.computerOnline !== false);
-      const targetKind = useComputer ? 'computer_task' : 'public_lookup';
       return {
         liveFastPath: {
           decision: {

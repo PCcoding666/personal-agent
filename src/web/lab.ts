@@ -1,5 +1,5 @@
 import { canRestoreMobile, hasManualChannelChoice, resolveRetryMobileTarget } from './lab-retry.ts';
-import { isTaskDegradation } from '../router/live-intent.ts';
+import { detectRealtimeMobileIntent, isTaskDegradation } from '../router/live-intent.ts';
 import { personalRequest, importWeixin } from './lab-personal.ts';
 import { initHome, markSeen, results } from './lab-home.ts';
 import { polishTranscript } from './lab-voice-polish.ts';
@@ -14,7 +14,7 @@ import type { App } from '../app.ts';
 import type { OutboundMessage } from '../core/plugin.ts';
 import { NEARBY_SELECTION_TTL_MS } from '../control/nearby-selection.ts';
 import { activeAdbTarget } from '../mobile/transport.ts';
-import { validNearbyCard } from '../mobile/nearby.ts';
+import { nearbyDecision, validNearbyCard } from '../mobile/nearby.ts';
 import { looksLikePrivateIdentity, privateInputNotice } from '../private/inbox.ts';
 import { holdPath } from '../private/broker.ts';
 import { PRIVATE_MOBILE_EVIDENCE, PRIVATE_MOBILE_FILLED, PRIVATE_MOBILE_WAIT } from '../mobile/runtime.ts';
@@ -25,7 +25,7 @@ import { FOLLOW_UP_LIMIT, followUpDecision, followUpOptions, followUpText, type 
 import type { Guest, Principal } from '../control/access.ts';
 import { isRequestId, newRequestId } from '../control/trace.ts';
 import { LlmRouter, hasContinuationCue } from '../router/router.ts';
-import { buildFastReadOnlyPayload, resolveFastPublicLookup } from './live.ts';
+import { buildFastReadOnlyPayload, resolveFastMobileApp, resolveFastPublicLookup } from './live.ts';
 
 const exec=promisify(execFile);
 const HTML=readFileSync(new URL('./lab.html',import.meta.url),'utf8');
@@ -827,11 +827,17 @@ export class LocalLab {
         const hasDialogueAnaphora=hasPriorUserTurn && /(?:这家|那家|刚才|上面|这个|那个|同上|它|换一家|再查|也是|改成|换成)/u.test(trimmed);
         const canFastRoute=!guest && !nearbySelection && !resolvedAttachments.length && (this.app.ctx.router instanceof LlmRouter)
           && !this.unsettled(id) && !hasContinuationCue(trimmed) && !hasDialogueAnaphora;
+        // 强实时移动端查询（打车/外卖/到店排队/附近餐厅/单 App 只读直通）在缓存过期或刚重启 unknown 时，
+        // 先做一次带短超时的轻量实时探活，防止离线超时后或刚重启时盲派给手机卡死。
+        if(this.app.config.mobile.enabled && this.app.config.mobile.device && !this.screenPolicy()
+          && (detectRealtimeMobileIntent(trimmed) || nearbyDecision(trimmed) || (canFastRoute && resolveFastMobileApp(trimmed, 'auto')))) {
+          await this.app.control.health.ensureFreshForLiveIntent(this.app.config.mobile);
+        }
         const runtime=canFastRoute ? this.app.control.routerContext().runtimeState?.() : undefined;
         const fastPayload=canFastRoute
           ? buildFastReadOnlyPayload(trimmed, {
               mobileEnabled: this.app.config.mobile.enabled,
-              mobileOnline: runtime?.phoneHealth?.stale ? 'unknown' : runtime?.phoneHealth?.online,
+              mobileOnline: runtime?.phoneHealth?.online,
               mobilePaused: runtime?.mobilePaused,
               phoneOfflineReason: runtime?.phoneHealth?.reason,
               computerEnabled: Boolean(runtime?.computerEnabled),
@@ -875,7 +881,14 @@ export class LocalLab {
             if(this.screenPolicy())throw new Denied('手机任务已暂停，请在恢复后重试。',409);
           };
           check();
-          const reason=await this.app.control.health.refreshForRetry(mobile);
+          let reason:string|undefined;
+          try {
+            reason=await this.app.control.health.refreshForRetry(mobile);
+          } catch (err) {
+            const msg=(err as Error)?.message||'probe_error';
+            this.app.control.health.reportPhoneFailure(`portal_timeout: ${msg}`);
+            reason='探测手机连接超时，手机当前不可达。请检查手机网络、Tailscale 和 Portal 服务。';
+          }
           if(reason)throw new Denied(`${reason} 手机当前仍未连接，无法打开 App 查询实时信息；连接恢复后可以再次重试。`,409);
           // 探测期间可能已经被暂停、撤权或从另一窗口跟进。未通过检查不消费重试次数。
           check();
@@ -891,9 +904,34 @@ export class LocalLab {
         if(useReroute){
           const fastPublic=resolveFastPublicLookup(offer.instruction,'auto');
           if(isLlmRouter&&!ownerGuest&&!fastPublic&&this.app.config.mobile.enabled&&this.app.config.mobile.device&&!this.screenPolicy()){
-            const snap=this.app.control.health.snapshotForRouter({mobileEnabled:true,computerEnabled:false});
-            if(snap.phoneHealth?.online===false){
-              await this.app.control.health.refreshForRetry(this.app.config.mobile).catch(()=>{});
+            // 凡可能走手机的开放式重试一律先做带短超时保护的实时探活（无论当前缓存是离线、假在线还是过期），
+            // 防止缓存假在线导致重试扑空。
+            try {
+              const reason=await this.app.control.health.refreshForRetry(this.app.config.mobile);
+              if(reason){
+                const after=this.app.control.health.snapshotForRouter({mobileEnabled:true,computerEnabled:false}).phoneHealth;
+                if(after?.online!==false){
+                  this.app.control.health.recordPhone({
+                    checkedAt:this.app.now().toISOString(),
+                    portal:'unreachable',
+                    portalReason:reason.slice(0,120),
+                    adb:'unreachable',
+                  });
+                }
+              }else{
+                const after=this.app.control.health.snapshotForRouter({mobileEnabled:true,computerEnabled:false}).phoneHealth;
+                if(!after||after.online!==true||after.stale){
+                  this.app.control.health.reportPhoneOk();
+                }
+              }
+            } catch (err) {
+              const msg=(err as Error)?.message||'probe_timeout';
+              this.app.control.health.recordPhone({
+                checkedAt:this.app.now().toISOString(),
+                portal:'unreachable',
+                portalReason:/timeout|超时/i.test(msg)?'PROBE_TIMEOUT':'PROBE_ERROR',
+                adb:'unreachable',
+              });
             }
           }
           followUpData={from:input.taskId,path:option.path,instruction:offer.instruction,reroute:true};

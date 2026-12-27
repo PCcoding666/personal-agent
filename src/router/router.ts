@@ -301,6 +301,14 @@ function inferMobileAppName(args: Record<string, unknown>): string | undefined {
   return undefined;
 }
 
+function inferMobileCategory(args: Record<string, unknown>, text: string): TaskDegradation['category'] {
+  const scenario = typeof args.scenario === 'string' ? args.scenario : '';
+  if (['nearby_restaurants', 'meituan_queue', 'meituan_booking', 'dianping_booking'].includes(scenario)) {
+    return 'store_live';
+  }
+  return detectRealtimeMobileIntent(text)?.category;
+}
+
 export function applyRuntimeHealthGuard(
   decision: RouterDecision,
   event: InboundEvent,
@@ -309,18 +317,20 @@ export function applyRuntimeHealthGuard(
   if (!runtime || event.kind !== 'dm') return decision;
   if (decision.action !== 'new_task') return decision;
   const ph = runtime.phoneHealth;
-  const phoneOffline = Boolean(ph && ph.online === false && !ph.stale);
+  const phoneOffline = Boolean(ph && ph.online === false);
   const phonePaused = Boolean(runtime.mobileEnabled && runtime.mobilePaused);
   if (!phoneOffline && !phonePaused) return decision;
   const degradeReason: TaskDegradation['reason'] = phonePaused ? 'phonePaused' : 'phoneOffline';
   const reason = phonePaused
     ? '手机任务当前已暂停。'
     : (ph?.reason ?? '手机当前离线或无障碍服务未开启。');
+  const channel: TaskDegradation['channel'] = event.source.startsWith('lab:') ? 'lab' : 'external';
   const computerOk = Boolean(runtime.computerEnabled && runtime.computerHealth?.online !== false && !runtime.allowedMobileApps);
   if (decision.kind === 'orchestrate') {
     const rawSteps = Array.isArray(decision.args?.steps) ? (decision.args!.steps as OrchestrateStep[]) : [];
     const nextSteps: OrchestrateStep[] = [];
     let degradedApp: string | undefined;
+    let degradedCategory: TaskDegradation['category'];
     let degradedAny = false;
     for (const s of rawSteps) {
       if (s.tool !== 'mobile_task') {
@@ -332,6 +342,7 @@ export function applyRuntimeHealthGuard(
       }
       degradedAny = true;
       degradedApp ??= inferMobileAppName(s.args ?? {});
+      degradedCategory ??= inferMobileCategory(s.args ?? {}, event.text);
       if (s.fallback && s.fallback.tool !== 'mobile_task') {
         nextSteps.push(s.fallback);
       } else {
@@ -343,8 +354,17 @@ export function applyRuntimeHealthGuard(
         );
       }
     }
+    const targetKind: TaskDegradation['targetKind'] = computerOk ? 'computer_task' : 'public_lookup';
     const degradation: TaskDegradation | undefined = degradedAny
-      ? { from: 'mobile', reason: degradeReason, detail: reason, ...(degradedApp ? { appName: degradedApp } : {}) }
+      ? {
+          from: 'mobile',
+          reason: degradeReason,
+          detail: reason,
+          ...(degradedApp ? { appName: degradedApp } : {}),
+          ...(degradedCategory ? { category: degradedCategory } : {}),
+          targetKind,
+          channel,
+        }
       : undefined;
     return {
       ...decision,
@@ -362,6 +382,9 @@ export function applyRuntimeHealthGuard(
       reason: degradeReason,
       detail: reason,
       appName: realtimeIntent.appName,
+      category: realtimeIntent.category,
+      targetKind: decision.kind,
+      channel,
     };
     const mobileFallback = decision.mobileFallback
       ?? (event.source.startsWith('lab:') ? buildMobileFallbackFromIntent(event.text, realtimeIntent) : undefined);
@@ -380,11 +403,16 @@ export function applyRuntimeHealthGuard(
   const goal = String(args.goal ?? event.text).trim() || event.text;
   const short = goal.replace(/\s+/g, ' ').slice(0, 24);
   const appName = inferMobileAppName(args);
+  const category = inferMobileCategory(args, event.text);
+  const targetKind: TaskDegradation['targetKind'] = computerOk ? 'computer_task' : 'public_lookup';
   const degradation: TaskDegradation = {
     from: 'mobile',
     reason: degradeReason,
     detail: reason,
     ...(appName ? { appName } : {}),
+    ...(category ? { category } : {}),
+    targetKind,
+    channel,
   };
   // 只在工作台记下系统自动改道前的只读手机任务，不把它作为网页工具的参数。
   const fallback = event.source.startsWith('lab:') ? { mobileFallback: { title: decision.title, args } } : {};

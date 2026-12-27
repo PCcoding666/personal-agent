@@ -77,6 +77,9 @@ export interface TaskDegradation {
   reason: 'phoneOffline' | 'phonePaused';
   detail?: string;
   appName?: string;
+  category?: 'ride_price' | 'delivery_price' | 'store_live';
+  targetKind?: 'public_lookup' | 'computer_task';
+  channel?: 'lab' | 'external';
 }
 
 /** Router 对一条候选事件的判断。 */

@@ -1,7 +1,7 @@
 // 控制服务：持有状态与权限。负责事件落库去重、过滤、订阅直通、调用 Router、
 // 按槽位派发 Worker、检查点、审批、操作记录、工作目录操作权互斥、消息发送。
 import type { InboundEvent, MobileFallback, StoredEvent, Task, TaskDegradation, WorkerOutcome, RouterDecision } from '../core/types.ts';
-import { formatDegradedFailure, formatDegradedResult, isTaskDegradation } from '../router/live-intent.ts';
+import { detectRealtimeMobileIntent, formatDegradedFailure, formatDegradedResult, isTaskDegradation } from '../router/live-intent.ts';
 import { existsSync, readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
@@ -20,7 +20,7 @@ import { CaseManager } from '../events/cases.ts';
 import { ExecutionTrace, isRequestId, newRequestId } from './trace.ts';
 import { NEARBY_SELECTION_TTL_MS, nearbySelectionDecision } from './nearby-selection.ts';
 import { wechatReadStage } from '../mobile/live-status.ts';
-import type { NearbyCard } from '../mobile/nearby.ts';
+import { nearbyDecision, type NearbyCard } from '../mobile/nearby.ts';
 import { ContextStore, renderBundle } from '../context/store.ts';
 import { PreferencesStore, defaultPreferencesPath } from '../core/preferences.ts';
 import { RuntimeHealthCache } from './runtime-health.ts';
@@ -632,6 +632,11 @@ export class ControlService {
     try {
       const routeEv = followUp?.reroute ? { ...ev, text: followUp.instruction } : ev;
       const selection = !followUp && ev.kind === 'dm' ? nearbySelectionDecision(this.store.db, ev, this.now(), this.weixinBinding()) : undefined;
+      if (!followUp?.decision && !fastPath && !selection && ev.kind === 'dm'
+        && this.config.mobile.enabled && this.config.mobile.device && !this.isMobilePaused()
+        && (detectRealtimeMobileIntent(routeEv.text) || nearbyDecision(routeEv.text))) {
+        await this.health.ensureFreshForLiveIntent(this.config.mobile);
+      }
       decision = followUp?.decision ?? fastPath ?? selection ?? await router.decide(routeEv, followUp?.reroute ? [] : this.tasksForEvent(ev), this.routerContext(routeEv));
       if (followUp?.reroute && decision.action === 'new_task' && !decision.ack) {
         decision = { ...decision, ack: '正在按当前状态重新判断执行方式并重试。' };
@@ -1740,6 +1745,9 @@ function sanitizeFastDegradation(raw: unknown): TaskDegradation | undefined {
     reason: raw.reason,
     ...(typeof raw.detail === 'string' && raw.detail.trim() ? { detail: raw.detail.trim().slice(0, 180) } : {}),
     ...(typeof raw.appName === 'string' && raw.appName.trim() ? { appName: raw.appName.trim().slice(0, 32) } : {}),
+    ...(raw.category ? { category: raw.category } : {}),
+    ...(raw.targetKind ? { targetKind: raw.targetKind } : {}),
+    ...(raw.channel ? { channel: raw.channel } : {}),
   };
 }
 
