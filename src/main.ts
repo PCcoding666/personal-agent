@@ -32,6 +32,7 @@ import { lastMacWake, reconnectAdb, watchMacWake } from './mobile/mac-power.ts';
 import { HEALTH_INTERVAL_MS, describeHealth, healthStateFile, probePhone, probePhoneSnapshot, watchPhoneHealth } from './mobile/phone-health.ts';
 import { usesPortalVirtualDisplay } from './mobile/transport.ts';
 import { runMobile, formatMobileResult, parseQueueArgs, MEITUAN_PREVIEW_GOAL, TAOBAO_WATER_GOAL } from './mobile/runtime.ts';
+import { prewarmMobileWorker, shutdownMobileWarmPool } from './mobile/warm-worker.ts';
 import { benchCommand } from './bench/cli.ts';
 import { verifyCommand } from './verify/cli.ts';
 import { computerCommand } from './computer/cli.ts';
@@ -500,6 +501,10 @@ async function serve(): Promise<void> {
   for (const src of app.ctx.sources.values()) await src.start(control);
 
   await control.recover();
+  // 常驻服务启动后后台预热一个干净的单次待命手机执行进程（不碰真机、不持锁、用完即退）。
+  if (config.mobile.enabled && config.mobile.warmWorker !== false) {
+    prewarmMobileWorker(config.mobile, { autoReplenish: true });
+  }
   const t0 = Date.now();
   const first = await ingestor.scan();
   console.log(`  首次采集：${first.records} 条记录，用时 ${((Date.now() - t0) / 1000).toFixed(1)}s${first.pending.length ? `（${first.pending.join(', ')} 数据量大，后台继续分批接入）` : ''}`);
@@ -655,6 +660,7 @@ async function serve(): Promise<void> {
     if (healthTimer) clearInterval(healthTimer);
     clearInterval(caseTimer);
     clearInterval(outboxTimer);
+    shutdownMobileWarmPool();
     web?.close();
     await app.close();
     process.exit(0);

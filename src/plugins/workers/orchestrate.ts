@@ -2,6 +2,7 @@
 import type { InboundEvent, Task, WorkerOutcome } from '../../core/types.ts';
 import type { StopReceipt, WorkerTools } from '../../core/plugin.ts';
 import { PRIVATE_MOBILE_FILLED, PRIVATE_MOBILE_WAIT, type MobileOptions } from '../../mobile/runtime.ts';
+import { prewarmMobileWorker } from '../../mobile/warm-worker.ts';
 import { mobileTask } from './mobile.ts';
 import { cancelComputerTask, computerTask, type ComputerWorkerOptions } from './computer.ts';
 import { publicLookupTask, type PublicLookup } from './public-lookup.ts';
@@ -233,6 +234,17 @@ export async function orchestrateTask(
     cp.activeTool = step.tool;
     cp.subCheckpoint = subCp;
     if (tools.checkpointStep?.(cp)===false) return {status:'waiting_device',checkpoint:cp};
+    // 跨 App 多步编排：执行当前手机步骤时，若后续还有只读手机步骤，后台预热一个全新单次待命进程，
+    // 让下一步跳过 ~1.3s（高负载下 7–41s）的 2,400+ 模块冷导入，且绝不跨步骤共享状态。
+    if (
+      step.tool === 'mobile_task' &&
+      deps.mobile?.enabled &&
+      deps.mobile.warmWorker !== false &&
+      !deps.mobile.run &&
+      cp.steps.slice(idx + 1).some((next) => next.tool === 'mobile_task' && isReadOnlyStep(next))
+    ) {
+      prewarmMobileWorker(deps.mobile, { autoReplenish: false });
+    }
     tools.log(`编排执行 ${stepId}（${step.tool}）：${title}`);
     const outcome = await runSingleStep(task, step, subCp, resuming ? answers : [], tools, deps);
     tools.mobileSignal?.throwIfAborted();

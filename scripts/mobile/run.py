@@ -759,6 +759,38 @@ def screenshot_captured(path):
         return min(image.size) >= 10
 
 
+def needs_screenshot_probe(generic, virtual_screen, live_display):
+    """Virtual displays already validate real PNG frames on capture; only main-screen generic runs need a startup probe."""
+    return bool(generic and virtual_screen is None and not live_display)
+
+
+def prewarm_runtime_imports():
+    """Pre-import heavy read-only runtime modules without touching any device, lock, credentials or task state."""
+    import mobilerun  # noqa: F401
+    from mobilerun import (  # noqa: F401
+        MobileAgent,
+        MobileConfig,
+        DeviceConfig,
+        AgentConfig,
+        FastAgentConfig,
+        ToolsConfig,
+        LoggingConfig,
+        TelemetryConfig,
+        AppCardConfig,
+    )
+    from mobilerun.tools import AndroidDriver  # noqa: F401
+    from mobilerun.tools.formatters import IndexedFormatter  # noqa: F401
+    from mobilerun.tools.ui.provider import AndroidStateProvider  # noqa: F401
+    from mobilerun.tools.filters import DetailedFilter  # noqa: F401
+    from mobilerun.agent.utils import actions  # noqa: F401
+    from mobilerun.agent.action_result import ActionResult  # noqa: F401
+    from mobilerun.agent.fast_agent import fast_agent as _fast_module  # noqa: F401
+    from llama_index.llms.openai_like import OpenAILike  # noqa: F401
+    import portal_connection  # noqa: F401
+    import portal_virtual_display  # noqa: F401
+    from PIL import Image  # noqa: F401
+
+
 async def real_screenshots(driver):
     """OCR tools need real pixels. The Redmi bench swaps every screenshot for a 1×1 placeholder (PRIVATE_IMAGE),
     and OCR on it found nothing, so each tap_text call was a wasted, rejected step (2026-11-23)."""
@@ -2321,7 +2353,7 @@ async def execute(req, trace=None):
                 lookup, 'model', provider.recent[-1] if provider.recent else None,
                 protected=provider.private_input.protected, repeated=repeat_action_count, step=step)
         screenshot_cache.skip_model_image = should_skip_model_image
-        ocr = generic and (live_display or await real_screenshots(driver))
+        ocr = generic and (not needs_screenshot_probe(generic, virtual_screen, live_display) or await real_screenshots(driver))
         latch.ensure()
         if lookup and virtual_screen is not None and package != 'com.tencent.mobileqq' and req.get('vision') is True:
             screenshot_cache.model_package = package
@@ -2793,14 +2825,13 @@ async def run_timed(req, trace):
         return await run_with_fallback(req, trace)
 
 
-def main():
+def run_request(req, *, started=None, wall_start=None):
     os.umask(0o077)
     from portal_connection import bypass_proxy_for_loopback
     from mac_power import hold_awake, note_sleep
     bypass_proxy_for_loopback()
     awake = hold_awake()
-    wall_start = time.time()
-    req = json.load(sys.stdin)
+    wall_start = time.time() if wall_start is None else wall_start
     device_url = str(req.get('device') or '')
     if device_url.startswith(('http://', 'https://')):
         from urllib.parse import urlparse
@@ -2814,7 +2845,7 @@ def main():
                 hosts.append(h)
         os.environ['no_proxy'] = os.environ['NO_PROXY'] = ','.join(hosts)
     root = Path(req['artifactDir'])
-    started = time.monotonic()
+    started = time.monotonic() if started is None else started
     trace=Trajectory(root,req.get('runId'))
     try:
         with trace.span('run','execute') as run_span:
@@ -2907,6 +2938,55 @@ def main():
     print('PA_RESULT '+json.dumps(result,ensure_ascii=False),flush=True)
     if awake: awake.terminate()
     return code
+
+
+def run_warm_standby():
+    """Pre-import heavy runtime modules once, serve at most one task cleanly, then exit permanently."""
+    os.umask(0o077)
+    from portal_connection import bypass_proxy_for_loopback
+    bypass_proxy_for_loopback()
+    t0 = time.monotonic()
+    prewarm_runtime_imports()
+    import_ms = round((time.monotonic() - t0) * 1000, 1)
+    print(
+        'PA_WARM_READY ' + json.dumps({'pid': os.getpid(), 'importMs': import_ms}, ensure_ascii=False),
+        flush=True,
+    )
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            return 0
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            cmd = json.loads(stripped)
+        except ValueError:
+            print('PA_WARM_ERROR ' + json.dumps({'reason': 'invalid_json'}, ensure_ascii=False), flush=True)
+            return 2
+        if not isinstance(cmd, dict):
+            print('PA_WARM_ERROR ' + json.dumps({'reason': 'invalid_command'}, ensure_ascii=False), flush=True)
+            return 2
+        kind = cmd.get('type')
+        if kind == 'ping':
+            pong = {'id': cmd.get('id')} if isinstance(cmd.get('id'), str) else {}
+            print('PA_WARM_PONG ' + json.dumps(pong, ensure_ascii=False), flush=True)
+            continue
+        if kind == 'shutdown':
+            return 0
+        if kind == 'run' and isinstance(cmd.get('request'), dict):
+            # Strict single-use isolation: execute exactly one request and exit immediately.
+            return run_request(cmd['request'])
+        print('PA_WARM_ERROR ' + json.dumps({'reason': 'unknown_command'}, ensure_ascii=False), flush=True)
+        return 2
+
+
+def main(argv=None):
+    args = sys.argv[1:] if argv is None else list(argv)
+    if '--warm-standby' in args:
+        return run_warm_standby()
+    req = json.load(sys.stdin)
+    return run_request(req)
 
 
 if __name__ == '__main__': sys.exit(main())
