@@ -20,8 +20,8 @@ const NON_PROD_RE = /(?:^|\/)(?:package-lock\.json|test_[^/]+\.py|tests?|fixture
 const TEST_FILE_RE = /^test\/.+\.(?:test|spec)\.(?:ts|js|mjs|cjs)$|^scripts\/(?:.*\/)?test_[^/]+\.py$/;
 const FIX_PREFIX_RE = /^fix(?:\([^)]*\))?!?(?:[:\s]|$)/i;
 const INTENTIONAL_RE = /(?:\/\/|\/\*|#)\s*intentional:/i;
-const MARKER_LINE_RE = /^[ ]{0,3}<!--[ \t]*pa-non-author-verifier:v1[ \t]+sha=([0-9a-fA-F]{40})[ \t]+agent=([A-Za-z0-9_.:/@-]+)[ \t]*-->[ \t]*$/;
-const VERDICT_LINE_RE = /^[ ]{0,3}(?:[-*][ \t]+)?(?:\*\*)?Verdict(?:\*\*)?[ \t]*:[ \t]*(?:\*\*)?(PASS\+NOTES|PASS|FAIL)(?:\*\*)?[ \t]*$/;
+const MARKER_LINE_RE = /^<!-- pa-non-author-verifier:v1 sha=([0-9a-f]{40}) agent=([A-Za-z0-9._-]+) -->$/;
+const VERDICT_LINE_RE = /^Verdict: (PASS\+NOTES|PASS|FAIL)$/;
 const PLACEHOLDER_RE = /^(?:todo|tbd|n\/a|none|填写|待填(?:写|充)?|请填(?:写|充)?|待补充|暂无|略|\.{2,}|…+|_+|-+|<[^>]+>|\[[^\]]+\]|（[^）]*(?:填写|待填|请填|补充|示例|todo|tbd)[^）]*）|\([^)]*(?:fill|todo|tbd|placeholder|填写|待填|请填)[^)]*\))$/i;
 const REGEX_PREV_RE = /^[=(:,!&|?{}\[;+\-~*^%<>]$/;
 const APPS = 'meituan|dianping|taobao|jd|jingdong|eleme|ele\\.me|gaode|amap|ctrip|xiaohongshu|douyin|bilibili|wechat|weixin|美团|大众点评|淘宝|京东|饿了么|高德|携程|小红书|抖音|哔哩哔哩|B站';
@@ -29,7 +29,7 @@ const PLAYBOOK_RULES: Array<[string, RegExp]> = [
   ['禁止按具体 App 写死流程分支', new RegExp(`\\b(?:if|else\\s+if|switch)\\s*\\([^)]{0,80}\\b(?:app|appName|targetApp|pkg|packageName)\\b[^)]{0,30}(?:===?|!==?|\\.includes\\()\\s*['"\`](?:${APPS})['"\`]`, 'i')],
   ['禁止按具体 App 写死 case 分支', new RegExp(`\\bcase\\s+['"\`](?:${APPS})['"\`]\\s*:`, 'i')],
   ['禁止声明具体 App 剧本步骤表', /\b(?:appPlaybook|clickSequence|uiSteps|tapSteps|appSteps)\s*[:=]/i],
-  ['禁止针对具体 App 写死点击步骤剧本', new RegExp(`(?:${APPS})[^\\n。；;|]{0,20}(?:先|再|然后)?(?:打开|点击|点(?!评)|进入|输入|滑动|选择)[^\\n。；;|]{0,20}(?:搜索框|按钮|输入框|标签|首页|图标|下单|加购|店名)|(?:步骤|第)\\s*[1-9]\\s*(?:步)?[\\s：:.-]*(?:先|再|然后)?(?:打开|点击|点(?!评)|进入|输入|搜索|滑动|选择)[^\\n|]{0,24}(?:${APPS})`, 'i')],
+  ['禁止针对具体 App 写死点击步骤剧本', new RegExp(`(?:${APPS})[^。；;|'"\`]{0,20}(?:先|再|然后)?(?:打开|点击|点(?!评)|进入|输入|滑动|选择)[^。；;|'"\`]{0,20}(?:搜索框|按钮|输入框|标签|首页|图标|下单|加购|店名)|(?:步骤|第)\\s*[1-9]\\s*(?:步)?[\\s：:.-]*(?:先|再|然后)?(?:打开|点击|点(?!评)|进入|输入|搜索|滑动|选择)[^。；;|'"\`]{0,24}(?:${APPS})`, 'i')],
   ['禁止写死 UI 点击箭头序列', /(?:点击|打开|进入)[^\n]{1,12}(?:->|→|=>)\s*(?:点击|打开|进入|输入|选择)[^\n]{1,12}(?:->|→|=>)/],
 ];
 
@@ -90,16 +90,10 @@ function skipWsAndComments(code: string, i: number): number {
   return i;
 }
 
-const catchFp = (lines: string[], lineNo: number): string => {
-  let prev = '';
-  for (let i = lineNo - 2; i >= 0; i--) { if (lines[i].trim()) { prev = lines[i].trim(); break; } }
-  return `${prev}\n${(lines[lineNo - 1] ?? '').trim()}`;
-};
-
 type SilentHit = { fp: string; msg: string };
 
 function scanTsSilentCatches(rel: string, code: string): SilentHit[] {
-  const out: SilentHit[] = []; const lines = code.split('\n');
+  const out: SilentHit[] = [];
   for (let i = 0, prev = '', n = code.length; i < n;) {
     const skipped = skipStrOrComment(code, i, !prev || REGEX_PREV_RE.test(prev));
     if (skipped > i) { if ("'\"`/".includes(code[i])) prev = ')'; i = skipped; continue; }
@@ -132,7 +126,7 @@ function scanTsSilentCatches(rel: string, code: string): SilentHit[] {
             const bare = body.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '').replace(/[;\s]/g, '');
             if (!bare && !INTENTIONAL_RE.test(body) && !INTENTIONAL_RE.test(tail)) {
               const sLn = lineAt(code, start);
-              out.push({ fp: catchFp(lines, sLn), msg: `${rel}:${sLn} 禁止新增静默吞错空 catch 块（请记录日志/返回或抛出错误，或显式注明 // intentional: <原因>）` });
+              out.push({ fp: code.slice(start, k).replace(/\s+/g, ' ').trim(), msg: `${rel}:${sLn} 禁止新增静默吞错空 catch 块（请记录日志/返回或抛出错误，或显式注明 // intentional: <原因>）` });
             }
           }
         }
@@ -158,7 +152,7 @@ function scanPySilentExcepts(rel: string, code: string): SilentHit[] {
     const nc = line.replace(/#.*$/, ''); const tm = nc.match(/("""|''')/);
     if (tm) { if ((nc.split(tm[1]).length - 1) % 2 === 1) tq = tm[1]; if (!/^\s*except\b/.test(line)) continue; }
     if (singleRe.test(line)) {
-      if (!INTENTIONAL_RE.test(line)) out.push({ fp: catchFp(lines, i + 1), msg: `${rel}:${i + 1} 禁止新增裸 except: pass 静默吞错（请记录日志/精确捕获异常类型，或显式注明 # intentional: <原因>）` });
+      if (!INTENTIONAL_RE.test(line)) out.push({ fp: line.replace(/\s+/g, ' ').trim(), msg: `${rel}:${i + 1} 禁止新增裸 except: pass 静默吞错（请记录日志/精确捕获异常类型，或显式注明 # intentional: <原因>）` });
       continue;
     }
     const hdr = line.match(hdrRe);
@@ -171,7 +165,7 @@ function scanPySilentExcepts(rel: string, code: string): SilentHit[] {
     }
     const stmts = body.filter(b => !b.text.trim().startsWith('#'));
     if (stmts.length === 1 && /^(?:pass|\.\.\.)(?:\s*#.*)?$/.test(stmts[0].text.trim()) && !INTENTIONAL_RE.test(line) && !body.some(b => INTENTIONAL_RE.test(b.text))) {
-      out.push({ fp: catchFp(lines, i + 1), msg: `${rel}:${i + 1} 禁止新增裸 except: pass 静默吞错（请记录日志/精确捕获异常类型，或显式注明 # intentional: <原因>）` });
+      out.push({ fp: `${line.trim()} ${stmts[0].text.trim()}`.replace(/\s+/g, ' '), msg: `${rel}:${i + 1} 禁止新增裸 except: pass 静默吞错（请记录日志/精确捕获异常类型，或显式注明 # intentional: <原因>）` });
     }
   }
   return out;
@@ -289,27 +283,7 @@ export function validatePrBodyContract(body: string | null | undefined): string[
   return errors;
 }
 
-/** 逐行提取非围栏/非缩进代码/非引用块的顶格签章注释与同行 Verdict 结论。 */
-function parseCommentTopLevel(body: string): { markers: Array<[string, string]>; verdicts: Array<'PASS' | 'PASS+NOTES' | 'FAIL'> } {
-  const markers: Array<[string, string]> = []; const verdicts: Array<'PASS' | 'PASS+NOTES' | 'FAIL'> = [];
-  let fenceChar = ''; let fenceLen = 0;
-  for (const raw of body.split(/\r?\n/)) {
-    const fMatch = raw.match(/^[ ]{0,3}(`{3,}|~{3,})/);
-    if (fenceChar) {
-      if (fMatch && fMatch[1][0] === fenceChar && fMatch[1].length >= fenceLen && raw.slice(fMatch[0].length).trim() === '') { fenceChar = ''; fenceLen = 0; }
-      continue;
-    }
-    if (fMatch) { fenceChar = fMatch[1][0]; fenceLen = fMatch[1].length; continue; }
-    if (/^(?: {4}|\t)|^[ ]{0,3}>/.test(raw)) continue;
-    const mm = raw.match(MARKER_LINE_RE);
-    if (mm) { markers.push([mm[1], mm[2]]); continue; }
-    const vm = raw.match(VERDICT_LINE_RE);
-    if (vm) verdicts.push(vm[1] as 'PASS' | 'PASS+NOTES' | 'FAIL');
-  }
-  return { markers, verdicts };
-}
-
-/** 解析 PR 评论中的独立非作者验收签章：鉴权受信任仓库角色与作者独立性，严格仅认顶格独立签章与同行结论。 */
+/** 严格顶格双行协议：第 1 个非空行（列 0）为签章注释，紧随其后的第 2 个非空行（列 0）为 Verdict 行。 */
 export function evaluateVerifierComments(
   comments: VerifierCommentNode[],
   targetSha: string,
@@ -319,20 +293,20 @@ export function evaluateVerifierComments(
   let latest: { verdict: VerifierVerdict; agent: string | null; commentUrl: string | null; invalidReason?: string } | null = null;
   let sawOtherSha = false;
   for (const c of comments) {
-    const { markers, verdicts } = parseCommentTopLevel(typeof c.body === 'string' ? c.body : '');
-    if (!markers.length) continue;
-    const matching = markers.filter(([sha]) => sha.toLowerCase() === target);
-    if (!matching.length) { sawOtherSha = true; continue; }
+    const nonEmpty = (typeof c.body === 'string' ? c.body : '').split(/\r?\n/).filter(l => l.trim().length > 0);
+    const mm = nonEmpty[0]?.match(MARKER_LINE_RE);
+    if (!mm) continue;
+    if (mm[1].toLowerCase() !== target) { sawOtherSha = true; continue; }
     const url = typeof c.url === 'string' && c.url.trim() ? c.url.trim() : null;
-    const agent = matching[0][1];
+    const agent = mm[2];
     const assoc = typeof c.authorAssociation === 'string' ? c.authorAssociation.toUpperCase() : '';
     const login = typeof c.author?.login === 'string' ? c.author.login.trim().toLowerCase() : '';
     if (!login || !TRUSTED_VERIFIER_ROLES.has(assoc)) { latest = { verdict: 'FAIL', agent, commentUrl: url, invalidReason: `评论者（${login || '未知'} / ${assoc || 'NONE'}）无受信任仓库验收权限` }; continue; }
     if (SELF_AGENT_RE.test(agent) || (prLogin && login === prLogin && (opts.requireDistinctAuthor || assoc !== 'OWNER'))) { latest = { verdict: 'FAIL', agent, commentUrl: url, invalidReason: `签章评论者（${login} / agent=${agent}）未满足非作者独立性要求` }; continue; }
-    if (markers.length > 1 && (matching.length !== markers.length || new Set(matching.map(m => m[1])).size > 1)) { latest = { verdict: 'FAIL', agent, commentUrl: url, invalidReason: '同一验收评论包含冲突的多条签章注释' }; continue; }
-    if (!verdicts.length) latest = { verdict: null, agent, commentUrl: url, invalidReason: '找到针对当前 HEAD 的签章注释，但缺少独立的同行 Verdict: PASS 或 PASS+NOTES 结论行' };
-    else if (verdicts.includes('FAIL') || new Set(verdicts).size > 1) latest = { verdict: 'FAIL', agent, commentUrl: url, invalidReason: verdicts.includes('FAIL') ? '独立非作者验收官最新结论为 Verdict: FAIL' : '同一验收评论包含互相冲突的多条 Verdict 结论' };
-    else latest = { verdict: verdicts[0], agent, commentUrl: url };
+    const vm = nonEmpty[1]?.match(VERDICT_LINE_RE);
+    if (!vm) latest = { verdict: null, agent, commentUrl: url, invalidReason: '找到顶格签章，但第 2 个非空行必须顶格精确写 Verdict: PASS、Verdict: PASS+NOTES 或 Verdict: FAIL' };
+    else if (vm[1] === 'FAIL') latest = { verdict: 'FAIL', agent, commentUrl: url, invalidReason: '独立非作者验收官最新结论为 Verdict: FAIL' };
+    else latest = { verdict: vm[1] as 'PASS' | 'PASS+NOTES', agent, commentUrl: url };
   }
   return latest ? { ...latest, hasStaleOnly: false } : { verdict: null, agent: null, commentUrl: null, hasStaleOnly: sawOtherSha };
 }

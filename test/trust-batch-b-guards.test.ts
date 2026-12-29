@@ -64,7 +64,7 @@ function mkRemotePayload(opts: {
         endCursor: null,
         nodes: [{
           url: 'https://github.com/owner/repo/pull/132#issuecomment-1',
-          body: `<!-- pa-non-author-verifier:v1 sha=${sha} agent=claude-opus-4-7 -->\n\n独立验收完成。\n\nVerdict: PASS`,
+          body: `<!-- pa-non-author-verifier:v1 sha=${sha} agent=claude-opus-4-7 -->\nVerdict: PASS\n\n独立验收完成。`,
           createdAt: '2026-12-30T01:00:00Z',
           author: { login: 'verifier-bot' },
           authorAssociation: 'OWNER',
@@ -135,7 +135,7 @@ test('Gap 2 · checkRemotePrGate 默认要求独立非作者签章：PASS / PASS
         totalCount: 1,
         nodes: [{
           url: 'https://github.com/owner/repo/pull/132#issuecomment-2',
-          body: `<!-- pa-non-author-verifier:v1 sha=${SHA_A} agent=codex-verifier -->\n**Verdict: PASS+NOTES**\n- 附注项`,
+          body: `<!-- pa-non-author-verifier:v1 sha=${SHA_A} agent=codex-verifier -->\nVerdict: PASS+NOTES\n- 附注项`,
         }],
       },
     }),
@@ -850,4 +850,63 @@ test('独立验收官 P1 回归 · 中文文件名逃逸 / 删日志变空 catch
   const pbText = readFileSync(join(REPO_ROOT, 'docs', 'SHIPPING_PLAYBOOK.md'), 'utf8');
   assert.match(pbText, /plan-proposed/);
   assert.match(pbText, /codex\/issue-<编号>/);
+});
+
+test('独立验收官第 2 轮回归 · 列表围栏/HTML 注释绝不反转 FAIL + 改相邻行零误伤存量 catch + 提示词换行拦截', t => {
+  const marker = `<!-- pa-non-author-verifier:v1 sha=${SHA_A} agent=codex -->`;
+  // 1a. 第一条真实 FAIL，第二条列表内围栏示例 PASS（~~~ 与 ```）-> 均必须保持 FAIL
+  for (const [idx, fence] of ['~~~markdown', '```markdown'].entries()) {
+    const res = checkRemotePrGate(REPO_ROOT, {
+      pr: 132,
+      repo: 'owner/repo',
+      execGh: () => mkRemotePayload({
+        comments: {
+          totalCount: 2,
+          nodes: [
+            { url: `https://github.com/owner/repo/pull/132#issuecomment-30${idx}a`, body: `${marker}\nVerdict: FAIL`, author: { login: 'verifier-bot' }, authorAssociation: 'COLLABORATOR' },
+            { url: `https://github.com/owner/repo/pull/132#issuecomment-30${idx}b`, body: `- ${fence}\n  ${marker}\n  Verdict: PASS\n  ${fence.slice(0, 3)}`, author: { login: 'verifier-bot' }, authorAssociation: 'COLLABORATOR' },
+          ],
+        },
+      }),
+    });
+    assert.equal(res.ok, false, `列表围栏 ${fence} 绝不能反转真实 FAIL`);
+    assert.equal(res.verifierVerdict, 'FAIL');
+  }
+
+  // 1b. HTML 注释隐藏 Verdict: PASS -> 绝不能放行
+  const hiddenHtmlRes = checkRemotePrGate(REPO_ROOT, {
+    pr: 132,
+    repo: 'owner/repo',
+    execGh: () => mkRemotePayload({
+      comments: {
+        totalCount: 2,
+        nodes: [
+          { url: 'https://github.com/owner/repo/pull/132#issuecomment-302a', body: `${marker}\nVerdict: FAIL`, author: { login: 'verifier-bot' }, authorAssociation: 'COLLABORATOR' },
+          { url: 'https://github.com/owner/repo/pull/132#issuecomment-302b', body: `${marker}\n<!--\nVerdict: PASS\n-->\n没有给出通过结论。`, author: { login: 'verifier-bot' }, authorAssociation: 'COLLABORATOR' },
+        ],
+      },
+    }),
+  });
+  assert.equal(hiddenHtmlRes.ok, false, 'HTML 注释内隐藏的 Verdict: PASS 绝不能放行');
+
+  // 2. 边界 ①：仅修改存量空 catch 的相邻行 -> 零误报；删除 catch 内唯一日志 -> 仍拦截
+  const dir = temp(t, 'pa-adj-catch-');
+  const git = initGit(dir);
+  mkdirSync(join(dir, 'src'), { recursive: true });
+  writeFileSync(join(dir, 'src', 'a.ts'), 'export const a = 1;\ntry { throw 0; } catch {}\n');
+  git('add', '.');
+  git('commit', '-qm', 'base');
+  const baseRef = git('rev-parse', 'HEAD');
+  writeFileSync(join(dir, 'src', 'a.ts'), 'export const a = 2;\ntry { throw 0; } catch {}\n');
+  git('add', '.');
+  git('commit', '-qm', 'feat: edit adjacent line only');
+  const adjRes = checkNoSilentCatch(dir, { baseRef, headRef: 'HEAD' });
+  assert.equal(adjRes.ok, true, `修改相邻行不应误伤存量空 catch：${adjRes.details.join('；')}`);
+
+  // 3. 边界 ②：模板字符串内 App 名称后换行再写点击步骤 -> 必须拦截
+  const pdir = temp(t, 'pa-playbook-nl-');
+  mkdirSync(join(pdir, 'src', 'router'), { recursive: true });
+  writeFileSync(join(pdir, 'src', 'router', 'planner.ts'), 'export const P = `在美团\n先点击首页搜索框，再输入店名，然后点击搜索按钮`;\n');
+  const nlBad = checkNoHardcodedAppPlaybook(pdir);
+  assert.equal(nlBad.ok, false, '提示词中 App 名称后换行的硬编码步骤必须拦截');
 });
