@@ -845,12 +845,29 @@ export class ControlService {
       const dialUnknown = (outcome?.status === 'failed' && outcome.outcome === 'unknown')
         || phoneAction?.state === 'unknown';
       if (!dialUnknown) return;
-      if (latest.outcome === 'unknown') return;
+      const actionKey = phoneAction?.id ?? 'unknown_dial';
+      if (existingSubCp?.phoneUnknownNotified === actionKey) return;
       const warnNote = '拨号请求已发出但未获得有效通话编号，无法自动挂断，请立即核对手机通话记录并手动挂断，系统不会盲挂或重拨。';
-      this.store.updateTask(taskId, { outcome: 'unknown', wakeAt: undefined, result: warnNote }, true);
+      const priorWriteWarn = this.store.hasIssuedMobileWrite(taskId)
+        ? '已停止后续步骤，此前操作可能已处理，请在手机核对。'
+        : undefined;
+      const combinedNote = priorWriteWarn ? `${warnNote}\n另：${priorWriteWarn}` : warnNote;
+      const nextUnknownCheckpoint = latest.kind === 'orchestrate'
+        ? {
+            ...(existingCp ?? {}),
+            activeTool: 'phone_call',
+            subCheckpoint: { ...(existingSubCp ?? {}), phoneUnknownNotified: actionKey },
+          }
+        : { ...(existingCp ?? {}), phoneUnknownNotified: actionKey };
+      this.store.updateTask(taskId, {
+        outcome: 'unknown',
+        wakeAt: undefined,
+        result: combinedNote,
+        checkpoint: nextUnknownCheckpoint,
+      }, true);
       await this.send(latest.ownerId, {
         type: 'text',
-        text: `「${latest.title}」${warnNote}`,
+        text: `「${latest.title}」${combinedNote}`,
         taskId: latest.id,
       });
       return;
@@ -898,11 +915,17 @@ export class ControlService {
     const alreadyStoppedSameCall = before?.state === 'cancelled'
       && before.outcome === 'stopped'
       && existingCallId === lateCallId;
-    const stop = this.saveStop(updated, receipt, existingCallId !== lateCallId);
+    const priorWriteWarn = this.store.hasIssuedMobileWrite(taskId)
+      ? '已停止后续步骤，此前操作可能已处理，请在手机核对。'
+      : undefined;
+    const mergedReceipt: StopReceipt = priorWriteWarn && !receipt.note.includes(priorWriteWarn)
+      ? { ...receipt, note: `${receipt.note}\n另：${priorWriteWarn}` }
+      : receipt;
+    const stop = this.saveStop(updated, mergedReceipt, existingCallId !== lateCallId);
     if (!alreadyStoppedSameCall && stop.state === 'stop_pending') {
       await this.send(updated.ownerId, {
         type: 'text',
-        text: `「${updated.title}」取消期间已发出拨号（${lateCallId}），${receipt.note}`,
+        text: `「${updated.title}」取消期间已发出拨号（${lateCallId}），${mergedReceipt.note}`,
         taskId: updated.id,
       });
     }
@@ -1048,14 +1071,24 @@ export class ControlService {
           const receipt:StopReceipt|string|undefined = unsubmitted
             ? {confirmed:true,note:'云电脑上还没有开始执行，已确保不会再执行。'}
             : await Promise.resolve().then(() => this.ctx.workers.get(this.config.worker.runtime)?.cancel?.(cancelTask)).catch(()=>undefined);
-          const note = typeof receipt==='string' ? receipt : receipt?.note;
+          const rawNote = typeof receipt==='string' ? receipt : receipt?.note;
+          const mergedReceipt = receipt && typeof receipt==='object'
+            ? (verifyPhone && rawNote && !rawNote.includes(verifyPhone)
+                ? { ...receipt, note: `${rawNote}\n另：${verifyPhone}` }
+                : receipt)
+            : undefined;
           const stop = cloud
-            ? this.saveStop(t, typeof receipt==='object' ? receipt : {confirmed:false, note:note || '暂时无法确认停止，云端任务可能仍在运行。'})
-            : (receipt && typeof receipt==='object' ? this.saveStop(t, receipt) : undefined);
+            ? this.saveStop(t, mergedReceipt ?? {confirmed:false, note:rawNote || '暂时无法确认停止，云端任务可能仍在运行。'})
+            : (mergedReceipt ? this.saveStop(t, mergedReceipt) : undefined);
           const prefix = stop?.state==='stop_pending' ? '已请求停止' : '已取消任务';
           const hint = typeof receipt==='object' && this.messageOrigin(t.id)?.source==='cli' ? receipt.cliHint : undefined;
-          const message = hint ? note+hint : note ?? stop?.result;
-          const text = verifyPhone ? `「${t.title}」${verifyPhone}` : `${prefix}「${t.title}」${message ? '\n'+message : ''}`;
+          const note = mergedReceipt?.note ?? rawNote;
+          const message = hint ? (rawNote ?? '')+hint : note ?? stop?.result;
+          const text = verifyPhone
+            ? (message && message !== verifyPhone
+                ? `${prefix}「${t.title}」\n${message.includes(verifyPhone) ? message : `${message}\n另：${verifyPhone}`}`
+                : `「${t.title}」${verifyPhone}`)
+            : `${prefix}「${t.title}」${message ? '\n'+message : ''}`;
           await this.send(ownerId,{type:'text',text,taskId:t.id});
         } finally {
           this.checkingStops.delete(t.id);

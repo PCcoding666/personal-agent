@@ -819,7 +819,7 @@ export function checkRemotePrGate(root: string, opts: RemotePrGateOptions): Remo
     return { headSha: prData.headRefOid, commit: latestCommit };
   };
 
-  const readThreadsPage = (prData: any): { unresolved: number; hasNextPage: boolean; endCursor?: string; totalCount?: number } => {
+  const readThreadsPage = (prData: any): { unresolved: number; count: number; hasNextPage: boolean; endCursor?: string; totalCount?: number } => {
     const rt = prData.reviewThreads;
     if (!rt || !Array.isArray(rt.nodes) || typeof rt.pageInfo?.hasNextPage !== 'boolean') {
       throw new Error(`PR #${opts.pr} 响应缺少完整的 reviewThreads 分页数据，拒绝放行`);
@@ -828,16 +828,32 @@ export function checkRemotePrGate(root: string, opts: RemotePrGateOptions): Remo
     if (rt.pageInfo.hasNextPage && (typeof rt.pageInfo.endCursor !== 'string' || !rt.pageInfo.endCursor)) {
       throw new Error(`PR #${opts.pr} 审查线程分页游标缺失，拒绝放行`);
     }
-    const totalCount = typeof rt.totalCount === 'number' && Number.isInteger(rt.totalCount) && rt.totalCount >= 0
-      ? rt.totalCount
-      : undefined;
-    return { unresolved: unresolvedCount, hasNextPage: rt.pageInfo.hasNextPage, endCursor: rt.pageInfo.endCursor, totalCount };
+    let totalCount: number | undefined;
+    if ('totalCount' in rt && rt.totalCount !== undefined) {
+      if (typeof rt.totalCount !== 'number' || !Number.isInteger(rt.totalCount) || rt.totalCount < 0) {
+        throw new Error(`PR #${opts.pr} 响应中的 reviewThreads.totalCount 非法，拒绝放行`);
+      }
+      totalCount = rt.totalCount;
+    }
+    return { unresolved: unresolvedCount, count: rt.nodes.length, hasNextPage: rt.pageInfo.hasNextPage, endCursor: rt.pageInfo.endCursor, totalCount };
   };
 
   const isVerifyContext = (c: Record<string, unknown>): boolean =>
     (c?.__typename === 'CheckRun' && c.name === 'verify')
     || (c?.__typename === 'StatusContext' && c.context === 'verify')
     || (!c?.__typename && (c?.name === 'verify' || c?.context === 'verify'));
+
+  const verifyFingerprint = (nodes: Array<Record<string, unknown>>): string =>
+    JSON.stringify(
+      nodes
+        .filter(isVerifyContext)
+        .map(c => ({
+          t: c.__typename ?? '',
+          n: c.name ?? c.context ?? '',
+          s: c.status ?? c.state ?? '',
+          c: c.conclusion ?? '',
+        })),
+    );
 
   const readContextsPage = (commit: any): { nodes: Array<Record<string, unknown>>; hasNextPage: boolean; endCursor?: string } => {
     const ctx = commit?.statusCheckRollup?.contexts;
@@ -852,6 +868,7 @@ export function checkRemotePrGate(root: string, opts: RemotePrGateOptions): Remo
 
   let lockedSha = '';
   let unresolved = 0;
+  let fetchedThreads = 0;
   const allContexts: Array<Record<string, unknown>> = [];
   try {
     const page0 = queryPage({});
@@ -859,8 +876,10 @@ export function checkRemotePrGate(root: string, opts: RemotePrGateOptions): Remo
     lockedSha = id0.headSha;
     const threads0 = readThreadsPage(page0);
     unresolved += threads0.unresolved;
+    fetchedThreads += threads0.count;
     const checks0 = readContextsPage(id0.commit);
     const page0FullHadVerify = !checks0.hasNextPage && checks0.nodes.some(isVerifyContext);
+    const page0VerifyFp = verifyFingerprint(checks0.nodes);
     allContexts.push(...checks0.nodes);
 
     let threadsCursor = threads0.hasNextPage ? threads0.endCursor : undefined;
@@ -872,7 +891,8 @@ export function checkRemotePrGate(root: string, opts: RemotePrGateOptions): Remo
         throw new Error(`PR #${opts.pr} 在分页校验期间审查评论总数发生变化（${threads0.totalCount} -> ${tPage.totalCount}），请重新运行门禁`);
       }
       unresolved += tPage.unresolved;
-      // 翻审查线程页时同步校验最新提交检查快照，防止同 SHA 下 verify 已失败、消失或新增第 101 项检查被漏检
+      fetchedThreads += tPage.count;
+      // 翻审查线程页时同步校验最新提交检查快照，防止同 SHA 下 verify 变化、消失或新增第 101 项检查被漏检
       const cSnap = readContextsPage(idN.commit);
       if (cSnap.hasNextPage !== checks0.hasNextPage) {
         throw new Error(`PR #${opts.pr} 在分页校验期间状态检查分页状态发生变化（可能新增检查项），请重新运行门禁`);
@@ -880,11 +900,17 @@ export function checkRemotePrGate(root: string, opts: RemotePrGateOptions): Remo
       if (page0FullHadVerify && !cSnap.hasNextPage && !cSnap.nodes.some(isVerifyContext)) {
         throw new Error(`PR #${opts.pr} 在分页校验期间 CI verify 检查从完整状态快照中消失，请重新运行门禁`);
       }
+      if (verifyFingerprint(cSnap.nodes) !== page0VerifyFp) {
+        throw new Error(`PR #${opts.pr} 在分页校验期间首页 CI verify 检查快照发生漂移，请重新运行门禁`);
+      }
       allContexts.push(...cSnap.nodes);
       threadsCursor = tPage.hasNextPage ? tPage.endCursor : undefined;
     }
     if (threadsCursor) {
       return fail(`PR #${opts.pr} 审查线程页数超过上限，无法确认全部线程已解决`, { headSha: lockedSha });
+    }
+    if (threads0.totalCount !== undefined && fetchedThreads !== threads0.totalCount) {
+      return fail(`PR #${opts.pr} 审查评论线程总数（${threads0.totalCount}）与实际拉取条数（${fetchedThreads}）不一致，拒绝放行`, { headSha: lockedSha });
     }
 
     let checksCursor = checks0.hasNextPage ? checks0.endCursor : undefined;

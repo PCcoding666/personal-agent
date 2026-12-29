@@ -111,6 +111,8 @@ export interface AiCallerTranscriptEvent {
 const PHONE_RE = /^\+?\d{3,15}$/;
 const PHONE_IN_TEXT = /(?<!\d)(?:100\d{2}|95\d{3,4}|123\d{2}|\+?\d[\d\s-]{6,}\d)(?!\d)/;
 const AI_CALLER_LIVE_STATES = new Set(['dialing', 'answering', 'starting', 'active', 'ending']);
+const AI_CALLER_TERMINAL_STATES = new Set(['ended', 'completed', 'finished', 'done', 'failed', 'cancelled', 'canceled', 'disconnected', 'hung_up']);
+const VOICE_BOT_TERMINAL_STATES = new Set(['done', 'failed', 'ended', 'cancelled', 'canceled']);
 const AI_CALLER_RETRY_CODES = new Set(['line_busy', 'line_recovering', 'device_recovering']);
 // 这些 503 均在拨号前由 ai-caller 预检拦截，确定尚未发出真实呼叫，可安全标记失败而非 unknown。
 const AI_CALLER_PREDIAL_503_CODES = new Set([
@@ -327,11 +329,20 @@ async function pollAiCaller(
   f: typeof fetch,
   base: string,
 ): Promise<WorkerOutcome> {
-  const id = encodeURIComponent(cp.callId!);
+  const expectedId = normalizeCallId(cp.callId);
+  const id = encodeURIComponent(expectedId ?? cp.callId!);
   let item: any = {};
   try {
     const res = await f(`${base}/v1/conversations/${id}`, { signal: AbortSignal.timeout(15_000) });
-    if (res.ok) item = await res.json().catch(() => ({}));
+    if (res.ok) {
+      const parsed = await res.json().catch(() => ({}));
+      const respId = normalizeCallId((parsed as any)?.id);
+      if (expectedId && (!respId || respId !== expectedId)) {
+        tools.log(`忽略 ai-caller 状态回执 ID 不匹配（expected=${expectedId}, got=${String((parsed as any)?.id ?? '空')}）`);
+      } else {
+        item = parsed;
+      }
+    }
   } catch (err) {
     tools.log(`查 ai-caller 通话状态失败：${(err as Error).message}`);
   }
@@ -597,14 +608,19 @@ export async function checkPhoneStop(
         return { confirmed: false, note: `暂时无法确认 ai-caller 通话（${callId}）状态（HTTP ${res.status}），请核对手机通话状态。` };
       }
       const item = (await res.json().catch(() => null)) as Record<string, unknown> | null;
-      const state = typeof item?.state === 'string' ? item.state.trim() : '';
+      const returnedId = normalizeCallId(item?.id);
+      if (!returnedId || returnedId !== callId) {
+        return { confirmed: false, note: `ai-caller 状态回执编号与目标通话不匹配（目标 ${callId}，返回 ${String(item?.id ?? '空')}），请核对手机通话状态。` };
+      }
+      const rawState = typeof item?.state === 'string' ? item.state.trim() : '';
+      const state = rawState.toLowerCase();
       if (!state) {
         return { confirmed: false, note: `ai-caller 状态回执缺少有效状态（${callId}），请核对手机通话状态。` };
       }
-      if (state === 'ended' || !AI_CALLER_LIVE_STATES.has(state)) {
+      if (AI_CALLER_TERMINAL_STATES.has(state)) {
         return { confirmed: true, note: `已确认 ai-caller 通话已结束（${callId}，状态 ${state}）。` };
       }
-      return { confirmed: false, note: `ai-caller 通话（${callId}）仍处于 ${state} 状态，请立刻在手机核对并手动挂断。` };
+      return { confirmed: false, note: `ai-caller 通话（${callId}）仍处于 ${rawState} 状态（未确认结束），请立刻在手机核对并手动挂断。` };
     } catch (err) {
       const detail = (err as Error)?.message || '未知网络错误';
       return { confirmed: false, note: `无法连接 ai-caller 网关核实通话（${callId}）（${detail}），请立刻核对手机通话状态。` };
@@ -619,14 +635,19 @@ export async function checkPhoneStop(
         return { confirmed: false, note: `暂时无法确认 voice-bot 通话（${callId}）状态（HTTP ${res.status}），请核对手机通话状态。` };
       }
       const item = (await res.json().catch(() => null)) as Record<string, unknown> | null;
-      const st = typeof item?.status === 'string' ? item.status.trim() : '';
+      const returnedId = normalizeCallId(item?.call_id ?? item?.id);
+      if (!returnedId || returnedId !== callId) {
+        return { confirmed: false, note: `voice-bot 状态回执编号与目标通话不匹配（目标 ${callId}，返回 ${String(item?.call_id ?? item?.id ?? '空')}），请核对手机通话状态。` };
+      }
+      const rawSt = typeof item?.status === 'string' ? item.status.trim() : '';
+      const st = rawSt.toLowerCase();
       if (!st) {
         return { confirmed: false, note: `voice-bot 状态回执缺少有效状态（${callId}），请核对手机通话状态。` };
       }
-      if (st === 'done' || st === 'failed' || st === 'ended' || st === 'cancelled') {
+      if (VOICE_BOT_TERMINAL_STATES.has(st)) {
         return { confirmed: true, note: `已确认 voice-bot 通话已结束（${callId}，状态 ${st}）。` };
       }
-      return { confirmed: false, note: `voice-bot 通话（${callId}）仍处于 ${st} 状态，请立刻核对并手动挂断。` };
+      return { confirmed: false, note: `voice-bot 通话（${callId}）仍处于 ${rawSt} 状态（未确认结束），请立刻核对并手动挂断。` };
     } catch (err) {
       const detail = (err as Error)?.message || '未知网络错误';
       return { confirmed: false, note: `无法连接 voice-bot 服务核实通话（${callId}）（${detail}），请立刻核对手机通话状态。` };
@@ -936,9 +957,19 @@ export async function phoneCall(task: Task, cp: PhoneCheckpoint, answers: string
   if (backend === 'portal-call') return pollPortalCall(cp, tools, opts, portalClient!);
   if (backend === 'ai-caller') return pollAiCaller(cp, tools, opts, f, base);
 
-  let st: any;
+  let st: any = {};
+  const expectedVbId = normalizeCallId(cp.callId);
   try {
-    st = await (await f(`${base}/calls/${encodeURIComponent(cp.callId!)}`, { signal: AbortSignal.timeout(15_000) })).json();
+    const res = await f(`${base}/calls/${encodeURIComponent(expectedVbId ?? cp.callId!)}`, { signal: AbortSignal.timeout(15_000) });
+    if (res.ok) {
+      const parsed = await res.json().catch(() => ({}));
+      const respId = normalizeCallId((parsed as any)?.call_id ?? (parsed as any)?.id);
+      if (expectedVbId && (!respId || respId !== expectedVbId)) {
+        tools.log(`忽略 voice-bot 状态回执 ID 不匹配（expected=${expectedVbId}, got=${String((parsed as any)?.call_id ?? (parsed as any)?.id ?? '空')}）`);
+      } else {
+        st = parsed;
+      }
+    }
   } catch (err) {
     tools.log(`查电话状态失败：${(err as Error).message}`);
     st = {};

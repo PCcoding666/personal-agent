@@ -632,4 +632,61 @@ process.stdout.write(${JSON.stringify(mkPage({ headRefOid: remoteSha, commitOid:
     },
   });
   assert.equal(verifyDisappeared.ok, false, '完整 checks 快照中 verify 意外消失必须 fail-closed');
+
+  // 9. R5-4：totalCount 与累计拉取条数不一致（或非法负数）以及翻页时首页 checks 指纹漂移 -> 均必须 fail-closed
+  const countMismatch = checkRemotePrGate(project, {
+    pr: 131,
+    repo: 'owner/repo',
+    execGh: () => mkPage({
+      headRefOid: sha,
+      commitOid: sha,
+      reviewThreads: { totalCount: 5, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ isResolved: true }] },
+      contexts: fullContexts,
+    }),
+  });
+  assert.equal(countMismatch.ok, false, 'totalCount=5 但仅拉取 1 条且无下一页必须 fail-closed');
+
+  const invalidTotalCount = checkRemotePrGate(project, {
+    pr: 131,
+    repo: 'owner/repo',
+    execGh: () => mkPage({
+      headRefOid: sha,
+      commitOid: sha,
+      reviewThreads: { totalCount: -1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+      contexts: fullContexts,
+    }),
+  });
+  assert.equal(invalidTotalCount.ok, false, '非法负 totalCount 必须 fail-closed');
+
+  let fpDriftCalls = 0;
+  const fpDrift = checkRemotePrGate(project, {
+    pr: 131,
+    repo: 'owner/repo',
+    execGh: () => {
+      fpDriftCalls++;
+      if (fpDriftCalls === 1) {
+        return mkPage({
+          headRefOid: sha,
+          commitOid: sha,
+          reviewThreads: { totalCount: 2, pageInfo: { hasNextPage: true, endCursor: 't1' }, nodes: [{ isResolved: true }] },
+          contexts: { pageInfo: { hasNextPage: true, endCursor: 'chk1' }, nodes: [{ __typename: 'CheckRun', name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS' }] },
+        });
+      }
+      if (fpDriftCalls === 2) {
+        return mkPage({
+          headRefOid: sha,
+          commitOid: sha,
+          reviewThreads: { totalCount: 2, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ isResolved: true }] },
+          contexts: { pageInfo: { hasNextPage: true, endCursor: 'chk1' }, nodes: [{ __typename: 'CheckRun', name: 'lint', status: 'COMPLETED', conclusion: 'SUCCESS' }] },
+        });
+      }
+      return mkPage({
+        headRefOid: sha,
+        commitOid: sha,
+        reviewThreads: { totalCount: 2, pageInfo: { hasNextPage: true, endCursor: 't1' }, nodes: [{ isResolved: true }] },
+        contexts: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ __typename: 'CheckRun', name: 'lint2', status: 'COMPLETED', conclusion: 'SUCCESS' }] },
+      });
+    },
+  });
+  assert.equal(fpDrift.ok, false, '翻 reviewThreads 页时首页 checks verify 指纹变化必须 fail-closed');
 });
