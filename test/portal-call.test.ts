@@ -9,7 +9,7 @@ import type { Duplex } from 'node:stream';
 import { setup, dm } from './helpers.ts';
 import { startWeb } from '../src/web/server.ts';
 import { builtinWorkerPlugin } from '../src/plugins/workers/builtin.ts';
-import { applyAnswers, buildPlan, cancelPhoneCall, describePlan, resolvePhoneBackend, type PhoneCheckpoint, type PhoneOptions } from '../src/plugins/workers/phone.ts';
+import { applyAnswers, buildPlan, cancelPhoneCall, checkPhoneStop, describePlan, resolvePhoneBackend, type PhoneCheckpoint, type PhoneOptions } from '../src/plugins/workers/phone.ts';
 import { KeywordRouter } from '../src/router/router.ts';
 import {
   Pcm16Framer,
@@ -17,6 +17,8 @@ import {
   PortalCallError,
   PortalCallHttpClient,
   PortalCallWsClient,
+  confirmPortalHangup,
+  directHttpRequest,
   resamplePcm16Mono,
 } from '../src/plugins/workers/portal-call.ts';
 import {
@@ -1393,5 +1395,258 @@ test('PR#125-P1-2: Portal 挂断 HTTP 失败或不可达时绝不误报已挂断
   } finally {
     await registryRetry.closeAll();
     await mockRetry.close();
+  }
+});
+
+test('PR#131-P1-3: 异常 HTTP 回包（HTML / {} / 半截断连 / 慢速流超时）绝不误确认或卡住清理', async () => {
+  type Mode = 'html' | 'empty_json' | 'truncated_abort' | 'slow_trickle';
+  let mode: Mode = 'html';
+  const server = http.createServer((req, res) => {
+    if (mode === 'html') {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end('<html><body>Portal proxy page</body></html>');
+      return;
+    }
+    if (mode === 'empty_json') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{}');
+      return;
+    }
+    if (mode === 'truncated_abort') {
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': '200' });
+      res.write('{"status":"succ');
+      setTimeout(() => { req.socket.destroy(); }, 40);
+      return;
+    }
+    if (mode === 'slow_trickle') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.write('{"status":');
+      const iv = setInterval(() => {
+        if (res.writableEnded || res.destroyed) { clearInterval(iv); return; }
+        res.write(' ');
+      }, 40);
+      res.on('close', () => clearInterval(iv));
+      return;
+    }
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+  const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  const client = new PortalCallHttpClient({ baseUrl, token: 'test-tok', timeoutMs: 800 });
+  const phoneOpts: PhoneOptions = {
+    baseUrl,
+    backend: 'portal-call',
+    portalToken: 'test-tok',
+    pollSec: 5,
+    maxMinutes: 10,
+  };
+  try {
+    // 1. 200 + HTML -> 绝不误报 confirmed=true
+    mode = 'html';
+    const htmlHangup = await confirmPortalHangup(client, 'call-1', 800);
+    assert.equal(htmlHangup.confirmed, false, '200 HTML 挂断回包绝不能误判已挂断');
+    const htmlCheck = await checkPhoneStop({ id: 't-html' }, { callId: 'call-1' }, phoneOpts);
+    assert.equal(htmlCheck.confirmed, false, '200 HTML 状态回包绝不能误判已停止');
+
+    // 2. 200 + {} -> 绝不误报 confirmed=true
+    mode = 'empty_json';
+    const emptyHangup = await confirmPortalHangup(client, 'call-1', 800);
+    assert.equal(emptyHangup.confirmed, false, '200 空对象 {} 挂断回包绝不能误判已挂断');
+    const emptyCheck = await checkPhoneStop({ id: 't-empty' }, { callId: 'call-1' }, phoneOpts);
+    assert.equal(emptyCheck.confirmed, false, '200 空对象 {} 状态回包绝不能误判已停止');
+
+    // 3. 声明 200 字节发送半截 JSON 后 40ms 断开 -> 必须快速收敛为 confirmed=false，不卡住
+    mode = 'truncated_abort';
+    const t0 = Date.now();
+    const truncHangup = await confirmPortalHangup(client, 'call-1', 1500);
+    assert.equal(truncHangup.confirmed, false);
+    assert.ok(Date.now() - t0 < 1200, `半截断连响应耗时过长：${Date.now() - t0}ms`);
+
+    // 4. 持续慢速滴流响应 -> 整体 deadline 必须生效，不因非空闲而永久卡死
+    mode = 'slow_trickle';
+    const t1 = Date.now();
+    await assert.rejects(
+      directHttpRequest(`${baseUrl}/pa/call/status`, { method: 'GET', timeoutMs: 250 }),
+      /timeout/i,
+    );
+    assert.ok(Date.now() - t1 < 1200, `整体超时未生效：${Date.now() - t1}ms`);
+  } finally {
+    server.close();
+  }
+});
+
+test('PR#131-P1-1: 自动挂断遇 503 失败后严禁通知通话已结束；持续核实并在恢复后真实挂断', async () => {
+  const waitFor = async (pred: () => boolean, timeoutMs = 2500) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!pred()) {
+      if (Date.now() > deadline) throw new Error('waitFor timeout');
+      await new Promise((r) => setTimeout(r, 15));
+    }
+  };
+
+  // Subcase A: WS 断开时挂断返回 503，后续 wakeDue 时仍 503 -> 绝不标 done/不通知“已结束”，恢复后用户可取消挂断
+  const mock = await startMockPortalCallServer('portal-auto-fail-token');
+  const registry = new PortalRealtimeRegistry();
+  try {
+    const phoneOpts: PhoneOptions = {
+      baseUrl: mock.baseUrl,
+      backend: 'portal-call',
+      portalToken: mock.token,
+      realtimeRegistry: registry,
+      env: { PA_REALTIME_API_KEY: 'test-rt-key', PA_REALTIME_WORKSPACE_ID: 'llm-demo123456' },
+      createRealtimeWs: (url, headers) => new FakeRealtimeWs(url, headers),
+      pollSec: 5,
+      maxMinutes: 10,
+    };
+    const app = await setup({}, [
+      builtinWorkerPlugin({ defaultCwd: '/tmp', handoffDir: '/tmp/pa-handoffs', phone: phoneOpts }),
+    ]);
+    await app.control.ingest(dm('帮我给联通客服 10010 打电话问套餐情况'));
+    await app.control.idle();
+    const card = app.last()!;
+    const task = app.store.activeTasks('me')[0];
+    await app.control.command('me', { type: 'approval', approvalId: card.approvalId!, approve: true, cmdId: 'p1-1-a-approve' });
+    await app.control.idle();
+    mock.emitCallState('active');
+    await waitFor(() => registry.get('call-1')?.snapshot().state === 'active');
+
+    // 挂断 HTTP 返回 503 并断开 Portal 音频 WS
+    mock.state.failHangupWithStatus = 503;
+    mock.state.failHangupWithCode = 'upstream_503';
+    mock.forceDisconnectWs();
+    await waitFor(() => registry.get('call-1')?.isFinished === true, 2500);
+    await registry.get('call-1')?.waitUntilFinalized();
+    assert.equal(mock.recordedHangups, 0);
+    assert.equal(mock.state.activeCall?.state, 'active');
+
+    // 推进时钟触发 wakeDue（此时仍 503）：任务绝不能变 done，也不能通知用户“已结束”
+    app.advance(6);
+    app.control.wakeDue();
+    await app.control.idle();
+    const afterWake = app.store.getTask(task.id)!;
+    assert.equal(afterWake.state, 'waiting_event', '自动挂断未获手机确认时严禁标为 done');
+    assert.doesNotMatch(app.last()?.text ?? '', /通话已结束/);
+    assert.equal(mock.state.activeCall?.state, 'active');
+
+    // 恢复接口后用户显式取消 -> 真实挂断并收口
+    mock.state.failHangupWithStatus = undefined;
+    mock.state.failHangupWithCode = undefined;
+    await app.control.command('me', { type: 'cancel', taskId: task.id, cmdId: 'p1-1-a-cancel' });
+    await app.control.idle();
+    assert.equal(mock.recordedHangups, 1);
+    assert.equal(mock.state.activeCall, null);
+    assert.equal(app.store.getTask(task.id)!.outcome, 'stopped');
+    await app.close();
+  } finally {
+    await registry.closeAll();
+    await mock.close();
+  }
+
+  // Subcase B: 503 后恢复接口再触发 wakeDue -> 自动重试挂断并在真实挂断后才完成任务（绝不把活跃通话标 done）
+  const mockB = await startMockPortalCallServer('portal-auto-recover-token');
+  const registryB = new PortalRealtimeRegistry();
+  try {
+    const phoneOpts: PhoneOptions = {
+      baseUrl: mockB.baseUrl,
+      backend: 'portal-call',
+      portalToken: mockB.token,
+      realtimeRegistry: registryB,
+      env: { PA_REALTIME_API_KEY: 'test-rt-key', PA_REALTIME_WORKSPACE_ID: 'llm-demo123456' },
+      createRealtimeWs: (url, headers) => new FakeRealtimeWs(url, headers),
+      pollSec: 5,
+      maxMinutes: 10,
+    };
+    const app = await setup({}, [
+      builtinWorkerPlugin({ defaultCwd: '/tmp', handoffDir: '/tmp/pa-handoffs', phone: phoneOpts }),
+    ]);
+    await app.control.ingest(dm('帮我给联通客服 10010 打电话问套餐情况'));
+    await app.control.idle();
+    const card = app.last()!;
+    const task = app.store.activeTasks('me')[0];
+    await app.control.command('me', { type: 'approval', approvalId: card.approvalId!, approve: true, cmdId: 'p1-1-b-approve' });
+    await app.control.idle();
+    mockB.emitCallState('active');
+    await waitFor(() => registryB.get('call-1')?.snapshot().state === 'active');
+
+    mockB.state.failHangupWithStatus = 503;
+    mockB.state.failHangupWithCode = 'upstream_503';
+    mockB.forceDisconnectWs();
+    await waitFor(() => registryB.get('call-1')?.isFinished === true, 2500);
+    await registryB.get('call-1')?.waitUntilFinalized();
+
+    // 恢复接口并触发 wakeDue -> 必须真实挂断手机后才允许结束
+    mockB.state.failHangupWithStatus = undefined;
+    mockB.state.failHangupWithCode = undefined;
+    app.advance(6);
+    app.control.wakeDue();
+    await app.control.idle();
+    assert.equal(mockB.recordedHangups, 1, '恢复后 wakeDue 必须真正挂断手机通话');
+    assert.equal(mockB.state.activeCall, null, '任务结束时手机绝不能仍处于 active');
+    assert.equal(app.store.getTask(task.id)!.state, 'done');
+    await app.close();
+  } finally {
+    await registryB.closeAll();
+    await mockB.close();
+  }
+});
+
+test('PR#131-P1-2: 首次显式取消遇 503 进入 stop_pending 后，恢复接口允许二次取消重新请求挂断且不重拨', async () => {
+  const mock = await startMockPortalCallServer('portal-recancel-token');
+  const registry = new PortalRealtimeRegistry();
+  try {
+    const phoneOpts: PhoneOptions = {
+      baseUrl: mock.baseUrl,
+      backend: 'portal-call',
+      portalToken: mock.token,
+      realtimeRegistry: registry,
+      env: { PA_REALTIME_API_KEY: 'test-rt-key', PA_REALTIME_WORKSPACE_ID: 'llm-demo123456' },
+      createRealtimeWs: (url, headers) => new FakeRealtimeWs(url, headers),
+      pollSec: 10,
+      maxMinutes: 10,
+    };
+    const app = await setup({}, [
+      builtinWorkerPlugin({ defaultCwd: '/tmp', handoffDir: '/tmp/pa-handoffs', phone: phoneOpts }),
+    ]);
+    await app.control.ingest(dm('帮我给联通客服 10010 打电话问套餐情况'));
+    await app.control.idle();
+    const card = app.last()!;
+    const task = app.store.activeTasks('me')[0];
+    await app.control.command('me', { type: 'approval', approvalId: card.approvalId!, approve: true, cmdId: 'p1-2-re-approve' });
+    await app.control.idle();
+    assert.equal(mock.recordedPlaces.length, 1);
+
+    // 首次取消：WS 忽略挂断 + HTTP 返回 503 -> cancelled + stop_pending
+    mock.state.ignoreWsHangup = true;
+    mock.state.failHangupWithStatus = 503;
+    mock.state.failHangupWithCode = 'temporary_503';
+    const firstCancel = await app.control.command('me', { type: 'cancel', taskId: task.id, cmdId: 'p1-2-re-cancel-1' });
+    await app.control.idle();
+    assert.equal(firstCancel.outcome, 'routed');
+    assert.equal(app.store.getTask(task.id)!.state, 'cancelled');
+    assert.equal(app.store.getTask(task.id)!.outcome, 'stop_pending');
+    assert.equal(mock.recordedHangups, 0);
+    assert.ok(mock.state.activeCall);
+
+    // 恢复 HTTP 后二次取消（新 cmdId）-> 控制层不得拒绝，必须重新走 HTTP 挂断同一 callId 且不重拨
+    mock.state.failHangupWithStatus = undefined;
+    mock.state.failHangupWithCode = undefined;
+    const secondCancel = await app.control.command('me', { type: 'cancel', taskId: task.id, cmdId: 'p1-2-re-cancel-2' });
+    await app.control.idle();
+    assert.equal(secondCancel.outcome, 'routed', `二次取消不应被拒绝：${JSON.stringify(secondCancel)}`);
+    assert.equal(mock.recordedPlaces.length, 1, '二次取消绝不能重拨');
+    assert.equal(mock.recordedHangups, 1, '二次取消必须重新请求 Portal 挂断');
+    assert.equal(mock.state.activeCall, null);
+    const finalTask = app.store.getTask(task.id)!;
+    assert.equal(finalTask.state, 'cancelled');
+    assert.equal(finalTask.outcome, 'stopped');
+    assert.equal(finalTask.wakeAt, undefined);
+    assert.match(app.last()!.text, /已挂断 Portal 通话/);
+
+    // 已确认 stopped 后再次取消则正常拒绝（幂等收口）
+    const thirdCancel = await app.control.command('me', { type: 'cancel', taskId: task.id, cmdId: 'p1-2-re-cancel-3' });
+    assert.equal(thirdCancel.outcome, 'error');
+    await app.close();
+  } finally {
+    await registry.closeAll();
+    await mock.close();
   }
 });

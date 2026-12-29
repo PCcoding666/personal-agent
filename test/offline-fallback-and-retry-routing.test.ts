@@ -7,7 +7,7 @@ import { startWeb } from '../src/web/server.ts';
 import { builtinWorkerPlugin } from '../src/plugins/workers/builtin.ts';
 import { LlmRouter } from '../src/router/router.ts';
 import { buildFastReadOnlyPayload, resolveFastMobileApp, resolveFastPublicLookup } from '../src/web/live-fast-route.ts';
-import { resolveRetryMobileTarget } from '../src/web/lab-retry.ts';
+import { isMultiAppMobileQuery, resolveRetryMobileTarget } from '../src/web/lab-retry.ts';
 import { detectRealtimeMobileIntent, formatDegradedAck, formatDegradedResult, formatDegradedFailure } from '../src/router/live-intent.ts';
 import type { MobileRequest } from '../src/mobile/runtime.ts';
 
@@ -793,6 +793,25 @@ test('PR#126-P2: 跨 App 比价重试不误落单 App 恢复路径而交回完�
     assert.ok(singleTarget, '单 App 外卖查价仍应正常恢复');
     assert.equal(singleTarget.source, 'reroute_rule');
     assert.equal(singleTarget.fallback.args.expectedPackage, 'me.ele');
+
+    // 3. P2-6 双向误判修复：淘宝+闲鱼（来自 KNOWN_APPS）必须判多 App；“拼多多 App”绝不能被“多 App”误杀
+    const taobaoXianyuText = '淘宝和闲鱼比一下 iPhone 16 哪边便宜';
+    const taobaoXianyuTask = createFailedLookup('cross-app-retry-03', taobaoXianyuText);
+    assert.equal(isMultiAppMobileQuery(taobaoXianyuText), true, '淘宝和闲鱼必须识别为多 App 比价');
+    assert.equal(
+      resolveRetryMobileTarget(app, sid, taobaoXianyuTask.id, taobaoXianyuText, { isLlmRouter: true }),
+      undefined,
+      '淘宝和闲鱼比价不能落入单 App 淘宝恢复路径',
+    );
+
+    const pddText = '帮我查拼多多 App 上这款手机的价格';
+    const pddTask = createFailedLookup('single-app-retry-02', pddText);
+    assert.equal(isMultiAppMobileQuery(pddText), false, '“拼多多 App”不能因“多 App”误判为多 App');
+    assert.equal(isMultiAppMobileQuery('拼多多平台上这款耳机多少钱'), false);
+    assert.equal(isMultiAppMobileQuery('携程旅行查一下明天酒店价格'), false);
+    const pddTarget = resolveRetryMobileTarget(app, sid, pddTask.id, pddText, { isLlmRouter: true });
+    assert.ok(pddTarget, '拼多多 App 单 App 查询应正常命中确定性恢复');
+    assert.equal(pddTarget.fallback.args.expectedPackage, 'com.xunmeng.pinduoduo');
   } finally {
     await app.control.idle();
     server.close();

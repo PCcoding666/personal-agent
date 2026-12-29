@@ -349,3 +349,125 @@ test('pr-gate --pr · 远端审查线程与 CI verify 门禁（有未解决线�
   assert.equal(parsedCli.ok, false);
   assert.equal(parsedCli.remote.ok, false);
 });
+
+test('pr-gate --pr · P1-5 分页换 SHA / 缺字段 / checks 分页 / 本地与远端 HEAD 绑定 / --pr= 语法', t => {
+  const mkPage = (opts: {
+    headRefOid?: string | null;
+    commitOid?: string | null;
+    reviewThreads?: Record<string, unknown> | null;
+    contexts?: Record<string, unknown> | null;
+  }) => JSON.stringify({
+    data: {
+      repository: {
+        pullRequest: {
+          number: 131,
+          ...(opts.headRefOid !== undefined ? { headRefOid: opts.headRefOid } : {}),
+          ...(opts.reviewThreads !== undefined ? { reviewThreads: opts.reviewThreads } : {}),
+          commits: {
+            nodes: [{
+              commit: {
+                ...(opts.commitOid !== undefined ? { oid: opts.commitOid } : {}),
+                statusCheckRollup: opts.contexts === null ? null : { contexts: opts.contexts },
+              },
+            }],
+          },
+        },
+      },
+    },
+  });
+
+  // 1. 多页翻页途中 PR 换新 commit B（且 verify 失败）-> 绝不能沿用第 1 页 commit A 的绿灯
+  let calls = 0;
+  const shaDrift = checkRemotePrGate(project, {
+    pr: 131,
+    repo: 'owner/repo',
+    execGh: () => {
+      calls++;
+      if (calls === 1) {
+        return mkPage({
+          headRefOid: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+          commitOid: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+          reviewThreads: { pageInfo: { hasNextPage: true, endCursor: 'c1' }, nodes: [{ isResolved: true }] },
+          contexts: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ __typename: 'CheckRun', name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS' }] },
+        });
+      }
+      return mkPage({
+        headRefOid: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+        commitOid: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+        reviewThreads: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ isResolved: true }] },
+        contexts: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ __typename: 'CheckRun', name: 'verify', status: 'COMPLETED', conclusion: 'FAILURE' }] },
+      });
+    },
+  });
+  assert.equal(shaDrift.ok, false, '翻页途中换 SHA 绝不能沿用旧绿灯');
+  assert.match(shaDrift.details.join(' '), /新提交|SHA|不一致/);
+
+  // 2. 单独省略 reviewThreads / headRefOid / commit.oid / statusCheckRollup -> 一律 fail-closed
+  const fullThreads = { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] };
+  const fullContexts = { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ __typename: 'CheckRun', name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS' }] };
+  const sha = 'cccccccccccccccccccccccccccccccccccccccc';
+  for (const [label, payload] of [
+    ['missing reviewThreads', mkPage({ headRefOid: sha, commitOid: sha, contexts: fullContexts })],
+    ['missing headRefOid', mkPage({ commitOid: sha, reviewThreads: fullThreads, contexts: fullContexts })],
+    ['missing commit.oid', mkPage({ headRefOid: sha, reviewThreads: fullThreads, contexts: fullContexts })],
+    ['null statusCheckRollup', mkPage({ headRefOid: sha, commitOid: sha, reviewThreads: fullThreads, contexts: null })],
+  ] as const) {
+    const res = checkRemotePrGate(project, { pr: 131, repo: 'owner/repo', execGh: () => payload });
+    assert.equal(res.ok, false, `${label} 必须 fail-closed 拒绝放行`);
+  }
+
+  // 3. statusCheckRollup.contexts 有下一页且第二页有失败 verify -> 必须翻全页并拦截
+  let checkPages = 0;
+  const multiCheckPages = checkRemotePrGate(project, {
+    pr: 131,
+    repo: 'owner/repo',
+    execGh: (args) => {
+      checkPages++;
+      const hasChecksCursor = args.some(a => a.startsWith('checksAfter='));
+      if (!hasChecksCursor) {
+        return mkPage({
+          headRefOid: sha,
+          commitOid: sha,
+          reviewThreads: fullThreads,
+          contexts: { pageInfo: { hasNextPage: true, endCursor: 'chk1' }, nodes: [{ __typename: 'CheckRun', name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS' }] },
+        });
+      }
+      return mkPage({
+        headRefOid: sha,
+        commitOid: sha,
+        reviewThreads: fullThreads,
+        contexts: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ __typename: 'CheckRun', name: 'verify', status: 'COMPLETED', conclusion: 'FAILURE' }] },
+      });
+    },
+  });
+  assert.equal(multiCheckPages.ok, false, '第二页 verify 失败时绝不能仅凭第一页放行');
+  assert.ok(checkPages >= 2, '应翻完 statusCheckRollup 全部分页');
+
+  // 4. CLI：--pr=131 / --pr= 绝不静默跳过；本地 --head 与远端 PR HEAD 不一致时必须拒绝，--remote-only 才跳过本地绑定
+  const fakeBin = temp(t);
+  const fakeGh = join(fakeBin, 'gh');
+  const remoteSha = 'dddddddddddddddddddddddddddddddddddddddd';
+  writeFileSync(fakeGh, `#!${process.execPath}
+process.stdout.write(${JSON.stringify(mkPage({ headRefOid: remoteSha, commitOid: remoteSha, reviewThreads: fullThreads, contexts: fullContexts }))});
+`);
+  chmodSync(fakeGh, 0o700);
+  const envWithFakeGh = { HOME: fakeBin, PATH: `${fakeBin}:${dirname(process.execPath)}:/usr/bin:/bin` };
+
+  const eqEmpty = spawnSync(process.execPath, ['--no-warnings', 'src/main.ts', 'verify', 'pr-gate', '--pr=', '--json'], {
+    cwd: project, encoding: 'utf8', timeout: 10_000, env: envWithFakeGh,
+  });
+  assert.equal(eqEmpty.status, 1, '--pr= 空值绝不能静默跳过');
+  assert.equal(JSON.parse(eqEmpty.stdout).ok, false);
+
+  const mismatchedHead = spawnSync(process.execPath, ['--no-warnings', 'src/main.ts', 'verify', 'pr-gate', '--base', 'origin/main', '--head', 'origin/main', '--pr=131', '--repo', 'owner/repo', '--json'], {
+    cwd: project, encoding: 'utf8', timeout: 10_000, env: envWithFakeGh,
+  });
+  assert.equal(mismatchedHead.status, 1, '本地 --head 与远端 PR HEAD 不一致必须拒绝');
+  assert.match(JSON.parse(mismatchedHead.stdout).details.join(' '), /不一致/);
+
+  const remoteOnly = spawnSync(process.execPath, ['--no-warnings', 'src/main.ts', 'verify', 'pr-gate', '--pr=131', '--repo', 'owner/repo', '--remote-only', '--json'], {
+    cwd: project, encoding: 'utf8', timeout: 10_000, env: envWithFakeGh,
+  });
+  assert.equal(remoteOnly.status, 0, remoteOnly.stdout + remoteOnly.stderr);
+  assert.equal(JSON.parse(remoteOnly.stdout).ok, true);
+});

@@ -406,6 +406,39 @@ async function pollPortalCall(
 
   if (bridge?.isFinished) {
     await bridge.waitUntilFinalized();
+    if (bridge.isPhoneHangupPending) {
+      const retryReceipt = await bridge.hangupAndClose('auto_hangup_retry');
+      if (!retryReceipt.confirmed) {
+        let phoneStatus: PortalCallStatus | undefined;
+        try {
+          phoneStatus = await client.getStatus(5_000);
+        } catch (err) {
+          tools.log(`复核未确认挂断通话状态失败：${(err as Error).message}`);
+        }
+        const activeCall = phoneStatus?.activeCall ?? null;
+        const stillLive = !phoneStatus || (activeCall !== null && activeCall.callId === cp.callId && activeCall.state !== 'ended');
+        if (!stillLive) {
+          bridge.markPhoneEnded();
+        } else {
+          const started = cp.startedAt ? new Date(cp.startedAt).getTime() : now;
+          if (now - started > opts.maxMinutes * 60_000) {
+            registry.delete(cp.callId!);
+            const detail = retryReceipt.reason ? `（${retryReceipt.reason}）` : '';
+            return {
+              status: 'failed',
+              error: `电话 ${cp.callId} 超过 ${opts.maxMinutes} 分钟且尚未确认手机端挂断${detail}，请立刻核对手机通话状态。`,
+            };
+          }
+          const stateHint = activeCall && activeCall.callId === cp.callId ? `手机仍为 ${activeCall.state}` : (retryReceipt.reason ?? 'Portal 暂不可达');
+          return {
+            status: 'waiting_event',
+            checkpoint: cp,
+            wakeAt: new Date(now + opts.pollSec * 1000).toISOString(),
+            note: `实时语音连接已断开，尚未确认手机端挂断（${stateHint}），正在持续重试；可取消再次请求挂断`,
+          };
+        }
+      }
+    }
     const snap = bridge.snapshot();
     registry.delete(cp.callId!);
     if (snap.state === 'failed' && !snap.transcript.some((item) => item.role === 'callee' || item.role === 'ai')) {

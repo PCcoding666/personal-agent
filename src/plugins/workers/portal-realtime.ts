@@ -561,6 +561,15 @@ export class PortalRealtimeBridge {
     return this.finalized || this.state === 'ended' || this.state === 'failed';
   }
 
+  /** 本地音频桥已进入收尾/结束，但手机端通话挂断尚未获得 Portal 明确确认。 */
+  get isPhoneHangupPending(): boolean {
+    return Boolean(this.callId) && !this.hangupConfirmed;
+  }
+
+  markPhoneEnded(): void {
+    this.hangupConfirmed = true;
+  }
+
   snapshot(): PortalRealtimeSessionSnapshot {
     const endAt = this.endedMono ?? Date.now();
     const startAt = this.answeredMono ?? this.startedMono;
@@ -615,9 +624,11 @@ export class PortalRealtimeBridge {
           ? '准备通话中'
           : !this.finalized
             ? `整理纪要中 ${timer}`
-            : snap.state === 'failed'
-              ? `通话异常 ${timer}`
-              : `已挂断 ${timer}`;
+            : this.isPhoneHangupPending
+              ? `待确认挂断 ${timer}`
+              : snap.state === 'failed'
+                ? `通话异常 ${timer}`
+                : `已挂断 ${timer}`;
     return {
       callId: snap.callId,
       state: snap.state,
@@ -919,6 +930,7 @@ export class PortalRealtimeBridge {
       if (st === 'active') {
         this.markCallActive();
       } else if (st === 'ended') {
+        this.hangupConfirmed = true;
         this.addLine('system', '通话已挂断');
         void this.finish('remote_or_local_ended');
       }
@@ -1393,7 +1405,10 @@ export class PortalRealtimeBridge {
     try { this.portalWs?.close(1000, reason); } catch { /* ignore */ }
     try { this.modelWs?.close(1000, reason); } catch { /* ignore */ }
     const endTimer = formatCallTimer(this.snapshot().durationSec);
-    this.emitProgress(`通话已挂断（${endTimer}），正在生成纪要…`);
+    const pendingHangup = this.isPhoneHangupPending;
+    this.emitProgress(pendingHangup
+      ? `音频连接已断开（${endTimer}），尚未确认手机端挂断，正在保存当前记录…`
+      : `通话已挂断（${endTimer}），正在生成纪要…`);
 
     this.finalizePromise = (async () => {
       if (this.opts.summarizeCall && this.transcript.some((item) => item.role === 'callee' || item.role === 'ai')) {
@@ -1408,7 +1423,9 @@ export class PortalRealtimeBridge {
       }
       this.persistArtifacts();
       this.finalized = true;
-      this.emitProgress(`通话纪要已生成（${endTimer}）`);
+      this.emitProgress(this.isPhoneHangupPending
+        ? `已保存当前对话记录（${endTimer}，尚未确认手机端挂断）`
+        : `通话纪要已生成（${endTimer}）`);
     })();
     return this.finalizePromise;
   }

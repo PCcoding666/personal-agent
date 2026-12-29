@@ -677,6 +677,7 @@ export function checkPrReportGate(
 export interface RemotePrGateOptions {
   pr: number;
   repo?: string;
+  expectedHeadSha?: string;
   execGh?: (args: string[]) => string;
 }
 
@@ -687,7 +688,7 @@ export interface RemotePrGateResult extends GuardCheckResult {
   verifyPassed: boolean;
 }
 
-const REMOTE_PR_GRAPHQL = `query($owner:String!, $name:String!, $number:Int!, $threadsAfter:String) {
+const REMOTE_PR_GRAPHQL = `query($owner:String!, $name:String!, $number:Int!, $threadsAfter:String, $checksAfter:String) {
   repository(owner:$owner, name:$name) {
     pullRequest(number:$number) {
       number
@@ -701,7 +702,7 @@ const REMOTE_PR_GRAPHQL = `query($owner:String!, $name:String!, $number:Int!, $t
           commit {
             oid
             statusCheckRollup {
-              contexts(first:100) {
+              contexts(first:100, after:$checksAfter) {
                 pageInfo { hasNextPage endCursor }
                 nodes {
                   __typename
@@ -735,7 +736,7 @@ function resolveGitHubRepo(root: string, explicitRepo?: string): { owner: string
   }
 }
 
-/** 远端 PR 门禁（fail-closed）：通过 gh api graphql 核验未解决审查线程数为 0 且最新提交 CI verify 已通过。 */
+/** 远端 PR 门禁（fail-closed）：锁定单次提交 SHA，全量分页核验未解决审查线程为 0 且最新提交 CI verify 全通过。 */
 export function checkRemotePrGate(root: string, opts: RemotePrGateOptions): RemotePrGateResult {
   const fail = (msg: string, extra: Partial<RemotePrGateResult> = {}): RemotePrGateResult => ({
     name: 'pr-remote-gate',
@@ -763,13 +764,14 @@ export function checkRemotePrGate(root: string, opts: RemotePrGateOptions): Remo
     timeout: 20_000,
   }));
 
-  const queryPage = (threadsAfter?: string): any => {
+  const queryPage = (cursors: { threadsAfter?: string; checksAfter?: string }): any => {
     const args = [
       'api', 'graphql',
       '-F', `owner=${repo.owner}`,
       '-F', `name=${repo.name}`,
       '-F', `number=${opts.pr}`,
-      ...(threadsAfter ? ['-F', `threadsAfter=${threadsAfter}`] : []),
+      ...(cursors.threadsAfter ? ['-F', `threadsAfter=${cursors.threadsAfter}`] : []),
+      ...(cursors.checksAfter ? ['-F', `checksAfter=${cursors.checksAfter}`] : []),
       '-f', `query=${REMOTE_PR_GRAPHQL}`,
     ];
     let raw: string;
@@ -797,50 +799,97 @@ export function checkRemotePrGate(root: string, opts: RemotePrGateOptions): Remo
     return parsed?.data?.repository?.pullRequest ?? null;
   };
 
-  let firstPr: any;
-  let unresolved = 0;
-  try {
-    let cursor: string | undefined;
-    for (let page = 0; page < 20; page++) {
-      const prData = queryPage(cursor);
-      if (!prData) return fail(`远端仓库 ${repo.owner}/${repo.name} 未找到 PR #${opts.pr}`);
-      if (page === 0) firstPr = prData;
-      const nodes: Array<{ isResolved?: unknown }> = Array.isArray(prData.reviewThreads?.nodes) ? prData.reviewThreads.nodes : [];
-      unresolved += nodes.filter(n => n?.isResolved !== true).length;
-      const pageInfo = prData.reviewThreads?.pageInfo;
-      if (!pageInfo?.hasNextPage) {
-        cursor = undefined;
-        break;
-      }
-      if (typeof pageInfo.endCursor !== 'string' || !pageInfo.endCursor) {
-        return fail(`PR #${opts.pr} 审查线程分页游标缺失，拒绝放行`);
-      }
-      cursor = pageInfo.endCursor;
+  const validSha = (v: unknown): v is string => typeof v === 'string' && /^[0-9a-f]{7,40}$/i.test(v);
+  const validatePageIdentity = (prData: any, lockedSha?: string): { headSha: string; commit: any } => {
+    if (!prData) throw new Error(`远端仓库 ${repo.owner}/${repo.name} 未找到 PR #${opts.pr}`);
+    if (!validSha(prData.headRefOid)) {
+      throw new Error(`PR #${opts.pr} 响应缺少有效的 headRefOid，拒绝放行`);
     }
-    if (cursor) {
-      return fail(`PR #${opts.pr} 审查线程页数超过上限，无法确认全部线程已解决`);
+    const latestCommit = prData.commits?.nodes?.[0]?.commit;
+    if (!validSha(latestCommit?.oid)) {
+      throw new Error(`PR #${opts.pr} 响应缺少最新提交 commit.oid，拒绝放行`);
+    }
+    if (prData.headRefOid !== latestCommit.oid) {
+      throw new Error(`PR #${opts.pr} headRefOid（${prData.headRefOid.slice(0, 7)}）与最新提交 commit.oid（${latestCommit.oid.slice(0, 7)}）不一致`);
+    }
+    if (lockedSha && prData.headRefOid !== lockedSha) {
+      throw new Error(`PR #${opts.pr} 在分页校验期间发生新提交（${lockedSha.slice(0, 7)} -> ${prData.headRefOid.slice(0, 7)}），请重新运行门禁`);
+    }
+    return { headSha: prData.headRefOid, commit: latestCommit };
+  };
+
+  const readThreadsPage = (prData: any): { unresolved: number; hasNextPage: boolean; endCursor?: string } => {
+    const rt = prData.reviewThreads;
+    if (!rt || !Array.isArray(rt.nodes) || typeof rt.pageInfo?.hasNextPage !== 'boolean') {
+      throw new Error(`PR #${opts.pr} 响应缺少完整的 reviewThreads 分页数据，拒绝放行`);
+    }
+    const unresolvedCount = rt.nodes.filter((n: any) => n?.isResolved !== true).length;
+    if (rt.pageInfo.hasNextPage && (typeof rt.pageInfo.endCursor !== 'string' || !rt.pageInfo.endCursor)) {
+      throw new Error(`PR #${opts.pr} 审查线程分页游标缺失，拒绝放行`);
+    }
+    return { unresolved: unresolvedCount, hasNextPage: rt.pageInfo.hasNextPage, endCursor: rt.pageInfo.endCursor };
+  };
+
+  const readContextsPage = (commit: any): { nodes: Array<Record<string, unknown>>; hasNextPage: boolean; endCursor?: string } => {
+    const ctx = commit?.statusCheckRollup?.contexts;
+    if (!ctx || !Array.isArray(ctx.nodes) || typeof ctx.pageInfo?.hasNextPage !== 'boolean') {
+      throw new Error(`PR #${opts.pr} 响应缺少完整的 statusCheckRollup.contexts 数据，拒绝放行`);
+    }
+    if (ctx.pageInfo.hasNextPage && (typeof ctx.pageInfo.endCursor !== 'string' || !ctx.pageInfo.endCursor)) {
+      throw new Error(`PR #${opts.pr} 状态检查分页游标缺失，拒绝放行`);
+    }
+    return { nodes: ctx.nodes as Array<Record<string, unknown>>, hasNextPage: ctx.pageInfo.hasNextPage, endCursor: ctx.pageInfo.endCursor };
+  };
+
+  let lockedSha = '';
+  let unresolved = 0;
+  const allContexts: Array<Record<string, unknown>> = [];
+  try {
+    const page0 = queryPage({});
+    const id0 = validatePageIdentity(page0);
+    lockedSha = id0.headSha;
+    const threads0 = readThreadsPage(page0);
+    unresolved += threads0.unresolved;
+    const checks0 = readContextsPage(id0.commit);
+    allContexts.push(...checks0.nodes);
+
+    let threadsCursor = threads0.hasNextPage ? threads0.endCursor : undefined;
+    for (let page = 1; threadsCursor && page < 20; page++) {
+      const next = queryPage({ threadsAfter: threadsCursor });
+      validatePageIdentity(next, lockedSha);
+      const tPage = readThreadsPage(next);
+      unresolved += tPage.unresolved;
+      threadsCursor = tPage.hasNextPage ? tPage.endCursor : undefined;
+    }
+    if (threadsCursor) {
+      return fail(`PR #${opts.pr} 审查线程页数超过上限，无法确认全部线程已解决`, { headSha: lockedSha });
+    }
+
+    let checksCursor = checks0.hasNextPage ? checks0.endCursor : undefined;
+    for (let page = 1; checksCursor && page < 20; page++) {
+      const next = queryPage({ checksAfter: checksCursor });
+      const idN = validatePageIdentity(next, lockedSha);
+      const cPage = readContextsPage(idN.commit);
+      allContexts.push(...cPage.nodes);
+      checksCursor = cPage.hasNextPage ? cPage.endCursor : undefined;
+    }
+    if (checksCursor) {
+      return fail(`PR #${opts.pr} 状态检查页数超过上限，无法确认全部 CI 检查已通过`, { headSha: lockedSha, unresolvedReviewThreads: unresolved });
     }
   } catch (err) {
-    return fail((err as Error).message);
+    return fail((err as Error).message, { headSha: lockedSha || null });
   }
 
-  const latestCommit = firstPr.commits?.nodes?.[0]?.commit;
-  const headSha: string | null = typeof latestCommit?.oid === 'string'
-    ? latestCommit.oid
-    : (typeof firstPr.headRefOid === 'string' ? firstPr.headRefOid : null);
-  const shortSha = headSha ? headSha.slice(0, 7) : 'unknown';
-
+  const shortSha = lockedSha.slice(0, 7);
   const problems: string[] = [];
+  if (opts.expectedHeadSha && lockedSha !== opts.expectedHeadSha) {
+    problems.push(`本地校验提交（${opts.expectedHeadSha.slice(0, 7)}）与远端 PR #${opts.pr} HEAD（${shortSha}）不一致；请同步提交或使用 --remote-only 仅校验远端 PR`);
+  }
   if (unresolved > 0) {
     problems.push(`PR #${opts.pr} 仍有 ${unresolved} 条未解决审查评论线程（要求为 0）`);
   }
-  if (firstPr.headRefOid && latestCommit?.oid && firstPr.headRefOid !== latestCommit.oid) {
-    problems.push(`PR #${opts.pr} 最新提交（${String(firstPr.headRefOid).slice(0, 7)}）与状态检查提交（${shortSha}）不一致`);
-  }
 
-  const contextsObj = latestCommit?.statusCheckRollup?.contexts;
-  const contexts: Array<Record<string, unknown>> = Array.isArray(contextsObj?.nodes) ? contextsObj.nodes : [];
-  const verifyEntries = contexts.filter(c =>
+  const verifyEntries = allContexts.filter(c =>
     (c?.__typename === 'CheckRun' && c.name === 'verify')
     || (c?.__typename === 'StatusContext' && c.context === 'verify')
     || (!c?.__typename && (c?.name === 'verify' || c?.context === 'verify')),
@@ -848,11 +897,7 @@ export function checkRemotePrGate(root: string, opts: RemotePrGateOptions): Remo
 
   let verifyPassed = false;
   if (verifyEntries.length === 0) {
-    if (contextsObj?.pageInfo?.hasNextPage) {
-      problems.push(`PR #${opts.pr} 最新提交（${shortSha}）状态检查超过单页上限且未找到 CI verify 检查`);
-    } else {
-      problems.push(`PR #${opts.pr} 最新提交（${shortSha}）未找到 CI verify 检查`);
-    }
+    problems.push(`PR #${opts.pr} 最新提交（${shortSha}）未找到 CI verify 检查`);
   } else {
     const failed = verifyEntries.filter(c => {
       if (c.__typename === 'StatusContext' || ('context' in c && !('status' in c))) {
@@ -878,7 +923,7 @@ export function checkRemotePrGate(root: string, opts: RemotePrGateOptions): Remo
       : [`PR #${opts.pr} 远端门禁通过：未解决审查线程 0，最新提交（${shortSha}）CI verify 已通过`],
     pr: opts.pr,
     unresolvedReviewThreads: unresolved,
-    headSha,
+    headSha: lockedSha,
     verifyPassed,
   };
 }

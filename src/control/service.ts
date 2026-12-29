@@ -866,7 +866,25 @@ export class ControlService {
       } else if (cmd.type === 'cancel') {
         const t = this.store.getTask(cmd.taskId);
         if (!t||t.ownerId!==ownerId) throw new Error(`任务不存在：${cmd.taskId}`);
-        if (['done','failed','cancelled'].includes(t.state)) throw new Error('任务已结束。');
+        const retryPhoneStop = t.state==='cancelled' && t.outcome==='stop_pending'
+          && (t.kind==='phone_call' || (t.kind==='orchestrate' && (t.checkpoint as any)?.activeTool==='phone_call'));
+        if (['done','failed','cancelled'].includes(t.state) && !retryPhoneStop) throw new Error('任务已结束。');
+        if (retryPhoneStop) {
+          this.checkingStops.add(t.id);
+          try {
+            const receipt:StopReceipt|string|undefined = await Promise.resolve()
+              .then(() => this.ctx.workers.get(this.config.worker.runtime)?.cancel?.(t)).catch(()=>undefined);
+            const resolved:StopReceipt = typeof receipt==='object' && receipt
+              ? receipt
+              : {confirmed:false, note:typeof receipt==='string' && receipt ? receipt : '暂时无法确认手机端挂断，请核对手机通话状态。'};
+            const stop = this.saveStop(t, resolved);
+            const prefix = stop.state==='stop_pending' ? '已再次请求停止' : '已取消任务';
+            await this.send(ownerId,{type:'text',text:`${prefix}「${t.title}」\n${resolved.note}`,taskId:t.id});
+          } finally {
+            this.checkingStops.delete(t.id);
+          }
+          return { outcome: 'routed', decision: 'cancel', taskId: t.id };
+        }
         this.clearQueueDeadline(t.id);
         const traceId=this.trace.lookup(`task:${t.id}`);
         if(traceId) {
