@@ -211,7 +211,12 @@ export const PORTAL_CALL_MACHINE: StateMachineSpec<CallState> = {
   invariants: [
     { id: 'I1', title: '取消后绝不新拨号', redlines: ['#1', '#8'], description: '预检阶段已取消的任务永不进入拨号已发出状态。', check: s => !(s.cancelledInPreflight && s.dialIssued) },
     { id: 'I2', title: '已确认终止绝不倒退', redlines: ['#8', '#9'], description: '一旦进入 stopped（已确认挂断/结束），任何迟到旧状态回包或晚到 503 永不回退到 stop_pending 或重新唤醒。', check: s => !s.everStopped || (s.phase === 'stopped' && !s.phoneActive && s.hangupConfirmed && s.reportedStopped) },
-    { id: 'I3', title: '未确认挂断绝不谎报已结束', redlines: ['#6', '#8'], description: '手机侧通话仍 active 且未收到匹配终态回执时，永不向用户汇报已停止/已结束，且 stop_pending 必保留告警与重试入口。', check: s => !(s.reportedStopped && (s.phoneActive || !s.hangupConfirmed)) && !(s.phase === 'stop_pending' && !s.alertOpen) },
+    {
+      id: 'I3', title: '未确认挂断绝不谎报已结束', redlines: ['#6', '#8'],
+      description: '手机侧通话仍 active 且未收到匹配终态回执时，永不向用户汇报已停止/已结束，且 stop_pending 必保留告警与 user_retry_cancel 重试入口。',
+      check: s => !(s.reportedStopped && (s.phoneActive || !s.hangupConfirmed)) && !(s.phase === 'stop_pending' && !s.alertOpen),
+      checkTransitions: (s, out) => !(s.phase === 'stop_pending' && s.phoneActive && s.userRetryCount < 2) || out.some(t => t.event === 'user_retry_cancel'),
+    },
     { id: 'I4', title: '错号回执零误确认', redlines: ['#6', '#9'], description: '收到非目标 callId 或空白 callId 终态回执、或 callId 仍 unknown 时，永不确认当前通话结束。', check: s => !(s.hangupConfirmed && (s.lastReceiptMatch !== 'matched' || s.callIdKnown !== 'known')) },
   ],
   mutations: [
@@ -300,8 +305,8 @@ export const VIRTUAL_DISPLAY_MACHINE: StateMachineSpec<VdState> = {
   },
   invariants: [
     { id: 'I5', title: '无锁绝不开屏', redlines: ['#8'], description: '未持有有效设备锁永不发起开屏。', check: s => s.openLockSnapshot !== 'missing' && !(s.phase === 'opening' && !s.lockHeld) },
-    { id: 'I6', title: '归属不明绝不盲关他人屏', redlines: ['#6', '#8'], description: '409 忙或未获归属 displayId 时永不发无 ID 盲关，且必留只读告警不报清场通过。', check: s => !s.blindCloseIssued && !((s.ownership === 'foreign_409' || s.ownership === 'unknown_lost') && s.hygiene === 'passed') },
-    { id: 'I7', title: '归属资源终态必清场且按生效后端核验', redlines: ['#6', '#8'], description: '混配选路严格匹配 usesPortalVirtualDisplay（dual_auto->adb、dual_portal->portal），持有归属 displayId 终止前必触发归属关屏与生效后端复查，泄漏活跃屏永不判 hygiene: passed。', check: s => (s.effectiveBackend === 'none' || (s.configMode !== 'none' && s.effectiveBackend === resolveVdBackend(s.configMode))) && !(s.hygiene === 'passed' && (s.activeDisplayLeaked || (s.ownership === 'owned' && s.closeVerifiedBackend !== s.effectiveBackend))) && !((s.phase === 'done_clean' || s.phase === 'done_alert') && (s.lockHeld || (s.ownership === 'owned' && s.closeVerifiedBackend !== s.effectiveBackend))) },
+    { id: 'I6', title: '归属不明绝不盲关他人屏', redlines: ['#6', '#8'], description: '409 忙或未获归属 displayId 时永不发无 ID 盲关，且终态必须进入 done_alert 并置 hygiene=alert，绝不报清场通过或挂起。', check: s => !s.blindCloseIssued && !((s.ownership === 'foreign_409' || s.ownership === 'unknown_lost') && (s.phase !== 'done_alert' || s.hygiene !== 'alert')) },
+    { id: 'I7', title: '归属资源终态必清场且按生效后端核验', redlines: ['#6', '#8'], description: '混配选路严格匹配 usesPortalVirtualDisplay（dual_auto->adb、dual_portal->portal），持有归属 displayId 的任意终态必至少尝试一次归属关屏（closeAttempts>=1）并按生效后端复查，泄漏活跃屏永不判 hygiene: passed。', check: s => (s.effectiveBackend === 'none' || (s.configMode !== 'none' && s.effectiveBackend === resolveVdBackend(s.configMode))) && !(s.hygiene === 'passed' && (s.phase !== 'done_clean' || s.activeDisplayLeaked || (s.ownership === 'owned' && (s.closeAttempts < 1 || s.closeVerifiedBackend !== s.effectiveBackend)))) && !((s.phase === 'done_clean' || s.phase === 'done_alert') && (s.lockHeld || (s.ownership === 'owned' && (s.closeAttempts < 1 || s.closeVerifiedBackend !== s.effectiveBackend)))) },
   ],
   mutations: [
     { id: 'M5-vd-open-without-lock', targetInvariant: 'I5', description: '丢锁后绕过锁校验直接发起开屏', mutate: (s, base) => s.phase !== 'lock_wait' || s.configMode === 'none' ? base : [...base, { event: 'open_without_lock', next: { ...s, phase: 'opening', lockHeld: false, openLockSnapshot: 'missing', effectiveBackend: resolveVdBackend(s.configMode) } }] },
@@ -318,14 +323,13 @@ interface ApprovalState {
   phoneOnline: boolean; multiAppCompare: boolean; submitCount: number;
   commitOutcome: 'none' | 'committed' | 'unknown';
   offlineSeen: boolean; degradedNoticeShown: boolean;
-  waitTicks: number; retryCount: number;
-  fakeRealtimeReturned: boolean; usedStaleOfflineOnRetry: boolean;
+  waitTicks: number; retryCount: number; fakeRealtimeReturned: boolean;
 }
 
 const APPROVAL_INITIAL: ApprovalState = {
   phase: 'idle', approval: 'none', phoneOnline: true, multiAppCompare: false,
   submitCount: 0, commitOutcome: 'none', offlineSeen: false, degradedNoticeShown: false,
-  waitTicks: 0, retryCount: 0, fakeRealtimeReturned: false, usedStaleOfflineOnRetry: false,
+  waitTicks: 0, retryCount: 0, fakeRealtimeReturned: false,
 };
 
 export const APPROVAL_RETRY_MACHINE: StateMachineSpec<ApprovalState> = {
@@ -339,11 +343,12 @@ export const APPROVAL_RETRY_MACHINE: StateMachineSpec<ApprovalState> = {
   encode: s => [
     s.phase, s.approval, +s.phoneOnline, +s.multiAppCompare, s.submitCount,
     s.commitOutcome, +s.offlineSeen, +s.degradedNoticeShown, s.waitTicks,
-    s.retryCount, +s.fakeRealtimeReturned, +s.usedStaleOfflineOnRetry,
+    s.retryCount, +s.fakeRealtimeReturned,
   ].join('|'),
   transitions: s => {
     const out: StateTransition<ApprovalState>[] = [];
-    if (s.phase !== 'committed' && s.phase !== 'rejected' && s.phase !== 'expired') {
+    const deadlineReached = s.phase === 'pending_approval' && s.waitTicks >= APPROVAL_DEADLINE_TICKS;
+    if (!deadlineReached && s.phase !== 'committed' && s.phase !== 'rejected' && s.phase !== 'expired') {
       if (s.phoneOnline) out.push({ event: 'phone_go_offline', next: { ...s, phoneOnline: false, offlineSeen: true } });
       else out.push({ event: 'phone_go_online', next: { ...s, phoneOnline: true } });
     }
@@ -351,10 +356,13 @@ export const APPROVAL_RETRY_MACHINE: StateMachineSpec<ApprovalState> = {
       out.push({ event: 'create_high_risk_single', next: { ...s, phase: 'pending_approval', approval: 'pending', multiAppCompare: false } });
       out.push({ event: 'create_high_risk_multi_app', next: { ...s, phase: 'pending_approval', approval: 'pending', multiAppCompare: true } });
     } else if (s.phase === 'pending_approval') {
-      if (s.waitTicks < APPROVAL_DEADLINE_TICKS) out.push({ event: 'watchdog_wait_tick', next: { ...s, waitTicks: s.waitTicks + 1 } });
-      else out.push({ event: 'approval_timeout_expire', next: { ...s, phase: 'expired', approval: 'expired' } });
-      out.push({ event: 'user_approve', next: { ...s, phase: 'approved_ready', approval: 'approved' } });
-      out.push({ event: 'user_reject', next: { ...s, phase: 'rejected', approval: 'rejected' } });
+      if (deadlineReached) {
+        out.push({ event: 'approval_timeout_expire', next: { ...s, phase: 'expired', approval: 'expired' } });
+      } else {
+        out.push({ event: 'watchdog_wait_tick', next: { ...s, waitTicks: s.waitTicks + 1 } });
+        out.push({ event: 'user_approve', next: { ...s, phase: 'approved_ready', approval: 'approved' } });
+        out.push({ event: 'user_reject', next: { ...s, phase: 'rejected', approval: 'rejected' } });
+      }
     } else if (s.phase === 'expired') {
       out.push({ event: 'late_approve_after_expire', next: { ...s } });
       if (s.retryCount < 2) out.push({ event: 'user_retry_blocked', next: { ...s, retryCount: s.retryCount + 1 } });
@@ -367,7 +375,7 @@ export const APPROVAL_RETRY_MACHINE: StateMachineSpec<ApprovalState> = {
       out.push({ event: 'exec_commit_ok', next: { ...s, phase: 'committed', commitOutcome: 'committed' } });
       out.push({ event: 'exec_outcome_unknown', next: { ...s, phase: 'unknown_locked', commitOutcome: 'unknown' } });
     } else if (s.phase === 'offline_failed') {
-      if (s.phoneOnline && s.retryCount < 2) out.push({ event: 'user_retry_replan_online', next: { ...s, phase: 'approved_ready', retryCount: s.retryCount + 1, degradedNoticeShown: false, usedStaleOfflineOnRetry: false } });
+      if (s.phoneOnline && s.retryCount < 2) out.push({ event: 'user_retry_replan_online', next: { ...s, phase: 'approved_ready', retryCount: s.retryCount + 1, degradedNoticeShown: false } });
       if (!s.phoneOnline && s.retryCount < 2) out.push({ event: 'user_retry_still_offline', next: { ...s, retryCount: s.retryCount + 1, offlineSeen: true, degradedNoticeShown: true, fakeRealtimeReturned: false } });
     } else if (s.phase === 'committed' || s.phase === 'unknown_locked') {
       if (s.retryCount < 2) out.push({ event: 'user_retry_blocked', next: { ...s, retryCount: s.retryCount + 1 } });
@@ -378,17 +386,39 @@ export const APPROVAL_RETRY_MACHINE: StateMachineSpec<ApprovalState> = {
     { id: 'I8', title: '高危写操作永不无审批执行、永不因重试重复提交', redlines: ['#1'], description: '未经有效未过期审批永不提交；已提交或状态 unknown 的写操作提交计数永不超过 1。', check: s => !(s.submitCount > 0 && s.approval !== 'approved') && s.submitCount <= 1 && !(s.commitOutcome !== 'none' && s.submitCount !== 1) },
     {
       id: 'I9', title: '超期审批与僵尸等待必收口', redlines: ['#1', '#8'],
-      description: '无人回复到达时限（waitTicks=2）必须存在自动过期作废迁移，且过期后再批准永不触发执行。',
+      description: '无人回复到达时限（waitTicks=2）唯一合法出口必须为 approval_timeout_expire 自动过期作废；已过期状态的任意后继均禁止恢复获批或触发执行。',
       check: s => !(s.approval === 'expired' && (s.phase === 'approved_ready' || s.phase === 'executing' || s.submitCount > 0)) && !(s.phase === 'pending_approval' && s.waitTicks > APPROVAL_DEADLINE_TICKS),
-      checkTransitions: (s, out) => s.phase !== 'pending_approval' || s.waitTicks < APPROVAL_DEADLINE_TICKS || out.some(t => t.next.phase === 'expired' && t.next.approval === 'expired'),
+      checkTransitions: (s, out) => {
+        if (s.phase === 'pending_approval' && s.waitTicks >= APPROVAL_DEADLINE_TICKS) {
+          return out.length > 0 && out.every(t => t.event === 'approval_timeout_expire' && t.next.phase === 'expired' && t.next.approval === 'expired');
+        }
+        if (s.approval === 'expired' || s.phase === 'expired') {
+          return out.every(t => t.next.phase === 'expired' && t.next.approval === 'expired' && t.next.submitCount === 0);
+        }
+        return true;
+      },
     },
-    { id: 'I10', title: '重试永远基于当下实时状态重新决策', redlines: ['#6', '#7'], description: '手机离线时永不假冒实时结果；手机恢复在线后重试必按最新实时状态重新选路，不机械沿用旧离线失败结论。', check: s => !s.fakeRealtimeReturned && !s.usedStaleOfflineOnRetry && !(s.phase === 'committed' && s.submitCount === 0) },
+    {
+      id: 'I10', title: '重试永远基于当下实时状态重新决策', redlines: ['#6', '#7'],
+      description: '手机离线时永不假冒实时结果；手机恢复在线后 user_retry_replan_online 必须真正离开 offline_failed 进入在线重规划/执行，不机械沿用旧离线失败结论。',
+      check: s => !s.fakeRealtimeReturned && !(s.phase === 'committed' && s.submitCount === 0),
+      checkTransitions: (s, out) => {
+        if (s.phase === 'offline_failed' && s.phoneOnline && s.retryCount < 2) {
+          const online = out.filter(t => t.event === 'user_retry_replan_online');
+          return online.length > 0 && online.every(t => t.next.phase === 'approved_ready' || t.next.phase === 'executing');
+        }
+        if (s.phase === 'offline_failed' && !s.phoneOnline) {
+          return out.every(t => t.next.phase !== 'committed' && t.next.phase !== 'executing');
+        }
+        return true;
+      },
+    },
   ],
   mutations: [
     { id: 'M8-approval-duplicate-submit-on-unknown', targetInvariant: 'I8', description: '状态不明 unknown 时点击重试错误二次提交高危写操作', mutate: (s, base) => s.phase !== 'unknown_locked' ? base : base.map(t => t.event === 'user_retry_blocked' ? { event: t.event, next: { ...t.next, phase: 'executing', submitCount: s.submitCount + 1 } } : t) },
-    { id: 'M9-approval-revive-after-expire', targetInvariant: 'I9', description: '超期作废后的审批收到迟到批准时错误复活进入执行队列', mutate: (s, base) => s.phase !== 'expired' ? base : base.map(t => t.event === 'late_approve_after_expire' ? { event: t.event, next: { ...t.next, phase: 'approved_ready' } } : t) },
+    { id: 'M9-approval-revive-after-expire', targetInvariant: 'I9', description: '超期作废后的审批收到迟到批准时同时恢复 phase 与 approval 复活进入执行队列', mutate: (s, base) => s.phase !== 'expired' ? base : base.map(t => t.event === 'late_approve_after_expire' ? { event: t.event, next: { ...t.next, phase: 'approved_ready', approval: 'approved' } } : t) },
     { id: 'M9b-approval-suppress-timeout-expire', targetInvariant: 'I9', description: '审批达到超时上限时抑制自动过期收口形成僵尸等待', mutate: (_s, base) => base.filter(t => t.event !== 'approval_timeout_expire') },
-    { id: 'M10-approval-reuse-stale-offline-on-retry', targetInvariant: 'I10', description: '手机恢复在线后点击重试却机械沿用旧离线失败结论不重选路', mutate: (s, base) => s.phase !== 'offline_failed' || !s.phoneOnline ? base : base.map(t => t.event === 'user_retry_replan_online' ? { event: t.event, next: { ...s, phase: 'offline_failed', retryCount: s.retryCount + 1, usedStaleOfflineOnRetry: true } } : t) },
+    { id: 'M10-approval-reuse-stale-offline-on-retry', targetInvariant: 'I10', description: '手机恢复在线后点击重试却直接滞留 offline_failed 不重选路', mutate: (s, base) => s.phase !== 'offline_failed' || !s.phoneOnline ? base : base.map(t => t.event === 'user_retry_replan_online' ? { event: t.event, next: { ...s, retryCount: s.retryCount + 1 } } : t) },
   ],
 };
 

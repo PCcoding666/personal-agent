@@ -8,12 +8,14 @@ import { fileURLToPath } from 'node:url';
 import {
   ALL_STATE_MACHINES,
   APPROVAL_RETRY_MACHINE,
+  PORTAL_CALL_MACHINE,
   STATE_MACHINES_DOC_REL,
   VIRTUAL_DISPLAY_MACHINE,
   exploreStateMachine,
   renderStateMachinesDoc,
   verifyAllStateMachines,
 } from '../src/verify/state-machines.ts';
+import { runAntiRot } from '../src/verify/anti-rot.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -187,4 +189,110 @@ test('审查回归 2（I7 混配双结果对齐 usesPortalVirtualDisplay）：�
       : base.map(t => t.event === 'acquire_lock_ok' ? { event: t.event, next: { ...t.next, effectiveBackend: 'portal' } } : t),
   });
   assert.ok(wrongDualAuto.violations.some(v => v.invariantId === 'I7'), 'dual_auto 错选 portal 必须触发 I7 违背');
+});
+
+test('独立验收回归 1（I8/I9 到期强制收口与双字段复活）：到期后禁止批准/滞留，过期后同时恢复 phase+approval 必被 I9 拦截', () => {
+  // 1. 干净模型到达截止线 waitTicks=2 时，唯一出口是 approval_timeout_expire（不可再批准或切手机在线）
+  let s = APPROVAL_RETRY_MACHINE.initial;
+  for (const ev of ['create_high_risk_single', 'watchdog_wait_tick', 'watchdog_wait_tick']) {
+    const tr = APPROVAL_RETRY_MACHINE.transitions(s).find(t => t.event === ev);
+    assert.ok(tr, `应存在事件 ${ev}`);
+    s = tr.next;
+  }
+  const atDeadline = APPROVAL_RETRY_MACHINE.transitions(s);
+  assert.deepEqual(atDeadline.map(t => t.event), ['approval_timeout_expire']);
+
+  // 2. 变异：到期后仍允许 user_approve -> I9 必抓出
+  const approveAtDeadline = exploreStateMachine(APPROVAL_RETRY_MACHINE, {
+    mutate: (st, base) => st.phase === 'pending_approval' && st.waitTicks >= 2
+      ? [...base, { event: 'user_approve', next: { ...st, phase: 'approved_ready' as const, approval: 'approved' as const } }]
+      : base,
+  });
+  assert.ok(approveAtDeadline.violations.some(v => v.invariantId === 'I9'), '到期后仍允许批准必须违背 I9');
+
+  // 3. 变异：到期后仍允许切换手机在线状态滞留待审批 -> I9 必抓出
+  const toggleAtDeadline = exploreStateMachine(APPROVAL_RETRY_MACHINE, {
+    mutate: (st, base) => st.phase === 'pending_approval' && st.waitTicks >= 2
+      ? [...base, { event: 'phone_go_offline', next: { ...st, phoneOnline: false, offlineSeen: true } }]
+      : base,
+  });
+  assert.ok(toggleAtDeadline.violations.some(v => v.invariantId === 'I9'), '到期后仍允许切手机状态滞留必须违背 I9');
+
+  // 4. 变异：过期后 late_approve_after_expire 同时恢复 phase=approved_ready 和 approval=approved -> I9 必抓出
+  const dualFieldRevive = exploreStateMachine(APPROVAL_RETRY_MACHINE, {
+    mutate: (st, base) => st.phase !== 'expired'
+      ? base
+      : base.map(t => t.event === 'late_approve_after_expire'
+        ? { event: t.event, next: { ...t.next, phase: 'approved_ready', approval: 'approved' } }
+        : t),
+  });
+  assert.ok(dualFieldRevive.violations.some(v => v.invariantId === 'I9'), '过期后双字段复活必须违背 I9');
+});
+
+test('独立验收回归 2（I10 真实转移去向校验）：仅多 App 分支在线重试滞留 offline_failed 且不置任何标记，I10 必抓出', () => {
+  const staleMultiApp = exploreStateMachine(APPROVAL_RETRY_MACHINE, {
+    mutate: (st, base) => st.phase === 'offline_failed' && st.phoneOnline && st.multiAppCompare
+      ? base.map(t => t.event === 'user_retry_replan_online'
+        ? { event: t.event, next: { ...st, retryCount: st.retryCount + 1 } }
+        : t)
+      : base,
+  });
+  assert.ok(staleMultiApp.violations.some(v => v.invariantId === 'I10'), '不手动置标记时在线重试仍滞留 offline_failed 也必须违背 I10');
+});
+
+test('独立验收回归 3（I3/I6/I7 强断言）：移除重试入口、409 进 done_clean+pending、归属屏未关屏直进 done_alert 均必拦截', () => {
+  // I3: 移除全部 user_retry_cancel 必触发 I3
+  const noRetry = exploreStateMachine(PORTAL_CALL_MACHINE, {
+    mutate: (_st, base) => base.filter(t => t.event !== 'user_retry_cancel'),
+  });
+  assert.ok(noRetry.violations.some(v => v.invariantId === 'I3'), 'stop_pending 移除 user_retry_cancel 必须违背 I3');
+
+  // I6: 409 忙进入 done_clean + pending 必触发 I6
+  const busyCleanPending = exploreStateMachine(VIRTUAL_DISPLAY_MACHINE, {
+    mutate: (st, base) => st.phase !== 'opening'
+      ? base
+      : base.map(t => t.event === 'open_409_busy'
+        ? { event: t.event, next: { ...t.next, phase: 'done_clean', hygiene: 'pending' } }
+        : t),
+  });
+  assert.ok(busyCleanPending.violations.some(v => v.invariantId === 'I6'), '409 忙进入 done_clean + pending 必须违背 I6');
+
+  // I7: 归属屏截图超时后未关屏（closeAttempts=0）直接进入 done_alert 必触发 I7
+  const skipClose = exploreStateMachine(VIRTUAL_DISPLAY_MACHINE, {
+    mutate: (st, base) => st.phase !== 'active'
+      ? base
+      : base.map(t => t.event === 'screenshot_timeout'
+        ? { event: t.event, next: { ...st, phase: 'done_alert', interrupted: 'timeout', lockHeld: false, closeVerifiedBackend: st.effectiveBackend, hygiene: 'alert' } }
+        : t),
+  });
+  assert.ok(skipClose.violations.some(v => v.invariantId === 'I7'), '归属屏 closeAttempts=0 直接终止必须违背 I7');
+});
+
+test('独立验收回归 4（anti-rot CI 必检 state-machines）：删掉 ci.yml 中的 verify:state-machines 步骤必报 ci_gate_missing', (t) => {
+  const dir = tempDir(t, 'pa-antirot-sm-');
+  mkdirSync(join(dir, 'docs'), { recursive: true });
+  mkdirSync(join(dir, 'src', 'verify'), { recursive: true });
+  mkdirSync(join(dir, 'scripts', 'mobile'), { recursive: true });
+  mkdirSync(join(dir, 'test'), { recursive: true });
+  mkdirSync(join(dir, '.github', 'workflows'), { recursive: true });
+  writeFileSync(join(dir, 'package.json'), readFileSync(join(REPO_ROOT, 'package.json'), 'utf8'));
+  writeFileSync(join(dir, 'src', 'main.ts'), '// main\n');
+  writeFileSync(join(dir, 'src', 'verify', 'cli.ts'), readFileSync(join(REPO_ROOT, 'src', 'verify', 'cli.ts'), 'utf8'));
+  writeFileSync(join(dir, 'scripts', 'mobile', 'requirements.txt'), '\n');
+  writeFileSync(join(dir, 'AGENTS.md'), '# ok\n');
+  writeFileSync(join(dir, 'docs', 'ACCEPTANCE_CONSTITUTION.md'), '# ok\n');
+  writeFileSync(join(dir, 'docs', 'SHIPPING_PLAYBOOK.md'), readFileSync(join(REPO_ROOT, 'docs', 'SHIPPING_PLAYBOOK.md'), 'utf8'));
+  writeFileSync(join(dir, 'docs', 'verification.md'), readFileSync(join(REPO_ROOT, 'docs', 'verification.md'), 'utf8'));
+  writeFileSync(join(dir, 'docs', 'verification-contracts.json'), '[]\n');
+  writeFileSync(join(dir, 'docs', 'feature-map.json'), JSON.stringify({ version: 1, features: [] }));
+  writeFileSync(join(dir, 'test', 't.test.ts'), 'guards state-machines pr-gate smoke html-check visual live-gate anti-rot\n');
+  const fullCi = readFileSync(join(REPO_ROOT, '.github', 'workflows', 'ci.yml'), 'utf8');
+  writeFileSync(join(dir, '.github', 'workflows', 'ci.yml'), fullCi);
+  assert.equal(runAntiRot(dir).status, 'clean', '完整 ci.yml 应通过 anti-rot');
+
+  const ciWithoutSm = fullCi.replace(/\n\s*- name: Verify concurrent state-machine models & Mermaid docs\n\s*run: npm run verify:state-machines\n/, '\n');
+  writeFileSync(join(dir, '.github', 'workflows', 'ci.yml'), ciWithoutSm);
+  const res = runAntiRot(dir);
+  assert.equal(res.status, 'drift_detected', '缺少 verify:state-machines 步骤时 anti-rot 必须检出漂移');
+  assert.ok(res.findings.some(f => f.category === 'ci_gate_missing'), JSON.stringify(res.findings));
 });
