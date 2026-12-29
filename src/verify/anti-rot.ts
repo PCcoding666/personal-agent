@@ -141,7 +141,8 @@ export function runAntiRot(root: string, opts: { now?: () => Date } = {}): AntiR
   }
 
   const ci = texts.get('.github/workflows/ci.yml') ?? '';
-  const hasVerify = ci.includes('npm run verify') || ['npm run typecheck', 'npm run verify:guards', 'npm run verify:smoke', 'npm run verify:mutations', 'npm test'].every(s => ci.includes(s));
+  const hasVerify = /\bnpm\s+run\s+verify(?=$|[\s&|;'"`])/.test(ci)
+    || ['npm run typecheck', 'npm run verify:guards', 'npm run verify:smoke', 'npm run verify:mutations', 'npm test'].every(s => ci.includes(s));
   if (!hasVerify) findings.push({ category: 'ci_gate_missing', file: '.github/workflows/ci.yml', ref: 'npm run verify', message: 'CI 工作流缺少核心验证门禁（npm run verify 或完整 typecheck/guards/smoke/mutations/test 步骤）' });
   if (!ci.includes('pr-gate')) findings.push({ category: 'ci_gate_missing', file: '.github/workflows/ci.yml', ref: 'pr-gate', message: 'CI 工作流缺少 PR 硬门禁步骤（verify pr-gate）' });
   if (!ci.includes('scripts/mobile') || !ci.includes('unittest')) findings.push({ category: 'ci_gate_missing', file: '.github/workflows/ci.yml', ref: 'scripts/mobile', message: 'CI 工作流缺少 Python mobile 单测门禁步骤' });

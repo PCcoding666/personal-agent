@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import { inflateSync } from 'node:zlib';
 import type { AppConfig } from '../core/config.ts';
 import type { ChatMessage, ModelProvider, RouterContext } from '../core/plugin.ts';
+import type { PublicLookupTrace } from '../core/public-lookup-trace.ts';
 import type { InboundEvent, RouterDecision } from '../core/types.ts';
 import { OpenAICompatibleModel } from '../plugins/models/index.ts';
 import { LlmRouter } from '../router/router.ts';
@@ -25,7 +26,7 @@ export interface LiveGateDeps {
   env?: NodeJS.ProcessEnv;
   now?: () => Date;
   pickIndex?: (poolSize: number, category: string) => number;
-  publicLookup?: (query: string, date: string, timeoutMs: number) => Promise<{ text: string; complete: boolean; sources: string[] }>;
+  publicLookup?: (query: string, date: string, timeoutMs: number, trace: PublicLookupTrace, signal: AbortSignal) => Promise<{ text: string; complete: boolean; sources: string[] }>;
   routerModel?: ModelProvider;
   fetchImpl?: typeof fetch;
   readTokenFile?: (path: string) => string;
@@ -129,23 +130,38 @@ async function probeSearch(config: AppConfig, timeoutMs: number, deps: LiveGateD
   }
   const today = (deps.now ?? (() => new Date()))().toISOString().slice(0, 10);
   const query = SEARCH_POOL[(deps.pickIndex ?? defaultPick)(SEARCH_POOL.length, 'search') % SEARCH_POOL.length](today);
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  const ac = new AbortController(); let timedOut = false;
+  let searchSvcOk = false; const searchSvcUrls: string[] = [];
+  const trace: PublicLookupTrace = {
+    start: () => 'live',
+    end: () => {},
+    report(name, status, ev) {
+      if (name === 'public_provider_search' && status === 'success') {
+        searchSvcOk = true;
+        for (const u of ev.urls ?? []) if (/^https?:\/\/[^/\s]+/i.test(u)) searchSvcUrls.push(u);
+      }
+    },
+  };
+  const timer = setTimeout(() => { timedOut = true; ac.abort(Object.assign(new Error(`百炼联网搜索探活超过 ${timeoutMs}ms 超时`), { name: 'TimeoutError' })); }, timeoutMs);
   try {
-    const run = deps.publicLookup ? deps.publicLookup(query, today, timeoutMs)
+    const run = deps.publicLookup ? deps.publicLookup(query, today, timeoutMs, trace, ac.signal)
       : new OpenAICompatibleModel('dashscope', env.DASHSCOPE_BASE_URL ?? 'https://dashscope.aliyuncs.com/compatible-mode/v1', key)
-        .publicLookup(config.worker.model, query, today, undefined, undefined, { fallbackModel: config.worker.searchFallbackModel ?? 'qwen3.8-flash', timeoutMs });
+        .publicLookup(config.worker.model, query, today, undefined, trace, { fallbackModel: '', timeoutMs, signal: ac.signal, skipHomepage: true });
     const res = await Promise.race([
-      run,
-      new Promise<never>((_, rej) => { timer = setTimeout(() => rej(Object.assign(new Error(`百炼联网搜索探活超过 ${timeoutMs}ms 超时`), { name: 'TimeoutError' })), timeoutMs); }),
+      run.catch(err => { if (timedOut) return undefined as never; throw err; }),
+      new Promise<never>((_, rej) => { ac.signal.addEventListener('abort', () => rej(ac.signal.reason ?? Object.assign(new Error(`百炼联网搜索探活超过 ${timeoutMs}ms 超时`), { name: 'TimeoutError' })), { once: true }); }),
     ]);
     const urls = [...new Set((res?.sources ?? []).filter(u => typeof u === 'string' && /^https?:\/\/[^/\s]+/i.test(u.trim())))];
     const text = typeof res?.text === 'string' ? res.text.trim() : '';
+    if (!searchSvcOk || !searchSvcUrls.length) {
+      return { probe: 'search', redline: 10, status: 'failed', durationMs: Date.now() - t0, summary: '未证实百炼联网搜索服务真实成功返回来源（仅官网回退或无搜索服务成功轨迹，严禁冒充红线 #10 通过）。', details: { query, searchSvcOk, searchSvcUrlCount: searchSvcUrls.length } };
+    }
     if (!text || !urls.length) {
       return { probe: 'search', redline: 10, status: 'failed', durationMs: Date.now() - t0, summary: !urls.length ? '百炼联网搜索返回 0 条可核对 http(s):// 来源 URL，探活失败。' : '百炼联网搜索返回空摘要，探活失败。', details: { query, sourceCount: urls.length } };
     }
     return { probe: 'search', redline: 10, status: 'passed', durationMs: Date.now() - t0, summary: `百炼联网搜索返回有效摘要与 ${urls.length} 条可核对来源。`, details: { query, sourceCount: urls.length, sampleUrl: urls[0] } };
   } catch (err) {
-    return { probe: 'search', redline: 10, status: 'failed', durationMs: Date.now() - t0, summary: `百炼联网搜索探活失败：${cleanMsg(err, [key])}`, details: { query } };
+    return { probe: 'search', redline: 10, status: 'failed', durationMs: Date.now() - t0, summary: timedOut ? `百炼联网搜索探活超过 ${timeoutMs}ms 超时并已中止请求。` : `百炼联网搜索探活失败：${cleanMsg(err, [key])}`, details: { query } };
   } finally { clearTimeout(timer); }
 }
 

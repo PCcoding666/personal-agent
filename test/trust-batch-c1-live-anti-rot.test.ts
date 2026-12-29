@@ -188,11 +188,14 @@ test('live-gate · 全 3 项探活均真实通过时返回 passed / ok=true / ex
         picks.push(idx);
         return idx;
       },
-      publicLookup: async (query) => ({
-        text: `已核实 ${query}，官方来源：https://www.cma.gov.cn/`,
-        complete: true,
-        sources: ['https://www.cma.gov.cn/'],
-      }),
+      publicLookup: async (query, _date, _ms, trace) => {
+        trace.report('public_provider_search', 'success', { urls: ['https://www.cma.gov.cn/'] });
+        return {
+          text: `已核实 ${query}，官方来源：https://www.cma.gov.cn/`,
+          complete: true,
+          sources: ['https://www.cma.gov.cn/'],
+        };
+      },
       routerModel,
       fetchImpl: makePortalFetch({}, portalCalls),
     },
@@ -532,4 +535,69 @@ test('边界加固 · 付款偷派 mobile_task / search 超时 / 带锚点失效
     '--no-warnings', 'src/main.ts', 'verify', 'live-gate', '--probes', 'search', '--probes', 'router', '--json',
   ], { cwd: REPO_ROOT, encoding: 'utf8', timeout: 10_000 });
   assert.equal(dupFlag.status, 1);
+});
+
+test('Codex Review 回归 · P1 搜索服务真实成功证据 / P2 超时传播取消信号 / P2 CI 精确匹配 npm run verify', async t => {
+  // P1: 未记录 public_provider_search 成功证据（例如仅官网发现/降级返回）绝不能通过红线 #10
+  const fakeHomepageOnly = await runLiveGate(
+    structuredClone(DEFAULT_CONFIG),
+    { probes: ['search'], timeoutMs: 5_000 },
+    {
+      env: { DASHSCOPE_API_KEY: 'dummy-key' },
+      publicLookup: async () => ({
+        text: '官网首页内容 https://example.org/',
+        complete: true,
+        sources: ['https://example.org/'],
+      }),
+    },
+  );
+  assert.equal(fakeHomepageOnly.status, 'failed', '缺少真实搜索服务成功证据时必须判 failed');
+  assert.equal(fakeHomepageOnly.exitCode, 1);
+  assert.match(fakeHomepageOnly.probes[0].summary, /搜索服务|未证实/);
+
+  // P2-a: search 探活超时必须触发 AbortSignal 取消底层请求，防止付费请求在后台继续空跑
+  let observedAbort = false;
+  const abortedSearch = await runLiveGate(
+    structuredClone(DEFAULT_CONFIG),
+    { probes: ['search'], timeoutMs: 50 },
+    {
+      env: { DASHSCOPE_API_KEY: 'dummy-key' },
+      publicLookup: async (_q, _d, _ms, _trace, signal) => new Promise((_resolve, reject) => {
+        signal?.addEventListener('abort', () => {
+          observedAbort = true;
+          reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+        });
+      }),
+    },
+  );
+  assert.equal(abortedSearch.status, 'failed');
+  assert.equal(observedAbort, true, '超时必须立即 abort 底层搜索请求');
+
+  // P2-b: ci.yml 仅含 npm run verify:guards 等子任务而缺失 typecheck / npm test 时，绝不能被 substring 误放行
+  const dir = tempDir(t, 'pa-ci-subtask-');
+  mkdirSync(join(dir, 'docs'), { recursive: true });
+  mkdirSync(join(dir, 'src', 'verify'), { recursive: true });
+  mkdirSync(join(dir, 'test'), { recursive: true });
+  mkdirSync(join(dir, '.github', 'workflows'), { recursive: true });
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({
+    scripts: { typecheck: 'tsc --noEmit', test: 'node --test', verify: 'npm test', 'verify:guards': 'x', 'verify:smoke': 'x', 'verify:mutations': 'x' },
+  }));
+  writeFileSync(join(dir, 'src', 'verify', 'cli.ts'), "console.log('pa verify anti-rot'); if (sub === 'anti-rot') return;\n");
+  writeFileSync(join(dir, 'AGENTS.md'), '# ok\n');
+  writeFileSync(join(dir, 'docs', 'ACCEPTANCE_CONSTITUTION.md'), '# ok\n');
+  writeFileSync(join(dir, 'docs', 'SHIPPING_PLAYBOOK.md'), 'pa verify anti-rot\n');
+  writeFileSync(join(dir, 'docs', 'feature-map.json'), JSON.stringify({ version: 1, features: [] }));
+  writeFileSync(join(dir, 'test', 't.test.ts'), "const x = 'anti-rot';\n");
+  // 故意删除 npm run typecheck 与 npm test，只保留 verify:guards/smoke/mutations + pr-gate + python mobile
+  writeFileSync(join(dir, '.github', 'workflows', 'ci.yml'), [
+    'steps:',
+    '  - run: npm run verify:guards',
+    '  - run: npm run verify:smoke',
+    '  - run: npm run verify:mutations',
+    '  - run: node src/main.ts verify pr-gate',
+    '  - run: python -m unittest discover -s scripts/mobile',
+  ].join('\n'));
+  const ar = runAntiRot(dir);
+  assert.equal(ar.status, 'drift_detected', '缺 typecheck 与 npm test 时不可被 npm run verify:guards 子串蒙混通过');
+  assert.ok(ar.findings.some(f => f.category === 'ci_gate_missing'), JSON.stringify(ar.findings));
 });
