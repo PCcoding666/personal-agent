@@ -3,7 +3,7 @@ import { basename, join, relative } from 'node:path';
 import { parseJsonlRows, readArtifactJson, readArtifactText } from '../mobile/artifacts.ts';
 import { MAC_SLEPT } from '../mobile/mac-power.ts';
 import { PreviewSubmissionError, type MobileResult } from '../mobile/runtime.ts';
-import { SCHEMA, type Attempt, type InfraCause, type Usage } from './store.ts';
+import { SCHEMA, STARTUP_MODES, type Attempt, type HygieneStatus, type InfraCause, type StartupMode, type Usage } from './store.ts';
 
 /** The runner's own result.json, written whether the run succeeded or threw. */
 export interface RawResult {
@@ -19,6 +19,7 @@ export interface RawResult {
   macSlept?: boolean;
   waitReason?: string;
   appFrozen?: unknown;
+  startupMode?: StartupMode;
   usage?: Usage;
   costCny?: number;
   elapsedSec?: number;
@@ -73,7 +74,12 @@ export function rawFromRun(outcome: { result?: MobileResult; error?: Error }): {
   if (outcome.result) {
     const r = outcome.result;
     const file = readArtifactJson(join(r.artifactDir, 'result.json')) ?? {};
-    return { artifactDir: r.artifactDir, raw: { ...file, status: r.status, summary: r.summary, steps: r.steps, submitted: r.submitted } };
+    const startupMode = STARTUP_MODES.includes(r.startupMode as StartupMode)
+      ? r.startupMode
+      : STARTUP_MODES.includes(file.startupMode as StartupMode)
+        ? file.startupMode as StartupMode
+        : undefined;
+    return { artifactDir: r.artifactDir, raw: { ...file, status: r.status, summary: r.summary, steps: r.steps, submitted: r.submitted, ...(startupMode ? { startupMode } : {}) } };
   }
   if (outcome.error instanceof PreviewSubmissionError) {
     const { artifactDir, message, submitted, steps } = outcome.error;
@@ -96,10 +102,18 @@ export function rawFromRun(outcome: { result?: MobileResult; error?: Error }): {
   };
 }
 
-export function attemptRow(runDir: string, caseId: string, repeat: number, artifactDir: string, raw: RawResult, startedAt?: string, endedAt?: string): Attempt {
+export interface AttemptExtras {
+  coldStartResetMs?: number | null;
+  hygiene?: HygieneStatus;
+  hygieneReason?: string | null;
+}
+
+export function attemptRow(runDir: string, caseId: string, repeat: number, artifactDir: string, raw: RawResult, startedAt?: string, endedAt?: string, extras?: AttemptExtras): Attempt {
   const codes = trajectoryCodes(artifactDir);
   const guard = readArtifactJson(join(artifactDir, 'guard-version.json'));
   const usage = raw.usage && typeof raw.usage === 'object' ? raw.usage : null;
+  const startupMode = STARTUP_MODES.includes(raw.startupMode as StartupMode) ? raw.startupMode as StartupMode : null;
+  const coldStartResetMs = typeof extras?.coldStartResetMs === 'number' && Number.isFinite(extras.coldStartResetMs) ? extras.coldStartResetMs : null;
   return {
     schema: SCHEMA, caseId, repeat, attempt: basename(artifactDir), artifact: relative(runDir, artifactDir),
     startedAt: startedAt ?? codes.startedAt, endedAt: endedAt ?? codes.endedAt,
@@ -109,6 +123,10 @@ export function attemptRow(runDir: string, caseId: string, repeat: number, artif
     reply: String(raw.summary ?? '').slice(0, 4000), elapsedSec: typeof raw.elapsedSec === 'number' ? raw.elapsedSec : null,
     usage, costCny: typeof raw.costCny === 'number' ? raw.costCny : null,
     guardVersion: typeof guard?.version === 'string' ? guard.version : null,
+    startupMode,
+    coldStartResetMs,
+    ...(extras?.hygiene ? { hygiene: extras.hygiene } : {}),
+    ...(extras?.hygieneReason !== undefined ? { hygieneReason: extras.hygieneReason } : {}),
   };
 }
 

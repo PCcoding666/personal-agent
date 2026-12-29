@@ -270,6 +270,7 @@ export async function runMobile(request: MobileRequest, progress?: (text: string
   const warmSpec = { python: request.python, apiKeyEnv: request.apiKeyEnv };
   const eligibility = isWarmStandbyEligible(request);
   let preclaimedChild: ChildProcess | undefined;
+  let preclaimedImportMs: number | undefined;
   let startupMode: 'warm_standby' | 'cold_spawn' | 'fallback_cold' = 'cold_spawn';
   if (eligibility.eligible && (request.warmWorker === true || warmPool.hasSlot(warmSpec))) {
     const claimed = await warmPool.claim(warmSpec, {
@@ -277,6 +278,7 @@ export async function runMobile(request: MobileRequest, progress?: (text: string
     });
     if (claimed.usedWarm && claimed.child && claimed.child.exitCode === null && !claimed.child.killed && claimed.child.stdin?.writable) {
       preclaimedChild = claimed.child;
+      preclaimedImportMs = claimed.importMs;
       startupMode = 'warm_standby';
     } else if (claimed.fallbackReason) {
       progress?.(claimed.fallbackReason);
@@ -384,6 +386,17 @@ export async function runMobile(request: MobileRequest, progress?: (text: string
           const line = out.split('\n').findLast((s) => s.startsWith('PA_RESULT '));
           if (!line) throw new Error(`执行端退出 ${code}，没有结构化结果`);
           const raw = JSON.parse(line.slice(10));
+          const resolvedStartupMode: 'warm_standby' | 'cold_spawn' | 'fallback_cold' =
+            raw.startupMode === 'warm_standby' || raw.startupMode === 'cold_spawn' || raw.startupMode === 'fallback_cold'
+              ? raw.startupMode
+              : startupMode;
+          const resultFile = join(artifactDir, 'result.json');
+          if (!onPrivateScreen && !existsSync(privateMarker) && existsSync(resultFile)) {
+            const diskResult = readArtifactJson(resultFile);
+            if (diskResult && diskResult.startupMode !== resolvedStartupMode) {
+              writeFileSync(resultFile, JSON.stringify({ ...diskResult, startupMode: resolvedStartupMode }, null, 2), { mode: 0o600 });
+            }
+          }
           const ticketRun=request.mode==='take_ticket';
           const commitRun=request.mode==='commit_action';
           if (request.mode === 'preview' && (raw.submissionUncertain === true || (raw.submitted === true && !request.evalOpenWrites))) {
@@ -446,7 +459,12 @@ export async function runMobile(request: MobileRequest, progress?: (text: string
           accept(result);
         } catch (e) { reject(new Error(onPrivateScreen?PRIVATE_MOBILE_WAIT:`${redact((e as Error).message)}。证据：${artifactDir}`)); }
       });
-      const wirePayload = warm ? `${JSON.stringify({ type: 'run', request: payload })}\n` : JSON.stringify(payload);
+      const runnerPayload = {
+        ...payload,
+        _startupMode: startupMode,
+        ...(warm && typeof preclaimedImportMs === 'number' ? { _prewarmImportMs: preclaimedImportMs } : {}),
+      };
+      const wirePayload = warm ? `${JSON.stringify({ type: 'run', request: runnerPayload })}\n` : JSON.stringify(runnerPayload);
       target.stdin!.end(wirePayload);
     };
 
@@ -549,11 +567,106 @@ export function validQueueSnapshot(q: any, target: QueueTarget): q is QueueSnaps
   return !!q && q.ready === true && q.status === 'available' && q.submitted === false && q.restaurant === target.restaurant && q.partySize === target.partySize && typeof q.tableType === 'string' && q.tableType.length > 0 && Array.isArray(q.peopleRange) && q.peopleRange.length === 2 && q.peopleRange.every(Number.isInteger) && q.peopleRange[0] >= 1 && q.peopleRange[0] <= target.partySize && q.peopleRange[1] >= target.partySize && Number.isInteger(q.ahead) && q.ahead >= 0 && (q.eta === null || typeof q.eta === 'string');
 }
 
+export interface StageBreakdown {
+  totalRunMs: number;
+  observeMs: number;
+  observeDetail: {
+    uiTreeMs: number;
+    privacyMs: number;
+    captureTransferMs: number;
+  };
+  modelMs: number;
+  waitGapMs: number;
+  settleWaitMs: number | null;
+  unaccountedGapMs: number;
+  connectLaunchMs: number;
+  pythonImportMs: number | null;
+  actionMs: number;
+  cleanupVerifyMs: number;
+}
+
+function mergeIntervalMs(intervals: Array<[number, number]>): number {
+  if (!intervals.length) return 0;
+  const ordered = [...intervals].sort((a, b) => (a[0] - b[0]) || (a[1] - b[1]));
+  let [curS, curE] = ordered[0];
+  let total = 0;
+  for (let i = 1; i < ordered.length; i++) {
+    const [s, e] = ordered[i];
+    if (s <= curE) {
+      if (e > curE) curE = e;
+    } else {
+      total += Math.max(0, curE - curS);
+      curS = s;
+      curE = e;
+    }
+  }
+  total += Math.max(0, curE - curS);
+  return Math.round(total * 1000) / 1000;
+}
+
+/** Interval-union stage breakdown: immune to nested or inverted spans (e.g. screenshot <-> screenshot_io). */
+export function computeStageBreakdown(rows: Array<Record<string, any>>): StageBreakdown | null {
+  const starts = new Map<string, number>();
+  const spans: Array<{ s: number; e: number; phase: string; name: string }> = [];
+  for (const r of rows) {
+    if (r.event === 'start' && typeof r.stepId === 'string' && typeof r.monotonicMs === 'number' && Number.isFinite(r.monotonicMs)) {
+      starts.set(r.stepId, r.monotonicMs);
+    } else if (r.event === 'end' && typeof r.stepId === 'string' && typeof r.phase === 'string' && typeof r.name === 'string') {
+      const eMs = typeof r.monotonicMs === 'number' && Number.isFinite(r.monotonicMs) ? r.monotonicMs : undefined;
+      const dur = typeof r.durationMs === 'number' && Number.isFinite(r.durationMs) ? Math.max(0, r.durationMs) : undefined;
+      if (eMs !== undefined) {
+        const sMs = starts.get(r.stepId) ?? (dur !== undefined ? eMs - dur : undefined);
+        if (sMs !== undefined) spans.push({ s: Math.min(sMs, eMs), e: Math.max(sMs, eMs), phase: r.phase, name: r.name });
+      }
+    }
+  }
+  if (!spans.length) return null;
+  const runIv: Array<[number, number]> = spans.filter(x => x.phase === 'run' && x.name === 'execute').map(x => [x.s, x.e]);
+  const leafAll: Array<[number, number]> = spans
+    .filter(x => !(x.phase === 'run' && x.name === 'execute') && !(x.phase === 'orchestration' && x.name === 'agent_run'))
+    .map(x => [x.s, x.e]);
+  const totalRunMs = runIv.length ? mergeIntervalMs(runIv) : mergeIntervalMs(leafAll);
+  let unaccountedGapMs = 0;
+  if (runIv.length) {
+    const rS = Math.min(...runIv.map(x => x[0]));
+    const rE = Math.max(...runIv.map(x => x[1]));
+    const clipped: Array<[number, number]> = [];
+    for (const [s, e] of leafAll) {
+      if (e > rS && s < rE) clipped.push([Math.max(s, rS), Math.min(e, rE)]);
+    }
+    unaccountedGapMs = Math.round(Math.max(0, totalRunMs - mergeIntervalMs(clipped)) * 1000) / 1000;
+  }
+  const pick = (pred: (x: { phase: string; name: string }) => boolean): Array<[number, number]> =>
+    spans.filter(pred).map(x => [x.s, x.e]);
+  const settleIv = pick(x => x.phase === 'action' && x.name === 'settle_wait');
+  const importIv = pick(x => x.phase === 'init' && x.name === 'python_import');
+  const settleWaitMs = settleIv.length ? mergeIntervalMs(settleIv) : null;
+  const pythonImportMs = importIv.length ? mergeIntervalMs(importIv) : null;
+  return {
+    totalRunMs,
+    observeMs: mergeIntervalMs(pick(x => x.phase === 'observe')),
+    observeDetail: {
+      uiTreeMs: mergeIntervalMs(pick(x => x.phase === 'observe' && x.name === 'ui_tree')),
+      privacyMs: mergeIntervalMs(pick(x => x.phase === 'observe' && (x.name === 'privacy_before' || x.name === 'privacy_after'))),
+      captureTransferMs: mergeIntervalMs(pick(x => x.phase === 'observe' && x.name === 'capture_transfer')),
+    },
+    modelMs: mergeIntervalMs(pick(x => x.phase === 'model' || x.phase === 'retry' || x.phase === 'retry_wait')),
+    waitGapMs: Math.round(((settleWaitMs ?? 0) + unaccountedGapMs) * 1000) / 1000,
+    settleWaitMs,
+    unaccountedGapMs,
+    connectLaunchMs: mergeIntervalMs(pick(x => x.phase === 'device_connect' || x.phase === 'init')),
+    pythonImportMs,
+    actionMs: mergeIntervalMs(pick(x => x.phase === 'action' && x.name !== 'settle_wait')),
+    cleanupVerifyMs: mergeIntervalMs(pick(x => x.phase === 'cleanup' || x.phase === 'verification')),
+  };
+}
+
 /** Reconstruct starts after process death; this never invents end times. */
 export function summarizeMobileTrace(artifactDir: string, processOutcome: 'completed' | 'timeout_killed' | 'exited_without_result' | 'spawn_error') {
-  const phases=new Set(['run','model','retry','retry_wait','device_connect','observe','action','verification','orchestration','cleanup']);
-  const names=new Set(['wait','inference_attempt','backoff','execute','achat','chat','connect','virtual_display','check_lock','launch_app','get_state','screenshot','screenshot_io','capture_transfer','ui_tree','privacy_before','privacy_after','click','type','system_button','swipe','tap_text','complete','take_ticket','queue_policy','tool_policy','completion_gate','evidence','agent_run','restore_keyboard','tool_report']);
-  const reasons=new Set(['ok','policy_rejected','timeout','cancelled','execution_error','action_unsuccessful','evidence_incomplete','verification_blocked','tool_reported_false','provider_rate_limit','provider_bad_request','provider_connection_error','device_offline','portal_unavailable','screen_locked','screen_unlock','virtual_display_unavailable']);
+  const phases=new Set(['init','run','model','retry','retry_wait','device_connect','observe','action','verification','orchestration','cleanup']);
+  const names=new Set(['python_import','settle_wait','wait','inference_attempt','backoff','execute','achat','chat','connect','virtual_display','check_lock','launch_app','get_state','screenshot','screenshot_io','capture_transfer','ui_tree','privacy_before','privacy_after','click','type','system_button','swipe','tap_text','tap_point','switch_app','complete','take_ticket','queue_policy','tool_policy','completion_gate','evidence','agent_run','restore_keyboard','tool_report']);
+  const reasons=new Set(['user_input_required','portal_timeout','portal_auth','portal_refused','ok','policy_rejected','timeout','cancelled','execution_error','action_unsuccessful','evidence_incomplete','verification_blocked','tool_reported_false','provider_rate_limit','provider_bad_request','provider_connection_error','device_offline','portal_unavailable','screen_locked','screen_unlock','virtual_display_unavailable']);
+  const ruleCodes=new Set(['screen_unlock','manual_takeover','human_verification','private_input','contact_required','payment_required','queue_readonly','stale_target','search_only','unknown_navigation','protected_action','policy_rejected','deadlock_early_stop']);
   const rows:any[]=[];
   const source=readArtifactText(join(artifactDir,'trajectory.jsonl')) ?? '';
   let invalidRows=0;
@@ -581,7 +694,7 @@ export function summarizeMobileTrace(artifactDir: string, processOutcome: 'compl
       row.trace_id=r.runId;
       if(typeof r.startedAt==='string' && /^\d{4}-\d{2}-\d{2}T[\d:.+Z-]+$/.test(r.startedAt)) row.startedAt=r.startedAt;
       if(typeof r.endedAt==='string' && /^\d{4}-\d{2}-\d{2}T[\d:.+Z-]+$/.test(r.endedAt)) row.endedAt=r.endedAt;
-      if(['screen_unlock','manual_takeover','human_verification','private_input','contact_required','payment_required','queue_readonly','stale_target','search_only','unknown_navigation','protected_action','policy_rejected'].includes(r.ruleCode)) row.ruleCode=r.ruleCode;
+      if(ruleCodes.has(r.ruleCode)) row.ruleCode=r.ruleCode;
       if(r.event==='end') {
         if(!Number.isFinite(r.durationMs) || r.durationMs<0 || !['success','blocked','error','incomplete','waiting_user','cancelled'].includes(r.status) || !reasons.has(r.reasonCode)) {invalidRows++; continue;}
         Object.assign(row,{durationMs:r.durationMs,status:r.status,reasonCode:r.reasonCode,artifacts:Array.isArray(r.artifacts)?r.artifacts.filter((s:any)=>typeof s==='string' && /^(?:\d{3}-[a-z-]+|final|final-ui|evidence)\.(?:json|png)$/.test(s)):[]});
@@ -592,9 +705,12 @@ export function summarizeMobileTrace(artifactDir: string, processOutcome: 'compl
   const ends=rows.filter(r=>r.event==='end');
   const finished=new Set(ends.map(r=>`${r.runId}:${r.stepId}`));
   let requestId: string | undefined;
+  let runId: string | undefined;
   const req = readArtifactJson(join(artifactDir, 'request.json'));
   if (isRequestId(req?.requestId)) requestId = req.requestId;
-  const summary={processOutcome,...(requestId?{requestId}:{}),slowest:[...ends].sort((a,b)=>b.durationMs-a.durationMs).slice(0,10),failed:ends.filter(r=>r.status==='error'),policyBlocked:ends.filter(r=>r.status==='blocked'),unfinished:rows.filter(r=>r.event==='start'&&!finished.has(`${r.runId}:${r.stepId}`)),reportedToolFailures:rows.filter(r=>r.event==='tool_report'&&!r.reportedSuccess).length,invalidRows};
+  if (typeof req?.runId === 'string' && /^[0-9a-f-]{36}$/.test(req.runId)) runId = req.runId;
+  if (!runId) runId = rows.find(r => typeof r.runId === 'string')?.runId;
+  const summary={...(runId?{runId}:{}),processOutcome,...(requestId?{requestId}:{}),slowest:[...ends].sort((a,b)=>b.durationMs-a.durationMs).slice(0,10),failed:ends.filter(r=>r.status==='error'),policyBlocked:ends.filter(r=>r.status==='blocked'),unfinished:rows.filter(r=>r.event==='start'&&!finished.has(`${r.runId}:${r.stepId}`)),reportedToolFailures:rows.filter(r=>r.event==='tool_report'&&!r.reportedSuccess).length,invalidRows,stageBreakdown:computeStageBreakdown(rows)};
   writeFileSync(join(artifactDir,'trajectory-summary.json'),JSON.stringify(summary,null,2),{mode:0o600});
   return summary;
 }

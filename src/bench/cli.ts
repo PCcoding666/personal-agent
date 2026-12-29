@@ -5,11 +5,11 @@ import type { AppConfig } from '../core/config.ts';
 import { runMobile } from '../mobile/runtime.ts';
 import { verifyRun } from './verify.ts';
 import { importLegacy } from './legacy.ts';
-import { buildReport, loadRunView } from './report.ts';
+import { buildCombinedReport, buildReport, loadRunView } from './report.ts';
 import { adbExec, gitHarness, pendingAttempts, runBench } from './runner.ts';
 import {
-  BLOCKERS, GRADER_KINDS, SCHEMA, appendGrades, attemptPath, effectiveGrades, locateRun, readAttempts, readManifest, scoredAttempts,
-  type Blocker, type GradeRow, type GraderKind,
+  BENCH_PROFILES, BLOCKERS, GRADER_KINDS, SCHEMA, appendGrades, attemptPath, effectiveGrades, locateRun, readAttempts, readManifest, scoredAttempts,
+  type BenchProfile, type Blocker, type GradeRow, type GraderKind,
 } from './store.ts';
 import { loadSuite } from './suite.ts';
 
@@ -19,8 +19,10 @@ const DEFAULT_SUITE = 'benchmarks/mobile/redmi-40';
 export const BENCH_HELP = `用法：
   pa bench run [--suite 目录] [--name 运行名] [--model 模型] [--variant 名称] [--cases OL-01,RM-*,MobiFlow]
                [--repeat N] [--max-infra-retries N] [--device 地址] [--display virtual|main] [--worker 路径]
-               [--max-steps N] [--vision] [--no-cold-start] [--dry-run] [--open-writes]
+               [--profile prod|exploratory] [--max-steps N] [--vision] [--no-cold-start] [--dry-run] [--open-writes]
       在手机上跑题并记录每次尝试；用同一个 --name 再跑会接着跑没完成的题。
+      --profile prod 对齐线上口径（35 步 + 跨 App 动态扩步 + 单 App 90s 实时预算/早停 + 预热待命池）；
+      --profile exploratory 探索宽松口径（80 步 / 600s / 关闭预热与早停）；未指定时保持当前 mobile 配置兼容。
       --max-steps 和 --vision（每步把截图给模型）只用于这次评测，不改 mobile 配置。
       --open-writes 评测放行：允许题目自身的写入（发送/关注/加购/下单不付款/改设置），仍禁止实际付款、叫车、抢票、注销。
       api-sim suite（runner=api-sim，如 benchmarks/life/miu-23）无需设备：--judge/--sim 覆盖裁判与用户模拟器模型
@@ -30,7 +32,7 @@ export const BENCH_HELP = `用法：
   pa bench grade <运行> --file 评分.json     批量写入评分（JSON 数组或 JSONL）
   pa bench grade <运行> <题号> --operation passed --answer failed --reason 理由 --evidence final-ui.json,result.json
                [--attempt 尝试] [--blocker ${BLOCKERS.join('|')}] [--grader manual:名字]
-  pa bench report <运行>... [--out 文件.md]   对照一个或多个运行
+  pa bench report <运行>... [--combined] [--out 文件.md]   对照一个或多个运行（--combined 支持跨题集联合汇总）
   pa bench import <旧目录> [--name 运行名]     导入 data/mobile 下 2026-11 的手工评测目录
   pa bench list                              列出已有运行
 <运行> 可以是 data/bench 下的运行名，或运行目录路径。等级：passed / partial / failed / unassessed。`;
@@ -94,12 +96,18 @@ export async function benchCommand(args: string[], config: AppConfig): Promise<v
   const [action, ...words] = args;
   const root = resolve(BENCH_ROOT);
   if (action === 'run') {
-    const { values: o, on } = takeOptions(words, ['--suite', '--name', '--model', '--variant', '--cases', '--repeat', '--max-infra-retries', '--device', '--display', '--worker', '--max-steps', '--judge', '--sim', '--effort'], ['--dry-run', '--no-cold-start', '--vision', '--open-writes']);
+    const { values: o, on } = takeOptions(words, ['--suite', '--name', '--model', '--variant', '--cases', '--repeat', '--max-infra-retries', '--device', '--display', '--worker', '--profile', '--max-steps', '--judge', '--sim', '--effort'], ['--dry-run', '--no-cold-start', '--vision', '--open-writes']);
     const display = o['--display'] ?? (config.mobile.virtualDisplay ? 'virtual' : 'main');
     if (display !== 'virtual' && display !== 'main') throw Error('--display 只能是 virtual 或 main');
+    const rawProfile = o['--profile'];
+    if (rawProfile !== undefined && !BENCH_PROFILES.includes(rawProfile as BenchProfile)) {
+      throw Error(`--profile 只能是 ${BENCH_PROFILES.join(' 或 ')}`);
+    }
+    const profile = rawProfile as BenchProfile | undefined;
     if (o['--worker'] && !existsSync(o['--worker'])) throw Error(`找不到 worker：${o['--worker']}`);
     const model = o['--model'] ?? (config.mobile.model || config.worker.model);
     if (!on.has('--dry-run') && !process.env[config.mobile.apiKeyEnv]) throw Error(`没有加载模型凭据 ${config.mobile.apiKeyEnv}`);
+    const defaultMaxSteps = profile === 'prod' ? 35 : profile === 'exploratory' ? 80 : config.mobile.maxSteps;
     const cancel = new AbortController();
     const stop = () => cancel.abort();
     process.once('SIGINT', stop);
@@ -109,9 +117,9 @@ export async function benchCommand(args: string[], config: AppConfig): Promise<v
         suiteDir: o['--suite'] ?? DEFAULT_SUITE, benchRoot: root, runId: o['--name'], model, variant: o['--variant'] ?? 'default',
         cases: list(o['--cases']), repeat: int(o['--repeat'], 1, '--repeat'), maxInfraRetries: int(o['--max-infra-retries'], 2, '--max-infra-retries'),
         device: o['--device'] ?? config.mobile.device, display, coldStart: !on.has('--no-cold-start'), worker: o['--worker'], dryRun: on.has('--dry-run'), openWrites: on.has('--open-writes'),
-        judge: o['--judge'], sim: o['--sim'], effort: o['--effort'],
+        profile, judge: o['--judge'], sim: o['--sim'], effort: o['--effort'],
       }, {
-        mobile: { ...config.mobile, dynamicSteps: o['--max-steps'] === undefined && !o['--worker'] && config.mobile.dynamicSteps !== false, maxSteps: int(o['--max-steps'], config.mobile.maxSteps, '--max-steps'), ...(on.has('--vision') ? { vision: true } : {}) }, runMobile: request => runMobile(request, line => console.log(`  ${line}`)), harness: gitHarness, adb: adbExec,
+        mobile: { ...config.mobile, dynamicSteps: o['--max-steps'] === undefined && !o['--worker'] && config.mobile.dynamicSteps !== false, maxSteps: int(o['--max-steps'], defaultMaxSteps, '--max-steps'), ...(on.has('--vision') ? { vision: true } : {}) }, runMobile: request => runMobile(request, line => console.log(`  ${line}`)), harness: gitHarness, adb: adbExec,
         log: line => console.log(line), sleep: ms => new Promise(r => setTimeout(r, ms)), now: () => new Date(),
         controlFile: resolve(config.mobile.controlFile ?? join(config.mobile.artifactsDir, '..', 'control.json')), signal: cancel.signal,
       });
@@ -179,12 +187,13 @@ export async function benchCommand(args: string[], config: AppConfig): Promise<v
     return;
   }
   if (action === 'report') {
-    const { values: o, rest } = takeOptions(words, ['--out']);
+    const { values: o, on, rest } = takeOptions(words, ['--out'], ['--combined']);
     if (!rest.length) throw Error(BENCH_HELP);
     const views = rest.map(ref => loadRunView(locateRun(root, ref)));
     const runners = new Set(rest.map(ref => readManifest(locateRun(root, ref)).suite.runner ?? 'gui'));
     if (runners.size > 1) console.log('注意：跨 runner 对比（gui 真机 / api-sim 接口级仿真）。两者 grade 口径不同（见各 suite README），分数不可直接互比。');
-    const markdown = buildReport(views);
+    const suites = new Set(views.map(v => v.manifest.suite.id));
+    const markdown = on.has('--combined') || suites.size > 1 ? buildCombinedReport(views) : buildReport(views);
     if (o['--out']) { writeFileSync(o['--out'], markdown); console.log(`已写入 ${o['--out']}`); } else process.stdout.write(markdown);
     return;
   }

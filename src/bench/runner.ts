@@ -4,14 +4,30 @@ import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { usesPortalVirtualDisplay } from '../mobile/transport.ts';
+import { LIVE_LOOKUP_SECONDS } from '../mobile/live-budget.ts';
+import { prewarmMobileWorker, shutdownMobileWarmPool } from '../mobile/warm-worker.ts';
 import type { MobileOptions, MobileRequest, MobileResult } from '../mobile/runtime.ts';
 import { gradeAxes, runApiSimCase, upstreamCaseNo, vendorPin } from './apisim.ts';
 import { attemptRow, rawFromRun } from './classify.ts';
 import { caseGoal, loadSuite, selectCases, sha256, type BenchCase, type Suite } from './suite.ts';
 import {
-  SCHEMA, appendAttempt, appendGrades, attemptKey, effectiveGrades, readAttempts, readManifest, runPath, scoredAttempts, writeManifest,
-  type Attempt, type DeviceInfo, type HarnessInfo, type Manifest,
+  BENCH_PROFILES, SCHEMA, appendAttempt, appendGrades, attemptKey, effectiveGrades, readAttempts, readManifest, runPath, scoredAttempts, writeManifest,
+  type Attempt, type BenchProfile, type DeviceInfo, type HarnessInfo, type HygieneStatus, type Manifest,
 } from './store.ts';
+
+export interface HygieneCheckContext {
+  serial: string | null;
+  device: string;
+  display: 'virtual' | 'main';
+  apiSim: boolean;
+  virtualDisplayBackend?: 'auto' | 'adb' | 'portal';
+  tokenFile?: string;
+}
+
+export interface HygieneCheckResult {
+  status: HygieneStatus;
+  reason?: string;
+}
 
 export interface BenchRunOptions {
   suiteDir: string;
@@ -31,6 +47,8 @@ export interface BenchRunOptions {
   dryRun?: boolean;
   /** Eval-open: the case's own writes (send/follow/cart/unpaid order/settings) are allowed; money and dispatch stay blocked. */
   openWrites?: boolean;
+  /** Execution profile: prod (35 steps / 90s single-app liveLookup / warmWorker) or exploratory (80 steps / 600s). */
+  profile?: BenchProfile;
   /** api-sim only: judge / user-sim model overrides. Upstream defaults to gpt-6.2-sol; changing breaks comparability with published tables. */
   judge?: string;
   sim?: string;
@@ -47,6 +65,8 @@ export interface BenchDeps {
   now: () => Date;
   controlFile: string;
   signal?: AbortSignal;
+  checkHygiene?: (ctx: HygieneCheckContext) => Promise<HygieneCheckResult>;
+  prewarm?: (opts: MobileOptions) => boolean;
 }
 
 export type StopReason = 'done' | 'dry_run' | 'paused' | 'cancelled' | 'device_unavailable' | 'infra_unstable' | 'device_busy' | 'unexpected_submission';
@@ -116,13 +136,37 @@ async function deviceInfo(deps: BenchDeps, serial: string | null, packages: stri
   return { props, appVersions };
 }
 
-function compatible(m: Manifest, suite: Suite, opts: BenchRunOptions, evalCfg: { judge: string; sim: string; effort: string | null; noJudge: boolean; countRides: boolean; baseUrl: string } | null) {
+interface FrozenRunConfig {
+  profile: BenchProfile | null;
+  maxSteps: number;
+  dynamicSteps: boolean;
+  liveLookup: boolean;
+  warmWorker: boolean;
+  coldStart: boolean | null;
+  visionMode: 'always' | 'on_demand' | null;
+  virtualDisplayBackend: 'auto' | 'adb' | 'portal' | null;
+}
+
+function compatible(
+  m: Manifest,
+  suite: Suite,
+  opts: BenchRunOptions,
+  evalCfg: { judge: string; sim: string; effort: string | null; noJudge: boolean; countRides: boolean; baseUrl: string } | null,
+  frozen: FrozenRunConfig,
+) {
   const problems: string[] = [];
   if (m.suite.casesSha256 !== suite.casesSha256) problems.push('题目文件已改动');
   if (m.suite.suiteSha256 !== suite.suiteSha256) problems.push('suite.json 已改动');
   if (m.model !== opts.model) problems.push(`模型不同（原 ${m.model}）`);
   if (m.variant !== opts.variant) problems.push(`变体不同（原 ${m.variant}）`);
   if ((m.options.openWrites === true) !== (opts.openWrites === true)) problems.push(`写入放行模式不同（原 ${m.options.openWrites ? 'open-writes' : 'preview'}）`);
+  // Only enforce newly frozen experiment fields when recorded on the original manifest (keep legacy runs readable/resumable).
+  if (m.options.profile !== undefined && m.options.profile !== frozen.profile) problems.push(`运行档位 profile 不同（原 ${m.options.profile ?? '无'}）`);
+  if (m.options.visionMode !== undefined && m.options.visionMode !== frozen.visionMode) problems.push(`视觉模式 visionMode 不同（原 ${m.options.visionMode ?? '无'}）`);
+  if (m.options.virtualDisplayBackend !== undefined && m.options.virtualDisplayBackend !== frozen.virtualDisplayBackend) problems.push(`虚拟屏后端不同（原 ${m.options.virtualDisplayBackend ?? '无'}）`);
+  if (m.options.warmWorker !== undefined && m.options.warmWorker !== frozen.warmWorker) problems.push(`预热池开关不同（原 ${m.options.warmWorker}）`);
+  if (m.options.coldStart !== undefined && m.options.coldStart !== frozen.coldStart) problems.push(`冷启动设置不同（原 ${m.options.coldStart}）`);
+  if (m.options.liveLookup !== undefined && m.options.liveLookup !== frozen.liveLookup) problems.push(`单 App 实时预算开关不同（原 ${m.options.liveLookup}）`);
   // Key off the CURRENT suite: legacy api-sim manifests predating suite.runner must not bypass the freeze.
   if (suite.runner === 'api-sim') {
     // Judge/sim/effort materially change the evaluation; mixing them inside one resumed run is invalid.
@@ -142,6 +186,66 @@ function compatible(m: Manifest, suite: Suite, opts: BenchRunOptions, evalCfg: {
     }
   }
   if (problems.length) throw Error(`不能续跑 ${m.runId}：${problems.join('；')}。请用新的运行名。`);
+}
+
+/** Fail-closed post-case hygiene probe: checks no leftover virtual display / device outage. */
+export async function defaultCheckHygiene(
+  ctx: HygieneCheckContext,
+  adb: (serial: string, args: string[], timeoutMs?: number) => Promise<string>,
+  fetchImpl: typeof fetch = fetch,
+): Promise<HygieneCheckResult> {
+  if (ctx.apiSim) return { status: 'unrecorded', reason: 'api_sim_no_device' };
+  if (ctx.display === 'virtual' && ctx.serial) {
+    try {
+      const out = await adb(ctx.serial, ['shell', 'dumpsys display | grep -i scrcpy || true'], 10_000);
+      if (/displayName="scrcpy"|Virtual display[^\n]*scrcpy/i.test(out)) {
+        return { status: 'failed', reason: 'residual_virtual_display' };
+      }
+      return { status: 'passed' };
+    } catch {
+      return { status: 'failed', reason: 'hygiene_probe_failed' };
+    }
+  }
+  if (ctx.display === 'virtual' && !ctx.serial && ctx.device.startsWith('http')) {
+    try {
+      const headers: Record<string, string> = {};
+      if (ctx.tokenFile && existsSync(ctx.tokenFile)) {
+        const token = readFileSync(ctx.tokenFile, 'utf8').trim();
+        if (token) headers.Authorization = `Bearer ${token}`;
+      }
+      const res = await fetchImpl(`${ctx.device.replace(/\/$/, '')}/pa/virtual-display/status`, {
+        headers,
+        signal: AbortSignal.timeout(5_000),
+      });
+      if (!res.ok) return { status: 'failed', reason: `hygiene_portal_http_${res.status}` };
+      const data = await res.json() as Record<string, unknown>;
+      if (data?.active === true || (typeof data?.displayId === 'number' && data.displayId > 0)) {
+        return { status: 'failed', reason: 'residual_portal_virtual_display' };
+      }
+      return { status: 'passed' };
+    } catch {
+      return { status: 'failed', reason: 'hygiene_portal_unreachable' };
+    }
+  }
+  if (ctx.serial) {
+    try {
+      const out = (await adb(ctx.serial, ['get-state'], 8_000)).trim();
+      if (/offline|unauthorized/i.test(out)) return { status: 'failed', reason: 'hygiene_device_offline' };
+      return { status: 'passed' };
+    } catch {
+      return { status: 'failed', reason: 'hygiene_device_offline' };
+    }
+  }
+  if (ctx.device.startsWith('http')) {
+    try {
+      const res = await fetchImpl(`${ctx.device.replace(/\/$/, '')}/ping`, { signal: AbortSignal.timeout(5_000) });
+      if (!res.ok) return { status: 'failed', reason: `hygiene_portal_http_${res.status}` };
+      return { status: 'passed' };
+    } catch {
+      return { status: 'failed', reason: 'hygiene_portal_unreachable' };
+    }
+  }
+  return { status: 'failed', reason: 'hygiene_no_probe_target' };
 }
 
 export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<BenchRunSummary> {
@@ -168,13 +272,42 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
   if (!Number.isInteger(opts.maxInfraRetries) || opts.maxInfraRetries < 0 || opts.maxInfraRetries > 10) throw Error('--max-infra-retries 必须为 0–10');
   const adbSerial = apiSim ? null : opts.device.startsWith('http') ? deps.mobile.adbSerial ?? null : opts.device;
   if (!apiSim && opts.display === 'virtual' && !adbSerial && !usesPortalVirtualDisplay(deps.mobile)) throw Error('后台虚拟屏需要 adb：请配置 mobile.adbSerial，或用 --display main');
+  if (opts.profile !== undefined && !BENCH_PROFILES.includes(opts.profile)) {
+    throw Error(`--profile 只能是 ${BENCH_PROFILES.join(' 或 ')}`);
+  }
   const runId = opts.runId ?? defaultRunId(suite, opts.model, opts.variant, deps.now());
   const dir = runPath(opts.benchRoot, runId);
   const existing = existsSync(join(dir, 'manifest.json')) ? readManifest(dir) : undefined;
-  if (existing) compatible(existing, suite, opts, evalCfg);
+  const profile: BenchProfile | null = opts.profile ?? null;
+  const isProd = profile === 'prod';
+  const isExploratory = profile === 'exploratory';
+  const effectiveMaxSteps = isProd ? Math.min(deps.mobile.maxSteps, 35) : deps.mobile.maxSteps;
   // A pre-budget run keeps its fixed limit when resumed.
-  const dynamicSteps = !apiSim && deps.mobile.dynamicSteps !== false && deps.mobile.maxSteps === 35
-    && !opts.worker && (!existing || existing.options.dynamicSteps === true);
+  const dynamicSteps = isProd
+    ? (!apiSim && !opts.worker && effectiveMaxSteps === 35)
+    : isExploratory
+      ? false
+      : (!apiSim && deps.mobile.dynamicSteps !== false && effectiveMaxSteps === 35
+          && !opts.worker && (!existing || existing.options.dynamicSteps === true));
+  const liveLookup = isProd ? (!apiSim && !opts.openWrites) : false;
+  const warmWorker = isProd ? (!apiSim && !opts.worker) : isExploratory ? false : (deps.mobile.warmWorker === true);
+  const visionMode: 'always' | 'on_demand' | null = apiSim
+    ? null
+    : (deps.mobile.visionMode ?? (isProd ? 'on_demand' : isExploratory ? 'always' : null));
+  const virtualDisplayBackend: 'auto' | 'adb' | 'portal' | null = apiSim
+    ? null
+    : (deps.mobile.virtualDisplayBackend ?? (isProd || isExploratory ? 'auto' : null));
+  const frozen: FrozenRunConfig = {
+    profile,
+    maxSteps: effectiveMaxSteps,
+    dynamicSteps,
+    liveLookup,
+    warmWorker,
+    coldStart: apiSim ? null : opts.coldStart,
+    visionMode,
+    virtualDisplayBackend,
+  };
+  if (existing) compatible(existing, suite, opts, evalCfg, frozen);
   if (existing?.options.dynamicSteps && !dynamicSteps) throw Error('续跑时动态步数策略不同，请使用新的运行名。');
   const caseIds = [...new Set([...(existing?.options.cases ?? []), ...selected.map(c => c.id)])];
   const cases = suite.cases.filter(c => caseIds.includes(c.id));
@@ -203,7 +336,22 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
     suite: { id: suite.id, path: suite.path, casesSha256: suite.casesSha256, suiteSha256: suite.suiteSha256, ...(apiSim ? { runner: 'api-sim' as const } : {}) },
     ...(apiSim && evalCfg ? { eval: evalCfg, vendorPin: vendorPin() } : {}),
     model: opts.model, variant: opts.variant,
-    options: { cases: caseIds, repeat, maxInfraRetries: opts.maxInfraRetries, maxSteps: deps.mobile.maxSteps ?? null, timeoutSec: deps.mobile.timeoutSec ?? null, vision: deps.mobile.vision === true, dynamicSteps, openWrites: opts.openWrites === true },
+    options: {
+      cases: caseIds,
+      repeat,
+      maxInfraRetries: opts.maxInfraRetries,
+      maxSteps: effectiveMaxSteps ?? null,
+      timeoutSec: deps.mobile.timeoutSec ?? null,
+      vision: deps.mobile.vision === true,
+      visionMode,
+      virtualDisplayBackend,
+      warmWorker: apiSim ? null : warmWorker,
+      coldStart: apiSim ? null : opts.coldStart,
+      liveLookup: apiSim ? null : liveLookup,
+      profile,
+      dynamicSteps,
+      openWrites: opts.openWrites === true,
+    },
     sessions: [],
   };
   manifest.options = { ...manifest.options, cases: caseIds, repeat };
@@ -212,6 +360,11 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
 
   const { run: _unused, ...base } = deps.mobile;
   const python = resolve(deps.mobile.python);
+  const ownedWarmPool = !apiSim && warmWorker && !opts.worker && !deps.prewarm;
+  if (!apiSim && warmWorker && !opts.worker) {
+    const prewarmFn = deps.prewarm ?? ((m: MobileOptions) => prewarmMobileWorker(m, { autoReplenish: true }));
+    prewarmFn({ ...deps.mobile, warmWorker: true });
+  }
   let verified = apiSim, consecutiveInfra = 0, busyWaits = 0;
   const finish = (stop: StopReason): BenchRunSummary => {
     attempts = readAttempts(dir);
@@ -233,6 +386,7 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
     return false;
   };
 
+  try {
   for (const { c, repeat: r } of slots) {
     const index = suite.cases.indexOf(c);
     const packages = packagesOf(c);
@@ -246,18 +400,38 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
         if (!await doctor()) return finish(deps.signal?.aborted ? 'cancelled' : 'device_unavailable');
         verified = true;
       }
-      if (opts.coldStart && adbSerial) {
+      let coldStartResetMs: number | null = null;
+      if (!apiSim && opts.coldStart && adbSerial) {
+        const resetStart = Date.now();
         for (const pkg of packages) await deps.adb(adbSerial, ['shell', 'am', 'force-stop', pkg], 10_000).catch(() => {});
+        coldStartResetMs = Math.max(0, Date.now() - resetStart);
       }
       const goal = caseGoal(suite, c, deps.now(), opts.openWrites === true);
       const startedAt = deps.now().toISOString();
       deps.log(`开始 ${c.id}#${r + 1}`);
+      const applyLiveLookup = liveLookup && packages.length === 1;
       const request: MobileRequest = {
-        ...base, device: opts.device, model: opts.model, mode: 'preview', scenario: 'generic_mobile', expectedPackage: packages[0],
+        ...base,
+        device: opts.device,
+        model: opts.model,
+        maxSteps: effectiveMaxSteps,
+        ...(applyLiveLookup ? { liveLookup: true as const, timeoutSec: Math.min(LIVE_LOOKUP_SECONDS, base.timeoutSec) } : {}),
+        ...(visionMode ? { visionMode } : {}),
+        ...(virtualDisplayBackend ? { virtualDisplayBackend } : {}),
+        ...(warmWorker ? { warmWorker: true } : isExploratory ? { warmWorker: false } : {}),
+        mode: 'preview',
+        scenario: 'generic_mobile',
+        expectedPackage: packages[0],
         // Without switchApps the worker gives the model no way to open the case's second app (the hidden display has no launcher).
         ...(packages.length > 1 ? { switchApps: packages } : {}),
-        goal, dynamicSteps: dynamicSteps && packages.length > 1, ...(opts.openWrites ? { evalOpenWrites: true as const } : { privateViewOnly: true as const }), virtualDisplay: opts.display === 'virtual', signal: deps.signal, controlFile: deps.controlFile,
-        python: opts.worker ? resolve(opts.worker) : deps.mobile.python, artifactsDir: join(dir, 'attempts', c.id),
+        goal,
+        dynamicSteps: dynamicSteps && packages.length > 1,
+        ...(opts.openWrites ? { evalOpenWrites: true as const } : { privateViewOnly: true as const }),
+        virtualDisplay: opts.display === 'virtual',
+        signal: deps.signal,
+        controlFile: deps.controlFile,
+        python: opts.worker ? resolve(opts.worker) : deps.mobile.python,
+        artifactsDir: join(dir, 'attempts', c.id),
       };
       const run = () => deps.runMobile(request).then(result => ({ result }), (error: Error) => ({ error }));
       const outcome = apiSim
@@ -276,10 +450,24 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
         if (deps.signal?.aborted) return finish('cancelled');
         throw 'error' in outcome ? outcome.error : Error(apiSim ? '仿真执行端没有返回证据目录' : '手机执行端没有返回证据目录');
       }
-      const row = attemptRow(dir, c.id, r, artifactDir, raw, startedAt, deps.now().toISOString());
+      const hygieneCheck = apiSim
+        ? ({ status: 'unrecorded', reason: 'api_sim_no_device' } as HygieneCheckResult)
+        : await (deps.checkHygiene ?? ((hCtx: HygieneCheckContext) => defaultCheckHygiene(hCtx, deps.adb)))({
+          serial: adbSerial,
+          device: opts.device,
+          display: opts.display,
+          apiSim,
+          virtualDisplayBackend: virtualDisplayBackend ?? undefined,
+          tokenFile: deps.mobile.tokenFile,
+        }).catch(() => ({ status: 'failed' as const, reason: 'hygiene_probe_exception' }));
+      const row = attemptRow(dir, c.id, r, artifactDir, raw, startedAt, deps.now().toISOString(), {
+        coldStartResetMs,
+        hygiene: hygieneCheck.status,
+        hygieneReason: hygieneCheck.reason ?? null,
+      });
       appendAttempt(dir, row);
       attempts.push(row);
-      deps.log(`结束 ${c.id}#${r + 1}：${row.status}，${row.steps} 步${row.infra ? `，基础设施故障（${row.infra}），将重试` : ''}`);
+      deps.log(`结束 ${c.id}#${r + 1}：${row.status}，${row.steps} 步${row.infra ? `，基础设施故障（${row.infra}），将重试` : ''}${row.hygiene === 'failed' ? `，清场核验失败（${row.hygieneReason ?? 'unknown'}）` : ''}`);
       if (apiSim && row.status === 'preview_ready') {
         // The upstream engine already scored this attempt; record both axes with the judge model in the grader id.
         const score = JSON.parse(readFileSync(join(artifactDir, 'result.json'), 'utf8')).score;
@@ -311,6 +499,9 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
     }
   }
   return finish('done');
+  } finally {
+    if (ownedWarmPool) shutdownMobileWarmPool();
+  }
 }
 
 /** Scored attempts (the newest non-infra one per case and repeat) that have no grade yet. */

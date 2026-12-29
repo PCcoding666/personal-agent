@@ -38,6 +38,13 @@ export interface DeviceInfo {
 
 export interface Session { startedAt: string; harness: HarnessInfo; device: DeviceInfo }
 
+export const BENCH_PROFILES = ['prod', 'exploratory'] as const;
+export type BenchProfile = typeof BENCH_PROFILES[number];
+export const STARTUP_MODES = ['warm_standby', 'cold_spawn', 'fallback_cold'] as const;
+export type StartupMode = typeof STARTUP_MODES[number];
+export const HYGIENE_STATUSES = ['passed', 'failed', 'unrecorded'] as const;
+export type HygieneStatus = typeof HYGIENE_STATUSES[number];
+
 export interface Manifest {
   schema: typeof SCHEMA;
   runId: string;
@@ -45,7 +52,22 @@ export interface Manifest {
   suite: { id: string; path: string; casesSha256: string; suiteSha256: string; runner?: 'gui' | 'api-sim' };
   model: string;
   variant: string;
-  options: { cases: string[]; repeat: number; maxInfraRetries: number; maxSteps: number | null; timeoutSec: number | null; vision?: boolean; dynamicSteps?: boolean; openWrites?: boolean };
+  options: {
+    cases: string[];
+    repeat: number;
+    maxInfraRetries: number;
+    maxSteps: number | null;
+    timeoutSec: number | null;
+    vision?: boolean;
+    visionMode?: 'always' | 'on_demand' | null;
+    virtualDisplayBackend?: 'auto' | 'adb' | 'portal' | null;
+    warmWorker?: boolean | null;
+    coldStart?: boolean | null;
+    liveLookup?: boolean | null;
+    profile?: BenchProfile | null;
+    dynamicSteps?: boolean;
+    openWrites?: boolean;
+  };
   /** One entry each time `pa bench run` starts or resumes this run. */
   sessions: Session[];
   /** api-sim evaluation configuration frozen at creation; resume must match (judge/sim/effort). */
@@ -53,6 +75,28 @@ export interface Manifest {
   /** Vendored upstream snapshot pin, so engine/rubric edits cannot hide behind a clean commit. */
   vendorPin?: string;
   legacy?: { source: string; note: string };
+}
+
+export interface ManifestConfigSnapshot {
+  profile: BenchProfile | null;
+  visionMode: 'always' | 'on_demand' | null;
+  virtualDisplayBackend: 'auto' | 'adb' | 'portal' | null;
+  warmWorker: boolean | null;
+  coldStart: boolean | null;
+  liveLookup: boolean | null;
+}
+
+/** Legacy manifests omit newer frozen options; return explicit nulls instead of fabricating false/0. */
+export function manifestConfigSnapshot(m: Manifest): ManifestConfigSnapshot {
+  const o = m.options;
+  return {
+    profile: o.profile === 'prod' || o.profile === 'exploratory' ? o.profile : null,
+    visionMode: o.visionMode === 'always' || o.visionMode === 'on_demand' ? o.visionMode : null,
+    virtualDisplayBackend: o.virtualDisplayBackend === 'auto' || o.virtualDisplayBackend === 'adb' || o.virtualDisplayBackend === 'portal' ? o.virtualDisplayBackend : null,
+    warmWorker: typeof o.warmWorker === 'boolean' ? o.warmWorker : null,
+    coldStart: typeof o.coldStart === 'boolean' ? o.coldStart : null,
+    liveLookup: typeof o.liveLookup === 'boolean' ? o.liveLookup : null,
+  };
 }
 
 export interface Usage { modelCalls?: number; inputTokens?: number; cachedInputTokens?: number; outputTokens?: number }
@@ -82,6 +126,10 @@ export interface Attempt {
   usage: Usage | null;
   costCny: number | null;
   guardVersion: string | null;
+  startupMode?: StartupMode | null;
+  coldStartResetMs?: number | null;
+  hygiene?: HygieneStatus;
+  hygieneReason?: string | null;
   note?: string;
 }
 
