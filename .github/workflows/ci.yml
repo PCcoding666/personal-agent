@@ -46,7 +46,7 @@ jobs:
       - name: Check approval mutations
         run: npm run verify:mutations
 
-      - name: Check PR visual report gate
+      - name: Check PR hard gates (visual report, size, static & fix-test)
         if: github.event_name == 'pull_request'
         env:
           PR_HEAD: ${{ github.event.pull_request.head.sha }}

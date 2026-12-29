@@ -4,6 +4,12 @@ import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from 'node
 import { dirname, join, normalize, relative, resolve } from 'node:path';
 import { DEFAULT_CONFIG } from '../core/config.ts';
 import { VALID_WRITE_ACTIONS } from '../mobile/runtime.ts';
+import {
+  checkFixRegressionTestGuard, checkNoHardcodedAppPlaybook, checkNoSilentCatch,
+  checkPrSizeGuard, evaluateVerifierComments, validatePrBodyContract,
+  type VerifierCommentNode, type VerifierVerdict,
+} from './pr-guards.ts';
+export * from './pr-guards.ts';
 
 export interface GuardCheckResult {
   name: string;
@@ -45,7 +51,7 @@ const HARNESS_FORBIDDEN_WRITE_RE =
 const ANDROID_PACKAGE_RE = /^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+$/;
 const DATA_IMAGE_RE = /data:image\/[a-zA-Z0-9+.-]+;base64,[A-Za-z0-9+/=]+/g;
 
-function walkFiles(dir: string, exts: string[]): string[] {
+export function walkFiles(dir: string, exts: string[]): string[] {
   if (!existsSync(dir)) return [];
   const out: string[] = [];
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -678,6 +684,8 @@ export interface RemotePrGateOptions {
   pr: number;
   repo?: string;
   expectedHeadSha?: string;
+  requireVerifier?: boolean;
+  requireDistinctAuthor?: boolean;
   execGh?: (args: string[]) => string;
 }
 
@@ -686,17 +694,31 @@ export interface RemotePrGateResult extends GuardCheckResult {
   unresolvedReviewThreads: number | null;
   headSha: string | null;
   verifyPassed: boolean;
+  verifierVerdict: VerifierVerdict;
+  verifierAgent: string | null;
+  verifierCommentUrl: string | null;
+  labels: string[];
+  prTitle: string | null;
 }
 
-const REMOTE_PR_GRAPHQL = `query($owner:String!, $name:String!, $number:Int!, $threadsAfter:String, $checksAfter:String) {
+const REMOTE_PR_GRAPHQL = `query($owner:String!, $name:String!, $number:Int!, $threadsAfter:String, $checksAfter:String, $commentsAfter:String) {
   repository(owner:$owner, name:$name) {
     pullRequest(number:$number) {
       number
+      title
+      body
+      author { login }
       headRefOid
+      labels(first:100) { nodes { name } }
       reviewThreads(first:100, after:$threadsAfter) {
         totalCount
         pageInfo { hasNextPage endCursor }
         nodes { isResolved }
+      }
+      comments(first:100, after:$commentsAfter) {
+        totalCount
+        pageInfo { hasNextPage endCursor }
+        nodes { id url body createdAt author { login } authorAssociation }
       }
       commits(last:1) {
         nodes {
@@ -739,6 +761,7 @@ function resolveGitHubRepo(root: string, explicitRepo?: string): { owner: string
 
 /** 远端 PR 门禁（fail-closed）：锁定单次提交 SHA，全量分页核验未解决审查线程为 0 且最新提交 CI verify 全通过。 */
 export function checkRemotePrGate(root: string, opts: RemotePrGateOptions): RemotePrGateResult {
+  const requireVerifier = opts.requireVerifier ?? true;
   const fail = (msg: string, extra: Partial<RemotePrGateResult> = {}): RemotePrGateResult => ({
     name: 'pr-remote-gate',
     ok: false,
@@ -747,6 +770,11 @@ export function checkRemotePrGate(root: string, opts: RemotePrGateOptions): Remo
     unresolvedReviewThreads: null,
     headSha: null,
     verifyPassed: false,
+    verifierVerdict: null,
+    verifierAgent: null,
+    verifierCommentUrl: null,
+    labels: [],
+    prTitle: null,
     ...extra,
   });
 
@@ -765,7 +793,7 @@ export function checkRemotePrGate(root: string, opts: RemotePrGateOptions): Remo
     timeout: 20_000,
   }));
 
-  const queryPage = (cursors: { threadsAfter?: string; checksAfter?: string }): any => {
+  const queryPage = (cursors: { threadsAfter?: string; checksAfter?: string; commentsAfter?: string }): any => {
     const args = [
       'api', 'graphql',
       '-F', `owner=${repo.owner}`,
@@ -773,6 +801,7 @@ export function checkRemotePrGate(root: string, opts: RemotePrGateOptions): Remo
       '-F', `number=${opts.pr}`,
       ...(cursors.threadsAfter ? ['-F', `threadsAfter=${cursors.threadsAfter}`] : []),
       ...(cursors.checksAfter ? ['-F', `checksAfter=${cursors.checksAfter}`] : []),
+      ...(cursors.commentsAfter ? ['-F', `commentsAfter=${cursors.commentsAfter}`] : []),
       '-f', `query=${REMOTE_PR_GRAPHQL}`,
     ];
     let raw: string;
@@ -819,7 +848,7 @@ export function checkRemotePrGate(root: string, opts: RemotePrGateOptions): Remo
     return { headSha: prData.headRefOid, commit: latestCommit };
   };
 
-  const readThreadsPage = (prData: any): { unresolved: number; count: number; hasNextPage: boolean; endCursor?: string; totalCount?: number } => {
+  const readThreadsPage = (prData: any): { unresolved: number; count: number; hasNextPage: boolean; endCursor?: string; totalCount: number } => {
     const rt = prData.reviewThreads;
     if (!rt || !Array.isArray(rt.nodes) || typeof rt.pageInfo?.hasNextPage !== 'boolean') {
       throw new Error(`PR #${opts.pr} 响应缺少完整的 reviewThreads 分页数据，拒绝放行`);
@@ -828,14 +857,18 @@ export function checkRemotePrGate(root: string, opts: RemotePrGateOptions): Remo
     if (rt.pageInfo.hasNextPage && (typeof rt.pageInfo.endCursor !== 'string' || !rt.pageInfo.endCursor)) {
       throw new Error(`PR #${opts.pr} 审查线程分页游标缺失，拒绝放行`);
     }
-    let totalCount: number | undefined;
-    if ('totalCount' in rt && rt.totalCount !== undefined) {
-      if (typeof rt.totalCount !== 'number' || !Number.isInteger(rt.totalCount) || rt.totalCount < 0) {
-        throw new Error(`PR #${opts.pr} 响应中的 reviewThreads.totalCount 非法，拒绝放行`);
-      }
-      totalCount = rt.totalCount;
+    if (typeof rt.totalCount !== 'number' || !Number.isInteger(rt.totalCount) || rt.totalCount < 0) {
+      throw new Error(`PR #${opts.pr} 响应缺少有效的 reviewThreads.totalCount，拒绝放行`);
     }
-    return { unresolved: unresolvedCount, count: rt.nodes.length, hasNextPage: rt.pageInfo.hasNextPage, endCursor: rt.pageInfo.endCursor, totalCount };
+    return { unresolved: unresolvedCount, count: rt.nodes.length, hasNextPage: rt.pageInfo.hasNextPage, endCursor: rt.pageInfo.endCursor, totalCount: rt.totalCount };
+  };
+
+  const readCommentsPage = (prData: any): { nodes: VerifierCommentNode[]; hasNextPage: boolean; endCursor?: string; totalCount: number } => {
+    const cm = prData.comments;
+    if (!cm || !Array.isArray(cm.nodes) || typeof cm.pageInfo?.hasNextPage !== 'boolean') throw new Error(`PR #${opts.pr} 响应缺少完整的 comments 分页数据，拒绝放行`);
+    if (typeof cm.totalCount !== 'number' || !Number.isInteger(cm.totalCount) || cm.totalCount < 0) throw new Error(`PR #${opts.pr} 响应缺少有效的 comments.totalCount，拒绝放行`);
+    if (cm.pageInfo.hasNextPage && (typeof cm.pageInfo.endCursor !== 'string' || !cm.pageInfo.endCursor)) throw new Error(`PR #${opts.pr} PR 评论分页游标缺失，拒绝放行`);
+    return { nodes: cm.nodes, hasNextPage: cm.pageInfo.hasNextPage, endCursor: cm.pageInfo.endCursor, totalCount: cm.totalCount };
   };
 
   const isVerifyContext = (c: Record<string, unknown>): boolean =>
@@ -869,11 +902,30 @@ export function checkRemotePrGate(root: string, opts: RemotePrGateOptions): Remo
   let lockedSha = '';
   let unresolved = 0;
   let fetchedThreads = 0;
+  let prBody = '';
+  let prTitle: string | null = null;
+  let prAuthor: string | null = null;
+  let labels: string[] = [];
   const allContexts: Array<Record<string, unknown>> = [];
+  const allComments: VerifierCommentNode[] = [];
+  const seenCommentKeys = new Set<string>();
+  const pushComments = (nodes: VerifierCommentNode[]) => {
+    for (const c of nodes) {
+      const key = (typeof c.id === 'string' && c.id) || (typeof c.url === 'string' && c.url) || '';
+      if (!key) throw new Error(`PR #${opts.pr} 评论响应缺少唯一标识 id/url，拒绝放行`);
+      if (seenCommentKeys.has(key)) throw new Error(`PR #${opts.pr} 在分页校验期间检测到重复评论条目（${key}），拒绝放行`);
+      seenCommentKeys.add(key);
+      allComments.push(c);
+    }
+  };
   try {
     const page0 = queryPage({});
     const id0 = validatePageIdentity(page0);
     lockedSha = id0.headSha;
+    prBody = typeof page0.body === 'string' ? page0.body : '';
+    prTitle = typeof page0.title === 'string' ? page0.title : null;
+    prAuthor = typeof page0.author?.login === 'string' ? page0.author.login : null;
+    labels = Array.isArray(page0.labels?.nodes) ? page0.labels.nodes.map((l: any) => (typeof l?.name === 'string' ? l.name : '')).filter(Boolean) : [];
     const threads0 = readThreadsPage(page0);
     unresolved += threads0.unresolved;
     fetchedThreads += threads0.count;
@@ -881,18 +933,25 @@ export function checkRemotePrGate(root: string, opts: RemotePrGateOptions): Remo
     const page0FullHadVerify = !checks0.hasNextPage && checks0.nodes.some(isVerifyContext);
     const page0VerifyFp = verifyFingerprint(checks0.nodes);
     allContexts.push(...checks0.nodes);
+    const comments0 = readCommentsPage(page0);
+    pushComments(comments0.nodes);
+
+    const assertCommentsSnap = (next: any) => {
+      const cmSnap = readCommentsPage(next);
+      if (cmSnap.totalCount !== comments0.totalCount || cmSnap.hasNextPage !== comments0.hasNextPage) throw new Error(`PR #${opts.pr} 在分页校验期间 PR 评论总数或分页状态发生变化，请重新运行门禁`);
+    };
 
     let threadsCursor = threads0.hasNextPage ? threads0.endCursor : undefined;
     for (let page = 1; threadsCursor && page < 20; page++) {
       const next = queryPage({ threadsAfter: threadsCursor });
       const idN = validatePageIdentity(next, lockedSha);
       const tPage = readThreadsPage(next);
-      if (threads0.totalCount !== undefined && tPage.totalCount !== undefined && tPage.totalCount !== threads0.totalCount) {
+      if (tPage.totalCount !== threads0.totalCount) {
         throw new Error(`PR #${opts.pr} 在分页校验期间审查评论总数发生变化（${threads0.totalCount} -> ${tPage.totalCount}），请重新运行门禁`);
       }
       unresolved += tPage.unresolved;
       fetchedThreads += tPage.count;
-      // 翻审查线程页时同步校验最新提交检查快照，防止同 SHA 下 verify 变化、消失或新增第 101 项检查被漏检
+      // 翻审查线程页时同步校验最新提交检查与评论快照
       const cSnap = readContextsPage(idN.commit);
       if (cSnap.hasNextPage !== checks0.hasNextPage) {
         throw new Error(`PR #${opts.pr} 在分页校验期间状态检查分页状态发生变化（可能新增检查项），请重新运行门禁`);
@@ -903,43 +962,59 @@ export function checkRemotePrGate(root: string, opts: RemotePrGateOptions): Remo
       if (verifyFingerprint(cSnap.nodes) !== page0VerifyFp) {
         throw new Error(`PR #${opts.pr} 在分页校验期间首页 CI verify 检查快照发生漂移，请重新运行门禁`);
       }
+      assertCommentsSnap(next);
       allContexts.push(...cSnap.nodes);
       threadsCursor = tPage.hasNextPage ? tPage.endCursor : undefined;
     }
     if (threadsCursor) {
-      return fail(`PR #${opts.pr} 审查线程页数超过上限，无法确认全部线程已解决`, { headSha: lockedSha });
+      return fail(`PR #${opts.pr} 审查线程页数超过上限，无法确认全部线程已解决`, { headSha: lockedSha, labels, prTitle });
     }
-    if (threads0.totalCount !== undefined && fetchedThreads !== threads0.totalCount) {
-      return fail(`PR #${opts.pr} 审查评论线程总数（${threads0.totalCount}）与实际拉取条数（${fetchedThreads}）不一致，拒绝放行`, { headSha: lockedSha });
+    if (fetchedThreads !== threads0.totalCount) {
+      return fail(`PR #${opts.pr} 审查评论线程总数（${threads0.totalCount}）与实际拉取条数（${fetchedThreads}）不一致，拒绝放行`, { headSha: lockedSha, labels, prTitle });
     }
 
     let checksCursor = checks0.hasNextPage ? checks0.endCursor : undefined;
     for (let page = 1; checksCursor && page < 20; page++) {
       const next = queryPage({ checksAfter: checksCursor });
       const idN = validatePageIdentity(next, lockedSha);
-      // 翻状态检查页时同步校验审查线程快照，防止同 SHA 下新增未解决线程或 totalCount / 分页状态漂移
       const tSnap = readThreadsPage(next);
-      if (tSnap.unresolved > 0) {
+      if (tSnap.unresolved !== threads0.unresolved) {
         return fail(`PR #${opts.pr} 在分页校验期间检测到 ${tSnap.unresolved} 条未解决审查评论线程（要求为 0）`, {
-          headSha: lockedSha,
-          unresolvedReviewThreads: tSnap.unresolved,
+          headSha: lockedSha, unresolvedReviewThreads: tSnap.unresolved, labels, prTitle,
         });
       }
-      if (threads0.totalCount !== undefined && tSnap.totalCount !== undefined && tSnap.totalCount !== threads0.totalCount) {
+      if (tSnap.totalCount !== threads0.totalCount) {
         throw new Error(`PR #${opts.pr} 在分页校验期间审查评论总数发生变化（${threads0.totalCount} -> ${tSnap.totalCount}），请重新运行门禁`);
       }
       if (tSnap.hasNextPage !== threads0.hasNextPage) {
         throw new Error(`PR #${opts.pr} 在分页校验期间审查评论线程分页状态发生变化（可能新增未解决线程），请重新运行门禁`);
       }
+      assertCommentsSnap(next);
       const cPage = readContextsPage(idN.commit);
       allContexts.push(...cPage.nodes);
       checksCursor = cPage.hasNextPage ? cPage.endCursor : undefined;
     }
     if (checksCursor) {
-      return fail(`PR #${opts.pr} 状态检查页数超过上限，无法确认全部 CI 检查已通过`, { headSha: lockedSha, unresolvedReviewThreads: unresolved });
+      return fail(`PR #${opts.pr} 状态检查页数超过上限，无法确认全部 CI 检查已通过`, { headSha: lockedSha, unresolvedReviewThreads: unresolved, labels, prTitle });
     }
+
+    let commentsCursor = comments0.hasNextPage ? comments0.endCursor : undefined;
+    for (let page = 1; commentsCursor && page < 20; page++) {
+      const next = queryPage({ commentsAfter: commentsCursor });
+      const idN = validatePageIdentity(next, lockedSha);
+      const tSnap = readThreadsPage(next);
+      if (tSnap.unresolved !== threads0.unresolved || tSnap.totalCount !== threads0.totalCount || tSnap.hasNextPage !== threads0.hasNextPage) throw new Error(`PR #${opts.pr} 在分页校验期间审查评论线程状态发生变化，请重新运行门禁`);
+      const cSnap = readContextsPage(idN.commit);
+      if (cSnap.hasNextPage !== checks0.hasNextPage || verifyFingerprint(cSnap.nodes) !== page0VerifyFp || (page0FullHadVerify && !cSnap.hasNextPage && !cSnap.nodes.some(isVerifyContext))) throw new Error(`PR #${opts.pr} 在分页校验期间状态检查快照发生漂移，请重新运行门禁`);
+      const cmPage = readCommentsPage(next);
+      if (cmPage.totalCount !== comments0.totalCount) throw new Error(`PR #${opts.pr} 在分页校验期间 PR 评论总数发生变化（${comments0.totalCount} -> ${cmPage.totalCount}），请重新运行门禁`);
+      pushComments(cmPage.nodes);
+      commentsCursor = cmPage.hasNextPage ? cmPage.endCursor : undefined;
+    }
+    if (commentsCursor) return fail(`PR #${opts.pr} 评论页数超过上限，无法确认全部验收签章`, { headSha: lockedSha, unresolvedReviewThreads: unresolved, labels, prTitle });
+    if (seenCommentKeys.size !== comments0.totalCount) return fail(`PR #${opts.pr} PR 评论总数（${comments0.totalCount}）与实际去重拉取条数（${seenCommentKeys.size}）不一致，拒绝放行`, { headSha: lockedSha, unresolvedReviewThreads: unresolved, labels, prTitle });
   } catch (err) {
-    return fail((err as Error).message, { headSha: lockedSha || null });
+    return fail((err as Error).message, { headSha: lockedSha || null, labels, prTitle });
   }
 
   const shortSha = lockedSha.slice(0, 7);
@@ -973,16 +1048,32 @@ export function checkRemotePrGate(root: string, opts: RemotePrGateOptions): Remo
     }
   }
 
+  problems.push(...validatePrBodyContract(prBody));
+  const verifier = evaluateVerifierComments(allComments, lockedSha, {
+    prAuthor,
+    requireDistinctAuthor: opts.requireDistinctAuthor,
+  });
+  if (requireVerifier && verifier.verdict !== 'PASS' && verifier.verdict !== 'PASS+NOTES') {
+    const why = verifier.invalidReason
+      ?? (verifier.hasStaleOnly ? `仅找到旧提交签章，未找到针对当前 HEAD（${lockedSha}）的新签章` : `未找到针对当前 HEAD（${lockedSha}）的独立非作者验收签章`);
+    problems.push(`PR #${opts.pr} 独立非作者验收签章未通过：${why}。请独立验收官在 PR 评论写入 <!-- pa-non-author-verifier:v1 sha=${lockedSha} agent=<agent_id> --> 与独立行 Verdict: PASS（或 PASS+NOTES）；作者提测自检可加 --no-require-verifier`);
+  }
+
   return {
     name: 'pr-remote-gate',
     ok: problems.length === 0,
     details: problems.length
       ? problems
-      : [`PR #${opts.pr} 远端门禁通过：未解决审查线程 0，最新提交（${shortSha}）CI verify 已通过`],
+      : [`PR #${opts.pr} 远端门禁通过：未解决审查线程 0，最新提交（${shortSha}）CI verify 已通过${requireVerifier ? `，独立验收官（${verifier.agent}）签章 ${verifier.verdict}` : '（已显式跳过独立验收签章校验）'}`],
     pr: opts.pr,
     unresolvedReviewThreads: unresolved,
     headSha: lockedSha,
     verifyPassed,
+    verifierVerdict: verifier.verdict,
+    verifierAgent: verifier.agent,
+    verifierCommentUrl: verifier.commentUrl,
+    labels,
+    prTitle,
   };
 }
 
@@ -1048,7 +1139,7 @@ export function checkFts5Launcher(root: string): GuardCheckResult {
 }
 
 /** 从开 '/' 起扫描正则字面量的收尾（处理字符类 [...] 与反斜杠转义），返回收尾（含 flags）后的位置；不合法返回 -1。 */
-function scanRegexEnd(code: string, start: number): number {
+export function scanRegexEnd(code: string, start: number): number {
   let i = start + 1;
   const n = code.length;
   let inClass = false;
@@ -1218,6 +1309,8 @@ export function runAllGuards(root: string): { ok: boolean; checks: GuardCheckRes
     checkSigttinReadline(root),
     checkFts5Launcher(root),
     checkTestsWeixinIsolation(root),
+    checkNoSilentCatch(root),
+    checkNoHardcodedAppPlaybook(root),
   ];
   return { ok: checks.every(c => c.ok), checks };
 }
