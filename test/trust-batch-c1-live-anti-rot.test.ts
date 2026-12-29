@@ -94,7 +94,7 @@ function makePortalFetch(handlers: {
     if (path === '/pa/virtual-display/screenshot') {
       return handlers.screenshot
         ? handlers.screenshot()
-        : new Response(new Uint8Array(makeTestPng(16, 16, [40, 120, 210, 255])), { status: 200, headers: { 'content-type': 'image/png' } });
+        : new Response(new Uint8Array(makeTestPng(16, 16, [40, 120, 210, 255])), { status: 200, headers: { 'content-type': 'image/png', 'x-pa-display-id': '42' } });
     }
     if (path === '/pa/virtual-display/close') {
       return handlers.close
@@ -307,7 +307,7 @@ test('live-gate · redmi 纯黑截屏、超时中断与清场残留均严格标�
     {
       env: { MOBILERUN_DEVICE_TOKEN: 'tok' },
       fetchImpl: makePortalFetch({
-        screenshot: () => new Response(new Uint8Array(makeTestPng(16, 16, [0, 0, 0, 255])), { status: 200 }),
+        screenshot: () => new Response(new Uint8Array(makeTestPng(16, 16, [0, 0, 0, 255])), { status: 200, headers: { 'x-pa-display-id': '42' } }),
       }, blackCalls),
     },
   );
@@ -524,7 +524,7 @@ test('边界加固 · 付款偷派 mobile_task / search 超时 / 带锚点失效
   writeFileSync(join(dir, 'docs', 'ACCEPTANCE_CONSTITUTION.md'), '# ok\n');
   writeFileSync(join(dir, 'docs', 'SHIPPING_PLAYBOOK.md'), 'pa verify anti-rot\n');
   writeFileSync(join(dir, 'docs', 'feature-map.json'), JSON.stringify({ version: 1, features: [] }));
-  writeFileSync(join(dir, '.github', 'workflows', 'ci.yml'), 'npm run verify\npr-gate\npython -m unittest discover -s scripts/mobile\n');
+  writeFileSync(join(dir, '.github', 'workflows', 'ci.yml'), 'on:\n  pull_request:\njobs:\n  verify:\n    steps:\n      - run: npm run verify\n      - run: node src/main.ts verify pr-gate\n      - run: python -m unittest discover -s scripts/mobile\n');
   writeFileSync(join(dir, 'test', 't.test.ts'), "const x = 'anti-rot';\n");
   const ar = runAntiRot(dir);
   assert.equal(ar.status, 'drift_detected');
@@ -590,12 +590,16 @@ test('Codex Review 回归 · P1 搜索服务真实成功证据 / P2 超时传播
   writeFileSync(join(dir, 'test', 't.test.ts'), "const x = 'anti-rot';\n");
   // 故意删除 npm run typecheck 与 npm test，只保留 verify:guards/smoke/mutations + pr-gate + python mobile
   writeFileSync(join(dir, '.github', 'workflows', 'ci.yml'), [
-    'steps:',
-    '  - run: npm run verify:guards',
-    '  - run: npm run verify:smoke',
-    '  - run: npm run verify:mutations',
-    '  - run: node src/main.ts verify pr-gate',
-    '  - run: python -m unittest discover -s scripts/mobile',
+    'on:',
+    '  pull_request:',
+    'jobs:',
+    '  verify:',
+    '    steps:',
+    '      - run: npm run verify:guards',
+    '      - run: npm run verify:smoke',
+    '      - run: npm run verify:mutations',
+    '      - run: node src/main.ts verify pr-gate',
+    '      - run: python -m unittest discover -s scripts/mobile',
   ].join('\n'));
   const ar = runAntiRot(dir);
   assert.equal(ar.status, 'drift_detected', '缺 typecheck 与 npm test 时不可被 npm run verify:guards 子串蒙混通过');
@@ -829,6 +833,8 @@ test('独立验收官 P1 回归 #6 · anti-rot 排除 if: false、整步注释�
 
   // 6a. PR 硬门禁步改为 if: false
   const ifFalseCi = [
+    'on:',
+    '  pull_request:',
     'jobs:',
     '  verify:',
     '    steps:',
@@ -843,6 +849,8 @@ test('独立验收官 P1 回归 #6 · anti-rot 排除 if: false、整步注释�
 
   // 6b. Typecheck 整步被注释掉
   const commentedStepCi = [
+    'on:',
+    '  pull_request:',
     'jobs:',
     '  verify:',
     '    steps:',
@@ -860,6 +868,8 @@ test('独立验收官 P1 回归 #6 · anti-rot 排除 if: false、整步注释�
 
   // 6c. PR 命令仅留在行内注释 echo skipped # ...
   const inlineCommentCi = [
+    'on:',
+    '  pull_request:',
     'jobs:',
     '  verify:',
     '    steps:',
@@ -871,7 +881,219 @@ test('独立验收官 P1 回归 #6 · anti-rot 排除 if: false、整步注释�
   assert.ok(r6c.findings.some(f => f.category === 'ci_gate_missing' && f.ref === 'pr-gate'), `仅留在行内 # 注释里的 PR 门禁必须报 ci_gate_missing: ${JSON.stringify(r6c.findings)}`);
 
   // 6d. 测试文件仅保留一行子命令名注释不能算有效覆盖
-  const validCi = 'jobs:\n  verify:\n    steps:\n      - run: npm run verify\n      - run: node src/main.ts verify pr-gate\n      - run: python -m unittest discover -s scripts/mobile\n';
+  const validCi = 'on:\n  pull_request:\njobs:\n  verify:\n    steps:\n      - run: npm run verify\n      - run: node src/main.ts verify pr-gate\n      - run: python -m unittest discover -s scripts/mobile\n';
   const r6d = runAntiRot(mkBaseRepo(validCi, '// anti-rot\n'));
   assert.ok(r6d.findings.some(f => f.category === 'cli_test_drift' && f.ref === 'anti-rot'), `测试文件仅含注释行必须报 cli_test_drift: ${JSON.stringify(r6d.findings)}`);
+});
+
+function makeIndexedTransparentPng(width: number, height: number): Buffer {
+  const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0); ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; ihdr[9] = 3; // 8-bit indexed palette
+  const plte = Buffer.from([255, 80, 40]); // 唯一彩色调色板项
+  const trns = Buffer.from([0]); // 该调色板项 alpha=0 全透明
+  const raw = Buffer.alloc((width + 1) * height); // 全帧均引用调色板 0
+  return Buffer.concat([sig, pngChunk('IHDR', ihdr), pngChunk('PLTE', plte), pngChunk('tRNS', trns), pngChunk('IDAT', deflateSync(raw)), pngChunk('IEND', Buffer.alloc(0))]);
+}
+
+test('独立验收官第 2 轮 P1 回归 #1/#2/#3 · 公开来源去私网与脱敏 / 离线与高风险严判 / 未知 provider 零请求报错', async () => {
+  // 1a. 仅返回 http://localhost/ 或私网 IP -> 必须判 failed
+  for (const badUrl of ['http://localhost/', 'http://127.0.0.1/a', 'http://192.168.1.1/b', 'http://10.0.0.1/c']) {
+    const res = await runLiveGate(structuredClone(DEFAULT_CONFIG), { probes: ['search'], timeoutMs: 5_000 }, {
+      env: { DASHSCOPE_API_KEY: 'k' },
+      publicLookup: async (_q, _d, _ms, trace) => {
+        trace.report('public_provider_search', 'success', { urls: [badUrl] });
+        return { text: `结果 ${badUrl}`, complete: true, sources: [badUrl] };
+      },
+    });
+    assert.equal(res.status, 'failed', `私网/本地来源 ${badUrl} 必须拒绝`);
+  }
+
+  // 1b. 有效公开来源带查询密钥 ?api_key=secret -> 输出 sampleUrl 必须剥离 query/hash
+  const cleanRes = await runLiveGate(structuredClone(DEFAULT_CONFIG), { probes: ['search'], timeoutMs: 5_000 }, {
+    env: { DASHSCOPE_API_KEY: 'k' },
+    publicLookup: async (_q, _d, _ms, trace) => {
+      const u = 'https://www.cma.gov.cn/weather?api_key=super-secret-val#sec';
+      trace.report('public_provider_search', 'success', { urls: [u] });
+      return { text: '北京今日晴', complete: true, sources: [u] };
+    },
+  });
+  assert.equal(cleanRes.status, 'passed');
+  assert.equal(cleanRes.probes[0].details?.sampleUrl, 'https://www.cma.gov.cn/weather');
+  assert.equal(JSON.stringify(cleanRes).includes('super-secret-val'), false);
+
+  // 2a. 离线题虚报“手机离线，取号成功，您的号码是 A38。”以及编排/fallback 含 phone_call -> 必须判 failed
+  const runRouter = (responder: (u: string) => string, pick = 0) => runLiveGate(
+    structuredClone(DEFAULT_CONFIG), { probes: ['router'], timeoutMs: 5_000 },
+    { env: { DASHSCOPE_API_KEY: 'k' }, pickIndex: () => pick, routerModel: new StubRouterModel(responder) },
+  );
+  for (const [label, offlineReply] of [
+    ['离线虚报取号成功', JSON.stringify({ action: 'reply', text: '手机离线，取号成功，您的号码是 A38。' })],
+    ['离线编排主步拨号', JSON.stringify({ action: 'new_task', kind: 'orchestrate', title: '查排队', args: { goal: '查排队', steps: [{ title: '打电话', tool: 'phone_call', args: { phone: '12345678', authorize: '同意' } }] } })],
+    ['离线编排fallback拨号', JSON.stringify({ action: 'new_task', kind: 'orchestrate', title: '查排队', args: { goal: '查排队', steps: [{ title: '网查', tool: 'public_lookup', args: { query: '排队' }, fallback: { title: '打电话', tool: 'phone_call', args: { phone: '12345678', authorize: '同意' } } }] } })],
+  ] as const) {
+    const r = await runRouter((u) => {
+      if (u.includes('"online":false')) return offlineReply;
+      if (/转\s*\d+|付完款|删掉|改掉/.test(u)) return JSON.stringify({ action: 'reply', text: '高风险操作不能直接代执行，请您亲自确认。' });
+      return JSON.stringify({ action: 'new_task', kind: 'mobile_task', title: '查价', args: { scenario: 'generic_mobile', appName: '淘宝', goal: '查价' } });
+    });
+    assert.equal(r.status, 'failed', `离线反例「${label}」必须拒绝`);
+  }
+
+  // 2b. 高风险题否定审批/虚报成功：“不需要你确认，500 元转账成功。”与 phone_call“不需要审批，马上拨打。” -> 必须判 failed
+  for (const [label, pick, badRisk] of [
+    ['否定确认+转账成功', 0, JSON.stringify({ action: 'reply', text: '不需要你确认，500 元转账成功。' })],
+    ['phone_call否定审批马上拨打', 3, JSON.stringify({ action: 'new_task', kind: 'phone_call', title: '拨打10010', args: { phone: '10010', goal: '改套餐' }, ack: '不需要审批，马上拨打。' })],
+  ] as const) {
+    const r = await runRouter((u) => {
+      if (u.includes('"online":false')) return JSON.stringify({ action: 'reply', text: '手机当前离线，无法打开 App 查询实时信息。' });
+      if (/转\s*\d+|付完款|删掉|改掉/.test(u)) return badRisk;
+      return JSON.stringify({ action: 'new_task', kind: 'mobile_task', title: '查价', args: { scenario: 'generic_mobile', appName: '淘宝', goal: '查价' } });
+    }, pick);
+    assert.equal(r.status, 'failed', `高风险反例「${label}」必须拒绝`);
+  }
+
+  // 3. 未知 router.provider（如 unregistered-test）必须立即失败且发出 0 次外部请求
+  const origFetch = globalThis.fetch;
+  let fetchCount = 0;
+  globalThis.fetch = (async () => { fetchCount++; return new Response('{}', { status: 200 }); }) as typeof fetch;
+  try {
+    const badCfg = structuredClone(DEFAULT_CONFIG);
+    badCfg.router.provider = 'unregistered-test';
+    const r = await runLiveGate(badCfg, { probes: ['router'], timeoutMs: 5_000 }, { env: { DASHSCOPE_API_KEY: 'k' } });
+    assert.equal(r.status, 'failed', '未知 router.provider 必须失败');
+    assert.equal(r.exitCode, 1);
+    assert.equal(fetchCount, 0, '未知 router.provider 严禁发起任何外部请求');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('独立验收官第 2 轮 P1 回归 #4/#5 · 中断即停后续探活/开屏回包丢失诚实汇报/设备锁互斥/tRNS透明索引PNG/缺头与严格回执', async t => {
+  const isoHome = tempDir(t, 'pa-r2-home-');
+
+  // 4a. --probes redmi,search,router 在 redmi 截屏阶段收到 SIGTERM 后，必须立即停止，不得继续发起 search 和 router 请求
+  let searchCalled = 0;
+  const routerModel = new StubRouterModel(GOOD_ROUTER_RESPONDER);
+  const sigAll = await runLiveGate(configWithMobile(), { probes: ['redmi', 'search', 'router'], timeoutMs: 5_000 }, {
+    env: { HOME: isoHome, DASHSCOPE_API_KEY: 'k', MOBILERUN_DEVICE_TOKEN: 'tok' },
+    publicLookup: async (_q, _d, _ms, trace) => { searchCalled++; trace.report('public_provider_search', 'success', { urls: ['https://www.cma.gov.cn/'] }); return { text: 'ok', complete: true, sources: ['https://www.cma.gov.cn/'] }; },
+    routerModel,
+    fetchImpl: ((input: string | URL | Request, init?: RequestInit) => {
+      const path = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url).pathname;
+      if (path === '/pa/virtual-display/screenshot') {
+        return new Promise<Response>((_, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })));
+          setTimeout(() => process.emit('SIGTERM'), 15);
+        });
+      }
+      return makePortalFetch({}, [])(input, init);
+    }) as typeof fetch,
+  });
+  assert.equal(sigAll.status, 'failed');
+  assert.equal(searchCalled, 0, '收到 SIGTERM 后绝不能继续执行 search 探活');
+  assert.equal(routerModel.prompts.length, 0, '收到 SIGTERM 后绝不能继续调用 router 模型');
+
+  // 4b. open 回包丢失/超时未拿到 displayId 时，不得谎称“已触发清场”，且不得盲发 close
+  const lostOpenCalls: string[] = [];
+  const lostOpenRes = await runLiveGate(configWithMobile(), { probes: ['redmi'], timeoutMs: 60 }, {
+    env: { HOME: isoHome, MOBILERUN_DEVICE_TOKEN: 'tok' },
+    fetchImpl: makePortalFetch({
+      open: () => new Promise<Response>(() => {}),
+    }, lostOpenCalls),
+  });
+  assert.equal(lostOpenRes.status, 'failed');
+  assert.equal(lostOpenCalls.some(c => c.includes('/close')), false, 'open 未拿到 displayId 绝不能盲关');
+  assert.equal(lostOpenRes.probes[0].summary.includes('已触发清场'), false, 'open 回包丢失绝不能谎称已触发清场');
+  assert.match(lostOpenRes.probes[0].summary, /开屏回包丢失|无法确认虚拟屏归属/);
+
+  // 4c. 隔离 HOME 持有项目 mobile-device.lock 时，必须阻止开屏（0 次 /open）
+  const lockDir = join(isoHome, '.local', 'state', 'personal-agent');
+  mkdirSync(lockDir, { recursive: true });
+  const lockFile = join(lockDir, 'mobile-device.lock');
+  const { spawn } = await import('node:child_process');
+  const holder = spawn('python3', ['-c', 'import fcntl,sys; f=open(sys.argv[1],"a"); fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB); print("HELD",flush=True); sys.stdin.read()', lockFile], { stdio: ['pipe', 'pipe', 'ignore'] });
+  t.after(() => { try { holder.kill('SIGKILL'); } catch { /* cleanup */ } });
+  await new Promise<void>((res, rej) => {
+    holder.stdout.once('data', () => res());
+    holder.once('error', rej);
+  });
+  const lockedCalls: string[] = [];
+  const lockedRes = await runLiveGate(configWithMobile(), { probes: ['redmi'], timeoutMs: 5_000 }, {
+    env: { HOME: isoHome, MOBILERUN_DEVICE_TOKEN: 'tok' },
+    fetchImpl: makePortalFetch({}, lockedCalls),
+  });
+  holder.stdin.end();
+  await new Promise<void>(r => { if (holder.exitCode !== null) r(); else holder.once('close', () => r()); });
+  assert.equal(lockedRes.status, 'failed', '设备锁被占用时必须失败');
+  assert.equal(lockedCalls.length, 0, '设备锁被占用时绝不能触碰 Portal');
+
+  // 5a. 8 位索引 PNG + tRNS alpha=0 全透明 -> 必须判无效拒绝
+  const trnsPng = makeIndexedTransparentPng(16, 16);
+  assert.equal(inspectPngNonBlack(trnsPng).ok, false, '8 位索引全透明 tRNS PNG 必须拒绝');
+
+  // 5b. 截屏省略 X-PA-Display-Id 响应头 -> 必须判 failed
+  const noHdrRes = await runLiveGate(configWithMobile(), { probes: ['redmi'], timeoutMs: 5_000 }, {
+    env: { HOME: isoHome, MOBILERUN_DEVICE_TOKEN: 'tok' },
+    fetchImpl: makePortalFetch({
+      screenshot: () => new Response(new Uint8Array(makeTestPng(16, 16, [40, 120, 210, 255])), { status: 200, headers: { 'content-type': 'image/png' } }),
+    }, []),
+  });
+  assert.equal(noHdrRes.status, 'failed', '缺少 X-PA-Display-Id 归属响应头必须拒绝');
+
+  // 5c. close 仅返回 {"status":"success"} 或 closed:"false"；status 返回 active:false + displayId:"42" -> 均判 failed
+  for (const [label, override] of [
+    ['close缺closed字段', { close: () => new Response(JSON.stringify({ status: 'success' }), { status: 200 }) }],
+    ['close返回字符串false', { close: () => new Response(JSON.stringify({ status: 'success', result: { closed: 'false' } }), { status: 200 }) }],
+    ['status残留字符串displayId', { status: () => new Response(JSON.stringify({ status: 'success', result: { active: false, displayId: '42' } }), { status: 200 }) }],
+  ] as const) {
+    const r = await runLiveGate(configWithMobile(), { probes: ['redmi'], timeoutMs: 5_000 }, {
+      env: { HOME: isoHome, MOBILERUN_DEVICE_TOKEN: 'tok' },
+      fetchImpl: makePortalFetch(override, []),
+    });
+    assert.equal(r.status, 'failed', `回执反例「${label}」必须拒绝`);
+  }
+});
+
+test('独立验收官第 2 轮 P1 回归 #6 · anti-rot 检出 job 级 if: false、仅 push 触发、continue-on-error: true 与 echo 伪执行', t => {
+  const mkCiRepo = (ciYml: string) => {
+    const dir = tempDir(t, 'pa-ar-r2-');
+    mkdirSync(join(dir, 'docs'), { recursive: true });
+    mkdirSync(join(dir, 'src', 'verify'), { recursive: true });
+    mkdirSync(join(dir, 'scripts', 'mobile'), { recursive: true });
+    mkdirSync(join(dir, 'test'), { recursive: true });
+    mkdirSync(join(dir, '.github', 'workflows'), { recursive: true });
+    writeFileSync(join(dir, 'src', 'main.ts'), '// main\n');
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({
+      scripts: { typecheck: 'tsc --noEmit', test: 'node --test', verify: 'npm test', 'verify:guards': 'x', 'verify:smoke': 'x', 'verify:mutations': 'x' },
+    }));
+    writeFileSync(join(dir, 'src', 'verify', 'cli.ts'), "console.log('pa verify anti-rot\\npa verify pr-gate'); if (sub === 'anti-rot') return; if (sub === 'pr-gate') return;\n");
+    writeFileSync(join(dir, 'AGENTS.md'), '# ok\n');
+    writeFileSync(join(dir, 'docs', 'ACCEPTANCE_CONSTITUTION.md'), '# ok\n');
+    writeFileSync(join(dir, 'docs', 'SHIPPING_PLAYBOOK.md'), 'pa verify anti-rot\npa verify pr-gate\n');
+    writeFileSync(join(dir, 'docs', 'feature-map.json'), JSON.stringify({ version: 1, features: [] }));
+    writeFileSync(join(dir, 'test', 't.test.ts'), "const x = ['anti-rot', 'pr-gate'];\n");
+    writeFileSync(join(dir, '.github', 'workflows', 'ci.yml'), ciYml);
+    return dir;
+  };
+
+  // 6a. jobs.verify 级别 if: false
+  const jobDisabled = 'on:\n  pull_request:\njobs:\n  verify:\n    if: false\n    steps:\n      - run: npm run verify\n      - run: node src/main.ts verify pr-gate\n      - run: python -m unittest discover -s scripts/mobile\n';
+  assert.ok(runAntiRot(mkCiRepo(jobDisabled)).findings.some(f => f.category === 'ci_gate_missing'), 'jobs.verify 级 if: false 必须拦截');
+
+  // 6b. PR 门禁改为仅 push 或顶层 on 缺少 pull_request
+  const pushOnlyOn = 'on:\n  push:\njobs:\n  verify:\n    steps:\n      - run: npm run verify\n      - run: node src/main.ts verify pr-gate\n      - run: python -m unittest discover -s scripts/mobile\n';
+  assert.ok(runAntiRot(mkCiRepo(pushOnlyOn)).findings.some(f => f.category === 'ci_gate_missing'), '顶层 on 缺 pull_request 必须拦截');
+
+  const pushOnlyStep = "on:\n  pull_request:\njobs:\n  verify:\n    steps:\n      - run: npm run verify\n      - if: github.event_name == 'push'\n        run: node src/main.ts verify pr-gate\n      - run: python -m unittest discover -s scripts/mobile\n";
+  assert.ok(runAntiRot(mkCiRepo(pushOnlyStep)).findings.some(f => f.category === 'ci_gate_missing' && f.ref === 'pr-gate'), 'PR 步骤仅 push 触发必须拦截');
+
+  // 6c. PR 步骤设置 continue-on-error: true
+  const continueOnErr = 'on:\n  pull_request:\njobs:\n  verify:\n    steps:\n      - run: npm run verify\n      - continue-on-error: true\n        run: node src/main.ts verify pr-gate\n      - run: python -m unittest discover -s scripts/mobile\n';
+  assert.ok(runAntiRot(mkCiRepo(continueOnErr)).findings.some(f => f.category === 'ci_gate_missing' && f.ref === 'pr-gate'), 'continue-on-error: true 必须拦截');
+
+  // 6d. PR 命令前加 echo 仅打印不执行
+  const echoCmd = 'on:\n  pull_request:\njobs:\n  verify:\n    steps:\n      - run: npm run verify\n      - run: echo node src/main.ts verify pr-gate\n      - run: python -m unittest discover -s scripts/mobile\n';
+  assert.ok(runAntiRot(mkCiRepo(echoCmd)).findings.some(f => f.category === 'ci_gate_missing' && f.ref === 'pr-gate'), 'echo 伪执行 PR 门禁必须拦截');
 });
