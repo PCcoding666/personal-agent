@@ -33,7 +33,8 @@ export function isSafePublicProviderUrl(rawUrl: string): boolean {
   try {
     const url = new URL(rawUrl);
     if ((url.protocol !== 'https:' && url.protocol !== 'http:') || url.username || url.password || url.port) return false;
-    if (!url.hostname.includes('.') || isIP(url.hostname) || PRIVATE_HOST_SUFFIX_RE.test(url.hostname)) return false;
+    const host = url.hostname.replace(/\.+$/, '');
+    if (!/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/i.test(host) || isIP(host) || PRIVATE_HOST_SUFFIX_RE.test(host)) return false;
     return true;
   } catch {
     return false;

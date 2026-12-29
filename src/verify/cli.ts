@@ -6,6 +6,8 @@ import {
   checkPrReportGate, checkPrSizeGuard, checkRemotePrGate, runAllGuards,
 } from './guards.ts';
 import { runSmoke } from './smoke.ts';
+import { runAntiRot } from './anti-rot.ts';
+import { parseLiveProbeNames, runLiveGate } from './live-gate.ts';
 import { captureWorkbenchScenario, renderRegressionHtml, verifyHtmlFile } from './visual-e2e.ts';
 
 function flagValue(args: string[], flag: string): string | undefined {
@@ -35,7 +37,9 @@ export async function verifyCommand(args: string[], config: AppConfig, root = pr
   pa verify pr-gate [--base origin/main] [--head HEAD] [--pr <number>] [--repo <owner/name>] [--remote-only] [--require-verifier|--no-require-verifier] [--json]  校验 PR 视觉报告、体积与静态契约及远端审查/CI/验收签章门禁
   pa verify smoke [--dry-run] [--cases OL-01,RM-02] [--model ...] [--name ...]  执行只读冒烟并复核结果，--dry-run 仅预检
   pa verify visual [--before <dir>] [--after <dir>] [--out <htmlPath>] [--title <标题>]  运行真实无头 Chrome 前后对比视觉回归
-  pa verify html-check <htmlPath>                            使用无头 Chrome 检查归档 HTML 是否零破图、零报错`);
+  pa verify html-check <htmlPath>                            使用无头 Chrome 检查归档 HTML 是否零破图、零报错
+  pa verify live-gate [--probes search,router,redmi] [--timeout-ms 90000] [--json]  运行红线 #10/#11/#12 真实世界只读探活（缺依赖退出 2，失败退出 1）
+  pa verify anti-rot [--json]                                运行每日验证防腐只读巡检，检出文档/技能/CLI/CI 漂移`);
     return;
   }
 
@@ -232,6 +236,36 @@ export async function verifyCommand(args: string[], config: AppConfig, root = pr
     console.log(JSON.stringify({ written, check }, null, 2));
     if (!check.ok) process.exitCode = 1;
     return;
+  }
+
+  if (sub === 'live-gate') {
+    const seen = new Set<string>();
+    for (let i = 0; i < rest.length; i++) {
+      const tok = rest[i], key = tok.startsWith('--probes=') ? '--probes' : tok.startsWith('--timeout-ms=') ? '--timeout-ms' : tok;
+      if (tok === '--json') continue;
+      if ((key === '--probes' || key === '--timeout-ms') && !seen.has(key)) { seen.add(key); if (tok === key) i++; continue; }
+      throw new Error(`无效或重复的 live-gate 参数：${tok}`);
+    }
+    const probes = parseLiveProbeNames(hasFlag(rest, '--probes') ? (flagValue(rest, '--probes') ?? '') : undefined);
+    const rawTo = hasFlag(rest, '--timeout-ms') ? (flagValue(rest, '--timeout-ms') ?? '') : undefined;
+    const timeoutMs = rawTo !== undefined ? (/^[1-9]\d*$/.test(rawTo) ? Number(rawTo) : NaN) : 90_000;
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new Error(`--timeout-ms 必须为正整数毫秒数，收到：${rawTo}`);
+    const res = await runLiveGate(config, { probes, timeoutMs, root });
+    if (asJson) console.log(JSON.stringify(res, null, 2));
+    else {
+      for (const p of res.probes) console.log(`${p.status === 'passed' ? '✓' : p.status === 'missing_dep' ? '!' : '✖'} [${p.probe} · 红线#${p.redline}] ${p.summary}`);
+      console.log(`总结（${res.status}）：${res.summary}`);
+    }
+    process.exitCode = res.exitCode; return;
+  }
+
+  if (sub === 'anti-rot') {
+    const unknown = rest.find(a => a !== '--json');
+    if (unknown) throw new Error(`未知 anti-rot 参数：${unknown}`);
+    const res = runAntiRot(root);
+    if (asJson) console.log(JSON.stringify(res, null, 2));
+    else { console.log(`${res.ok ? '✓' : '✖'} [anti-rot · ${res.status}] ${res.summary}`); for (const f of res.findings) console.log(`  - ${f.file}${f.line ? `:${f.line}` : ''} [${f.category}] ${f.message}`); }
+    if (!res.ok) process.exitCode = 1; return;
   }
 
   throw new Error(`未知 verify 子命令：${sub}`);
