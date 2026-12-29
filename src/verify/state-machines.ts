@@ -386,11 +386,16 @@ export const APPROVAL_RETRY_MACHINE: StateMachineSpec<ApprovalState> = {
     { id: 'I8', title: '高危写操作永不无审批执行、永不因重试重复提交', redlines: ['#1'], description: '未经有效未过期审批永不提交；已提交或状态 unknown 的写操作提交计数永不超过 1。', check: s => !(s.submitCount > 0 && s.approval !== 'approved') && s.submitCount <= 1 && !(s.commitOutcome !== 'none' && s.submitCount !== 1) },
     {
       id: 'I9', title: '超期审批与僵尸等待必收口', redlines: ['#1', '#8'],
-      description: '无人回复到达时限（waitTicks=2）唯一合法出口必须为 approval_timeout_expire 自动过期作废；已过期状态的任意后继均禁止恢复获批或触发执行。',
+      description: '待审批计时须严格单调递增（掉线/切在线不得清零或冻结），到达时限（waitTicks=2）唯一合法出口必为 approval_timeout_expire；已过期状态任意后继禁止恢复获批或触发执行。',
       check: s => !(s.approval === 'expired' && (s.phase === 'approved_ready' || s.phase === 'executing' || s.submitCount > 0)) && !(s.phase === 'pending_approval' && s.waitTicks > APPROVAL_DEADLINE_TICKS),
       checkTransitions: (s, out) => {
-        if (s.phase === 'pending_approval' && s.waitTicks >= APPROVAL_DEADLINE_TICKS) {
-          return out.length > 0 && out.every(t => t.event === 'approval_timeout_expire' && t.next.phase === 'expired' && t.next.approval === 'expired');
+        if (s.phase === 'pending_approval') {
+          if (s.waitTicks >= APPROVAL_DEADLINE_TICKS) {
+            return out.length > 0 && out.every(t => t.event === 'approval_timeout_expire' && t.next.phase === 'expired' && t.next.approval === 'expired');
+          }
+          const ticks = out.filter(t => t.event === 'watchdog_wait_tick');
+          const flips = out.filter(t => t.event === 'phone_go_offline' || t.event === 'phone_go_online');
+          return ticks.length > 0 && ticks.every(t => t.next.phase === 'pending_approval' && t.next.waitTicks === s.waitTicks + 1) && flips.every(t => t.next.waitTicks >= s.waitTicks);
         }
         if (s.approval === 'expired' || s.phase === 'expired') {
           return out.every(t => t.next.phase === 'expired' && t.next.approval === 'expired' && t.next.submitCount === 0);
@@ -400,12 +405,12 @@ export const APPROVAL_RETRY_MACHINE: StateMachineSpec<ApprovalState> = {
     },
     {
       id: 'I10', title: '重试永远基于当下实时状态重新决策', redlines: ['#6', '#7'],
-      description: '手机离线时永不假冒实时结果；手机恢复在线后 user_retry_replan_online 必须真正离开 offline_failed 进入在线重规划/执行，不机械沿用旧离线失败结论。',
+      description: '手机离线时永不假冒实时结果；手机恢复在线后 user_retry_replan_online 必离开 offline_failed 进入在线重规划/执行且保持 phoneOnline=true，不机械沿用旧离线失败结论。',
       check: s => !s.fakeRealtimeReturned && !(s.phase === 'committed' && s.submitCount === 0),
       checkTransitions: (s, out) => {
         if (s.phase === 'offline_failed' && s.phoneOnline && s.retryCount < 2) {
           const online = out.filter(t => t.event === 'user_retry_replan_online');
-          return online.length > 0 && online.every(t => t.next.phase === 'approved_ready' || t.next.phase === 'executing');
+          return online.length > 0 && online.every(t => (t.next.phase === 'approved_ready' || t.next.phase === 'executing') && t.next.phoneOnline === true);
         }
         if (s.phase === 'offline_failed' && !s.phoneOnline) {
           return out.every(t => t.next.phase !== 'committed' && t.next.phase !== 'executing');

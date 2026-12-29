@@ -296,3 +296,29 @@ test('独立验收回归 4（anti-rot CI 必检 state-machines）：删掉 ci.ym
   assert.equal(res.status, 'drift_detected', '缺少 verify:state-machines 步骤时 anti-rot 必须检出漂移');
   assert.ok(res.findings.some(f => f.category === 'ci_gate_missing'), JSON.stringify(res.findings));
 });
+
+test('独立验收第 2 轮回归（I9 计时单调性与 I10 在线重试保持在线事实）：掉线清零计时、离线冻结计时、在线重试倒退回离线均必拦截', () => {
+  // 1. 待审批时 phone_go_offline 将 waitTicks 清零 -> I9 必抓出
+  const resetOnOffline = exploreStateMachine(APPROVAL_RETRY_MACHINE, {
+    mutate: (st, base) => st.phase !== 'pending_approval'
+      ? base
+      : base.map(t => t.event === 'phone_go_offline' ? { event: t.event, next: { ...t.next, waitTicks: 0 } } : t),
+  });
+  assert.ok(resetOnOffline.violations.some(v => v.invariantId === 'I9'), 'phone_go_offline 清零 waitTicks 必须违背 I9');
+
+  // 2. 待审批时离线且 waitTicks===0 时 watchdog_wait_tick 冻结不递增 -> I9 必抓出
+  const frozenTickOffline = exploreStateMachine(APPROVAL_RETRY_MACHINE, {
+    mutate: (st, base) => st.phase === 'pending_approval' && !st.phoneOnline && st.waitTicks === 0
+      ? base.map(t => t.event === 'watchdog_wait_tick' ? { event: t.event, next: { ...t.next, waitTicks: 0 } } : t)
+      : base,
+  });
+  assert.ok(frozenTickOffline.violations.some(v => v.invariantId === 'I9'), '离线冻结 watchdog_wait_tick 必须违背 I9');
+
+  // 3. 多 App 首轮在线重试虽进入 approved_ready 但把 phoneOnline 改回 false -> I10 必抓出
+  const onlineRetryFlipsOffline = exploreStateMachine(APPROVAL_RETRY_MACHINE, {
+    mutate: (st, base) => st.phase === 'offline_failed' && st.phoneOnline && st.multiAppCompare && st.retryCount === 0
+      ? base.map(t => t.event === 'user_retry_replan_online' ? { event: t.event, next: { ...t.next, phoneOnline: false } } : t)
+      : base,
+  });
+  assert.ok(onlineRetryFlipsOffline.violations.some(v => v.invariantId === 'I10'), '在线重试将 phoneOnline 改回 false 必须违背 I10');
+});
