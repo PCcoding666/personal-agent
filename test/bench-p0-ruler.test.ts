@@ -5,6 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { computeStageBreakdown, summarizeMobileTrace, type MobileOptions, type MobileRequest, type MobileResult } from '../src/mobile/runtime.ts';
+import { usesPortalVirtualDisplay } from '../src/mobile/transport.ts';
 import { LIVE_LOOKUP_SECONDS } from '../src/mobile/live-budget.ts';
 import { buildCombinedReport, buildReport, computeRunMetrics, loadRunView } from '../src/bench/report.ts';
 import { defaultCheckHygiene, runBench, type BenchDeps, type BenchRunOptions } from '../src/bench/runner.ts';
@@ -265,8 +266,12 @@ test('P0-Hygiene: fail-closed when ADB disconnects or residual virtual display /
     ),
     { status: 'failed', reason: 'hygiene_probe_failed' },
   );
-  // 4. Portal pa5 HTTP mode: active virtual display -> failed; unreachable -> fail-closed; inactive -> passed
-  const fakeFetchActive = (async () => ({ ok: true, status: 200, json: async () => ({ active: true, displayId: 7 }) })) as unknown as typeof fetch;
+  // 4. Portal pa5 HTTP mode (real nested { status: 'success', result: { active, displayId } } contract):
+  const fakeFetchActive = (async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({ status: 'success', result: { active: true, shellRunning: true, displayId: 7, surfaceId: 1, targetDisplayId: 7 } }),
+  })) as unknown as typeof fetch;
   assert.deepEqual(
     await defaultCheckHygiene({ serial: null, device: 'http://127.0.0.1:9999', display: 'virtual', apiSim: false }, async () => '', fakeFetchActive),
     { status: 'failed', reason: 'residual_portal_virtual_display' },
@@ -276,11 +281,223 @@ test('P0-Hygiene: fail-closed when ADB disconnects or residual virtual display /
     await defaultCheckHygiene({ serial: null, device: 'http://127.0.0.1:9999', display: 'virtual', apiSim: false }, async () => '', fakeFetchDown),
     { status: 'failed', reason: 'hygiene_portal_unreachable' },
   );
-  const fakeFetchClean = (async () => ({ ok: true, status: 200, json: async () => ({ active: false, displayId: null }) })) as unknown as typeof fetch;
+  const fakeFetchClean = (async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({ status: 'success', result: { active: false, shellRunning: true, displayId: null, surfaceId: null, targetDisplayId: null } }),
+  })) as unknown as typeof fetch;
   assert.deepEqual(
     await defaultCheckHygiene({ serial: null, device: 'http://127.0.0.1:9999', display: 'virtual', apiSim: false }, async () => '', fakeFetchClean),
     { status: 'passed' },
   );
+  // 5. Mixed Portal + ADB config (including whitespace/case variants like " PORTAL ") + real nested Portal response:
+  assert.equal(
+    usesPortalVirtualDisplay({
+      device: 'http://192.168.1.10:8080',
+      virtualDisplay: true,
+      virtualDisplayBackend: ' PORTAL ' as any,
+      adbSerial: '192.168.1.10:5555',
+    }),
+    true,
+    'usesPortalVirtualDisplay 应与 Python trim().lower() 对齐',
+  );
+  assert.equal(
+    usesPortalVirtualDisplay({
+      device: 'http://192.168.1.10:8080',
+      virtualDisplay: true,
+      virtualDisplayBackend: ' ADB ' as any,
+    }),
+    false,
+  );
+  let portalCalls = 0;
+  let adbCalls = 0;
+  const fakeFetchPortalLeak = (async (url: string | URL | Request) => {
+    portalCalls++;
+    assert.match(String(url), /\/pa\/virtual-display\/status$/);
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ status: 'success', result: { active: true, shellRunning: true, displayId: 9, surfaceId: 2, targetDisplayId: 9 } }),
+    };
+  }) as unknown as typeof fetch;
+  assert.deepEqual(
+    await defaultCheckHygiene(
+      { serial: '192.168.1.10:5555', device: 'http://192.168.1.10:8080', display: 'virtual', apiSim: false, virtualDisplayBackend: ' PORTAL ' as any },
+      async () => { adbCalls++; return ''; },
+      fakeFetchPortalLeak,
+    ),
+    { status: 'failed', reason: 'residual_portal_virtual_display' },
+  );
+  assert.equal(portalCalls, 1, 'virtualDisplayBackend=portal with adbSerial must probe Portal');
+  assert.equal(adbCalls, 0, 'virtualDisplayBackend=portal should align with uses_portal_virtual_display()');
+  assert.deepEqual(
+    await defaultCheckHygiene(
+      { serial: '192.168.1.10:5555', device: 'http://192.168.1.10:8080', display: 'virtual', apiSim: false, virtualDisplayBackend: 'portal' },
+      async () => { throw new Error('adb offline'); },
+      fakeFetchClean,
+    ),
+    { status: 'passed' },
+  );
+  // 6. Malformed / business-error / missing-field Portal responses must fail-closed (never silently passed!)
+  for (const [label, body] of [
+    ['business error on 200', { status: 'error', error: 'shell_not_running' }],
+    ['empty object', {}],
+    ['missing active boolean', { status: 'success', result: { displayId: null } }],
+    ['top-level legacy without envelope', { active: false, displayId: null }],
+  ] as const) {
+    const fakeBad = (async () => ({ ok: true, status: 200, json: async () => body })) as unknown as typeof fetch;
+    const res = await defaultCheckHygiene({ serial: null, device: 'http://127.0.0.1:9999', display: 'virtual', apiSim: false }, async () => '', fakeBad);
+    assert.equal(res.status, 'failed', `异常 Portal 响应（${label}）绝不能误判 passed`);
+  }
+  const fakeNonJson = (async () => ({ ok: true, status: 200, json: async () => { throw new SyntaxError('Unexpected token <'); } })) as unknown as typeof fetch;
+  assert.equal(
+    (await defaultCheckHygiene({ serial: null, device: 'http://127.0.0.1:9999', display: 'virtual', apiSim: false }, async () => '', fakeNonJson)).status,
+    'failed',
+  );
+});
+
+test('P2-7-DeviceFreeze: 设备评测续跑冻结 maxSteps / timeoutSec / vision，防同名混跑', async () => {
+  const root = tmp();
+  try {
+    const suiteDir = makeMiniSuite(root, 'device-freeze');
+    const suite = loadSuite(suiteDir);
+    const benchRoot = join(root, 'bench');
+    const runDir = join(benchRoot, 'dev-freeze-run');
+    mkdirSync(runDir, { recursive: true });
+    writeFileSync(join(runDir, 'manifest.json'), JSON.stringify({
+      schema: SCHEMA,
+      runId: 'dev-freeze-run',
+      createdAt: '2026-12-29T01:00:00Z',
+      suite: { id: suite.id, path: suiteDir, casesSha256: suite.casesSha256, suiteSha256: suite.suiteSha256 },
+      model: 'fixture-model',
+      variant: 'default',
+      options: {
+        cases: ['P-01'],
+        repeat: 1,
+        maxInfraRetries: 2,
+        maxSteps: 80,
+        timeoutSec: 600,
+        vision: false,
+        visionMode: null,
+        virtualDisplayBackend: null,
+        warmWorker: false,
+        coldStart: true,
+        liveLookup: false,
+        profile: null,
+        dynamicSteps: false,
+        openWrites: false,
+      },
+      sessions: [{ startedAt: '2026-12-29T01:00:00Z', harness: { gitCommit: '194926e', gitDirty: false, diffSha256: null, worker: null }, device: { address: 'fixture-serial', display: 'virtual' } }],
+    }));
+
+    const mkDeps = (mobileOverrides: Partial<MobileOptions> = {}): BenchDeps => ({
+      mobile: { ...baseMobile(), ...mobileOverrides },
+      runMobile: async () => { throw new Error('dry-run must not run'); },
+      harness: () => ({ gitCommit: '194926e', gitDirty: false, diffSha256: null, worker: null }),
+      adb: async () => '',
+      log: () => {},
+      sleep: async () => {},
+      now: () => new Date('2026-12-29T02:00:00Z'),
+      controlFile: join(root, 'control.json'),
+    });
+    const baseOpts: BenchRunOptions = {
+      suiteDir,
+      benchRoot,
+      runId: 'dev-freeze-run',
+      model: 'fixture-model',
+      variant: 'default',
+      cases: ['P-01'],
+      repeat: 1,
+      maxInfraRetries: 2,
+      device: 'fixture-serial',
+      display: 'virtual',
+      coldStart: true,
+      dryRun: true,
+    };
+
+    assert.equal((await runBench(baseOpts, mkDeps())).stop, 'dry_run');
+    await assert.rejects(runBench(baseOpts, mkDeps({ maxSteps: 60 })), /最大步数 maxSteps 不同/);
+    await assert.rejects(runBench(baseOpts, mkDeps({ timeoutSec: 300 })), /超时时间 timeoutSec 不同/);
+    await assert.rejects(runBench(baseOpts, mkDeps({ vision: true })), /视觉开关 vision 不同/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('P0-Resume-ApiSim: api-sim manifest resume with identical params succeeds (dry-run) and changed params still reject', async () => {
+  const root = tmp();
+  try {
+    const suiteDir = resolve('benchmarks/life/miu-23');
+    const suite = loadSuite(suiteDir);
+    const benchRoot = join(root, 'bench');
+    const runDir = join(benchRoot, 'miu-resume-run');
+    mkdirSync(runDir, { recursive: true });
+    // Mirror the exact manifest written by runBench on an initial api-sim run (warmWorker/liveLookup/coldStart are null).
+    const { vendorPin } = await import('../src/bench/apisim.ts');
+    writeFileSync(join(runDir, 'manifest.json'), JSON.stringify({
+      schema: SCHEMA,
+      runId: 'miu-resume-run',
+      createdAt: '2026-12-29T01:00:00Z',
+      suite: { id: suite.id, path: suite.path, casesSha256: suite.casesSha256, suiteSha256: suite.suiteSha256, runner: 'api-sim' },
+      eval: { judge: 'gpt-6.2-sol', sim: 'gpt-6.2-sol', effort: null, noJudge: false, countRides: false, baseUrl: 'https://example.invalid/v1' },
+      vendorPin: vendorPin(),
+      model: 'fixture-model',
+      variant: 'default',
+      options: {
+        cases: [suite.cases[0].id],
+        repeat: 1,
+        maxInfraRetries: 2,
+        maxSteps: 80,
+        timeoutSec: 600,
+        vision: false,
+        visionMode: null,
+        virtualDisplayBackend: null,
+        warmWorker: null,
+        coldStart: null,
+        liveLookup: null,
+        profile: null,
+        dynamicSteps: false,
+        openWrites: false,
+      },
+      sessions: [{ startedAt: '2026-12-29T01:00:00Z', harness: { gitCommit: '194926e', gitDirty: false, diffSha256: null, worker: null }, device: { address: 'api-sim', display: 'virtual', props: {}, appVersions: {} } }],
+    }));
+
+    const deps: BenchDeps = {
+      mobile: { ...baseMobile(), warmWorker: true },
+      runMobile: async () => { throw new Error('dry-run must not execute'); },
+      harness: () => ({ gitCommit: '194926e', gitDirty: false, diffSha256: null, worker: null }),
+      adb: async () => '',
+      log: () => {},
+      sleep: async () => {},
+      now: () => new Date('2026-12-29T02:00:00Z'),
+      controlFile: join(root, 'control.json'),
+    };
+    const resumeOpts: BenchRunOptions = {
+      suiteDir,
+      benchRoot,
+      runId: 'miu-resume-run',
+      model: 'fixture-model',
+      variant: 'default',
+      cases: [suite.cases[0].id],
+      repeat: 1,
+      maxInfraRetries: 2,
+      device: 'fixture-serial',
+      display: 'virtual',
+      coldStart: true,
+      dryRun: true,
+    };
+
+    const resumed = await runBench(resumeOpts, deps);
+    assert.equal(resumed.stop, 'dry_run');
+    assert.equal(resumed.runId, 'miu-resume-run');
+
+    // Real parameter changes must still fail-closed on resume.
+    await assert.rejects(runBench({ ...resumeOpts, judge: 'other-judge' }, deps), /裁判模型不同/);
+    await assert.rejects(runBench({ ...resumeOpts, model: 'other-model' }, deps), /模型不同/);
+    await assert.rejects(runBench({ ...resumeOpts, profile: 'prod' }, deps), /运行档位 profile 不同/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test('P0-Report & Legacy Compatibility: Pass@60/90/120, P50/P75/P90/Max, capability vs live score, and explicit 未记录 for legacy runs', () => {

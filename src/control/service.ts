@@ -25,6 +25,7 @@ import { ContextStore, renderBundle } from '../context/store.ts';
 import { PreferencesStore, defaultPreferencesPath } from '../core/preferences.ts';
 import { RuntimeHealthCache } from './runtime-health.ts';
 import { answerPausedQuestion, isValidWriteAction, normalizeBookingTarget, type MobileRequest } from '../mobile/runtime.ts';
+import { normalizeCallId } from '../plugins/workers/portal-call.ts';
 
 export type IngestResult =
   | { outcome: 'duplicate'; requestId?: string }
@@ -137,6 +138,7 @@ export class ControlService {
   readonly unavailableRunners = new Map<string, string>(); // 运行时发现不可用的执行器 → 原因
   private inflight = new Set<Promise<void>>();
   private checkingStops = new Set<string>();
+  private inFlightStopRetries = new Map<string, Promise<IngestResult | { outcome: 'error'; error: string }>>();
   private localRouting = new Map<string,Promise<IngestResult>>();
   private requests = new Map<number,'queued'|'routing'>();
   private logs: string[] = [];
@@ -805,13 +807,141 @@ export class ControlService {
     this.dispatch(task.id);
   }
 
+  private currentPhoneAction(
+    task: Pick<Task, 'id' | 'kind'>,
+    subCp?: Record<string, any>,
+  ): { id: string; state: string; result?: string; idemKey: string } | undefined {
+    const actionId = typeof subCp?.actionId === 'string' && subCp.actionId ? subCp.actionId : undefined;
+    const approvalId = typeof subCp?.approvalId === 'string' && subCp.approvalId ? subCp.approvalId : undefined;
+    // 多步 orchestrate 在当前步骤尚无 actionId/approvalId 时绝不回退查整任务 actions，防止误选中前置已完成步骤的 call-1
+    if (task.kind === 'orchestrate' && !actionId && !approvalId) return undefined;
+    return this.store.latestPhoneAction(task.id, { actionId, approvalId });
+  }
+
+  private async reconcileCancelledPhoneCall(taskId: string, outcome?: WorkerOutcome): Promise<void> {
+    const latest = this.store.getTask(taskId);
+    if (!latest || latest.state !== 'cancelled') return;
+    const isPhone = latest.kind === 'phone_call'
+      || (latest.kind === 'orchestrate' && (latest.checkpoint as any)?.activeTool === 'phone_call');
+    if (!isPhone) return;
+
+    const outcomeCp = outcome && 'checkpoint' in outcome ? (outcome as { checkpoint?: any }).checkpoint : undefined;
+    const subOutcomeCp = latest.kind === 'orchestrate' ? outcomeCp?.subCheckpoint : outcomeCp;
+    const existingCp = latest.checkpoint as Record<string, any> | undefined;
+    const existingSubCp = latest.kind === 'orchestrate'
+      ? (existingCp?.subCheckpoint as Record<string, any> | undefined)
+      : existingCp;
+
+    const stepCp = (subOutcomeCp && typeof subOutcomeCp === 'object' ? subOutcomeCp : existingSubCp) as Record<string, any> | undefined;
+    const phoneAction = this.currentPhoneAction(latest, stepCp);
+    const committedStepCallId = phoneAction?.state === 'committed' ? normalizeCallId(phoneAction.result) : undefined;
+    const existingCallId = normalizeCallId(existingSubCp?.callId);
+    const lateCallId = normalizeCallId(subOutcomeCp?.callId)
+      ?? existingCallId
+      ?? committedStepCallId;
+
+    // 拨号已发出但在途取消期间回执断连或无有效 callId（state=unknown）：绝不静默收敛或标 stopped，必须明示提醒核对手机
+    if (!lateCallId) {
+      const dialUnknown = (outcome?.status === 'failed' && outcome.outcome === 'unknown')
+        || phoneAction?.state === 'unknown';
+      if (!dialUnknown) return;
+      const actionKey = phoneAction?.id ?? 'unknown_dial';
+      if (existingSubCp?.phoneUnknownNotified === actionKey) return;
+      const warnNote = '拨号请求已发出但未获得有效通话编号，无法自动挂断，请立即核对手机通话记录并手动挂断，系统不会盲挂或重拨。';
+      const priorWriteWarn = this.store.hasIssuedMobileWrite(taskId)
+        ? '已停止后续步骤，此前操作可能已处理，请在手机核对。'
+        : undefined;
+      const combinedNote = priorWriteWarn ? `${warnNote}\n另：${priorWriteWarn}` : warnNote;
+      const nextUnknownCheckpoint = latest.kind === 'orchestrate'
+        ? {
+            ...(existingCp ?? {}),
+            activeTool: 'phone_call',
+            subCheckpoint: { ...(existingSubCp ?? {}), phoneUnknownNotified: actionKey },
+          }
+        : { ...(existingCp ?? {}), phoneUnknownNotified: actionKey };
+      this.store.updateTask(taskId, {
+        outcome: 'unknown',
+        wakeAt: undefined,
+        result: combinedNote,
+        checkpoint: nextUnknownCheckpoint,
+      }, true);
+      await this.send(latest.ownerId, {
+        type: 'text',
+        text: `「${latest.title}」${combinedNote}`,
+        taskId: latest.id,
+      });
+      return;
+    }
+
+    // 仅当同一 callId 已经确认 stopped 或已由 command(cancel) 进入 stop_pending 时跳过，绝不拿历史步骤的 call-1 跳过新 call-2
+    if (latest.outcome === 'stopped' && existingCallId === lateCallId) return;
+    if (latest.outcome === 'stop_pending' && existingCallId === lateCallId) return;
+
+    const nextCheckpoint = latest.kind === 'orchestrate'
+      ? {
+          ...(existingCp ?? {}),
+          activeTool: 'phone_call',
+          subCheckpoint: {
+            ...(existingSubCp ?? {}),
+            ...(subOutcomeCp && typeof subOutcomeCp === 'object' ? subOutcomeCp : {}),
+            callId: lateCallId,
+            cancelHangup: undefined,
+          },
+        }
+      : {
+          ...(existingCp ?? {}),
+          ...(subOutcomeCp && typeof subOutcomeCp === 'object' ? subOutcomeCp : {}),
+          callId: lateCallId,
+          cancelHangup: undefined,
+        };
+    const updated = this.store.updateTask(taskId, { checkpoint: nextCheckpoint }, true);
+
+    let receipt: StopReceipt | undefined;
+    if (subOutcomeCp?.cancelHangup && typeof subOutcomeCp.cancelHangup.confirmed === 'boolean') {
+      receipt = {
+        confirmed: subOutcomeCp.cancelHangup.confirmed,
+        note: String(subOutcomeCp.cancelHangup.note ?? ''),
+      };
+    } else {
+      const workerReceipt = await Promise.resolve()
+        .then(() => this.ctx.workers.get(this.config.worker.runtime)?.cancel?.(updated))
+        .catch(() => undefined);
+      receipt = typeof workerReceipt === 'object' && workerReceipt
+        ? workerReceipt
+        : { confirmed: false, note: typeof workerReceipt === 'string' && workerReceipt ? workerReceipt : `尚未确认通话已挂断（${lateCallId}），请立刻核对手机通话状态。` };
+    }
+
+    const before = this.store.getTask(taskId);
+    const alreadyStoppedSameCall = before?.state === 'cancelled'
+      && before.outcome === 'stopped'
+      && existingCallId === lateCallId;
+    const priorWriteWarn = this.store.hasIssuedMobileWrite(taskId)
+      ? '已停止后续步骤，此前操作可能已处理，请在手机核对。'
+      : undefined;
+    const mergedReceipt: StopReceipt = priorWriteWarn && !receipt.note.includes(priorWriteWarn)
+      ? { ...receipt, note: `${receipt.note}\n另：${priorWriteWarn}` }
+      : receipt;
+    const stop = this.saveStop(updated, mergedReceipt, existingCallId !== lateCallId);
+    if (!alreadyStoppedSameCall && stop.state === 'stop_pending') {
+      await this.send(updated.ownerId, {
+        type: 'text',
+        text: `「${updated.title}」取消期间已发出拨号（${lateCallId}），${mergedReceipt.note}`,
+        taskId: updated.id,
+      });
+    }
+  }
+
   // ---------------- 用户操作 ----------------
-  private saveStop(task: Task, receipt: StopReceipt) {
+  private saveStop(task: Task, receipt: StopReceipt, allowOverrideStopped = false) {
+    const latest = this.store.getTask(task.id);
+    if (!allowOverrideStopped && latest?.state === 'cancelled' && latest.outcome === 'stopped') {
+      return {state:'stopped' as const, result:latest.result};
+    }
     const outcome = receipt.confirmed ? 'stopped' : 'stop_pending';
     const next = this.store.updateTask(task.id, {
       outcome, result:receipt.note,
       wakeAt:receipt.confirmed ? undefined : new Date(this.now().getTime()+30_000).toISOString(),
-      ...(receipt.runId ? {checkpoint:{...(task.checkpoint as object),stopRunId:receipt.runId}} : {}),
+      ...(receipt.runId ? {checkpoint:{...((latest ?? task).checkpoint as object),stopRunId:receipt.runId}} : {}),
     }, receipt.confirmed);
     return {state:outcome, result:next.result};
   }
@@ -828,8 +958,10 @@ export class ControlService {
     try {
       const worker = this.ctx.workers.get(this.config.worker.runtime);
       const receipt = await worker?.checkStop?.(task).catch(()=>undefined);
+      const before = this.store.getTask(taskId);
+      const alreadyStopped = before?.state === 'cancelled' && before.outcome === 'stopped';
       const status = this.saveStop(task, receipt ?? {confirmed:false,note:'暂时无法确认停止，云端任务可能仍在运行。'});
-      if (receipt?.confirmed) {
+      if (receipt?.confirmed && !alreadyStopped) {
         await this.send(ownerId,{type:'text',text:receipt.note,taskId,requestId:task.requestId,data:quietFor(task)});
       }
       return status;
@@ -866,7 +998,38 @@ export class ControlService {
       } else if (cmd.type === 'cancel') {
         const t = this.store.getTask(cmd.taskId);
         if (!t||t.ownerId!==ownerId) throw new Error(`任务不存在：${cmd.taskId}`);
-        if (['done','failed','cancelled'].includes(t.state)) throw new Error('任务已结束。');
+        const retryPhoneStop = t.state==='cancelled' && t.outcome==='stop_pending'
+          && (t.kind==='phone_call' || (t.kind==='orchestrate' && (t.checkpoint as any)?.activeTool==='phone_call'));
+        if (['done','failed','cancelled'].includes(t.state) && !retryPhoneStop) throw new Error('任务已结束。');
+        if (retryPhoneStop) {
+          const existingRetry = this.inFlightStopRetries.get(t.id);
+          if (existingRetry) return existingRetry;
+          const runRetry = (async (): Promise<IngestResult | { outcome: 'error'; error: string }> => {
+            this.checkingStops.add(t.id);
+            try {
+              const receipt:StopReceipt|string|undefined = await Promise.resolve()
+                .then(() => this.ctx.workers.get(this.config.worker.runtime)?.cancel?.(t)).catch(()=>undefined);
+              const resolved:StopReceipt = typeof receipt==='object' && receipt
+                ? receipt
+                : {confirmed:false, note:typeof receipt==='string' && receipt ? receipt : '暂时无法确认手机端挂断，请核对手机通话状态。'};
+              const before = this.store.getTask(t.id);
+              const alreadyStopped = before?.state === 'cancelled' && before.outcome === 'stopped';
+              const stop = this.saveStop(t, resolved);
+              if (!alreadyStopped) {
+                const prefix = stop.state==='stop_pending' ? '已再次请求停止' : '已取消任务';
+                await this.send(ownerId,{type:'text',text:`${prefix}「${t.title}」\n${resolved.note}`,taskId:t.id});
+              }
+            } finally {
+              this.checkingStops.delete(t.id);
+            }
+            return { outcome: 'routed', decision: 'cancel', taskId: t.id };
+          })();
+          this.inFlightStopRetries.set(t.id, runRetry);
+          void runRetry.finally(() => {
+            if (this.inFlightStopRetries.get(t.id) === runRetry) this.inFlightStopRetries.delete(t.id);
+          });
+          return runRetry;
+        }
         this.clearQueueDeadline(t.id);
         const traceId=this.trace.lookup(`task:${t.id}`);
         if(traceId) {
@@ -881,28 +1044,51 @@ export class ControlService {
         // Snapshot before aborting. An in-flight write may already have reached the app.
         const verifyPhone = !cloud && this.store.hasIssuedMobileWrite(t.id)
           ? '已停止后续步骤，此前操作可能已处理，请在手机核对。' : undefined;
+        const isPhone = t.kind==='phone_call' || (t.kind==='orchestrate' && (t.checkpoint as any)?.activeTool==='phone_call');
+        const currentPhoneAct = isPhone && !normalizeCallId(current?.callId)
+          ? this.currentPhoneAction(t, current as Record<string, any> | undefined)
+          : undefined;
+        const committedCallId = currentPhoneAct?.state === 'committed' ? normalizeCallId(currentPhoneAct.result) : undefined;
+        const cancelCheckpoint = committedCallId
+          ? (t.kind==='orchestrate'
+              ? { ...((t.checkpoint as object) ?? {}), activeTool: 'phone_call', subCheckpoint: { ...((current as object) ?? {}), callId: committedCallId } }
+              : { ...((t.checkpoint as object) ?? {}), callId: committedCallId })
+          : undefined;
         this.store.updateTask(t.id,{
           state:'cancelled', waitingFor:undefined,wakeAt:undefined,
+          ...(cancelCheckpoint ? { checkpoint: cancelCheckpoint } : {}),
           ...(cloud ? {outcome:'stop_pending',result:'本地已停止，尚未确认云端任务是否停下。'} : {}),
           ...(verifyPhone ? {outcome:'unknown',result:verifyPhone} : {}),
         },true);
+        const cancelTask = cancelCheckpoint ? this.store.getTask(t.id)! : t;
         this.store.unsubscribeTask(t.id);
         this.taskCancellations.get(t.id)?.abort();
-        if (cloud) this.checkingStops.add(t.id);
+        if (cloud || isPhone) this.checkingStops.add(t.id);
         try {
           if (t.kind === 'mobile_task' || t.kind === 'orchestrate'){
             await this.profiles.taskCancelled(t.id);
           }
           const receipt:StopReceipt|string|undefined = unsubmitted
             ? {confirmed:true,note:'云电脑上还没有开始执行，已确保不会再执行。'}
-            : await Promise.resolve().then(() => this.ctx.workers.get(this.config.worker.runtime)?.cancel?.(t)).catch(()=>undefined);
-          const note = typeof receipt==='string' ? receipt : receipt?.note;
-          const stop = cloud ? this.saveStop(t, typeof receipt==='object' ? receipt :
-            {confirmed:false, note:note || '暂时无法确认停止，云端任务可能仍在运行。'}) : undefined;
+            : await Promise.resolve().then(() => this.ctx.workers.get(this.config.worker.runtime)?.cancel?.(cancelTask)).catch(()=>undefined);
+          const rawNote = typeof receipt==='string' ? receipt : receipt?.note;
+          const mergedReceipt = receipt && typeof receipt==='object'
+            ? (verifyPhone && rawNote && !rawNote.includes(verifyPhone)
+                ? { ...receipt, note: `${rawNote}\n另：${verifyPhone}` }
+                : receipt)
+            : undefined;
+          const stop = cloud
+            ? this.saveStop(t, mergedReceipt ?? {confirmed:false, note:rawNote || '暂时无法确认停止，云端任务可能仍在运行。'})
+            : (mergedReceipt ? this.saveStop(t, mergedReceipt) : undefined);
           const prefix = stop?.state==='stop_pending' ? '已请求停止' : '已取消任务';
           const hint = typeof receipt==='object' && this.messageOrigin(t.id)?.source==='cli' ? receipt.cliHint : undefined;
-          const message = hint ? note+hint : note ?? stop?.result;
-          const text = verifyPhone ? `「${t.title}」${verifyPhone}` : `${prefix}「${t.title}」${message ? '\n'+message : ''}`;
+          const note = mergedReceipt?.note ?? rawNote;
+          const message = hint ? (rawNote ?? '')+hint : note ?? stop?.result;
+          const text = verifyPhone
+            ? (message && message !== verifyPhone
+                ? `${prefix}「${t.title}」\n${message.includes(verifyPhone) ? message : `${message}\n另：${verifyPhone}`}`
+                : `「${t.title}」${verifyPhone}`)
+            : `${prefix}「${t.title}」${message ? '\n'+message : ''}`;
           await this.send(ownerId,{type:'text',text,taskId:t.id});
         } finally {
           this.checkingStops.delete(t.id);
@@ -1097,7 +1283,7 @@ export class ControlService {
       ?? (task.checkpoint as { requestId?: string } | undefined)?.requestId;
     const execTask = requestId && requestId !== task.requestId ? { ...task, requestId } : task;
     this.taskLogs.delete(task.id);
-    if (['mobile_task','orchestrate','computer_task'].includes(task.kind)) this.taskCancellations.set(task.id,new AbortController());
+    if (['mobile_task','orchestrate','computer_task','phone_call'].includes(task.kind)) this.taskCancellations.set(task.id,new AbortController());
     const tools = this.makeTools(execTask);
     const reqTag = requestId ? `[${requestId}] ` : '';
     this.log(`${reqTag}Worker 开始：${taskId}（收件 ${inbox.length} 条）`);
@@ -1118,7 +1304,14 @@ export class ControlService {
     try {
       outcome = await runtime.run(execTask, inbox, tools);
       if(span) this.trace.end(span,outcome.status==='failed'?(outcome.traceStatus ?? 'error'):outcome.status==='waiting_user'?'waiting_user':outcome.status==='waiting_device'?'queued':'success',outcome.status);
-    } catch(e) {if(span) this.trace.end(span,'error','worker_exception'); throw e;}
+    } catch(e) {
+      if(span) this.trace.end(span,'error','worker_exception');
+      if (this.store.getTask(taskId)?.state === 'cancelled') {
+        await this.reconcileCancelledPhoneCall(taskId);
+        return;
+      }
+      throw e;
+    }
     finally{clearTimeout(notice);this.taskCancellations.delete(task.id);this.taskLogs.delete(task.id);this.lookupReaders.delete(task.id);}
     // A read-only mobile search may receive time/headcount while it is running.
     // Finish the current read safely, then consume the updated request once.
@@ -1127,8 +1320,11 @@ export class ControlService {
       this.store.updateTask(task.id,{state:'queued'});
       return;
     }
-    // 运行期间被用户取消：丢弃结果
-    if (this.store.getTask(taskId)?.state === 'cancelled') return;
+    // 运行期间被用户取消：丢弃结果（若为拨号在途取消并迟到返回 callId，必须接管挂断并保留重试入口）
+    if (this.store.getTask(taskId)?.state === 'cancelled') {
+      await this.reconcileCancelledPhoneCall(taskId, outcome);
+      return;
+    }
     await this.applyOutcome(execTask, outcome);
   }
 

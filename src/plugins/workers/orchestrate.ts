@@ -247,6 +247,22 @@ export async function orchestrateTask(
     }
     tools.log(`编排执行 ${stepId}（${step.tool}）：${title}`);
     const outcome = await runSingleStep(task, step, subCp, resuming ? answers : [], tools, deps);
+    if (step.tool === 'phone_call' && tools.mobileSignal?.aborted) {
+      const sub = (outcome && 'checkpoint' in outcome && outcome.checkpoint ? outcome.checkpoint : subCp) as Record<string, unknown>;
+      cp.subCheckpoint = sub;
+      if (outcome.status === 'failed' && outcome.outcome === 'unknown') {
+        return { ...outcome, checkpoint: cp } as WorkerOutcome;
+      }
+      if (outcome.status === 'waiting_event') {
+        return { ...outcome, checkpoint: cp };
+      }
+      return {
+        status: 'waiting_event',
+        checkpoint: cp,
+        wakeAt: new Date(tools.now().getTime() + 30_000).toISOString(),
+        note: '电话步骤在取消期间结束，移交控制层核对挂断状态',
+      };
+    }
     tools.mobileSignal?.throwIfAborted();
 
     if (outcome.status === 'waiting_user' || outcome.status === 'waiting_event' || outcome.status === 'waiting_device') {

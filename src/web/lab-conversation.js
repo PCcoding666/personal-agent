@@ -502,7 +502,7 @@ function liveCallFeedNode(liveCall) {
       const actions = followUpButtons({task, followUps, instruction}, send, onEdit);
       if (canCheck) actions.push(command(button('核实停止状态', b => send(b, 'check-stop', {taskId:task.id}), 'task-recheck'), task.id));
       if (admin()) actions.push(button('执行详情', () => onDetails(task.id), 'task-detail'));
-      if (canCancel) actions.push(command(button('取消任务', b => send(b, 'cancel', {taskId:task.id}), 'task-cancel'), task.id));
+      if (canCancel) actions.push(command(button(task.state === 'stop_pending' ? '重试挂断' : '取消任务', b => send(b, 'cancel', {taskId:task.id}), 'task-cancel'), task.id));
       return actions;
     });
   }

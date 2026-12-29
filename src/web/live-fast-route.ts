@@ -1,6 +1,7 @@
 // 全双工工作台与 /lab 共享的 0ms 确定性只读直通路由器（纯函数，无状态）：
 // 将高确定性单 App 只读查询与公开网页查询跳过慢 Router 直通对应通道，同时严格拦截写入/私密/跨应用请求。
 import type { TaskDegradation } from '../core/types.ts';
+import { KNOWN_APPS } from '../mobile/phone-health.ts';
 import { looksLikePrivateIdentity } from '../private/inbox.ts';
 import {
   DELIVERY_QUERY_HINT_RE,
@@ -20,7 +21,7 @@ export { FAST_MOBILE_UNSAFE_RE, FAST_READONLY_SUFFIX_RE, stripAppTitlePrefix } f
 
 export const FAST_MOBILE_APPS: ReadonlyArray<readonly [RegExp, string, string]> = [
   [/美团/u, '美团', 'com.sankuai.meituan'],
-  [/大众点评|点评/u, '大众点评', 'com.dianping.v1'],
+  [/大众点评|(?:^|[在用去开和跟与及、比对，,。\s])点评(?!(?:怎么样|如何|好不好|多不多|内容|区))/u, '大众点评', 'com.dianping.v1'],
   [/高德(?:地图)?/u, '高德地图', 'com.autonavi.minimap'],
   [/百度地图/u, '百度地图', 'com.baidu.BaiduMap'],
   [/淘宝/u, '淘宝', 'com.taobao.taobao'],
@@ -42,6 +43,45 @@ export const FAST_MOBILE_APPS: ReadonlyArray<readonly [RegExp, string, string]> 
   [/飞猪/u, '飞猪', 'com.taobao.trip'],
   [/去哪儿/u, '去哪儿', 'com.Qunar'],
 ];
+
+// 收紧“多”的前文边界，避免“拼多多 App / 拼多多平台”被误命中
+const MULTI_APP_CUE_RE = /(?:跨\s*(?:app|应用|平台)|(?<!拼多)多\s*(?:个|款|家)?\s*(?:app|应用|平台)|(?:两|几|各)[个家]\s*(?:app|应用|平台)|哪个\s*(?:app|应用|平台)|哪家\s*(?:app|平台))/iu;
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const EXTRA_COMPARE_APPS: ReadonlyArray<readonly [string, RegExp]> = [
+  ['com.sdu.didi.psnger', /滴滴/u],
+  ['com.tmall.wireless', /天猫/u],
+  ['com.suning.mobile.ebuy', /苏宁(?:易购)?/u],
+  ['com.achievo.vipshop', /唯品会/u],
+  ['com.shizhuang.duapp', /得物/u],
+];
+const MULTI_APP_BY_PACKAGE: ReadonlyArray<readonly RegExp[]> = (() => {
+  const byPkg = new Map<string, RegExp[]>();
+  const push = (pkg: string, re: RegExp) => {
+    const list = byPkg.get(pkg) ?? [];
+    list.push(re);
+    byPkg.set(pkg, list);
+  };
+  for (const [re, _name, pkg] of FAST_MOBILE_APPS) push(pkg, re);
+  for (const [pkg, name] of Object.entries(KNOWN_APPS)) {
+    const isAscii = /^[A-Za-z0-9]+$/.test(name);
+    push(pkg, isAscii ? new RegExp(`\\b${escapeRe(name)}\\b`, 'iu') : new RegExp(escapeRe(name), 'u'));
+  }
+  for (const [pkg, re] of EXTRA_COMPARE_APPS) push(pkg, re);
+  return [...byPkg.values()];
+})();
+
+/** 识别提及多个 App（按包名去重合并 FAST_MOBILE_APPS、KNOWN_APPS 与常见电商平台）或明确要求跨 App/跨平台比价的指令。 */
+export function isMultiAppMobileQuery(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  if (MULTI_APP_CUE_RE.test(trimmed)) return true;
+  let hits = 0;
+  for (const patterns of MULTI_APP_BY_PACKAGE) {
+    if (patterns.some(re => re.test(trimmed))) hits += 1;
+    if (hits > 1) return true;
+  }
+  return false;
+}
 
 const PRESET_MOBILE_SCENARIO_RE = /(?:排队|排多久|等位|几桌|矿泉水|报名)/u;
 const SIMPLE_NEARBY_CARD_RE = /附近/u;
@@ -133,7 +173,7 @@ export function buildFastReadOnlyPayload(
 }
 
 export function resolveFastMobileApp(goal: string, target: string, explicitAppName?: string): { name: string; pkg: string } | undefined {
-  if (FAST_MOBILE_UNSAFE_RE.test(goal.replace(/\s+/gu, '')) || isWeChatSendRequest(goal, explicitAppName) || isTaskStatusQuery(goal)) return undefined;
+  if (FAST_MOBILE_UNSAFE_RE.test(goal.replace(/\s+/gu, '')) || isWeChatSendRequest(goal, explicitAppName) || isTaskStatusQuery(goal) || isMultiAppMobileQuery(goal)) return undefined;
   if (explicitAppName && explicitAppName.trim()) {
     const clean = explicitAppName.trim();
     const hit = FAST_MOBILE_APPS.find(([re, name]) => name === clean || re.test(clean));
@@ -153,7 +193,7 @@ export function resolveFastMobileApp(goal: string, target: string, explicitAppNa
 
 export function resolveFastPublicLookup(goal: string, target: string): { query: string; title: string } | undefined {
   if (target === 'mobile' || target === 'computer' || target === 'harness') return undefined;
-  if (FAST_MOBILE_UNSAFE_RE.test(goal.replace(/\s+/gu, '')) || isTaskStatusQuery(goal) || looksLikePrivateIdentity(goal)) return undefined;
+  if (FAST_MOBILE_UNSAFE_RE.test(goal.replace(/\s+/gu, '')) || isTaskStatusQuery(goal) || looksLikePrivateIdentity(goal) || isMultiAppMobileQuery(goal)) return undefined;
   if (FAST_MOBILE_APPS.some(([re]) => re.test(goal))) return undefined;
   if (ROUTE_QUERY_HINT_RE.test(goal) || DELIVERY_QUERY_HINT_RE.test(goal) || DINING_QUERY_HINT_RE.test(goal) || STORE_LIVE_HINT_RE.test(goal)) return undefined;
   if (!FAST_PUBLIC_LOOKUP_RE.test(goal)) return undefined;

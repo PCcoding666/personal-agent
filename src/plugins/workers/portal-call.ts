@@ -185,6 +185,22 @@ export function directHttpRequest(
       headers['Content-Length'] = String(payload.length);
     }
 
+    const timeoutMs = opts.timeoutMs ?? 10_000;
+    let settled = false;
+    let resRef: http.IncomingMessage | undefined;
+    const finishResolve = (value: DirectHttpResponse) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(deadlineTimer);
+      resolve(value);
+    };
+    const finishReject = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(deadlineTimer);
+      reject(err);
+    };
+
     const req = mod.request(
       {
         protocol: parsed.protocol,
@@ -196,10 +212,22 @@ export function directHttpRequest(
         agent: false, // 禁用共享代理池，保证纯直连无代理
       },
       (res) => {
+        resRef = res;
         const chunks: Buffer[] = [];
         res.on('data', (c: Buffer) => chunks.push(Buffer.from(c)));
+        res.on('aborted', () => finishReject(new Error('Portal HTTP response aborted before completion')));
+        res.on('error', (err) => finishReject(err));
+        res.on('close', () => {
+          if (!settled && !res.complete) {
+            finishReject(new Error('Portal HTTP response closed prematurely'));
+          }
+        });
         res.on('end', () => {
-          resolve({
+          if (!res.complete) {
+            finishReject(new Error('Portal HTTP response incomplete'));
+            return;
+          }
+          finishResolve({
             status: res.statusCode ?? 0,
             headers: res.headers,
             bodyText: Buffer.concat(chunks).toString('utf8'),
@@ -208,11 +236,25 @@ export function directHttpRequest(
       },
     );
 
-    const timeoutMs = opts.timeoutMs ?? 10_000;
+    const deadlineTimer = setTimeout(() => {
+      const err = new Error(`Portal HTTP timeout after ${timeoutMs}ms`);
+      finishReject(err);
+      try { resRef?.destroy(err); } catch { /* ignore */ }
+      try { req.destroy(err); } catch { /* ignore */ }
+    }, timeoutMs);
+    deadlineTimer.unref?.();
+
     req.setTimeout(timeoutMs, () => {
-      req.destroy(new Error(`Portal HTTP timeout after ${timeoutMs}ms`));
+      const err = new Error(`Portal HTTP timeout after ${timeoutMs}ms`);
+      finishReject(err);
+      req.destroy(err);
     });
-    req.on('error', reject);
+    req.on('error', (err) => finishReject(err));
+    req.on('close', () => {
+      if (!settled && !resRef) {
+        finishReject(new Error('Portal HTTP connection closed prematurely'));
+      }
+    });
     if (payload !== undefined) req.write(payload);
     req.end();
   });
@@ -229,7 +271,12 @@ export class PortalCallHttpClient {
     this.timeoutMs = opts.timeoutMs ?? 10_000;
   }
 
-  private async requestJson<T>(method: 'GET' | 'POST', path: string, body?: Record<string, unknown>): Promise<T> {
+  private async requestJson<T>(
+    method: 'GET' | 'POST',
+    path: string,
+    body?: Record<string, unknown>,
+    timeoutMs?: number,
+  ): Promise<T> {
     if (!this.token) {
       throw new PortalCallError('missing_token', 401, 'Portal 缺少 Bearer Token（请配置 phone.portalToken / portalTokenFile 或 MOBILERUN_DEVICE_TOKEN）');
     }
@@ -237,27 +284,69 @@ export class PortalCallHttpClient {
       method,
       headers: { Authorization: `Bearer ${this.token}` },
       body: body !== undefined ? JSON.stringify(body) : undefined,
-      timeoutMs: this.timeoutMs,
+      timeoutMs: timeoutMs ?? this.timeoutMs,
     });
-    let parsed: Record<string, unknown> = {};
-    try {
-      parsed = resp.bodyText ? (JSON.parse(resp.bodyText) as Record<string, unknown>) : {};
-    } catch {
-      parsed = {};
+    let parsed: Record<string, unknown> | undefined;
+    if (resp.bodyText.trim()) {
+      try {
+        const raw = JSON.parse(resp.bodyText);
+        if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+          parsed = raw as Record<string, unknown>;
+        }
+      } catch {
+        parsed = undefined;
+      }
     }
     if (resp.status === 401) {
       throw new PortalCallError('unauthorized', 401, 'Portal 鉴权失败（401 Unauthorized），请核对 Bearer Token');
     }
-    if (resp.status < 200 || resp.status >= 300 || parsed.status === 'error') {
-      const code = typeof parsed.error === 'string' && parsed.error ? parsed.error : `http_${resp.status}`;
-      const message = typeof parsed.message === 'string' && parsed.message ? parsed.message : `Portal 请求失败 (${resp.status}: ${code})`;
+    if (resp.status < 200 || resp.status >= 300 || parsed?.status === 'error') {
+      const code = typeof parsed?.error === 'string' && parsed.error ? parsed.error : `http_${resp.status}`;
+      const message = typeof parsed?.message === 'string' && parsed.message ? parsed.message : `Portal 请求失败 (${resp.status}: ${code})`;
       throw new PortalCallError(code, resp.status, message);
     }
-    return (parsed.result ?? parsed) as T;
+    if (!parsed) {
+      throw new PortalCallError('invalid_response', resp.status, 'Portal 返回非合法 JSON 响应');
+    }
+    if ('status' in parsed && parsed.status !== 'success') {
+      throw new PortalCallError('invalid_response', resp.status, `Portal 返回异常状态（${String(parsed.status)}）`);
+    }
+    const result = 'result' in parsed ? parsed.result : parsed;
+    if (!result || typeof result !== 'object' || Array.isArray(result)) {
+      throw new PortalCallError('invalid_response', resp.status, 'Portal 返回的 result 不是有效对象');
+    }
+    return result as T;
   }
 
-  async getStatus(): Promise<PortalCallStatus> {
-    return this.requestJson<PortalCallStatus>('GET', '/pa/call/status');
+  async getStatus(timeoutMs?: number): Promise<PortalCallStatus> {
+    const data = await this.requestJson<Record<string, unknown>>('GET', '/pa/call/status', undefined, timeoutMs);
+    const active = data.activeCall;
+    const activeObj = active && typeof active === 'object' && !Array.isArray(active)
+      ? (active as Record<string, unknown>)
+      : null;
+    const normalizedActiveId = activeObj ? normalizeCallId(activeObj.callId) : undefined;
+    const normalizedActiveState = activeObj && typeof activeObj.state === 'string' ? activeObj.state.trim() : '';
+    const validActive = active === null || (Boolean(normalizedActiveId) && Boolean(normalizedActiveState));
+    if (
+      typeof data.defaultDialer !== 'boolean'
+      || typeof data.shellRunning !== 'boolean'
+      || typeof data.callAudioReady !== 'boolean'
+      || !('activeCall' in data)
+      || !validActive
+    ) {
+      throw new PortalCallError('invalid_response', 502, 'Portal 通话状态回执缺少必要字段');
+    }
+    if (activeObj && normalizedActiveId) {
+      return {
+        ...(data as unknown as PortalCallStatus),
+        activeCall: {
+          ...(activeObj as unknown as PortalCallSnapshot),
+          callId: normalizedActiveId,
+          state: normalizedActiveState,
+        },
+      };
+    }
+    return data as unknown as PortalCallStatus;
   }
 
   async place(to: string, silent = true): Promise<PortalCallSnapshot> {
@@ -268,14 +357,70 @@ export class PortalCallHttpClient {
     return this.requestJson<PortalCallSnapshot>('POST', '/pa/call/answer', callId ? { callId } : {});
   }
 
-  async hangup(callId?: string): Promise<PortalCallSnapshot> {
-    return this.requestJson<PortalCallSnapshot>('POST', '/pa/call/hangup', callId ? { callId } : {});
+  async hangup(callId?: string, timeoutMs?: number): Promise<PortalCallSnapshot> {
+    const normalizedReqId = callId ? normalizeCallId(callId) : undefined;
+    const data = await this.requestJson<Record<string, unknown>>(
+      'POST',
+      '/pa/call/hangup',
+      normalizedReqId ? { callId: normalizedReqId } : {},
+      timeoutMs,
+    );
+    const returnedId = normalizeCallId(data.callId);
+    const returnedState = typeof data.state === 'string' ? data.state.trim() : '';
+    if (!returnedId || !returnedState) {
+      throw new PortalCallError('invalid_response', 502, 'Portal 挂断回执缺少 callId 或 state 字段');
+    }
+    return { ...(data as unknown as PortalCallSnapshot), callId: returnedId, state: returnedState };
   }
 
   async dtmf(digits: string, callId?: string): Promise<{ callId: string; digits: string; sent: boolean }> {
     const body: Record<string, unknown> = { digits };
     if (callId) body.callId = callId;
     return this.requestJson('POST', '/pa/call/dtmf', body);
+  }
+}
+
+/** 规范化并校验通话 callId：去除首尾空白，拒绝空串与非字符串。 */
+export function normalizeCallId(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+export interface PortalHangupReceipt {
+  confirmed: boolean;
+  reason?: string;
+}
+
+/** 向手机端 Portal 发起带超时的挂断并透传真实确认结果（绝不静默吞错误报已挂断）。 */
+export async function confirmPortalHangup(
+  client: PortalCallHttpClient,
+  callId: string,
+  timeoutMs = 5_000,
+): Promise<PortalHangupReceipt> {
+  const expectedId = normalizeCallId(callId);
+  if (!expectedId) {
+    return { confirmed: false, reason: '缺少目标通话 callId' };
+  }
+  try {
+    const snap = await client.hangup(expectedId, timeoutMs);
+    const returnedId = normalizeCallId(snap.callId);
+    if (!returnedId || returnedId !== expectedId) {
+      return { confirmed: false, reason: `Portal 挂断回执 callId 不匹配（请求 ${expectedId}，返回 ${String(snap.callId ?? '')}）` };
+    }
+    if ((typeof snap.state === 'string' ? snap.state.trim() : '') !== 'ended') {
+      return { confirmed: false, reason: `Portal 挂断回执状态未结束（state=${snap.state}）` };
+    }
+    return { confirmed: true };
+  } catch (err) {
+    if (err instanceof PortalCallError) {
+      if (err.code === 'no_active_call') {
+        return { confirmed: true };
+      }
+      return { confirmed: false, reason: err.message };
+    }
+    const msg = (err as Error)?.message || '未知网络错误';
+    return { confirmed: false, reason: `无法连接手机 Portal（${msg}）` };
   }
 }
 

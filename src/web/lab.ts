@@ -1,4 +1,4 @@
-import { canRestoreMobile, hasManualChannelChoice, resolveRetryMobileTarget } from './lab-retry.ts';
+import { canRestoreMobile, hasManualChannelChoice, isMultiAppMobileQuery, resolveRetryMobileTarget } from './lab-retry.ts';
 import { detectRealtimeMobileIntent, isTaskDegradation } from '../router/live-intent.ts';
 import { personalRequest, importWeixin } from './lab-personal.ts';
 import { initHome, markSeen, results } from './lab-home.ts';
@@ -585,7 +585,8 @@ export class LocalLab {
     if(guest)for(const m of messages)delete m.previewImage;
     const view:any={session:{id:session.id,title:protectedText(session.title),created_at:session.created_at,updated_at:session.updated_at},messages,cases:this.app.control.cases.list(),tasks:tasks.map(t=>{
       const deg=isTaskDegradation((t!.checkpoint as any)?.degradation)?(t!.checkpoint as any).degradation:undefined;
-      return {id:t!.id,requestId:t!.requestId,title:protectedText(t!.title),state:t!.state,waitingFor:t!.waitingFor,result:protectedText(t!.result),waitReason:(t!.checkpoint as any)?.waitReason,...(deg?{degradedFrom:deg.from,degradedReason:deg.reason}:{}),canCancel:this.ownsTask(id,t!.id)&&!['done','failed','cancelled'].includes(t!.state)};
+      const canRetryPhoneStop=!guest&&t!.state==='cancelled'&&t!.outcome==='stop_pending'&&(t!.kind==='phone_call'||(t!.kind==='orchestrate'&&(t!.checkpoint as any)?.activeTool==='phone_call'));
+      return {id:t!.id,requestId:t!.requestId,title:protectedText(t!.title),state:t!.state,waitingFor:t!.waitingFor,result:protectedText(t!.result),waitReason:(t!.checkpoint as any)?.waitReason,...(deg?{degradedFrom:deg.from,degradedReason:deg.reason}:{}),canCancel:this.ownsTask(id,t!.id)&&(!['done','failed','cancelled'].includes(t!.state)||canRetryPhoneStop)};
     }),trace,runs:runs.filter(r=>traceIds.has(r.traceId)),approvals,phone,
       ...labStatus(this.app,id,new Set(tasks.map(t=>t!.id)),phone,runs,messages,guest),capabilities:{mobile:!!this.app.config.mobile.enabled,computer:!!this.app.config.computer?.enabled&&!guest,voiceAsr:Boolean(this.asrTranscribe()),liveDuplex:!guest,query:true,privateForm:true,submitBooking:false,queueTicket:false,cancelTicket:false},localOnly:true};
     // 失败、未完成或因手机离线/暂停降级完成的任务卡片上的「重试」「换一种方式」「改一下再发」；管理员视图同时附带智能挑选的关键截图画廊。
@@ -1029,13 +1030,19 @@ export class LocalLab {
         const isLlmRouter=this.app.ctx.router instanceof LlmRouter;
         const ownerGuest=this.app.control.access.guestOfSource(`lab:${id}`);
         const manualChoice=option.path==='retry'&&hasManualChannelChoice(this.app,id,input.taskId,offer.instruction);
+        const protectedMobile=offer.task.kind==='mobile_task'&&Boolean(
+          offer.task.args?.writeAction||offer.task.args?.takeTicket||offer.task.args?.privateFormOnly
+          ||offer.task.args?.currentApp||offer.task.args?.scenario==='event_registration',
+        );
+        const multiAppMobileReroute=option.path==='retry'&&isLlmRouter&&offer.task.kind==='mobile_task'
+          &&!protectedMobile&&!manualChoice&&isMultiAppMobileQuery(offer.instruction);
         const mobileTarget=option.path==='retry'&&offer.task.kind!=='mobile_task'
           ?resolveRetryMobileTarget(this.app,id,input.taskId,offer.instruction,{
             isLlmRouter,
             guestApps:ownerGuest?.perms.apps,
           }):undefined;
         const fallback=mobileTarget?.fallback;
-        const wantsMobile=option.path==='retry'&&(offer.task.kind==='mobile_task'||Boolean(fallback));
+        const wantsMobile=option.path==='retry'&&!multiAppMobileReroute&&(offer.task.kind==='mobile_task'||Boolean(fallback));
         const sourceTask=fallback?{...offer.task,...fallback,kind:'mobile_task'}:offer.task;
         if(wantsMobile){
           const mobile=this.app.config.mobile;
@@ -1062,10 +1069,6 @@ export class LocalLab {
           check();
           if(!this.followUps(id,input.taskId)?.options.some(o=>o.path==='retry'))throw new Denied('任务或权限已变化，请刷新后再看。',409);
         }
-        const protectedMobile=offer.task.kind==='mobile_task'&&Boolean(
-          offer.task.args?.writeAction||offer.task.args?.takeTicket||offer.task.args?.privateFormOnly
-          ||offer.task.args?.currentApp||offer.task.args?.scenario==='event_registration',
-        );
         const useReroute=option.path==='retry'&&!wantsMobile&&!manualChoice&&offer.task.kind!=='run'&&!protectedMobile;
         let followUpData:Record<string,unknown>;
         let extraPayload:Record<string,unknown>={};
@@ -1179,7 +1182,8 @@ export class LocalLab {
       if(action==='cancel') {
         if(typeof input.taskId!=='string'||!this.ownsTask(id,input.taskId))throw new Error('本会话没有此任务');
         const task=this.app.store.getTask(input.taskId);
-        if(!task||['done','failed','cancelled'].includes(task.state))throw new Error('任务已结束');
+        const retryPhoneStop=!guest&&task?.state==='cancelled'&&task.outcome==='stop_pending'&&(task.kind==='phone_call'||(task.kind==='orchestrate'&&(task.checkpoint as any)?.activeTool==='phone_call'));
+        if(!task||(['done','failed','cancelled'].includes(task.state)&&!retryPhoneStop))throw new Error('任务已结束');
         json(res,200,await this.app.control.command(this.app.config.owner.id,{type:'cancel',taskId:task.id,cmdId:randomUUID()}));return true;
       }
       json(res,404,{error:'接口不存在'});

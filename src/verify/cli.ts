@@ -1,13 +1,25 @@
-import { execSync } from 'node:child_process';
+import { execFileSync, execSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import type { AppConfig } from '../core/config.ts';
-import { checkPrReportGate, runAllGuards } from './guards.ts';
+import { checkPrReportGate, checkRemotePrGate, runAllGuards } from './guards.ts';
 import { runSmoke } from './smoke.ts';
 import { captureWorkbenchScenario, renderRegressionHtml, verifyHtmlFile } from './visual-e2e.ts';
 
 function flagValue(args: string[], flag: string): string | undefined {
-  const idx = args.indexOf(flag);
-  return idx >= 0 && args[idx + 1] && !args[idx + 1].startsWith('--') ? args[idx + 1] : undefined;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === flag) {
+      return args[i + 1] && !args[i + 1].startsWith('--') ? args[i + 1] : undefined;
+    }
+    if (a.startsWith(`${flag}=`)) {
+      return a.slice(flag.length + 1);
+    }
+  }
+  return undefined;
+}
+
+function hasFlag(args: string[], flag: string): boolean {
+  return args.some(a => a === flag || a.startsWith(`${flag}=`));
 }
 
 export async function verifyCommand(args: string[], config: AppConfig, root = process.cwd(), configPath?: string): Promise<void> {
@@ -17,7 +29,7 @@ export async function verifyCommand(args: string[], config: AppConfig, root = pr
   if (!sub || sub === 'help' || sub === '-h' || sub === '--help') {
     console.log(`用法：
   pa verify guards [--json]                                  运行架构分层、清洁脱敏与 feature-map 静态护栏
-  pa verify pr-gate [--base origin/main] [--head HEAD] [--json]            校验当前 PR 是否附带合规前后对比视觉 HTML 报告
+  pa verify pr-gate [--base origin/main] [--head HEAD] [--pr <number>] [--repo <owner/name>] [--remote-only] [--json]  校验 PR 视觉报告及（可选）远端审查线程与 CI verify 门禁
   pa verify smoke [--dry-run] [--cases OL-01,RM-02] [--model ...] [--name ...]  执行只读冒烟并复核结果，--dry-run 仅预检
   pa verify visual [--before <dir>] [--after <dir>] [--out <htmlPath>] [--title <标题>]  运行真实无头 Chrome 前后对比视觉回归
   pa verify html-check <htmlPath>                            使用无头 Chrome 检查归档 HTML 是否零破图、零报错`);
@@ -38,10 +50,89 @@ export async function verifyCommand(args: string[], config: AppConfig, root = pr
 
   if (sub === 'pr-gate') {
     const baseRef = flagValue(rest, '--base') ?? 'origin/main';
-    const res = checkPrReportGate(root, { baseRef, headRef: flagValue(rest, '--head') });
-    if (asJson) console.log(JSON.stringify(res, null, 2));
-    else console.log(`${res.ok ? '✓' : '✖'} [${res.name}] ${res.details.join('；')}`);
-    if (!res.ok) process.exitCode = 1;
+    const headRef = flagValue(rest, '--head') ?? 'HEAD';
+    const hasPrFlag = hasFlag(rest, '--pr');
+    const rawPr = flagValue(rest, '--pr');
+    const remoteOnly = rest.includes('--remote-only');
+    if (!hasPrFlag) {
+      if (remoteOnly) {
+        const errRes = {
+          name: 'pr-gate',
+          ok: false,
+          details: ['--remote-only 必须配合 --pr <number> 使用'],
+        };
+        if (asJson) console.log(JSON.stringify(errRes, null, 2));
+        else console.log(`✖ [${errRes.name}] ${errRes.details.join('；')}`);
+        process.exitCode = 1;
+        return;
+      }
+      const local = checkPrReportGate(root, { baseRef, headRef: flagValue(rest, '--head') });
+      if (asJson) console.log(JSON.stringify(local, null, 2));
+      else console.log(`${local.ok ? '✓' : '✖'} [${local.name}] ${local.details.join('；')}`);
+      if (!local.ok) process.exitCode = 1;
+      return;
+    }
+    const prNum = rawPr && /^[1-9]\d*$/.test(rawPr) ? Number(rawPr) : NaN;
+    let localHeadSha: string | undefined;
+    let localHeadErr: string | undefined;
+    if (!remoteOnly) {
+      try {
+        localHeadSha = execFileSync('git', ['rev-parse', '--verify', `${headRef}^{commit}`], {
+          cwd: root,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+        }).trim();
+      } catch (e) {
+        localHeadErr = `无法解析本地提交 ${headRef}：${(e as Error).message}`;
+      }
+    }
+    const remote = Number.isInteger(prNum) && prNum > 0
+      ? (localHeadErr
+          ? {
+              name: 'pr-remote-gate',
+              ok: false,
+              details: [localHeadErr],
+              pr: prNum,
+              unresolvedReviewThreads: null,
+              headSha: null,
+              verifyPassed: false,
+            }
+          : checkRemotePrGate(root, { pr: prNum, repo: flagValue(rest, '--repo'), expectedHeadSha: localHeadSha }))
+      : {
+          name: 'pr-remote-gate',
+          ok: false,
+          details: [`--pr 参数无效（需要正整数 PR 编号，收到：${rawPr ?? '空'}）`],
+          pr: 0,
+          unresolvedReviewThreads: null,
+          headSha: null,
+          verifyPassed: false,
+        };
+    if (remoteOnly) {
+      const res = {
+        name: 'pr-gate',
+        ok: remote.ok,
+        details: remote.details,
+        remote,
+      };
+      if (asJson) console.log(JSON.stringify(res, null, 2));
+      else console.log(`${remote.ok ? '✓' : '✖'} [${remote.name}] ${remote.details.join('；')}`);
+      if (!res.ok) process.exitCode = 1;
+      return;
+    }
+    const local = checkPrReportGate(root, { baseRef, headRef: flagValue(rest, '--head') });
+    const combined = {
+      name: 'pr-gate',
+      ok: local.ok && remote.ok,
+      details: [...local.details, ...remote.details],
+      local,
+      remote,
+    };
+    if (asJson) console.log(JSON.stringify(combined, null, 2));
+    else {
+      console.log(`${local.ok ? '✓' : '✖'} [${local.name}] ${local.details.join('；')}`);
+      console.log(`${remote.ok ? '✓' : '✖'} [${remote.name}] ${remote.details.join('；')}`);
+    }
+    if (!combined.ok) process.exitCode = 1;
     return;
   }
 

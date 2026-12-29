@@ -17,6 +17,7 @@ import {
 
 export interface HygieneCheckContext {
   serial: string | null;
+  usbSerial?: string;
   device: string;
   display: 'virtual' | 'main';
   apiSim: boolean;
@@ -139,9 +140,11 @@ async function deviceInfo(deps: BenchDeps, serial: string | null, packages: stri
 interface FrozenRunConfig {
   profile: BenchProfile | null;
   maxSteps: number;
+  timeoutSec: number | null;
+  vision: boolean;
   dynamicSteps: boolean;
-  liveLookup: boolean;
-  warmWorker: boolean;
+  liveLookup: boolean | null;
+  warmWorker: boolean | null;
   coldStart: boolean | null;
   visionMode: 'always' | 'on_demand' | null;
   virtualDisplayBackend: 'auto' | 'adb' | 'portal' | null;
@@ -167,6 +170,17 @@ function compatible(
   if (m.options.warmWorker !== undefined && m.options.warmWorker !== frozen.warmWorker) problems.push(`预热池开关不同（原 ${m.options.warmWorker}）`);
   if (m.options.coldStart !== undefined && m.options.coldStart !== frozen.coldStart) problems.push(`冷启动设置不同（原 ${m.options.coldStart}）`);
   if (m.options.liveLookup !== undefined && m.options.liveLookup !== frozen.liveLookup) problems.push(`单 App 实时预算开关不同（原 ${m.options.liveLookup}）`);
+  if (suite.runner !== 'api-sim') {
+    if (m.options.maxSteps !== undefined && m.options.maxSteps !== null && m.options.maxSteps !== frozen.maxSteps) {
+      problems.push(`最大步数 maxSteps 不同（原 ${m.options.maxSteps}，现 ${frozen.maxSteps}）`);
+    }
+    if (m.options.timeoutSec !== undefined && m.options.timeoutSec !== null && m.options.timeoutSec !== frozen.timeoutSec) {
+      problems.push(`超时时间 timeoutSec 不同（原 ${m.options.timeoutSec}，现 ${frozen.timeoutSec ?? '无'}）`);
+    }
+    if (m.options.vision !== undefined && m.options.vision !== frozen.vision) {
+      problems.push(`视觉开关 vision 不同（原 ${m.options.vision}，现 ${frozen.vision}）`);
+    }
+  }
   // Key off the CURRENT suite: legacy api-sim manifests predating suite.runner must not bypass the freeze.
   if (suite.runner === 'api-sim') {
     // Judge/sim/effort materially change the evaluation; mixing them inside one resumed run is invalid.
@@ -195,18 +209,15 @@ export async function defaultCheckHygiene(
   fetchImpl: typeof fetch = fetch,
 ): Promise<HygieneCheckResult> {
   if (ctx.apiSim) return { status: 'unrecorded', reason: 'api_sim_no_device' };
-  if (ctx.display === 'virtual' && ctx.serial) {
-    try {
-      const out = await adb(ctx.serial, ['shell', 'dumpsys display | grep -i scrcpy || true'], 10_000);
-      if (/displayName="scrcpy"|Virtual display[^\n]*scrcpy/i.test(out)) {
-        return { status: 'failed', reason: 'residual_virtual_display' };
-      }
-      return { status: 'passed' };
-    } catch {
-      return { status: 'failed', reason: 'hygiene_probe_failed' };
-    }
-  }
-  if (ctx.display === 'virtual' && !ctx.serial && ctx.device.startsWith('http')) {
+  const isHttpDevice = /^https?:\/\//i.test(ctx.device);
+  const usePortalVd = usesPortalVirtualDisplay({
+    device: ctx.device,
+    virtualDisplay: ctx.display === 'virtual',
+    virtualDisplayBackend: ctx.virtualDisplayBackend,
+    adbSerial: ctx.serial ?? undefined,
+    usbSerial: ctx.usbSerial ?? undefined,
+  });
+  if (ctx.display === 'virtual' && usePortalVd) {
     try {
       const headers: Record<string, string> = {};
       if (ctx.tokenFile && existsSync(ctx.tokenFile)) {
@@ -218,14 +229,52 @@ export async function defaultCheckHygiene(
         signal: AbortSignal.timeout(5_000),
       });
       if (!res.ok) return { status: 'failed', reason: `hygiene_portal_http_${res.status}` };
-      const data = await res.json() as Record<string, unknown>;
-      if (data?.active === true || (typeof data?.displayId === 'number' && data.displayId > 0)) {
+      let payload: unknown;
+      try {
+        payload = await res.json();
+      } catch {
+        return { status: 'failed', reason: 'hygiene_portal_invalid_json' };
+      }
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        return { status: 'failed', reason: 'hygiene_portal_invalid_response' };
+      }
+      const env = payload as Record<string, unknown>;
+      if (env.status !== 'success') {
+        const errCode = typeof env.error === 'string' && env.error.trim() ? env.error.trim() : 'invalid_status';
+        return { status: 'failed', reason: `hygiene_portal_error_${errCode}` };
+      }
+      if (!env.result || typeof env.result !== 'object' || Array.isArray(env.result)) {
+        return { status: 'failed', reason: 'hygiene_portal_missing_result' };
+      }
+      const result = env.result as Record<string, unknown>;
+      if (typeof result.active !== 'boolean') {
+        return { status: 'failed', reason: 'hygiene_portal_missing_active' };
+      }
+      const displayId = result.displayId;
+      if (displayId !== null && displayId !== undefined && (typeof displayId !== 'number' || !Number.isFinite(displayId))) {
+        return { status: 'failed', reason: 'hygiene_portal_invalid_display_id' };
+      }
+      if (result.active === true || (typeof displayId === 'number' && displayId > 0)) {
         return { status: 'failed', reason: 'residual_portal_virtual_display' };
       }
       return { status: 'passed' };
     } catch {
       return { status: 'failed', reason: 'hygiene_portal_unreachable' };
     }
+  }
+  if (ctx.display === 'virtual' && ctx.serial) {
+    try {
+      const out = await adb(ctx.serial, ['shell', 'dumpsys display | grep -i scrcpy || true'], 10_000);
+      if (/displayName="scrcpy"|Virtual display[^\n]*scrcpy/i.test(out)) {
+        return { status: 'failed', reason: 'residual_virtual_display' };
+      }
+      return { status: 'passed' };
+    } catch {
+      return { status: 'failed', reason: 'hygiene_probe_failed' };
+    }
+  }
+  if (ctx.display === 'virtual') {
+    return { status: 'failed', reason: 'hygiene_no_probe_target' };
   }
   if (ctx.serial) {
     try {
@@ -236,7 +285,7 @@ export async function defaultCheckHygiene(
       return { status: 'failed', reason: 'hygiene_device_offline' };
     }
   }
-  if (ctx.device.startsWith('http')) {
+  if (isHttpDevice) {
     try {
       const res = await fetchImpl(`${ctx.device.replace(/\/$/, '')}/ping`, { signal: AbortSignal.timeout(5_000) });
       if (!res.ok) return { status: 'failed', reason: `hygiene_portal_http_${res.status}` };
@@ -300,9 +349,11 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
   const frozen: FrozenRunConfig = {
     profile,
     maxSteps: effectiveMaxSteps,
+    timeoutSec: deps.mobile.timeoutSec ?? null,
+    vision: deps.mobile.vision === true,
     dynamicSteps,
-    liveLookup,
-    warmWorker,
+    liveLookup: apiSim ? null : liveLookup,
+    warmWorker: apiSim ? null : warmWorker,
     coldStart: apiSim ? null : opts.coldStart,
     visionMode,
     virtualDisplayBackend,
@@ -345,9 +396,9 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
       vision: deps.mobile.vision === true,
       visionMode,
       virtualDisplayBackend,
-      warmWorker: apiSim ? null : warmWorker,
-      coldStart: apiSim ? null : opts.coldStart,
-      liveLookup: apiSim ? null : liveLookup,
+      warmWorker: frozen.warmWorker,
+      coldStart: frozen.coldStart,
+      liveLookup: frozen.liveLookup,
       profile,
       dynamicSteps,
       openWrites: opts.openWrites === true,
@@ -454,6 +505,7 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
         ? ({ status: 'unrecorded', reason: 'api_sim_no_device' } as HygieneCheckResult)
         : await (deps.checkHygiene ?? ((hCtx: HygieneCheckContext) => defaultCheckHygiene(hCtx, deps.adb)))({
           serial: adbSerial,
+          usbSerial: deps.mobile.usbSerial,
           device: opts.device,
           display: opts.display,
           apiSim,

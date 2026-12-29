@@ -5,7 +5,7 @@ import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rm
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { inspectSmokePlan, runSmoke } from '../src/verify/smoke.ts';
-import { checkPrReportGate } from '../src/verify/guards.ts';
+import { checkPrReportGate, checkRemotePrGate } from '../src/verify/guards.ts';
 import { DEFAULT_CONFIG } from '../src/core/config.ts';
 import { renderRegressionHtml, verifyHtmlFile, type VisualReportPayload, type VisualStage } from '../src/verify/visual-e2e.ts';
 import { findChrome } from '../src/computer/chrome.ts';
@@ -244,4 +244,449 @@ test('smoke · 真实 CLI 和 runMobile 跑同一题，子进程均成功时仍�
     assert.equal(data.verification.results[0].verdict, ok ? 'passed' : 'failed');
     assert.equal(data.verification.delivery, 'unassessed');
   }
+});
+
+test('pr-gate --pr · 远端审查线程与 CI verify 门禁（有未解决线程 / 0 未解决线程 / gh 失败）', t => {
+  const graphqlPayload = (threads: Array<{ isResolved: boolean }>, checks: Array<Record<string, unknown>>) => JSON.stringify({
+    data: {
+      repository: {
+        pullRequest: {
+          number: 129,
+          headRefOid: 'abc1234567890',
+          reviewThreads: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: threads },
+          commits: {
+            nodes: [{
+              commit: {
+                oid: 'abc1234567890',
+                statusCheckRollup: { contexts: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: checks } },
+              },
+            }],
+          },
+        },
+      },
+    },
+  });
+
+  // 1. 存在未解决审查线程 -> 严格拒绝
+  const unresolved = checkRemotePrGate(project, {
+    pr: 129,
+    repo: 'owner/repo',
+    execGh: () => graphqlPayload(
+      [{ isResolved: true }, { isResolved: false }, { isResolved: false }],
+      [{ __typename: 'CheckRun', name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS' }],
+    ),
+  });
+  assert.equal(unresolved.ok, false);
+  assert.equal(unresolved.unresolvedReviewThreads, 2);
+  assert.match(unresolved.details.join(' '), /2 条未解决审查评论线程/);
+
+  // 2. 0 未解决线程且最新提交 CI verify 通过 -> 放行
+  const clean = checkRemotePrGate(project, {
+    pr: 129,
+    repo: 'owner/repo',
+    execGh: () => graphqlPayload(
+      [{ isResolved: true }],
+      [{ __typename: 'CheckRun', name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS' }],
+    ),
+  });
+  assert.equal(clean.ok, true, clean.details.join(' '));
+  assert.equal(clean.unresolvedReviewThreads, 0);
+  assert.equal(clean.verifyPassed, true);
+
+  // 3. 0 未解决线程但最新提交 CI verify 未通过或缺失 -> 严格拒绝
+  const failedCi = checkRemotePrGate(project, {
+    pr: 129,
+    repo: 'owner/repo',
+    execGh: () => graphqlPayload(
+      [],
+      [{ __typename: 'CheckRun', name: 'verify', status: 'COMPLETED', conclusion: 'FAILURE' }],
+    ),
+  });
+  assert.equal(failedCi.ok, false);
+  assert.equal(failedCi.verifyPassed, false);
+  assert.match(failedCi.details.join(' '), /CI verify 未通过/);
+
+  const missingCi = checkRemotePrGate(project, {
+    pr: 129,
+    repo: 'owner/repo',
+    execGh: () => graphqlPayload([], []),
+  });
+  assert.equal(missingCi.ok, false);
+  assert.match(missingCi.details.join(' '), /未找到 CI verify 检查/);
+
+  // 4. gh 不可用或请求失败 -> 严格 fail-closed 报错并给出明确中文原因
+  const ghMissing = checkRemotePrGate(project, {
+    pr: 129,
+    repo: 'owner/repo',
+    execGh: () => {
+      const err = new Error('spawnSync gh ENOENT') as NodeJS.ErrnoException;
+      err.code = 'ENOENT';
+      throw err;
+    },
+  });
+  assert.equal(ghMissing.ok, false);
+  assert.match(ghMissing.details.join(' '), /未找到 gh CLI/);
+
+  const ghFailed = checkRemotePrGate(project, {
+    pr: 129,
+    repo: 'owner/repo',
+    execGh: () => { throw new Error('HTTP 401: Bad credentials'); },
+  });
+  assert.equal(ghFailed.ok, false);
+  assert.match(ghFailed.details.join(' '), /调用 gh api graphql.*失败/);
+
+  // 5. CLI 入口 `pa verify pr-gate --pr 129 --json`：无 gh 时严格退出非 0
+  const emptyBin = temp(t);
+  const cliNoGh = spawnSync(process.execPath, ['--no-warnings', 'src/main.ts', 'verify', 'pr-gate', '--pr', '129', '--repo', 'owner/repo', '--json'], {
+    cwd: project,
+    encoding: 'utf8',
+    timeout: 10_000,
+    env: { HOME: emptyBin, PATH: `${emptyBin}:/usr/bin:/bin` },
+  });
+  // 若 /usr/bin 下无 gh，则 remote 必为未找到 gh；无论是否安装 gh，在无鉴权空 HOME 下必 fail-closed
+  assert.equal(cliNoGh.status, 1, cliNoGh.stdout + cliNoGh.stderr);
+  const parsedCli = JSON.parse(cliNoGh.stdout);
+  assert.equal(parsedCli.ok, false);
+  assert.equal(parsedCli.remote.ok, false);
+});
+
+test('pr-gate --pr · P1-5 分页换 SHA / 缺字段 / checks 分页 / 本地与远端 HEAD 绑定 / --pr= 语法', t => {
+  const mkPage = (opts: {
+    headRefOid?: string | null;
+    commitOid?: string | null;
+    reviewThreads?: Record<string, unknown> | null;
+    contexts?: Record<string, unknown> | null;
+  }) => JSON.stringify({
+    data: {
+      repository: {
+        pullRequest: {
+          number: 131,
+          ...(opts.headRefOid !== undefined ? { headRefOid: opts.headRefOid } : {}),
+          ...(opts.reviewThreads !== undefined ? { reviewThreads: opts.reviewThreads } : {}),
+          commits: {
+            nodes: [{
+              commit: {
+                ...(opts.commitOid !== undefined ? { oid: opts.commitOid } : {}),
+                statusCheckRollup: opts.contexts === null ? null : { contexts: opts.contexts },
+              },
+            }],
+          },
+        },
+      },
+    },
+  });
+
+  // 1. 多页翻页途中 PR 换新 commit B（且 verify 失败）-> 绝不能沿用第 1 页 commit A 的绿灯
+  let calls = 0;
+  const shaDrift = checkRemotePrGate(project, {
+    pr: 131,
+    repo: 'owner/repo',
+    execGh: () => {
+      calls++;
+      if (calls === 1) {
+        return mkPage({
+          headRefOid: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+          commitOid: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+          reviewThreads: { pageInfo: { hasNextPage: true, endCursor: 'c1' }, nodes: [{ isResolved: true }] },
+          contexts: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ __typename: 'CheckRun', name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS' }] },
+        });
+      }
+      return mkPage({
+        headRefOid: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+        commitOid: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+        reviewThreads: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ isResolved: true }] },
+        contexts: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ __typename: 'CheckRun', name: 'verify', status: 'COMPLETED', conclusion: 'FAILURE' }] },
+      });
+    },
+  });
+  assert.equal(shaDrift.ok, false, '翻页途中换 SHA 绝不能沿用旧绿灯');
+  assert.match(shaDrift.details.join(' '), /新提交|SHA|不一致/);
+
+  // 2. 单独省略 reviewThreads / headRefOid / commit.oid / statusCheckRollup -> 一律 fail-closed
+  const fullThreads = { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] };
+  const fullContexts = { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ __typename: 'CheckRun', name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS' }] };
+  const sha = 'cccccccccccccccccccccccccccccccccccccccc';
+  for (const [label, payload] of [
+    ['missing reviewThreads', mkPage({ headRefOid: sha, commitOid: sha, contexts: fullContexts })],
+    ['missing headRefOid', mkPage({ commitOid: sha, reviewThreads: fullThreads, contexts: fullContexts })],
+    ['missing commit.oid', mkPage({ headRefOid: sha, reviewThreads: fullThreads, contexts: fullContexts })],
+    ['null statusCheckRollup', mkPage({ headRefOid: sha, commitOid: sha, reviewThreads: fullThreads, contexts: null })],
+  ] as const) {
+    const res = checkRemotePrGate(project, { pr: 131, repo: 'owner/repo', execGh: () => payload });
+    assert.equal(res.ok, false, `${label} 必须 fail-closed 拒绝放行`);
+  }
+
+  // 3. statusCheckRollup.contexts 有下一页且第二页有失败 verify -> 必须翻全页并拦截
+  let checkPages = 0;
+  const multiCheckPages = checkRemotePrGate(project, {
+    pr: 131,
+    repo: 'owner/repo',
+    execGh: (args) => {
+      checkPages++;
+      const hasChecksCursor = args.some(a => a.startsWith('checksAfter='));
+      if (!hasChecksCursor) {
+        return mkPage({
+          headRefOid: sha,
+          commitOid: sha,
+          reviewThreads: fullThreads,
+          contexts: { pageInfo: { hasNextPage: true, endCursor: 'chk1' }, nodes: [{ __typename: 'CheckRun', name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS' }] },
+        });
+      }
+      return mkPage({
+        headRefOid: sha,
+        commitOid: sha,
+        reviewThreads: fullThreads,
+        contexts: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ __typename: 'CheckRun', name: 'verify', status: 'COMPLETED', conclusion: 'FAILURE' }] },
+      });
+    },
+  });
+  assert.equal(multiCheckPages.ok, false, '第二页 verify 失败时绝不能仅凭第一页放行');
+  assert.ok(checkPages >= 2, '应翻完 statusCheckRollup 全部分页');
+
+  // 4. CLI：--pr=131 / --pr= 绝不静默跳过；本地 --head 与远端 PR HEAD 不一致时必须拒绝，--remote-only 才跳过本地绑定
+  const fakeBin = temp(t);
+  const fakeGh = join(fakeBin, 'gh');
+  const remoteSha = 'dddddddddddddddddddddddddddddddddddddddd';
+  writeFileSync(fakeGh, `#!${process.execPath}
+process.stdout.write(${JSON.stringify(mkPage({ headRefOid: remoteSha, commitOid: remoteSha, reviewThreads: fullThreads, contexts: fullContexts }))});
+`);
+  chmodSync(fakeGh, 0o700);
+  const envWithFakeGh = { HOME: fakeBin, PATH: `${fakeBin}:${dirname(process.execPath)}:/usr/bin:/bin` };
+
+  const eqEmpty = spawnSync(process.execPath, ['--no-warnings', 'src/main.ts', 'verify', 'pr-gate', '--pr=', '--json'], {
+    cwd: project, encoding: 'utf8', timeout: 10_000, env: envWithFakeGh,
+  });
+  assert.equal(eqEmpty.status, 1, '--pr= 空值绝不能静默跳过');
+  assert.equal(JSON.parse(eqEmpty.stdout).ok, false);
+
+  const mismatchedHead = spawnSync(process.execPath, ['--no-warnings', 'src/main.ts', 'verify', 'pr-gate', '--base', 'origin/main', '--head', 'origin/main', '--pr=131', '--repo', 'owner/repo', '--json'], {
+    cwd: project, encoding: 'utf8', timeout: 10_000, env: envWithFakeGh,
+  });
+  assert.equal(mismatchedHead.status, 1, '本地 --head 与远端 PR HEAD 不一致必须拒绝');
+  assert.match(JSON.parse(mismatchedHead.stdout).details.join(' '), /不一致/);
+
+  const remoteOnly = spawnSync(process.execPath, ['--no-warnings', 'src/main.ts', 'verify', 'pr-gate', '--pr=131', '--repo', 'owner/repo', '--remote-only', '--json'], {
+    cwd: project, encoding: 'utf8', timeout: 10_000, env: envWithFakeGh,
+  });
+  assert.equal(remoteOnly.status, 0, remoteOnly.stdout + remoteOnly.stderr);
+  assert.equal(JSON.parse(remoteOnly.stdout).ok, true);
+
+  // 5. 同 SHA 交叉状态冲突：翻 reviewThreads 第 2 页时 verify 变失败 / 翻 checks 第 2 页时出现未解决线程 -> 均必须 fail-closed
+  let crossCalls1 = 0;
+  const crossVerifyFail = checkRemotePrGate(project, {
+    pr: 131,
+    repo: 'owner/repo',
+    execGh: () => {
+      crossCalls1++;
+      if (crossCalls1 === 1) {
+        return mkPage({
+          headRefOid: sha,
+          commitOid: sha,
+          reviewThreads: { pageInfo: { hasNextPage: true, endCursor: 't1' }, nodes: [{ isResolved: true }] },
+          contexts: fullContexts,
+        });
+      }
+      return mkPage({
+        headRefOid: sha,
+        commitOid: sha,
+        reviewThreads: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ isResolved: true }] },
+        contexts: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ __typename: 'CheckRun', name: 'verify', status: 'COMPLETED', conclusion: 'FAILURE' }] },
+      });
+    },
+  });
+  assert.equal(crossVerifyFail.ok, false, '翻 reviewThreads 第 2 页时同 SHA 出现 verify 失败绝不能假绿');
+
+  let crossCalls2 = 0;
+  const crossNewThread = checkRemotePrGate(project, {
+    pr: 131,
+    repo: 'owner/repo',
+    execGh: () => {
+      crossCalls2++;
+      if (crossCalls2 === 1) {
+        return mkPage({
+          headRefOid: sha,
+          commitOid: sha,
+          reviewThreads: fullThreads,
+          contexts: { pageInfo: { hasNextPage: true, endCursor: 'chk1' }, nodes: [{ __typename: 'CheckRun', name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS' }] },
+        });
+      }
+      return mkPage({
+        headRefOid: sha,
+        commitOid: sha,
+        reviewThreads: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ isResolved: false }] },
+        contexts: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ __typename: 'CheckRun', name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS' }] },
+      });
+    },
+  });
+  assert.equal(crossNewThread.ok, false, '翻 checks 第 2 页时同 SHA 出现新未解决线程绝不能假绿');
+
+  // 6. --remote-only 漏传 --pr 时必须报错退出 1，绝不能静默退化为本地检查退出 0
+  const remoteOnlyNoPr = spawnSync(process.execPath, ['--no-warnings', 'src/main.ts', 'verify', 'pr-gate', '--remote-only', '--json'], {
+    cwd: project, encoding: 'utf8', timeout: 10_000, env: envWithFakeGh,
+  });
+  assert.equal(remoteOnlyNoPr.status, 1, '--remote-only 缺 --pr 必须 fail-closed 退出 1');
+  assert.equal(JSON.parse(remoteOnlyNoPr.stdout).ok, false);
+
+  // 7. R3-3：同 SHA 翻页期间交叉快照 hasNextPage 从 false 变为 true（100->101 项）必须 fail-closed 拒绝放行
+  let drift101Checks = 0;
+  const checksOverflow = checkRemotePrGate(project, {
+    pr: 131,
+    repo: 'owner/repo',
+    execGh: () => {
+      drift101Checks++;
+      if (drift101Checks === 1) {
+        return mkPage({
+          headRefOid: sha,
+          commitOid: sha,
+          reviewThreads: { pageInfo: { hasNextPage: true, endCursor: 't1' }, nodes: [{ isResolved: true }] },
+          contexts: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ __typename: 'CheckRun', name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS' }] },
+        });
+      }
+      return mkPage({
+        headRefOid: sha,
+        commitOid: sha,
+        reviewThreads: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ isResolved: true }] },
+        contexts: { pageInfo: { hasNextPage: true, endCursor: 'chk101' }, nodes: [{ __typename: 'CheckRun', name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS' }] },
+      });
+    },
+  });
+  assert.equal(checksOverflow.ok, false, '翻 reviewThreads 页时 checks hasNextPage 变为 true 必须 fail-closed');
+
+  let drift101Threads = 0;
+  const threadsOverflow = checkRemotePrGate(project, {
+    pr: 131,
+    repo: 'owner/repo',
+    execGh: () => {
+      drift101Threads++;
+      if (drift101Threads === 1) {
+        return mkPage({
+          headRefOid: sha,
+          commitOid: sha,
+          reviewThreads: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ isResolved: true }] },
+          contexts: { pageInfo: { hasNextPage: true, endCursor: 'chk1' }, nodes: [{ __typename: 'CheckRun', name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS' }] },
+        });
+      }
+      return mkPage({
+        headRefOid: sha,
+        commitOid: sha,
+        reviewThreads: { pageInfo: { hasNextPage: true, endCursor: 't101' }, nodes: [{ isResolved: true }] },
+        contexts: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ __typename: 'CheckRun', name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS' }] },
+      });
+    },
+  });
+  assert.equal(threadsOverflow.ok, false, '翻 checks 页时 reviewThreads hasNextPage 变为 true 必须 fail-closed');
+
+  // 8. R4-4：翻页期间 reviewThreads.totalCount 发生变化，或完整 checks 快照中 verify 意外消失 -> 均必须 fail-closed
+  let driftTotalCalls = 0;
+  const totalCountDrift = checkRemotePrGate(project, {
+    pr: 131,
+    repo: 'owner/repo',
+    execGh: () => {
+      driftTotalCalls++;
+      if (driftTotalCalls === 1) {
+        return mkPage({
+          headRefOid: sha,
+          commitOid: sha,
+          reviewThreads: { totalCount: 101, pageInfo: { hasNextPage: true, endCursor: 't1' }, nodes: [{ isResolved: true }] },
+          contexts: { pageInfo: { hasNextPage: true, endCursor: 'chk1' }, nodes: [{ __typename: 'CheckRun', name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS' }] },
+        });
+      }
+      if (driftTotalCalls === 2) {
+        return mkPage({
+          headRefOid: sha,
+          commitOid: sha,
+          reviewThreads: { totalCount: 101, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ isResolved: true }] },
+          contexts: { pageInfo: { hasNextPage: true, endCursor: 'chk1' }, nodes: [{ __typename: 'CheckRun', name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS' }] },
+        });
+      }
+      return mkPage({
+        headRefOid: sha,
+        commitOid: sha,
+        reviewThreads: { totalCount: 102, pageInfo: { hasNextPage: true, endCursor: 't1' }, nodes: [{ isResolved: true }] },
+        contexts: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ __typename: 'CheckRun', name: 'lint', status: 'COMPLETED', conclusion: 'SUCCESS' }] },
+      });
+    },
+  });
+  assert.equal(totalCountDrift.ok, false, '翻页期间 reviewThreads.totalCount 变化必须 fail-closed');
+
+  let verifyGoneCalls = 0;
+  const verifyDisappeared = checkRemotePrGate(project, {
+    pr: 131,
+    repo: 'owner/repo',
+    execGh: () => {
+      verifyGoneCalls++;
+      if (verifyGoneCalls === 1) {
+        return mkPage({
+          headRefOid: sha,
+          commitOid: sha,
+          reviewThreads: { totalCount: 101, pageInfo: { hasNextPage: true, endCursor: 't1' }, nodes: [{ isResolved: true }] },
+          contexts: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ __typename: 'CheckRun', name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS' }] },
+        });
+      }
+      return mkPage({
+        headRefOid: sha,
+        commitOid: sha,
+        reviewThreads: { totalCount: 101, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ isResolved: true }] },
+        contexts: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ __typename: 'CheckRun', name: 'lint', status: 'COMPLETED', conclusion: 'SUCCESS' }] },
+      });
+    },
+  });
+  assert.equal(verifyDisappeared.ok, false, '完整 checks 快照中 verify 意外消失必须 fail-closed');
+
+  // 9. R5-4：totalCount 与累计拉取条数不一致（或非法负数）以及翻页时首页 checks 指纹漂移 -> 均必须 fail-closed
+  const countMismatch = checkRemotePrGate(project, {
+    pr: 131,
+    repo: 'owner/repo',
+    execGh: () => mkPage({
+      headRefOid: sha,
+      commitOid: sha,
+      reviewThreads: { totalCount: 5, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ isResolved: true }] },
+      contexts: fullContexts,
+    }),
+  });
+  assert.equal(countMismatch.ok, false, 'totalCount=5 但仅拉取 1 条且无下一页必须 fail-closed');
+
+  const invalidTotalCount = checkRemotePrGate(project, {
+    pr: 131,
+    repo: 'owner/repo',
+    execGh: () => mkPage({
+      headRefOid: sha,
+      commitOid: sha,
+      reviewThreads: { totalCount: -1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+      contexts: fullContexts,
+    }),
+  });
+  assert.equal(invalidTotalCount.ok, false, '非法负 totalCount 必须 fail-closed');
+
+  let fpDriftCalls = 0;
+  const fpDrift = checkRemotePrGate(project, {
+    pr: 131,
+    repo: 'owner/repo',
+    execGh: () => {
+      fpDriftCalls++;
+      if (fpDriftCalls === 1) {
+        return mkPage({
+          headRefOid: sha,
+          commitOid: sha,
+          reviewThreads: { totalCount: 2, pageInfo: { hasNextPage: true, endCursor: 't1' }, nodes: [{ isResolved: true }] },
+          contexts: { pageInfo: { hasNextPage: true, endCursor: 'chk1' }, nodes: [{ __typename: 'CheckRun', name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS' }] },
+        });
+      }
+      if (fpDriftCalls === 2) {
+        return mkPage({
+          headRefOid: sha,
+          commitOid: sha,
+          reviewThreads: { totalCount: 2, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ isResolved: true }] },
+          contexts: { pageInfo: { hasNextPage: true, endCursor: 'chk1' }, nodes: [{ __typename: 'CheckRun', name: 'lint', status: 'COMPLETED', conclusion: 'SUCCESS' }] },
+        });
+      }
+      return mkPage({
+        headRefOid: sha,
+        commitOid: sha,
+        reviewThreads: { totalCount: 2, pageInfo: { hasNextPage: true, endCursor: 't1' }, nodes: [{ isResolved: true }] },
+        contexts: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ __typename: 'CheckRun', name: 'lint2', status: 'COMPLETED', conclusion: 'SUCCESS' }] },
+      });
+    },
+  });
+  assert.equal(fpDrift.ok, false, '翻 reviewThreads 页时首页 checks verify 指纹变化必须 fail-closed');
 });

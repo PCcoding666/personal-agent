@@ -1454,7 +1454,7 @@ async def complete_preview(success, reason, message, *, prefer_message, ctx):
 
 def uses_portal_virtual_display(req, device, virtual):
     """True when the run should use Portal's on-device uid 2000 virtual display (pa5) without ADB."""
-    if not virtual or not str(device or '').startswith(('http://', 'https://')):
+    if not virtual or not str(device or '').strip().lower().startswith(('http://', 'https://')):
         return False
     backend = str(req.get('virtualDisplayBackend') or 'auto').strip().lower()
     if backend == 'portal':
