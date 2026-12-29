@@ -7,6 +7,7 @@ import { startWeb } from '../src/web/server.ts';
 import { builtinWorkerPlugin } from '../src/plugins/workers/builtin.ts';
 import { LlmRouter } from '../src/router/router.ts';
 import { buildFastReadOnlyPayload, resolveFastMobileApp, resolveFastPublicLookup } from '../src/web/live-fast-route.ts';
+import { resolveRetryMobileTarget } from '../src/web/lab-retry.ts';
 import { detectRealtimeMobileIntent, formatDegradedAck, formatDegradedResult, formatDegradedFailure } from '../src/router/live-intent.ts';
 import type { MobileRequest } from '../src/mobile/runtime.ts';
 
@@ -676,6 +677,122 @@ test('安全边界：已产生不确定/已发出写操作的失败任务禁止�
     assert.equal(retried.state, 'waiting_user', '写任务重试必须停在审批/等待状态，不可绕过审批直接提交');
     assert.match(String(retried.waitingFor || ''), /^approval:/);
     assert.equal((app.store.getTask(retried.id)!.checkpoint as any).followUpOf, writeTask.id);
+  } finally {
+    await app.control.idle();
+    server.close();
+    await app.close();
+  }
+});
+
+test('PR#126-P2: 跨 App 比价重试不误落单 App 恢复路径而交回完整 Router，单 App 恢复保持正常', async t => {
+  const mobileRuns: MobileRequest[] = [];
+  const routerSeen: string[] = [];
+  const app = await setup({ approval: { auto: true } }, []);
+  app.config.mobile.enabled = true;
+  app.config.mobile.device = 'http://fixture.invalid:8080';
+  app.config.mobile.artifactsDir = join(app.fx.root, 'mobile', 'runs');
+  await app.ctx.use(builtinWorkerPlugin({
+    defaultCwd: '/tmp',
+    handoffDir: '/tmp',
+    mobile: {
+      ...app.config.mobile,
+      run: async (req: MobileRequest) => {
+        mobileRuns.push(req);
+        return {
+          status: 'preview_ready',
+          summary: '跨 App 比价完成',
+          artifactDir: '/fixture',
+          steps: 4,
+          device: 'fixture',
+          model: 'fixture',
+          submitted: false,
+        };
+      },
+    } as any,
+  }));
+  app.ctx.router = new LlmRouter({
+    name: 'fixture',
+    chat: async (_model: string, msgs: Array<{ role: string; content: string }>) => {
+      const user = msgs.at(-1)?.content ?? '';
+      routerSeen.push(user);
+      return JSON.stringify({
+        action: 'new_task',
+        kind: 'mobile_task',
+        title: '对比美团和饿了么麦当劳外卖',
+        args: {
+          scenario: 'generic_mobile',
+          appName: '美团',
+          expectedPackage: 'com.sankuai.meituan',
+          switchAppNames: ['饿了么'],
+          goal: '分别在美团和饿了么对比一份麦当劳外卖价格（只读查询，不下单）',
+        },
+        ack: '已规划跨 App 比价任务（美团 + 饿了么）。',
+      });
+    },
+  }, 'fixture');
+  const server = await startWeb(app, 0, { captureScreen: async () => Buffer.from('screen'), deviceBusy: () => false });
+  const call = async (path: string, data?: unknown) => {
+    const r = await fetch(server.url + path, {
+      method: data !== undefined ? 'POST' : 'GET',
+      headers: { 'content-type': 'application/json' },
+      body: data !== undefined ? JSON.stringify(data) : undefined,
+    });
+    return { status: r.status, body: await r.json() as any };
+  };
+  try {
+    t.mock.method(app.control.health, 'refreshForRetry', async () => {
+      app.control.health.reportPhoneOk();
+      return undefined;
+    });
+    const sid = (await call('/api/lab/sessions', {})).body.id;
+
+    const createFailedLookup = (extId: string, text: string) => {
+      const ev = app.store.insertEvent({
+        source: `lab:${sid}`,
+        externalId: extId,
+        ownerId: app.config.owner.id,
+        senderId: app.config.owner.id,
+        kind: 'dm',
+        text,
+      })!;
+      const task = app.store.createTask(app.config.owner.id, `查询：${text.slice(0, 12)}`, 'public_lookup', 'dm', ev.requestId);
+      app.store.setEventStatus(ev.id, 'delivered', task.id);
+      app.store.enqueueForTask(task.id, ev.id);
+      app.store.updateTask(task.id, { state: 'failed', result: '公开检索失败', checkpoint: { args: { query: text } } });
+      return task;
+    };
+
+    // 1. 多 App 对比与跨平台比价：绝不能被单 App 确定性恢复截胡
+    const compareText = '对比美团和饿了么点一份麦当劳外卖多少钱';
+    const compareTask = createFailedLookup('cross-app-retry-01', compareText);
+    assert.equal(
+      resolveRetryMobileTarget(app, sid, compareTask.id, compareText, { isLlmRouter: true }),
+      undefined,
+      '跨 App 比价不能被拉进单 App 美团恢复路径',
+    );
+    const crossPlatformText = '跨平台比价点一杯瑞幸外卖多少钱';
+    const crossPlatformTask = createFailedLookup('cross-app-retry-02', crossPlatformText);
+    assert.equal(
+      resolveRetryMobileTarget(app, sid, crossPlatformTask.id, crossPlatformText, { isLlmRouter: true }),
+      undefined,
+      '跨平台比价请求应交回完整 Router',
+    );
+
+    // 端到端重试：必须走完整 Router 并保留 switchAppNames=['饿了么']
+    const retryRes = await call(`/api/lab/sessions/${sid}/followup`, { taskId: compareTask.id, path: 'retry' });
+    assert.equal(retryRes.status, 202);
+    await app.control.idle();
+    assert.equal(routerSeen.length, 1, '跨 App 比价重试必须经过完整 Router 规划');
+    assert.equal(mobileRuns.length, 1);
+    assert.deepEqual(mobileRuns[0].switchAppNames, ['饿了么']);
+
+    // 2. 单 App 强实时查询：仍正常命中单 App 确定性恢复
+    const singleText = '饿了么点一份麦当劳外卖多少钱';
+    const singleTask = createFailedLookup('single-app-retry-01', singleText);
+    const singleTarget = resolveRetryMobileTarget(app, sid, singleTask.id, singleText, { isLlmRouter: true });
+    assert.ok(singleTarget, '单 App 外卖查价仍应正常恢复');
+    assert.equal(singleTarget.source, 'reroute_rule');
+    assert.equal(singleTarget.fallback.args.expectedPackage, 'me.ele');
   } finally {
     await app.control.idle();
     server.close();

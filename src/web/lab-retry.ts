@@ -8,8 +8,36 @@ import { FOLLOW_UP_LIMIT } from '../control/follow-ups.ts';
 import { nearbyDecision } from '../mobile/nearby.ts';
 import { SCENARIO_PACKAGE } from '../mobile/runtime.ts';
 import { buildMobileFallbackFromIntent, detectRealtimeMobileIntent } from '../router/live-intent.ts';
-import { resolveFastMobileApp } from './live-fast-route.ts';
+import { FAST_MOBILE_APPS, resolveFastMobileApp } from './live-fast-route.ts';
 import { labTaskOrigin } from './lab-status.ts';
+
+const MULTI_APP_CUE_RE = /(?:跨\s*(?:app|应用|平台)|多\s*(?:app|应用|平台)|(?:两|几|各)[个家]\s*(?:app|应用|平台)|哪个\s*(?:app|应用|平台)|哪家\s*(?:app|平台))/iu;
+const EXTRA_MULTI_APP_RES: ReadonlyArray<RegExp> = [/滴滴/u];
+
+/** 识别提及多个 App 或明确要求跨 App/跨平台比价的指令，避免被单 App 确定性恢复截胡。 */
+export function isMultiAppMobileQuery(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  if (MULTI_APP_CUE_RE.test(trimmed)) return true;
+  let hits = 0;
+  for (const [re] of FAST_MOBILE_APPS) {
+    if (re.test(trimmed)) hits += 1;
+    if (hits > 1) return true;
+  }
+  for (const re of EXTRA_MULTI_APP_RES) {
+    if (re.test(trimmed)) hits += 1;
+    if (hits > 1) return true;
+  }
+  return false;
+}
+
+function hasMultiAppSwitch(fallback: MobileFallback): boolean {
+  const args = fallback.args as Record<string, unknown> | undefined;
+  return Boolean(
+    (Array.isArray(args?.switchAppNames) && args.switchAppNames.length > 0)
+    || (Array.isArray(args?.switchApps) && args.switchApps.length > 0),
+  );
+}
 
 function legacyFallback(app: App, eventId: number, taskId: string, kind: string, instruction: string): MobileFallback | undefined {
   // 旧版没有保存原手机参数。仅对同一事件、同一任务带有自动降级回执的旧卡片重建。
@@ -19,6 +47,7 @@ function legacyFallback(app: App, eventId: number, taskId: string, kind: string,
     .get(eventId, taskId) as { text?: string } | undefined;
   const suffix = kind === 'computer_task' ? '已为你改用云电脑浏览器查询。' : '先为你改用公开网页检索。';
   if (!ack?.text?.startsWith('手机当前不可用（') || !ack.text.endsWith(suffix)) return;
+  if (isMultiAppMobileQuery(instruction)) return;
   const nearby = nearbyDecision(instruction);
   if (nearby?.action === 'new_task' && nearby.kind === 'mobile_task' && nearby.args) {
     return { title: nearby.title, args: nearby.args };
@@ -86,14 +115,15 @@ export function resolveRetryMobileTarget(
   opts: { isLlmRouter: boolean; guestApps?: readonly string[] },
 ): RetryMobileTarget | undefined {
   if (hasManualChannelChoice(app, session, taskId, instruction)) return undefined;
+  const multiApp = isMultiAppMobileQuery(instruction);
   const saved = labMobileFallback(app, session, taskId, instruction);
-  if (saved) return { fallback: saved, source: 'degraded_fallback' };
+  if (saved && (!multiApp || hasMultiAppSwitch(saved))) return { fallback: saved, source: 'degraded_fallback' };
 
   const task = app.store.getTask(taskId);
   if (!task || !['public_lookup', 'computer_task'].includes(task.kind)) return undefined;
 
   const trimmed = instruction.trim();
-  if (!trimmed) return undefined;
+  if (!trimmed || multiApp) return undefined;
 
   let candidate: MobileFallback | undefined;
   const nearby = nearbyDecision(trimmed);

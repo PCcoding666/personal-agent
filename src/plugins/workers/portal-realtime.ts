@@ -14,8 +14,10 @@ import {
   PortalCallError,
   PortalCallHttpClient,
   PortalCallWsClient,
+  confirmPortalHangup,
   resamplePcm16Mono,
   type PortalCallWsEvent,
+  type PortalHangupReceipt,
 } from './portal-call.ts';
 
 export type PortalRealtimeProvider = 'qwen' | 'openai';
@@ -533,6 +535,7 @@ export class PortalRealtimeBridge {
   private recordingPath?: string;
   private transcriptPath?: string;
   private resultPath?: string;
+  private hangupPromise?: Promise<PortalHangupReceipt>;
   private finalizePromise?: Promise<void>;
 
   constructor(opts: PortalRealtimeBridgeOptions) {
@@ -711,7 +714,7 @@ export class PortalRealtimeBridge {
           done(new PortalCallError('ai_model_unavailable', 503, `实时语音模型连接失败：${msg}`));
         } else if (!this.closed) {
           this.addLine('system', `实时语音连接异常：${msg}`);
-          void this.finish('model_error', `实时语音连接中断：${msg}`);
+          void this.hangupAndClose('model_error', `实时语音连接中断：${msg}`);
         }
       });
 
@@ -726,7 +729,7 @@ export class PortalRealtimeBridge {
           ));
         } else if (!this.closed) {
           this.addLine('system', `实时语音模型连接关闭（code=${code}）`);
-          void this.finish('model_closed');
+          void this.hangupAndClose('model_closed');
         }
       });
     });
@@ -754,7 +757,7 @@ export class PortalRealtimeBridge {
     portalWs.onClose((code, reason) => {
       if (!this.closed) {
         this.addLine('system', `Portal 音频连接断开（code=${code}${reason ? `, ${reason}` : ''}）`);
-        void this.finish('portal_ws_closed');
+        void this.hangupAndClose('portal_ws_closed');
       }
     });
 
@@ -792,20 +795,28 @@ export class PortalRealtimeBridge {
     this.maxDurationTimer.unref?.();
   }
 
-  /** 主动挂断并完成录音、转写与摘要落盘（幂等）。 */
-  async hangupAndClose(reason = 'hangup'): Promise<void> {
-    if (this.portalWs?.isConnected) {
-      try {
-        this.portalWs.hangup(this.callId || undefined);
-      } catch { /* ignore */ }
-    }
-    if (this.callId) {
-      // 同时走 HTTP /pa/call/hangup 确认挂断落地，避免紧接着关闭 WS 导致 call.hangup 帧丢在半路
-      try {
-        await this.portalHttp.hangup(this.callId);
-      } catch { /* 若 WS 已率先挂断返回 409 no_active_call，属预期 */ }
-    }
-    await this.finish(reason);
+  /** 主动挂断并完成录音、转写与摘要落盘（幂等），透传手机端真实挂断确认结果。 */
+  async hangupAndClose(reason = 'hangup', error?: string): Promise<PortalHangupReceipt> {
+    if (this.hangupPromise) return this.hangupPromise;
+    this.closed = true;
+    this.hangupPromise = (async () => {
+      let receipt: PortalHangupReceipt = { confirmed: true };
+      if (this.portalWs?.isConnected) {
+        try {
+          this.portalWs.hangup(this.callId || undefined);
+        } catch { /* ignore */ }
+      }
+      if (this.callId && this.endReason !== 'remote_or_local_ended') {
+        // 同时走带超时的 HTTP /pa/call/hangup 确认挂断落地，绝不因 WS 丢帧或 Portal 不可达而误报已挂断或卡死清理
+        receipt = await confirmPortalHangup(this.portalHttp, this.callId, 5_000);
+        if (!receipt.confirmed) {
+          this.log(`Portal 挂断未获手机端确认（callId=${this.callId}）：${receipt.reason ?? '未知原因'}`);
+        }
+      }
+      await this.finish(reason, error);
+      return receipt;
+    })();
+    return this.hangupPromise;
   }
 
   /** 取消预连但尚未拨号时的模型连接。 */
@@ -816,8 +827,9 @@ export class PortalRealtimeBridge {
     this.modelWs = undefined;
   }
 
-  waitUntilFinalized(): Promise<void> {
-    return this.finalizePromise ?? Promise.resolve();
+  async waitUntilFinalized(): Promise<void> {
+    if (this.hangupPromise) await this.hangupPromise;
+    if (this.finalizePromise) await this.finalizePromise;
   }
 
   private buildSessionUpdatePayload(): Record<string, unknown> {
@@ -1491,15 +1503,14 @@ export class PortalRealtimeRegistry {
     }
   }
 
-  async hangup(callId: string, reason = 'cancelled'): Promise<boolean> {
+  async hangup(callId: string, reason = 'cancelled'): Promise<PortalHangupReceipt | undefined> {
     const bridge = this.sessions.get(callId);
-    if (!bridge) return false;
+    if (!bridge) return undefined;
     try {
-      await bridge.hangupAndClose(reason);
+      return await bridge.hangupAndClose(reason);
     } finally {
       this.delete(callId);
     }
-    return true;
   }
 
   async closeAll(reason = 'shutdown'): Promise<void> {

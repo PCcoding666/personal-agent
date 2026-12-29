@@ -7,6 +7,7 @@ import type { Task, WorkerOutcome } from '../../core/types.ts';
 import {
   PortalCallError,
   PortalCallHttpClient,
+  confirmPortalHangup,
   resolvePortalToken,
   type PortalCallStatus,
 } from './portal-call.ts';
@@ -473,7 +474,7 @@ async function pollPortalCall(
   };
 }
 
-/** 取消正在进行的电话任务：立即停掉 Portal 实时语音桥并向手机发起挂断。 */
+/** 取消正在进行的电话任务：立即停掉 Portal 实时语音桥并向手机发起挂断，仅在获手机端确认后才回报已挂断。 */
 export async function cancelPhoneCall(
   _task: Pick<Task, 'id'>,
   cp: PhoneCheckpoint | undefined,
@@ -482,23 +483,61 @@ export async function cancelPhoneCall(
   const backend = resolvePhoneBackend(opts);
   if (backend !== 'portal-call' || !cp?.callId) return undefined;
   const registry = opts.realtimeRegistry ?? defaultPortalRealtimeRegistry;
-  const stoppedBridge = await registry.hangup(cp.callId, 'user_cancelled');
-  const portalUrl = (opts.portalUrl ?? opts.baseUrl).replace(/\/+$/, '');
-  const token = resolvePortalToken(opts);
-  let hungUpHttp = false;
-  if (!stoppedBridge && token) {
-    try {
+  const bridgeReceipt = await registry.hangup(cp.callId, 'user_cancelled');
+  let confirmed = bridgeReceipt?.confirmed ?? false;
+  let reason = bridgeReceipt?.reason;
+  if (!bridgeReceipt) {
+    const portalUrl = (opts.portalUrl ?? opts.baseUrl).replace(/\/+$/, '');
+    const token = resolvePortalToken(opts);
+    if (!token) {
+      reason = '缺少 Portal 鉴权 Token，无法向手机确认挂断';
+    } else {
       const client = new PortalCallHttpClient({ baseUrl: portalUrl, token });
-      await client.hangup(cp.callId);
-      hungUpHttp = true;
-    } catch {
-      /* 通话可能已自然结束 */
+      const httpReceipt = await confirmPortalHangup(client, cp.callId, 5_000);
+      confirmed = httpReceipt.confirmed;
+      reason = httpReceipt.reason;
     }
   }
+  if (confirmed) {
+    return {
+      confirmed: true,
+      note: `已挂断 Portal 通话（${cp.callId}）。`,
+    };
+  }
+  const detail = reason ? `（${reason}）` : '';
   return {
-    confirmed: stoppedBridge || hungUpHttp,
-    note: stoppedBridge || hungUpHttp ? `已挂断 Portal 通话（${cp.callId}）。` : `已尝试停止 Portal 通话（${cp.callId}），请核对手机通话状态。`,
+    confirmed: false,
+    note: `尚未确认手机端挂断（Portal 通话 ${cp.callId}）${detail}，请立刻核对手机通话状态。`,
   };
+}
+
+/** 只读复查已取消的 Portal 通话是否已在手机端结束。 */
+export async function checkPhoneStop(
+  _task: Pick<Task, 'id'>,
+  cp: PhoneCheckpoint | undefined,
+  opts: PhoneOptions,
+): Promise<{ confirmed: boolean; note: string }> {
+  const backend = resolvePhoneBackend(opts);
+  if (backend !== 'portal-call' || !cp?.callId) {
+    return { confirmed: true, note: '没有需要复核的 Portal 通话。' };
+  }
+  const portalUrl = (opts.portalUrl ?? opts.baseUrl).replace(/\/+$/, '');
+  const token = resolvePortalToken(opts);
+  if (!token) {
+    return { confirmed: false, note: `尚未确认手机端挂断（Portal 通话 ${cp.callId}）（缺少 Portal 鉴权 Token）。` };
+  }
+  try {
+    const client = new PortalCallHttpClient({ baseUrl: portalUrl, token });
+    const st = await client.getStatus(5_000);
+    const active = st.activeCall;
+    if (!active || active.callId !== cp.callId || active.state === 'ended') {
+      return { confirmed: true, note: `已确认手机端 Portal 通话已挂断（${cp.callId}）。` };
+    }
+    return { confirmed: false, note: `手机端 Portal 通话（${cp.callId}）仍处于 ${active.state} 状态，请核对手机。` };
+  } catch (err) {
+    const detail = err instanceof PortalCallError ? err.message : `无法连接手机 Portal（${(err as Error)?.message || '未知网络错误'}）`;
+    return { confirmed: false, note: `尚未确认手机端挂断（Portal 通话 ${cp.callId}）（${detail}）。` };
+  }
 }
 
 export async function phoneCall(task: Task, cp: PhoneCheckpoint, answers: string[], tools: WorkerTools, opts: PhoneOptions): Promise<WorkerOutcome> {

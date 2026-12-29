@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import type { Plugin, StopReceipt, WorkerRuntime, WorkerTools } from '../../core/plugin.ts';
 import type { InboundEvent, Task, WorkerOutcome } from '../../core/types.ts';
 import { publicLookupTask, type PublicLookup } from './public-lookup.ts';
-import { cancelPhoneCall, phoneCall, type PhoneOptions } from './phone.ts';
+import { cancelPhoneCall, checkPhoneStop, phoneCall, type PhoneOptions } from './phone.ts';
 import { mobileTask } from './mobile.ts';
 import type { MobileOptions } from '../../mobile/runtime.ts';
 import { cancelComputerTask, checkComputerStop, computerTask, type ComputerWorkerOptions } from './computer.ts';
@@ -102,6 +102,10 @@ export class BuiltinWorker implements WorkerRuntime {
   }
 
   async checkStop(task: Task): Promise<StopReceipt> {
+    if (task.kind === 'phone_call' && this.opts.phone) return checkPhoneStop(task, task.checkpoint as any, this.opts.phone);
+    if (task.kind === 'orchestrate' && (task.checkpoint as any)?.activeTool === 'phone_call' && this.opts.phone) {
+      return checkPhoneStop(task, (task.checkpoint as any)?.subCheckpoint, this.opts.phone);
+    }
     if (!this.opts.computer?.computer.opts.enabled) return {confirmed:false,note:'云电脑未启用，无法确认是否停下。'};
     return checkComputerStop(task, this.opts.computer);
   }

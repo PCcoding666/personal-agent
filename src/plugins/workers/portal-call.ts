@@ -229,7 +229,12 @@ export class PortalCallHttpClient {
     this.timeoutMs = opts.timeoutMs ?? 10_000;
   }
 
-  private async requestJson<T>(method: 'GET' | 'POST', path: string, body?: Record<string, unknown>): Promise<T> {
+  private async requestJson<T>(
+    method: 'GET' | 'POST',
+    path: string,
+    body?: Record<string, unknown>,
+    timeoutMs?: number,
+  ): Promise<T> {
     if (!this.token) {
       throw new PortalCallError('missing_token', 401, 'Portal 缺少 Bearer Token（请配置 phone.portalToken / portalTokenFile 或 MOBILERUN_DEVICE_TOKEN）');
     }
@@ -237,7 +242,7 @@ export class PortalCallHttpClient {
       method,
       headers: { Authorization: `Bearer ${this.token}` },
       body: body !== undefined ? JSON.stringify(body) : undefined,
-      timeoutMs: this.timeoutMs,
+      timeoutMs: timeoutMs ?? this.timeoutMs,
     });
     let parsed: Record<string, unknown> = {};
     try {
@@ -256,8 +261,8 @@ export class PortalCallHttpClient {
     return (parsed.result ?? parsed) as T;
   }
 
-  async getStatus(): Promise<PortalCallStatus> {
-    return this.requestJson<PortalCallStatus>('GET', '/pa/call/status');
+  async getStatus(timeoutMs?: number): Promise<PortalCallStatus> {
+    return this.requestJson<PortalCallStatus>('GET', '/pa/call/status', undefined, timeoutMs);
   }
 
   async place(to: string, silent = true): Promise<PortalCallSnapshot> {
@@ -268,14 +273,40 @@ export class PortalCallHttpClient {
     return this.requestJson<PortalCallSnapshot>('POST', '/pa/call/answer', callId ? { callId } : {});
   }
 
-  async hangup(callId?: string): Promise<PortalCallSnapshot> {
-    return this.requestJson<PortalCallSnapshot>('POST', '/pa/call/hangup', callId ? { callId } : {});
+  async hangup(callId?: string, timeoutMs?: number): Promise<PortalCallSnapshot> {
+    return this.requestJson<PortalCallSnapshot>('POST', '/pa/call/hangup', callId ? { callId } : {}, timeoutMs);
   }
 
   async dtmf(digits: string, callId?: string): Promise<{ callId: string; digits: string; sent: boolean }> {
     const body: Record<string, unknown> = { digits };
     if (callId) body.callId = callId;
     return this.requestJson('POST', '/pa/call/dtmf', body);
+  }
+}
+
+export interface PortalHangupReceipt {
+  confirmed: boolean;
+  reason?: string;
+}
+
+/** 向手机端 Portal 发起带超时的挂断并透传真实确认结果（绝不静默吞错误报已挂断）。 */
+export async function confirmPortalHangup(
+  client: PortalCallHttpClient,
+  callId: string,
+  timeoutMs = 5_000,
+): Promise<PortalHangupReceipt> {
+  try {
+    await client.hangup(callId, timeoutMs);
+    return { confirmed: true };
+  } catch (err) {
+    if (err instanceof PortalCallError) {
+      if (err.code === 'no_active_call') {
+        return { confirmed: true };
+      }
+      return { confirmed: false, reason: err.message };
+    }
+    const msg = (err as Error)?.message || '未知网络错误';
+    return { confirmed: false, reason: `无法连接手机 Portal（${msg}）` };
   }
 }
 

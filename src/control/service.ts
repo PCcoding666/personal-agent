@@ -897,8 +897,9 @@ export class ControlService {
             ? {confirmed:true,note:'云电脑上还没有开始执行，已确保不会再执行。'}
             : await Promise.resolve().then(() => this.ctx.workers.get(this.config.worker.runtime)?.cancel?.(t)).catch(()=>undefined);
           const note = typeof receipt==='string' ? receipt : receipt?.note;
-          const stop = cloud ? this.saveStop(t, typeof receipt==='object' ? receipt :
-            {confirmed:false, note:note || '暂时无法确认停止，云端任务可能仍在运行。'}) : undefined;
+          const stop = cloud
+            ? this.saveStop(t, typeof receipt==='object' ? receipt : {confirmed:false, note:note || '暂时无法确认停止，云端任务可能仍在运行。'})
+            : (receipt && typeof receipt==='object' ? this.saveStop(t, receipt) : undefined);
           const prefix = stop?.state==='stop_pending' ? '已请求停止' : '已取消任务';
           const hint = typeof receipt==='object' && this.messageOrigin(t.id)?.source==='cli' ? receipt.cliHint : undefined;
           const message = hint ? note+hint : note ?? stop?.result;

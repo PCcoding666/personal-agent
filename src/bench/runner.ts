@@ -17,6 +17,7 @@ import {
 
 export interface HygieneCheckContext {
   serial: string | null;
+  usbSerial?: string;
   device: string;
   display: 'virtual' | 'main';
   apiSim: boolean;
@@ -140,8 +141,8 @@ interface FrozenRunConfig {
   profile: BenchProfile | null;
   maxSteps: number;
   dynamicSteps: boolean;
-  liveLookup: boolean;
-  warmWorker: boolean;
+  liveLookup: boolean | null;
+  warmWorker: boolean | null;
   coldStart: boolean | null;
   visionMode: 'always' | 'on_demand' | null;
   virtualDisplayBackend: 'auto' | 'adb' | 'portal' | null;
@@ -195,18 +196,15 @@ export async function defaultCheckHygiene(
   fetchImpl: typeof fetch = fetch,
 ): Promise<HygieneCheckResult> {
   if (ctx.apiSim) return { status: 'unrecorded', reason: 'api_sim_no_device' };
-  if (ctx.display === 'virtual' && ctx.serial) {
-    try {
-      const out = await adb(ctx.serial, ['shell', 'dumpsys display | grep -i scrcpy || true'], 10_000);
-      if (/displayName="scrcpy"|Virtual display[^\n]*scrcpy/i.test(out)) {
-        return { status: 'failed', reason: 'residual_virtual_display' };
-      }
-      return { status: 'passed' };
-    } catch {
-      return { status: 'failed', reason: 'hygiene_probe_failed' };
-    }
-  }
-  if (ctx.display === 'virtual' && !ctx.serial && ctx.device.startsWith('http')) {
+  const isHttpDevice = /^https?:\/\//i.test(ctx.device);
+  const usePortalVd = usesPortalVirtualDisplay({
+    device: ctx.device,
+    virtualDisplay: ctx.display === 'virtual',
+    virtualDisplayBackend: ctx.virtualDisplayBackend,
+    adbSerial: ctx.serial ?? undefined,
+    usbSerial: ctx.usbSerial ?? undefined,
+  });
+  if (ctx.display === 'virtual' && usePortalVd) {
     try {
       const headers: Record<string, string> = {};
       if (ctx.tokenFile && existsSync(ctx.tokenFile)) {
@@ -227,6 +225,20 @@ export async function defaultCheckHygiene(
       return { status: 'failed', reason: 'hygiene_portal_unreachable' };
     }
   }
+  if (ctx.display === 'virtual' && ctx.serial) {
+    try {
+      const out = await adb(ctx.serial, ['shell', 'dumpsys display | grep -i scrcpy || true'], 10_000);
+      if (/displayName="scrcpy"|Virtual display[^\n]*scrcpy/i.test(out)) {
+        return { status: 'failed', reason: 'residual_virtual_display' };
+      }
+      return { status: 'passed' };
+    } catch {
+      return { status: 'failed', reason: 'hygiene_probe_failed' };
+    }
+  }
+  if (ctx.display === 'virtual') {
+    return { status: 'failed', reason: 'hygiene_no_probe_target' };
+  }
   if (ctx.serial) {
     try {
       const out = (await adb(ctx.serial, ['get-state'], 8_000)).trim();
@@ -236,7 +248,7 @@ export async function defaultCheckHygiene(
       return { status: 'failed', reason: 'hygiene_device_offline' };
     }
   }
-  if (ctx.device.startsWith('http')) {
+  if (isHttpDevice) {
     try {
       const res = await fetchImpl(`${ctx.device.replace(/\/$/, '')}/ping`, { signal: AbortSignal.timeout(5_000) });
       if (!res.ok) return { status: 'failed', reason: `hygiene_portal_http_${res.status}` };
@@ -301,8 +313,8 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
     profile,
     maxSteps: effectiveMaxSteps,
     dynamicSteps,
-    liveLookup,
-    warmWorker,
+    liveLookup: apiSim ? null : liveLookup,
+    warmWorker: apiSim ? null : warmWorker,
     coldStart: apiSim ? null : opts.coldStart,
     visionMode,
     virtualDisplayBackend,
@@ -345,9 +357,9 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
       vision: deps.mobile.vision === true,
       visionMode,
       virtualDisplayBackend,
-      warmWorker: apiSim ? null : warmWorker,
-      coldStart: apiSim ? null : opts.coldStart,
-      liveLookup: apiSim ? null : liveLookup,
+      warmWorker: frozen.warmWorker,
+      coldStart: frozen.coldStart,
+      liveLookup: frozen.liveLookup,
       profile,
       dynamicSteps,
       openWrites: opts.openWrites === true,
@@ -454,6 +466,7 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
         ? ({ status: 'unrecorded', reason: 'api_sim_no_device' } as HygieneCheckResult)
         : await (deps.checkHygiene ?? ((hCtx: HygieneCheckContext) => defaultCheckHygiene(hCtx, deps.adb)))({
           serial: adbSerial,
+          usbSerial: deps.mobile.usbSerial,
           device: opts.device,
           display: opts.display,
           apiSim,

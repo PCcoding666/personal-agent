@@ -5,7 +5,7 @@ import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rm
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { inspectSmokePlan, runSmoke } from '../src/verify/smoke.ts';
-import { checkPrReportGate } from '../src/verify/guards.ts';
+import { checkPrReportGate, checkRemotePrGate } from '../src/verify/guards.ts';
 import { DEFAULT_CONFIG } from '../src/core/config.ts';
 import { renderRegressionHtml, verifyHtmlFile, type VisualReportPayload, type VisualStage } from '../src/verify/visual-e2e.ts';
 import { findChrome } from '../src/computer/chrome.ts';
@@ -244,4 +244,108 @@ test('smoke · 真实 CLI 和 runMobile 跑同一题，子进程均成功时仍�
     assert.equal(data.verification.results[0].verdict, ok ? 'passed' : 'failed');
     assert.equal(data.verification.delivery, 'unassessed');
   }
+});
+
+test('pr-gate --pr · 远端审查线程与 CI verify 门禁（有未解决线程 / 0 未解决线程 / gh 失败）', t => {
+  const graphqlPayload = (threads: Array<{ isResolved: boolean }>, checks: Array<Record<string, unknown>>) => JSON.stringify({
+    data: {
+      repository: {
+        pullRequest: {
+          number: 129,
+          headRefOid: 'abc1234567890',
+          reviewThreads: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: threads },
+          commits: {
+            nodes: [{
+              commit: {
+                oid: 'abc1234567890',
+                statusCheckRollup: { contexts: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: checks } },
+              },
+            }],
+          },
+        },
+      },
+    },
+  });
+
+  // 1. 存在未解决审查线程 -> 严格拒绝
+  const unresolved = checkRemotePrGate(project, {
+    pr: 129,
+    repo: 'owner/repo',
+    execGh: () => graphqlPayload(
+      [{ isResolved: true }, { isResolved: false }, { isResolved: false }],
+      [{ __typename: 'CheckRun', name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS' }],
+    ),
+  });
+  assert.equal(unresolved.ok, false);
+  assert.equal(unresolved.unresolvedReviewThreads, 2);
+  assert.match(unresolved.details.join(' '), /2 条未解决审查评论线程/);
+
+  // 2. 0 未解决线程且最新提交 CI verify 通过 -> 放行
+  const clean = checkRemotePrGate(project, {
+    pr: 129,
+    repo: 'owner/repo',
+    execGh: () => graphqlPayload(
+      [{ isResolved: true }],
+      [{ __typename: 'CheckRun', name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS' }],
+    ),
+  });
+  assert.equal(clean.ok, true, clean.details.join(' '));
+  assert.equal(clean.unresolvedReviewThreads, 0);
+  assert.equal(clean.verifyPassed, true);
+
+  // 3. 0 未解决线程但最新提交 CI verify 未通过或缺失 -> 严格拒绝
+  const failedCi = checkRemotePrGate(project, {
+    pr: 129,
+    repo: 'owner/repo',
+    execGh: () => graphqlPayload(
+      [],
+      [{ __typename: 'CheckRun', name: 'verify', status: 'COMPLETED', conclusion: 'FAILURE' }],
+    ),
+  });
+  assert.equal(failedCi.ok, false);
+  assert.equal(failedCi.verifyPassed, false);
+  assert.match(failedCi.details.join(' '), /CI verify 未通过/);
+
+  const missingCi = checkRemotePrGate(project, {
+    pr: 129,
+    repo: 'owner/repo',
+    execGh: () => graphqlPayload([], []),
+  });
+  assert.equal(missingCi.ok, false);
+  assert.match(missingCi.details.join(' '), /未找到 CI verify 检查/);
+
+  // 4. gh 不可用或请求失败 -> 严格 fail-closed 报错并给出明确中文原因
+  const ghMissing = checkRemotePrGate(project, {
+    pr: 129,
+    repo: 'owner/repo',
+    execGh: () => {
+      const err = new Error('spawnSync gh ENOENT') as NodeJS.ErrnoException;
+      err.code = 'ENOENT';
+      throw err;
+    },
+  });
+  assert.equal(ghMissing.ok, false);
+  assert.match(ghMissing.details.join(' '), /未找到 gh CLI/);
+
+  const ghFailed = checkRemotePrGate(project, {
+    pr: 129,
+    repo: 'owner/repo',
+    execGh: () => { throw new Error('HTTP 401: Bad credentials'); },
+  });
+  assert.equal(ghFailed.ok, false);
+  assert.match(ghFailed.details.join(' '), /调用 gh api graphql.*失败/);
+
+  // 5. CLI 入口 `pa verify pr-gate --pr 129 --json`：无 gh 时严格退出非 0
+  const emptyBin = temp(t);
+  const cliNoGh = spawnSync(process.execPath, ['--no-warnings', 'src/main.ts', 'verify', 'pr-gate', '--pr', '129', '--repo', 'owner/repo', '--json'], {
+    cwd: project,
+    encoding: 'utf8',
+    timeout: 10_000,
+    env: { HOME: emptyBin, PATH: `${emptyBin}:/usr/bin:/bin` },
+  });
+  // 若 /usr/bin 下无 gh，则 remote 必为未找到 gh；无论是否安装 gh，在无鉴权空 HOME 下必 fail-closed
+  assert.equal(cliNoGh.status, 1, cliNoGh.stdout + cliNoGh.stderr);
+  const parsedCli = JSON.parse(cliNoGh.stdout);
+  assert.equal(parsedCli.ok, false);
+  assert.equal(parsedCli.remote.ok, false);
 });

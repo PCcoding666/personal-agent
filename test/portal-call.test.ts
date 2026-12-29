@@ -9,7 +9,7 @@ import type { Duplex } from 'node:stream';
 import { setup, dm } from './helpers.ts';
 import { startWeb } from '../src/web/server.ts';
 import { builtinWorkerPlugin } from '../src/plugins/workers/builtin.ts';
-import { applyAnswers, buildPlan, describePlan, resolvePhoneBackend, type PhoneCheckpoint, type PhoneOptions } from '../src/plugins/workers/phone.ts';
+import { applyAnswers, buildPlan, cancelPhoneCall, describePlan, resolvePhoneBackend, type PhoneCheckpoint, type PhoneOptions } from '../src/plugins/workers/phone.ts';
 import { KeywordRouter } from '../src/router/router.ts';
 import {
   Pcm16Framer,
@@ -64,6 +64,9 @@ interface MockPortalCallServer {
     failNextPlaceWithStatus?: number;
     failNextPlaceWithCode?: string;
     dropNextPlaceSocket?: boolean;
+    failHangupWithStatus?: number;
+    failHangupWithCode?: string;
+    ignoreWsHangup?: boolean;
   };
   recordedPlaces: Array<{ to: string; silent: boolean }>;
   recordedDtmf: string[];
@@ -164,6 +167,14 @@ async function startMockPortalCallServer(token = 'portal-test-token-pa5'): Promi
       }
 
       if (req.method === 'POST' && path === '/pa/call/hangup') {
+        if (state.failHangupWithStatus) {
+          sendJson(res, state.failHangupWithStatus, {
+            status: 'error',
+            error: state.failHangupWithCode ?? 'hangup_failed',
+            message: state.failHangupWithCode ?? 'hangup_failed',
+          });
+          return;
+        }
         if (!state.defaultDialer) {
           sendJson(res, 409, { status: 'error', error: 'default_dialer_required', message: 'ROLE_DIALER required' });
           return;
@@ -281,6 +292,7 @@ async function startMockPortalCallServer(token = 'portal-test-token-pa5'): Promi
             recordedClears++;
             sendEvent({ type: 'audio.cleared', count: recordedClears });
           } else if (msg.type === 'call.hangup') {
+            if (state.ignoreWsHangup) continue;
             recordedHangups++;
             const ended = state.activeCall
               ? { ...state.activeCall, state: 'ended' }
@@ -1149,5 +1161,193 @@ test('坑 A：/lab 工作台在 waiting_event 通话期间实时展示计时、�
     await registry.closeAll();
     rmSync(callsDir, { recursive: true, force: true });
     await mock.close();
+  }
+});
+
+test('PR#125-P1-1: 实时语音模型或 Portal 音频 WS 意外断连时主动挂断蜂窝通话且不卡死清理', async () => {
+  const waitFor = async (pred: () => boolean, timeoutMs = 2500) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!pred()) {
+      if (Date.now() > deadline) throw new Error('waitFor timeout');
+      await new Promise((r) => setTimeout(r, 15));
+    }
+  };
+
+  // Case 1: 模型 WebSocket 意外关闭 -> 必须主动发挂断（不把蜂窝通话孤立在线上）并完成收尾
+  const mock1 = await startMockPortalCallServer('portal-model-drop-token');
+  const models1: FakeRealtimeWs[] = [];
+  try {
+    const bridge = new PortalRealtimeBridge({
+      portalUrl: mock1.baseUrl,
+      portalToken: mock1.token,
+      plan: { phone: '10010', callee: '中国联通客服', goal: '查套餐' },
+      realtime: { provider: 'qwen', model: 'qwen3.8-omni-flash-realtime' },
+      maxMinutes: 10,
+      env: { PA_REALTIME_API_KEY: 'test-rt-key', PA_REALTIME_WORKSPACE_ID: 'llm-demo123456' },
+      createModelWs: (url, headers) => {
+        const ws = new FakeRealtimeWs(url, headers);
+        models1.push(ws);
+        return ws;
+      },
+    });
+    await bridge.prepareModel();
+    const placed = await new PortalCallHttpClient({ baseUrl: mock1.baseUrl, token: mock1.token }).place('10010', true);
+    await bridge.attachCall(placed.callId);
+    mock1.emitCallState('active');
+    await waitFor(() => bridge.snapshot().state === 'active');
+
+    models1[0].close(1006, 'upstream_drop');
+    await waitFor(() => mock1.recordedHangups >= 1, 2500);
+    await bridge.waitUntilFinalized();
+    assert.equal(mock1.state.activeCall, null, '模型 WS 意外断连后必须挂断手机蜂窝通话');
+    assert.equal(bridge.isFinished, true);
+  } finally {
+    await mock1.close();
+  }
+
+  // Case 2: Portal 音频 WS 意外断开 -> 必须通过 HTTP 主动发挂断并完成收尾
+  const mock2 = await startMockPortalCallServer('portal-ws-drop-token');
+  try {
+    const bridge = new PortalRealtimeBridge({
+      portalUrl: mock2.baseUrl,
+      portalToken: mock2.token,
+      plan: { phone: '10010', callee: '中国联通客服', goal: '查套餐' },
+      realtime: { provider: 'qwen', model: 'qwen3.8-omni-flash-realtime' },
+      maxMinutes: 10,
+      env: { PA_REALTIME_API_KEY: 'test-rt-key', PA_REALTIME_WORKSPACE_ID: 'llm-demo123456' },
+      createModelWs: (url, headers) => new FakeRealtimeWs(url, headers),
+    });
+    await bridge.prepareModel();
+    const placed = await new PortalCallHttpClient({ baseUrl: mock2.baseUrl, token: mock2.token }).place('10010', true);
+    await bridge.attachCall(placed.callId);
+    mock2.emitCallState('active');
+    await waitFor(() => bridge.snapshot().state === 'active');
+
+    mock2.forceDisconnectWs();
+    await waitFor(() => mock2.recordedHangups >= 1, 2500);
+    await bridge.waitUntilFinalized();
+    assert.equal(mock2.state.activeCall, null, 'Portal WS 断开后必须通过 HTTP 挂断蜂窝通话');
+    assert.equal(bridge.isFinished, true);
+  } finally {
+    await mock2.close();
+  }
+});
+
+test('PR#125-P1-2: Portal 挂断 HTTP 失败或不可达时绝不误报已挂断，成功时返回 confirmed=true', async () => {
+  // Case 1: Portal /pa/call/hangup 返回 HTTP 500 -> cancelPhoneCall 返回 confirmed=false，ControlService 标记 stop_pending
+  const mock = await startMockPortalCallServer('portal-hangup-fail-token');
+  const registry = new PortalRealtimeRegistry();
+  try {
+    const phoneOpts: PhoneOptions = {
+      baseUrl: mock.baseUrl,
+      backend: 'portal-call',
+      portalToken: mock.token,
+      realtimeRegistry: registry,
+      env: { PA_REALTIME_API_KEY: 'test-rt-key', PA_REALTIME_WORKSPACE_ID: 'llm-demo123456' },
+      createRealtimeWs: (url, headers) => new FakeRealtimeWs(url, headers),
+      pollSec: 10,
+      maxMinutes: 10,
+    };
+    const app = await setup({}, [
+      builtinWorkerPlugin({ defaultCwd: '/tmp', handoffDir: '/tmp/pa-handoffs', phone: phoneOpts }),
+    ]);
+    await app.control.ingest(dm('帮我给联通客服 10010 打电话问套餐情况'));
+    await app.control.idle();
+    const card = app.last()!;
+    const task = app.store.activeTasks('me')[0];
+    await app.control.command('me', { type: 'approval', approvalId: card.approvalId!, approve: true, cmdId: 'p1-2-approve' });
+    await app.control.idle();
+    assert.equal(mock.recordedPlaces.length, 1);
+
+    // 模拟手机端挂断接口报错（HTTP 500）且 WS hangup 丢包
+    mock.state.ignoreWsHangup = true;
+    mock.state.failHangupWithStatus = 500;
+    mock.state.failHangupWithCode = 'telephony_hangup_error';
+
+    await app.control.command('me', { type: 'cancel', taskId: task.id, cmdId: 'p1-2-cancel' });
+    await app.control.idle();
+    const cancelledTask = app.store.getTask(task.id)!;
+    assert.equal(cancelledTask.state, 'cancelled');
+    assert.equal(cancelledTask.outcome, 'stop_pending', '挂断未获手机确认时必须记为 stop_pending 而非 stopped');
+    assert.ok(cancelledTask.wakeAt, '未确认挂断时必须保留待停复核唤醒');
+    assert.match(app.last()!.text, /尚未确认|telephony_hangup_error/);
+    assert.doesNotMatch(app.last()!.text, /已挂断 Portal 通话/);
+
+    // 当手机通话实际结束后，checkStop 只读复核才确认 stopped
+    mock.state.activeCall = null;
+    const rechecked = await app.control.checkStop('me', task.id);
+    assert.equal((rechecked as any).state, 'stopped');
+    assert.equal(app.store.getTask(task.id)!.outcome, 'stopped');
+    await app.close();
+  } finally {
+    await registry.closeAll();
+    await mock.close();
+  }
+
+  // Case 2: Portal 完全不可达时（即使 registry 中有 bridge）-> confirmed=false 且带中文原因
+  const mockDown = await startMockPortalCallServer('portal-hangup-down-token');
+  const registryDown = new PortalRealtimeRegistry();
+  try {
+    const bridge = new PortalRealtimeBridge({
+      portalUrl: mockDown.baseUrl,
+      portalToken: mockDown.token,
+      plan: { phone: '10010', callee: '联通', goal: '查套餐' },
+      realtime: { provider: 'qwen', model: 'qwen3.8-omni-flash-realtime' },
+      maxMinutes: 10,
+      env: { PA_REALTIME_API_KEY: 'test-rt-key', PA_REALTIME_WORKSPACE_ID: 'llm-demo123456' },
+      createModelWs: (url, headers) => new FakeRealtimeWs(url, headers),
+    });
+    await bridge.prepareModel();
+    const placed = await new PortalCallHttpClient({ baseUrl: mockDown.baseUrl, token: mockDown.token }).place('10010', true);
+    await bridge.attachCall(placed.callId);
+    registryDown.set(placed.callId, bridge, 'task-down');
+
+    // 先关闭 Portal 服务，模拟网络断连/Portal 不可达
+    await mockDown.close();
+
+    const receipt = await cancelPhoneCall(
+      { id: 'task-down' },
+      { callId: placed.callId },
+      { baseUrl: mockDown.baseUrl, backend: 'portal-call', portalToken: mockDown.token, realtimeRegistry: registryDown, pollSec: 5, maxMinutes: 10 },
+    );
+    assert.ok(receipt);
+    assert.equal(receipt!.confirmed, false, 'Portal 不可达时绝不能返回 confirmed=true');
+    assert.match(receipt!.note, /尚未确认/);
+    assert.match(receipt!.note, /无法连接|ECONNREFUSED|Portal/);
+    assert.doesNotMatch(receipt!.note, /^已挂断/);
+  } finally {
+    await registryDown.closeAll();
+  }
+
+  // Case 3: Portal 正常确认挂断 -> confirmed=true
+  const mockOk = await startMockPortalCallServer('portal-hangup-ok-token');
+  const registryOk = new PortalRealtimeRegistry();
+  try {
+    const bridge = new PortalRealtimeBridge({
+      portalUrl: mockOk.baseUrl,
+      portalToken: mockOk.token,
+      plan: { phone: '10010', callee: '联通', goal: '查套餐' },
+      realtime: { provider: 'qwen', model: 'qwen3.8-omni-flash-realtime' },
+      maxMinutes: 10,
+      env: { PA_REALTIME_API_KEY: 'test-rt-key', PA_REALTIME_WORKSPACE_ID: 'llm-demo123456' },
+      createModelWs: (url, headers) => new FakeRealtimeWs(url, headers),
+    });
+    await bridge.prepareModel();
+    const placed = await new PortalCallHttpClient({ baseUrl: mockOk.baseUrl, token: mockOk.token }).place('10010', true);
+    await bridge.attachCall(placed.callId);
+    registryOk.set(placed.callId, bridge, 'task-ok');
+
+    const receipt = await cancelPhoneCall(
+      { id: 'task-ok' },
+      { callId: placed.callId },
+      { baseUrl: mockOk.baseUrl, backend: 'portal-call', portalToken: mockOk.token, realtimeRegistry: registryOk, pollSec: 5, maxMinutes: 10 },
+    );
+    assert.ok(receipt);
+    assert.equal(receipt!.confirmed, true);
+    assert.match(receipt!.note, /已挂断 Portal 通话/);
+    assert.equal(mockOk.state.activeCall, null);
+  } finally {
+    await registryOk.closeAll();
+    await mockOk.close();
   }
 });

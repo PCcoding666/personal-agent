@@ -674,6 +674,215 @@ export function checkPrReportGate(
   };
 }
 
+export interface RemotePrGateOptions {
+  pr: number;
+  repo?: string;
+  execGh?: (args: string[]) => string;
+}
+
+export interface RemotePrGateResult extends GuardCheckResult {
+  pr: number;
+  unresolvedReviewThreads: number | null;
+  headSha: string | null;
+  verifyPassed: boolean;
+}
+
+const REMOTE_PR_GRAPHQL = `query($owner:String!, $name:String!, $number:Int!, $threadsAfter:String) {
+  repository(owner:$owner, name:$name) {
+    pullRequest(number:$number) {
+      number
+      headRefOid
+      reviewThreads(first:100, after:$threadsAfter) {
+        pageInfo { hasNextPage endCursor }
+        nodes { isResolved }
+      }
+      commits(last:1) {
+        nodes {
+          commit {
+            oid
+            statusCheckRollup {
+              contexts(first:100) {
+                pageInfo { hasNextPage endCursor }
+                nodes {
+                  __typename
+                  ... on CheckRun { name status conclusion }
+                  ... on StatusContext { context state }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}`;
+
+function resolveGitHubRepo(root: string, explicitRepo?: string): { owner: string; name: string } | undefined {
+  if (explicitRepo) {
+    const m = explicitRepo.trim().match(/^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/);
+    return m ? { owner: m[1], name: m[2] } : undefined;
+  }
+  try {
+    const url = execFileSync('git', ['remote', 'get-url', 'origin'], {
+      cwd: root,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+    const m = url.match(/github\.com[:/]([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?$/);
+    return m ? { owner: m[1], name: m[2] } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** 远端 PR 门禁（fail-closed）：通过 gh api graphql 核验未解决审查线程数为 0 且最新提交 CI verify 已通过。 */
+export function checkRemotePrGate(root: string, opts: RemotePrGateOptions): RemotePrGateResult {
+  const fail = (msg: string, extra: Partial<RemotePrGateResult> = {}): RemotePrGateResult => ({
+    name: 'pr-remote-gate',
+    ok: false,
+    details: [msg],
+    pr: opts.pr,
+    unresolvedReviewThreads: null,
+    headSha: null,
+    verifyPassed: false,
+    ...extra,
+  });
+
+  if (!Number.isInteger(opts.pr) || opts.pr <= 0) {
+    return fail(`PR 编号无效：${String(opts.pr)}`);
+  }
+  const repo = resolveGitHubRepo(root, opts.repo);
+  if (!repo) {
+    return fail('无法识别远端 GitHub 仓库（可用 --repo owner/name 显式指定）');
+  }
+
+  const runGh = opts.execGh ?? ((args: string[]) => execFileSync('gh', args, {
+    cwd: root,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: 20_000,
+  }));
+
+  const queryPage = (threadsAfter?: string): any => {
+    const args = [
+      'api', 'graphql',
+      '-F', `owner=${repo.owner}`,
+      '-F', `name=${repo.name}`,
+      '-F', `number=${opts.pr}`,
+      ...(threadsAfter ? ['-F', `threadsAfter=${threadsAfter}`] : []),
+      '-f', `query=${REMOTE_PR_GRAPHQL}`,
+    ];
+    let raw: string;
+    try {
+      raw = runGh(args);
+    } catch (err) {
+      const e = err as NodeJS.ErrnoException & { stderr?: string | Buffer };
+      if (e?.code === 'ENOENT') {
+        throw new Error('未找到 gh CLI，无法校验远端 PR 状态（请先安装并登录 gh）');
+      }
+      const stderr = typeof e?.stderr === 'string' ? e.stderr : Buffer.isBuffer(e?.stderr) ? e.stderr.toString('utf8') : '';
+      const detail = (stderr || e?.message || '未知错误').split('\n').map(s => s.trim()).filter(Boolean)[0] ?? '未知错误';
+      throw new Error(`调用 gh api graphql 查询 PR #${opts.pr} 失败：${detail}`);
+    }
+    let parsed: any;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw new Error(`gh api graphql 返回非合法 JSON，无法校验 PR #${opts.pr}`);
+    }
+    if (Array.isArray(parsed?.errors) && parsed.errors.length > 0) {
+      const msg = parsed.errors.map((e: any) => e?.message ?? String(e)).join('；');
+      throw new Error(`GitHub GraphQL 返回错误（PR #${opts.pr}）：${msg}`);
+    }
+    return parsed?.data?.repository?.pullRequest ?? null;
+  };
+
+  let firstPr: any;
+  let unresolved = 0;
+  try {
+    let cursor: string | undefined;
+    for (let page = 0; page < 20; page++) {
+      const prData = queryPage(cursor);
+      if (!prData) return fail(`远端仓库 ${repo.owner}/${repo.name} 未找到 PR #${opts.pr}`);
+      if (page === 0) firstPr = prData;
+      const nodes: Array<{ isResolved?: unknown }> = Array.isArray(prData.reviewThreads?.nodes) ? prData.reviewThreads.nodes : [];
+      unresolved += nodes.filter(n => n?.isResolved !== true).length;
+      const pageInfo = prData.reviewThreads?.pageInfo;
+      if (!pageInfo?.hasNextPage) {
+        cursor = undefined;
+        break;
+      }
+      if (typeof pageInfo.endCursor !== 'string' || !pageInfo.endCursor) {
+        return fail(`PR #${opts.pr} 审查线程分页游标缺失，拒绝放行`);
+      }
+      cursor = pageInfo.endCursor;
+    }
+    if (cursor) {
+      return fail(`PR #${opts.pr} 审查线程页数超过上限，无法确认全部线程已解决`);
+    }
+  } catch (err) {
+    return fail((err as Error).message);
+  }
+
+  const latestCommit = firstPr.commits?.nodes?.[0]?.commit;
+  const headSha: string | null = typeof latestCommit?.oid === 'string'
+    ? latestCommit.oid
+    : (typeof firstPr.headRefOid === 'string' ? firstPr.headRefOid : null);
+  const shortSha = headSha ? headSha.slice(0, 7) : 'unknown';
+
+  const problems: string[] = [];
+  if (unresolved > 0) {
+    problems.push(`PR #${opts.pr} 仍有 ${unresolved} 条未解决审查评论线程（要求为 0）`);
+  }
+  if (firstPr.headRefOid && latestCommit?.oid && firstPr.headRefOid !== latestCommit.oid) {
+    problems.push(`PR #${opts.pr} 最新提交（${String(firstPr.headRefOid).slice(0, 7)}）与状态检查提交（${shortSha}）不一致`);
+  }
+
+  const contextsObj = latestCommit?.statusCheckRollup?.contexts;
+  const contexts: Array<Record<string, unknown>> = Array.isArray(contextsObj?.nodes) ? contextsObj.nodes : [];
+  const verifyEntries = contexts.filter(c =>
+    (c?.__typename === 'CheckRun' && c.name === 'verify')
+    || (c?.__typename === 'StatusContext' && c.context === 'verify')
+    || (!c?.__typename && (c?.name === 'verify' || c?.context === 'verify')),
+  );
+
+  let verifyPassed = false;
+  if (verifyEntries.length === 0) {
+    if (contextsObj?.pageInfo?.hasNextPage) {
+      problems.push(`PR #${opts.pr} 最新提交（${shortSha}）状态检查超过单页上限且未找到 CI verify 检查`);
+    } else {
+      problems.push(`PR #${opts.pr} 最新提交（${shortSha}）未找到 CI verify 检查`);
+    }
+  } else {
+    const failed = verifyEntries.filter(c => {
+      if (c.__typename === 'StatusContext' || ('context' in c && !('status' in c))) {
+        return c.state !== 'SUCCESS';
+      }
+      return !(c.status === 'COMPLETED' && c.conclusion === 'SUCCESS');
+    });
+    if (failed.length === 0) {
+      verifyPassed = true;
+    } else {
+      const states = failed.map(c =>
+        'state' in c ? `state=${String(c.state)}` : `status=${String(c.status)},conclusion=${String(c.conclusion ?? 'null')}`,
+      ).join('；');
+      problems.push(`PR #${opts.pr} 最新提交（${shortSha}）CI verify 未通过（${states}）`);
+    }
+  }
+
+  return {
+    name: 'pr-remote-gate',
+    ok: problems.length === 0,
+    details: problems.length
+      ? problems
+      : [`PR #${opts.pr} 远端门禁通过：未解决审查线程 0，最新提交（${shortSha}）CI verify 已通过`],
+    pr: opts.pr,
+    unresolvedReviewThreads: unresolved,
+    headSha,
+    verifyPassed,
+  };
+}
+
 /** 第四层：交互式 readline 必须双 isTTY 守卫，避免后台/管道模式触发 SIGTTIN 停进程。 */
 export function checkSigttinReadline(root: string): GuardCheckResult {
   const details: string[] = [];
