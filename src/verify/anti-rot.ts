@@ -19,25 +19,13 @@ const toPosix = (p: string): string => p.split('\\').join('/');
 const readSafe = (abs: string): { ok: true; text: string } | { ok: false; err: string } => { try { return { ok: true, text: readFileSync(abs, 'utf8') }; } catch (e) { return { ok: false, err: (e as Error).message }; } };
 const walkExt = (dir: string, pred: (n: string) => boolean): string[] => existsSync(dir) ? readdirSync(dir, { withFileTypes: true }).flatMap(e => e.isDirectory() ? walkExt(join(dir, e.name), pred) : pred(e.name) ? [join(dir, e.name)] : []).sort() : [];
 function stripHashComment(line: string): string {
-  for (let i = 0, q = ''; i < line.length; i++) {
-    const c = line[i];
-    if (q) { if (c === '\\' && q === '"') { i++; continue; } if (c === q) q = ''; continue; }
-    if (c === "'" || c === '"') { q = c; continue; }
-    if (c === '#' && (i === 0 || /\s/.test(line[i - 1]))) return line.slice(0, i);
-  }
+  for (let i = 0, q = ''; i < line.length; i++) { const c = line[i]; if (q) { if (c === '\\' && q === '"') i++; else if (c === q) q = ''; } else if (c === "'" || c === '"') q = c; else if (c === '#' && (i === 0 || /\s/.test(line[i - 1]))) return line.slice(0, i); }
   return line;
 }
 function splitTop(s: string, sep: string): string[] {
   const out: string[] = []; let cur = '', q = '', d = 0;
-  for (let i = 0; i < s.length; i++) {
-    const c = s[i];
-    if (q) { cur += c; if (c === '\\' && q === '"' && i + 1 < s.length) cur += s[++i]; else if (c === q) q = ''; continue; }
-    if (c === "'" || c === '"') { q = c; cur += c; continue; }
-    if (c === '[' || c === '{') d++; else if (c === ']' || c === '}') d--;
-    if (d === 0 && c === sep) { out.push(cur); cur = ''; } else cur += c;
-  }
-  if (cur.trim()) out.push(cur);
-  return out;
+  for (let i = 0; i < s.length; i++) { const c = s[i]; if (q) { cur += c; if (c === '\\' && q === '"' && i + 1 < s.length) cur += s[++i]; else if (c === q) q = ''; continue; } if (c === "'" || c === '"') { q = c; cur += c; continue; } if (c === '[' || c === '{') d++; else if (c === ']' || c === '}') d--; if (d === 0 && c === sep) { out.push(cur); cur = ''; } else cur += c; }
+  return cur.trim() ? [...out, cur] : out;
 }
 function parseYamlScalar(raw: string): unknown {
   const s = raw.trim();
@@ -46,8 +34,7 @@ function parseYamlScalar(raw: string): unknown {
   if (s.startsWith('[') && s.endsWith(']')) return splitTop(s.slice(1, -1), ',').map(parseYamlScalar);
   if (s.startsWith('{') && s.endsWith('}')) { const o: Record<string, unknown> = {}; for (const p of splitTop(s.slice(1, -1), ',')) { const i = p.indexOf(':'); if (i > 0) o[String(parseYamlScalar(p.slice(0, i)))] = parseYamlScalar(p.slice(i + 1)); } return o; }
   if (s.startsWith("'") && s.endsWith("'")) return s.slice(1, -1).replace(/''/g, "'");
-  if (s.startsWith('"') && s.endsWith('"')) { try { return JSON.parse(s); } catch { return s.slice(1, -1); } }
-  return s;
+  return s.startsWith('"') && s.endsWith('"') ? (() => { try { return JSON.parse(s); } catch { return s.slice(1, -1); } })() : s;
 }
 function parseYamlLite(text: string): Record<string, unknown> | null {
   const ls = text.split('\n').map(stripHashComment).filter(l => l.trim().length > 0), indOf = (s: string) => s.match(/^(\s*)/)?.[1].length ?? 0;
@@ -82,13 +69,10 @@ function parseWorkflowYaml(text: string): Record<string, unknown> | null {
   if (r.status === 0 && r.stdout.trim()) { try { const v = JSON.parse(r.stdout); return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null; } catch { return null; } }
   return (r.error || /ModuleNotFoundError|No module named/.test(r.stderr ?? '')) ? parseYamlLite(text) : null;
 }
-function isBlockingCond(o: Record<string, unknown>): boolean {
-  const ce = o['continue-on-error'], cond = o.if;
-  if (ce !== undefined && ce !== false && ce !== 'false') return false;
-  if (cond === undefined) return true;
-  return typeof cond === 'boolean' ? cond === true : typeof cond === 'string' && SAFE_PR_IF_RE.test(cond.trim().replace(/^\$\{\{\s*|\s*\}\}$/g, '').trim());
-}
-function inspectCiWorkflow(ciText: string): { hasPrTrigger: boolean; cmds: string[] } {
+const isBlockingCond = (o: Record<string, unknown>): boolean => (o['continue-on-error'] === undefined || o['continue-on-error'] === false || o['continue-on-error'] === 'false') && (o.if === undefined ? true : typeof o.if === 'boolean' ? o.if === true : typeof o.if === 'string' && SAFE_PR_IF_RE.test(o.if.trim().replace(/^\$\{\{\s*|\s*\}\}$/g, '').trim()));
+const toEnvMap = (v: unknown): Record<string, string> => v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.entries(v as Record<string, unknown>).map(([k, x]) => [k, x == null ? '' : String(x)])) : {};
+const splitArgs = (s: string): string[] => [...s.matchAll(/'([^']*)'|"([^"]*)"|(\S+)/g)].map(m => m[1] ?? m[2] ?? m[3]);
+function inspectCiWorkflow(ciText: string): { hasPrTrigger: boolean; cmds: Array<{ cmd: string; env: Record<string, string> }> } {
   const doc = parseWorkflowYaml(ciText);
   if (!doc) return { hasPrTrigger: false, cmds: [] };
   const on = doc.on, toArr = (v: unknown): string[] | null => Array.isArray(v) ? v.map(String) : typeof v === 'string' ? [v] : null;
@@ -100,26 +84,40 @@ function inspectCiWorkflow(ciText: string): { hasPrTrigger: boolean; cmds: strin
       const p = pr as Record<string, unknown>, br = toArr(p.branches), brIg = toArr(p['branches-ignore']), ty = toArr(p.types), pa = toArr(p.paths), paIg = toArr(p['paths-ignore']);
       const globMain = (pat: string) => new RegExp(`^${pat.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*\*/g, '.*').replace(/\*/g, '[^/]*').replace(/\?/g, '.')}$`).test('main');
       const coversMain = (xs: string[]) => xs.some(b => !b.startsWith('!') && globMain(b)) && !xs.some(b => b.startsWith('!') && globMain(b.slice(1)));
-      hasPrTrigger = (!br || coversMain(br)) && (!brIg || !coversMain(brIg)) && (!ty || (ty.includes('opened') && ty.includes('synchronize')))
-        && (!pa || pa.some(x => x === '**' || x === '*')) && (!paIg || !paIg.some(x => x === '**' || x === '*' || x === '**/*' || /^(?:src|test|scripts|\.github)\/\*\*/.test(x)));
+      hasPrTrigger = (!br || coversMain(br)) && (!brIg || !coversMain(brIg)) && (!ty || (ty.includes('opened') && ty.includes('synchronize'))) && (!pa || pa.some(x => x === '**' || x === '*')) && (!paIg || !paIg.some(x => x === '**' || x === '*' || x === '**/*' || /^(?:src|test|scripts|\.github)\/\*\*/.test(x)));
     }
   }
   const verify = ((doc.jobs as Record<string, unknown> | undefined)?.verify) as Record<string, unknown> | undefined;
   const hasCustomShell = (o: unknown): boolean => { const run = ((o as { defaults?: { run?: { shell?: unknown } } } | undefined)?.defaults)?.run; return Boolean(run && typeof run === 'object' && run.shell !== undefined && run.shell !== null); };
   if (!verify || typeof verify !== 'object' || !isBlockingCond(verify) || !Array.isArray(verify.steps) || hasCustomShell(doc) || hasCustomShell(verify)) return { hasPrTrigger, cmds: [] };
-  const cmds: string[] = [];
+  const baseEnv = { ...toEnvMap(doc.env), ...toEnvMap(verify.env) }, cmds: Array<{ cmd: string; env: Record<string, string> }> = [];
   for (const step of verify.steps) {
     if (!step || typeof step !== 'object' || !isBlockingCond(step as Record<string, unknown>)) continue;
     const sObj = step as Record<string, unknown>, run = sObj.run;
     if (typeof run !== 'string' || (sObj.shell !== undefined && sObj.shell !== null)) continue;
     const runLines = run.split('\n').map(s => s.trim()).filter(s => s && !s.startsWith('#'));
     if (runLines.length !== 1 || UNVERIFIABLE_SHELL_RE.test(runLines[0])) continue;
-    const c = stripHashComment(runLines[0]).trim().replace(/^(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|"[^"]*"|\S+)\s+)+/, '');
-    if (c) cmds.push(c);
+    const env = { ...baseEnv, ...toEnvMap(sObj.env) }; let c = stripHashComment(runLines[0]).trim();
+    for (let m: RegExpMatchArray | null; (m = c.match(/^([A-Za-z_][A-Za-z0-9_]*)=(?:'([^']*)'|"([^"]*)"|(\S+))\s+/)); ) { env[m[1]] = m[2] ?? m[3] ?? m[4]; c = c.slice(m[0].length); }
+    if (c) cmds.push({ cmd: c, env });
   }
   return { hasPrTrigger, cmds };
 }
-const isPrGateCmd = (c: string): boolean => /^(?:\.\/bin\/)?pa\s+verify\s+pr-gate(?=$|\s)/.test(c) || (() => { const m = c.match(/^node\s+(?:(.+?)\s+)?src\/main\.ts\s+verify\s+pr-gate(?=$|\s)/); return Boolean(m && (!m[1] || m[1].trim().split(/\s+/).every(t => SAFE_NODE_FLAG_RE.test(t)))); })();
+function isPrGateCmd(c: string, env: Record<string, string>): boolean {
+  const ts = splitArgs(c); let i = 0, base = 'origin/main', head = '';
+  if (ts[0] === 'node') { for (i = 1; i < ts.length && ts[i].startsWith('-'); i++) if (!SAFE_NODE_FLAG_RE.test(ts[i])) return false; if (ts[i++] !== 'src/main.ts') return false; } else if (ts[0] === 'pa' || ts[0] === './bin/pa') i = 1; else return false;
+  if (ts[i] !== 'verify' || ts[i + 1] !== 'pr-gate') return false;
+  for (let j = i + 2; j < ts.length; j++) { const t = ts[j]; if (t === '--json' || t === '--no-require-verifier' || t.startsWith('--pr=')) continue; if (t === '--base' || t === '--head' || t === '--pr') { const v = ts[++j]; if (!v) return false; if (t === '--base') base = v; else if (t === '--head') head = v; } else if (t.startsWith('--base=')) base = t.slice(7); else if (t.startsWith('--head=')) head = t.slice(7); else return false; }
+  const res = (v: string) => { const m = v.match(/^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/); return m ? (env[m[1]] ?? v) : v; }, norm = (v: string) => res(v).trim().replace(/^refs\/(?:heads|remotes\/origin)\/|^origin\//, '');
+  if (head) { const h = res(head).trim(); if (!h || (/^\$\{?[A-Za-z_]/.test(h) && !/^\$\{?(?:GITHUB_SHA|GITHUB_HEAD_REF)\}?$/.test(h)) || norm(base) === norm(h)) return false; }
+  return Boolean(norm(base));
+}
+function isMobileTestCmd(c: string): boolean {
+  const ts = splitArgs(c); let hasStart = false;
+  if (ts.length < 4 || !/^python(?:3(?:\.\d+)?)?$/.test(ts[0]) || ts[1] !== '-m' || ts[2] !== 'unittest' || ts[3] !== 'discover') return false;
+  for (let i = 4; i < ts.length; i++) { const t = ts[i], n = ts[i + 1] ?? ''; if (t === '-v' || t === '--verbose') continue; if ((t === '-s' || t === '--start-directory') && n.replace(/\/+$/, '') === 'scripts/mobile') { hasStart = true; i++; } else if ((t === '-p' || t === '--pattern') && /^test_?\*\.py$/.test(n)) i++; else if ((t === '-t' || t === '--top-level-directory') && (n === '.' || n.replace(/\/+$/, '') === 'scripts/mobile')) i++; else return false; }
+  return hasStart;
+}
 
 /** 每日验证防腐只读巡检：校验文档、技能、feature-map、CLI 子命令、测试基线与 CI 门禁零漂移。 */
 export function runAntiRot(root: string, opts: { now?: () => Date } = {}): AntiRotResult {
@@ -166,12 +164,12 @@ export function runAntiRot(root: string, opts: { now?: () => Date } = {}): AntiR
   };
   checkJsonPaths('docs/feature-map.json', v => ((v as { features?: Array<{ entryFiles?: string[]; tests?: string[] }> }).features ?? []).flatMap(f => [...(f.entryFiles ?? []), ...(f.tests ?? [])]));
   if (existsSync(join(root, 'docs/verification-contracts.json'))) checkJsonPaths('docs/verification-contracts.json', v => (Array.isArray(v) ? v : []).flatMap((x: { paths?: string[] }) => x.paths ?? []));
-  const ci = inspectCiWorkflow(texts.get('.github/workflows/ci.yml') ?? ''), hasCmd = (re: RegExp) => ci.cmds.some(c => re.test(c));
+  const ci = inspectCiWorkflow(texts.get('.github/workflows/ci.yml') ?? ''), hasCmd = (re: RegExp) => ci.cmds.some(x => re.test(x.cmd));
   if (!ci.hasPrTrigger) findings.push({ category: 'ci_gate_missing', file: '.github/workflows/ci.yml', ref: 'pull_request', message: 'CI 工作流顶层 on.pull_request 触发条件缺失或未覆盖主分支正常 PR 路径' });
-  const hasVerify = hasCmd(/^npm\s+run\s+verify(?=$|\s)/) || [/^npm\s+run\s+typecheck(?=$|\s)/, /^npm\s+run\s+verify:guards(?=$|\s)/, /^npm\s+run\s+verify:smoke(?=$|\s)/, /^npm\s+run\s+verify:mutations(?=$|\s)/, /^npm\s+test(?=$|\s)/].every(hasCmd);
+  const hasVerify = hasCmd(/^npm\s+run\s+verify$/) || [/^npm\s+run\s+typecheck$/, /^npm\s+run\s+verify:guards$/, /^npm\s+run\s+verify:smoke$/, /^npm\s+run\s+verify:mutations$/, /^npm\s+test$/].every(hasCmd);
   if (!hasVerify) findings.push({ category: 'ci_gate_missing', file: '.github/workflows/ci.yml', ref: 'npm run verify', message: 'CI jobs.verify 有效阻断步骤缺少核心验证门禁（npm run verify 或完整 5 项步骤）' });
-  if (!ci.cmds.some(isPrGateCmd)) findings.push({ category: 'ci_gate_missing', file: '.github/workflows/ci.yml', ref: 'pr-gate', message: 'CI jobs.verify 有效阻断步骤缺少 PR 硬门禁（verify pr-gate）' });
-  if (!hasCmd(/^python[\d.]*\s+-m\s+unittest\b[^\n]*\bscripts\/mobile\b/)) findings.push({ category: 'ci_gate_missing', file: '.github/workflows/ci.yml', ref: 'scripts/mobile', message: 'CI jobs.verify 有效阻断步骤缺少 Python mobile 单测门禁' });
+  if (!ci.cmds.some(x => isPrGateCmd(x.cmd, x.env))) findings.push({ category: 'ci_gate_missing', file: '.github/workflows/ci.yml', ref: 'pr-gate', message: 'CI jobs.verify 有效阻断步骤缺少 PR 硬门禁（verify pr-gate）' });
+  if (!ci.cmds.some(x => isMobileTestCmd(x.cmd))) findings.push({ category: 'ci_gate_missing', file: '.github/workflows/ci.yml', ref: 'scripts/mobile', message: 'CI jobs.verify 有效阻断步骤缺少 Python mobile 单测门禁' });
   const status: AntiRotStatus = findings.length ? 'drift_detected' : 'clean';
   return { name: 'anti-rot', status, ok: status === 'clean', checkedAt, scannedFiles, registeredSubcommands, findings, summary: status === 'clean' ? `每日防腐只读巡检通过：已核查 ${scannedFiles.length} 个契约/文档/CI 文件与 ${registeredSubcommands.length} 个 verify 子命令，零漂移。` : `检测到 ${findings.length} 处验证防腐漂移（涉及 ${[...new Set(findings.map(f => f.file))].join(', ')}）。` };
 }
