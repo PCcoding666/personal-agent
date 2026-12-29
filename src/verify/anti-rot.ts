@@ -12,6 +12,8 @@ const NPM_RUN_RE = /\bnpm\s+run\s+([a-zA-Z0-9:_-]+)/g, MD_LINK_RE = /\[[^\]]*\]\
 const REPO_PATH_RE = /(?:^|[\s`"'(（\[:=])((?:src|scripts|docs|test|bin|config|benchmarks|\.github)\/[A-Za-z0-9_./*<>{}$-]+)/g;
 const SAFE_PR_IF_RE = /^(?:true|success\(\)|always\(\)|(?:success\(\)\s*&&\s*)?github\.event_name\s*==\s*['"]pull_request['"])$/i;
 const SAFE_NODE_FLAG_RE = /^--(?:no-warnings|no-deprecation|enable-source-maps|experimental-[a-z-]+|max-old-space-size=\d+)$/;
+const UNVERIFIABLE_SHELL_RE = /(?:^|[\s;&|])(?:set\s+[^\n]*\+e|set\s+\+o\s+errexit|if|then|elif|else|fi|case|esac|while|until|for|trap)(?=$|[\s;&|])|\|\|/;
+const YAML_KV_RE = /^(?:'([A-Za-z0-9_.-]+)'|"([A-Za-z0-9_.-]+)"|([A-Za-z0-9_.-]+))\s*:\s*(.*)$/;
 const PY_YAML_SCRIPT = 'import json,sys,yaml\ndef n(x,t=False):\n if isinstance(x,dict): return {("on" if t and k is True else str(k)):n(v) for k,v in x.items()}\n return [n(i) for i in x] if isinstance(x,list) else x\nprint(json.dumps(n(yaml.safe_load(sys.stdin.read()),True)))';
 const toPosix = (p: string): string => p.split('\\').join('/');
 const readSafe = (abs: string): { ok: true; text: string } | { ok: false; err: string } => { try { return { ok: true, text: readFileSync(abs, 'utf8') }; } catch (e) { return { ok: false, err: (e as Error).message }; } };
@@ -58,17 +60,18 @@ function parseYamlLite(text: string): Record<string, unknown> | null {
       else if (i + 1 < ls.length && indOf(ls[i + 1]) > li) { const [sub, ni] = blk(i + 1, indOf(ls[i + 1])); o[k] = sub; i = ni - 1; }
       else o[k] = null;
     };
+    const matchKv = (s: string) => { const m = s.match(YAML_KV_RE); return m ? [m[1] ?? m[2] ?? m[3], m[4]] as const : null; };
     if (/^\s*-\s/.test(ls[i])) {
       const arr: unknown[] = [];
       while (i < ls.length && indOf(ls[i]) === base && /^\s*-\s/.test(ls[i])) {
-        const after = ls[i].slice(base + 2), kv = after.match(/^([A-Za-z0-9_.-]+)\s*:\s*(.*)$/);
-        if (kv) { const o: Record<string, unknown> = {}; readVal(o, kv[1], kv[2], base); i++; while (i < ls.length && indOf(ls[i]) > base) { const m = ls[i].trim().match(/^([A-Za-z0-9_.-]+)\s*:\s*(.*)$/); if (!m) break; readVal(o, m[1], m[2], indOf(ls[i])); i++; } arr.push(o); }
+        const after = ls[i].slice(base + 2), kv = matchKv(after);
+        if (kv) { const o: Record<string, unknown> = {}; readVal(o, kv[0], kv[1], base); i++; while (i < ls.length && indOf(ls[i]) > base) { const m = matchKv(ls[i].trim()); if (!m) break; readVal(o, m[0], m[1], indOf(ls[i])); i++; } arr.push(o); }
         else { arr.push(parseYamlScalar(after)); i++; }
       }
       return [arr, i];
     }
     const o: Record<string, unknown> = {};
-    while (i < ls.length && indOf(ls[i]) === base) { const m = ls[i].trim().match(/^([A-Za-z0-9_.-]+)\s*:\s*(.*)$/); if (m) readVal(o, m[1], m[2], base); i++; }
+    while (i < ls.length && indOf(ls[i]) === base) { const m = matchKv(ls[i].trim()); if (m) readVal(o, m[0], m[1], base); i++; }
     return [o, i];
   };
   const [doc] = blk(0, 0);
@@ -108,8 +111,8 @@ function inspectCiWorkflow(ciText: string): { hasPrTrigger: boolean; cmds: strin
     const run = (step as Record<string, unknown>).run;
     if (typeof run !== 'string') continue;
     const runLines = run.split('\n').map(stripHashComment).map(s => s.trim()).filter(Boolean);
+    if (UNVERIFIABLE_SHELL_RE.test(runLines.join('\n'))) continue;
     for (let stopped = false, r = 0; r < runLines.length && !stopped; r++) for (const seg of runLines[r].split(/\s*(?:&&|;)\s*/)) {
-      if (seg.includes('||')) continue;
       const c = seg.trim().replace(/^(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|"[^"]*"|\S+)\s+)+/, '');
       if (!c) continue;
       if (/^(?:exit|return|false)\b/.test(c)) { stopped = true; break; }
