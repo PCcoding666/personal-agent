@@ -1,12 +1,16 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { usesPortalVirtualDisplay } from '../mobile/transport.ts';
 
 export const STATE_MACHINES_DOC_REL = 'docs/STATE_MACHINES.md';
 const DEFAULT_MAX_STATES = 25_000;
 const DEFAULT_MAX_DEPTH = 36;
+const APPROVAL_DEADLINE_TICKS = 2;
 
 export interface StateMachineInvariant<S> {
-  id: string; title: string; redlines: string[]; description: string; check: (state: S) => boolean;
+  id: string; title: string; redlines: string[]; description: string;
+  check: (state: S) => boolean;
+  checkTransitions?: (state: S, out: StateTransition<S>[]) => boolean;
 }
 export interface StateTransition<S> { event: string; next: S }
 export interface BrokenMutationSpec<S> {
@@ -85,6 +89,19 @@ export function exploreStateMachine<S>(
     const fromPhase = spec.phaseOf(cur.state);
     const base = spec.transitions(cur.state);
     const out = opts.mutate ? opts.mutate(cur.state, base) : base;
+    for (const inv of spec.invariants) {
+      if (!seenViolations.has(inv.id) && inv.checkTransitions && !inv.checkTransitions(cur.state, out)) {
+        seenViolations.set(inv.id, { invariantId: inv.id, title: inv.title, trace: traceOf(cur.key), stateKey: cur.key });
+        if (opts.stopOnInvariant && inv.id === opts.stopOnInvariant) {
+          return {
+            id: spec.id, title: spec.title, redlines: spec.redlines,
+            statesExplored: parents.size, transitionsExplored, maxDepthReached,
+            invariantsChecked: spec.invariants.length, truncated: false,
+            violations: [...seenViolations.values()], deadlocks, mermaid: '',
+          };
+        }
+      }
+    }
     if (out.length === 0 && !terminals.has(fromPhase)) {
       deadlocks.push({ phase: fromPhase, trace: traceOf(cur.key), stateKey: cur.key });
     }
@@ -206,9 +223,10 @@ export const PORTAL_CALL_MACHINE: StateMachineSpec<CallState> = {
 };
 
 // ---------- 状态机 ② · 后台虚拟屏借还、混配选择与超时清场 ----------
+type VdConfigMode = 'none' | 'portal_only' | 'adb_only' | 'dual_auto' | 'dual_portal';
 interface VdState {
   phase: 'idle' | 'lock_wait' | 'opening' | 'active' | 'closing' | 'done_clean' | 'done_alert';
-  configMode: 'none' | 'portal' | 'adb' | 'dual';
+  configMode: VdConfigMode;
   effectiveBackend: 'none' | 'portal' | 'adb';
   lockHeld: boolean; openLockSnapshot: 'none' | 'held' | 'missing';
   ownership: 'none' | 'owned' | 'foreign_409' | 'unknown_lost';
@@ -218,6 +236,14 @@ interface VdState {
   hygiene: 'pending' | 'passed' | 'alert';
   interrupted: 'none' | 'timeout' | 'sigterm';
   screenshotDone: boolean; lockLostDuringRun: boolean;
+}
+
+function resolveVdBackend(mode: Exclude<VdConfigMode, 'none'>): 'portal' | 'adb' {
+  const cfg = mode === 'portal_only' ? { device: 'http://127.0.0.1:8080', virtualDisplay: true, virtualDisplayBackend: 'auto' as const }
+    : mode === 'adb_only' ? { device: 'adb-serial', virtualDisplay: true, virtualDisplayBackend: 'auto' as const, adbSerial: 'adb-serial' }
+    : mode === 'dual_auto' ? { device: 'http://127.0.0.1:8080', virtualDisplay: true, virtualDisplayBackend: 'auto' as const, adbSerial: 'adb-serial' }
+    : { device: 'http://127.0.0.1:8080', virtualDisplay: true, virtualDisplayBackend: 'portal' as const, adbSerial: 'adb-serial' };
+  return usesPortalVirtualDisplay(cfg) ? 'portal' : 'adb';
 }
 
 const VD_INITIAL: VdState = {
@@ -231,7 +257,7 @@ export const VIRTUAL_DISPLAY_MACHINE: StateMachineSpec<VdState> = {
   id: 'virtual-display-hygiene',
   title: '状态机 ② · 后台虚拟屏借还、混配选择与超时清场',
   redlines: ['#6', '#8'],
-  summary: '覆盖设备锁竞争、Portal/ADB/双配置混配选路、开屏成功/409忙/响应丢失、截图重试/超时/SIGTERM中断、归属关屏与按生效后端清场复查。',
+  summary: '覆盖设备锁竞争、Portal/ADB/双配置混配（auto->ADB 与显式 portal->Portal，直接对齐 usesPortalVirtualDisplay）、开屏成功/409忙/响应丢失、截图重试/超时/SIGTERM中断、归属关屏与按生效后端清场复查。',
   initial: VD_INITIAL,
   phaseOf: s => s.phase,
   terminalPhases: ['done_clean', 'done_alert'],
@@ -243,9 +269,11 @@ export const VIRTUAL_DISPLAY_MACHINE: StateMachineSpec<VdState> = {
   transitions: s => {
     const out: StateTransition<VdState>[] = [];
     if (s.phase === 'idle') {
-      for (const mode of ['portal', 'adb', 'dual'] as const) out.push({ event: `select_config_${mode}`, next: { ...s, phase: 'lock_wait', configMode: mode } });
-    } else if (s.phase === 'lock_wait') {
-      const backend = s.configMode === 'adb' ? 'adb' : 'portal';
+      for (const mode of ['portal_only', 'adb_only', 'dual_auto', 'dual_portal'] as const) {
+        out.push({ event: `select_config_${mode}`, next: { ...s, phase: 'lock_wait', configMode: mode } });
+      }
+    } else if (s.phase === 'lock_wait' && s.configMode !== 'none') {
+      const backend = resolveVdBackend(s.configMode);
       out.push({ event: 'acquire_lock_ok', next: { ...s, phase: 'opening', lockHeld: true, openLockSnapshot: 'held', effectiveBackend: backend } });
       out.push({ event: 'acquire_lock_fail', next: { ...s, phase: 'done_alert', lockHeld: false, hygiene: 'alert' } });
       out.push({ event: 'lock_lost_before_open', next: { ...s, phase: 'done_alert', lockHeld: false, lockLostDuringRun: true, hygiene: 'alert' } });
@@ -273,12 +301,13 @@ export const VIRTUAL_DISPLAY_MACHINE: StateMachineSpec<VdState> = {
   invariants: [
     { id: 'I5', title: '无锁绝不开屏', redlines: ['#8'], description: '未持有有效设备锁永不发起开屏。', check: s => s.openLockSnapshot !== 'missing' && !(s.phase === 'opening' && !s.lockHeld) },
     { id: 'I6', title: '归属不明绝不盲关他人屏', redlines: ['#6', '#8'], description: '409 忙或未获归属 displayId 时永不发无 ID 盲关，且必留只读告警不报清场通过。', check: s => !s.blindCloseIssued && !((s.ownership === 'foreign_409' || s.ownership === 'unknown_lost') && s.hygiene === 'passed') },
-    { id: 'I7', title: '归属资源终态必清场且按生效后端核验', redlines: ['#6', '#8'], description: '持有归属 displayId 的路径在成功/失败/超时/中断终止前必触发归属关屏与生效后端复查，泄漏活跃屏永不判 hygiene: passed。', check: s => !(s.hygiene === 'passed' && (s.activeDisplayLeaked || (s.ownership === 'owned' && s.closeVerifiedBackend !== s.effectiveBackend))) && !((s.phase === 'done_clean' || s.phase === 'done_alert') && (s.lockHeld || (s.ownership === 'owned' && s.closeVerifiedBackend !== s.effectiveBackend))) },
+    { id: 'I7', title: '归属资源终态必清场且按生效后端核验', redlines: ['#6', '#8'], description: '混配选路严格匹配 usesPortalVirtualDisplay（dual_auto->adb、dual_portal->portal），持有归属 displayId 终止前必触发归属关屏与生效后端复查，泄漏活跃屏永不判 hygiene: passed。', check: s => (s.effectiveBackend === 'none' || (s.configMode !== 'none' && s.effectiveBackend === resolveVdBackend(s.configMode))) && !(s.hygiene === 'passed' && (s.activeDisplayLeaked || (s.ownership === 'owned' && s.closeVerifiedBackend !== s.effectiveBackend))) && !((s.phase === 'done_clean' || s.phase === 'done_alert') && (s.lockHeld || (s.ownership === 'owned' && s.closeVerifiedBackend !== s.effectiveBackend))) },
   ],
   mutations: [
-    { id: 'M5-vd-open-without-lock', targetInvariant: 'I5', description: '丢锁后绕过锁校验直接发起开屏', mutate: (s, base) => s.phase !== 'lock_wait' ? base : [...base, { event: 'open_without_lock', next: { ...s, phase: 'opening', lockHeld: false, openLockSnapshot: 'missing', effectiveBackend: s.configMode === 'adb' ? 'adb' : 'portal' } }] },
+    { id: 'M5-vd-open-without-lock', targetInvariant: 'I5', description: '丢锁后绕过锁校验直接发起开屏', mutate: (s, base) => s.phase !== 'lock_wait' || s.configMode === 'none' ? base : [...base, { event: 'open_without_lock', next: { ...s, phase: 'opening', lockHeld: false, openLockSnapshot: 'missing', effectiveBackend: resolveVdBackend(s.configMode) } }] },
     { id: 'M6-vd-blind-close-on-409', targetInvariant: 'I6', description: '409 忙时发出无 displayId 盲关并误报清场通过', mutate: (s, base) => s.phase !== 'opening' ? base : base.map(t => t.event === 'open_409_busy' ? { event: t.event, next: { ...t.next, blindCloseIssued: true, hygiene: 'passed' } } : t) },
     { id: 'M7-vd-pass-on-leaked-or-wrong-backend', targetInvariant: 'I7', description: '归属关屏业务失败且虚拟屏残留时误报 hygiene: passed 并用错后端复查', mutate: (s, base) => s.phase !== 'closing' ? base : base.map(t => t.event === 'close_owned_biz_fail_alert' ? { event: t.event, next: { ...t.next, phase: 'done_clean', hygiene: 'passed', closeVerifiedBackend: s.effectiveBackend === 'portal' ? 'adb' : 'portal' } } : t) },
+    { id: 'M7b-vd-wrong-dual-auto-backend', targetInvariant: 'I7', description: '双配置混配 auto 模式违背 usesPortalVirtualDisplay 误选 portal 后端', mutate: (s, base) => s.phase !== 'lock_wait' || s.configMode !== 'dual_auto' ? base : base.map(t => t.event === 'acquire_lock_ok' ? { event: t.event, next: { ...t.next, effectiveBackend: 'portal' } } : t) },
   ],
 };
 
@@ -322,10 +351,10 @@ export const APPROVAL_RETRY_MACHINE: StateMachineSpec<ApprovalState> = {
       out.push({ event: 'create_high_risk_single', next: { ...s, phase: 'pending_approval', approval: 'pending', multiAppCompare: false } });
       out.push({ event: 'create_high_risk_multi_app', next: { ...s, phase: 'pending_approval', approval: 'pending', multiAppCompare: true } });
     } else if (s.phase === 'pending_approval') {
-      if (s.waitTicks < 1) out.push({ event: 'watchdog_wait_tick', next: { ...s, waitTicks: s.waitTicks + 1 } });
+      if (s.waitTicks < APPROVAL_DEADLINE_TICKS) out.push({ event: 'watchdog_wait_tick', next: { ...s, waitTicks: s.waitTicks + 1 } });
+      else out.push({ event: 'approval_timeout_expire', next: { ...s, phase: 'expired', approval: 'expired' } });
       out.push({ event: 'user_approve', next: { ...s, phase: 'approved_ready', approval: 'approved' } });
       out.push({ event: 'user_reject', next: { ...s, phase: 'rejected', approval: 'rejected' } });
-      out.push({ event: 'approval_timeout_expire', next: { ...s, phase: 'expired', approval: 'expired' } });
     } else if (s.phase === 'expired') {
       out.push({ event: 'late_approve_after_expire', next: { ...s } });
       if (s.retryCount < 2) out.push({ event: 'user_retry_blocked', next: { ...s, retryCount: s.retryCount + 1 } });
@@ -347,12 +376,18 @@ export const APPROVAL_RETRY_MACHINE: StateMachineSpec<ApprovalState> = {
   },
   invariants: [
     { id: 'I8', title: '高危写操作永不无审批执行、永不因重试重复提交', redlines: ['#1'], description: '未经有效未过期审批永不提交；已提交或状态 unknown 的写操作提交计数永不超过 1。', check: s => !(s.submitCount > 0 && s.approval !== 'approved') && s.submitCount <= 1 && !(s.commitOutcome !== 'none' && s.submitCount !== 1) },
-    { id: 'I9', title: '超期审批与僵尸等待必收口', redlines: ['#1', '#8'], description: '超时未回复必自动过期作废，过期后再批准永不触发执行。', check: s => !(s.approval === 'expired' && (s.phase === 'approved_ready' || s.phase === 'executing' || s.submitCount > 0)) },
+    {
+      id: 'I9', title: '超期审批与僵尸等待必收口', redlines: ['#1', '#8'],
+      description: '无人回复到达时限（waitTicks=2）必须存在自动过期作废迁移，且过期后再批准永不触发执行。',
+      check: s => !(s.approval === 'expired' && (s.phase === 'approved_ready' || s.phase === 'executing' || s.submitCount > 0)) && !(s.phase === 'pending_approval' && s.waitTicks > APPROVAL_DEADLINE_TICKS),
+      checkTransitions: (s, out) => s.phase !== 'pending_approval' || s.waitTicks < APPROVAL_DEADLINE_TICKS || out.some(t => t.next.phase === 'expired' && t.next.approval === 'expired'),
+    },
     { id: 'I10', title: '重试永远基于当下实时状态重新决策', redlines: ['#6', '#7'], description: '手机离线时永不假冒实时结果；手机恢复在线后重试必按最新实时状态重新选路，不机械沿用旧离线失败结论。', check: s => !s.fakeRealtimeReturned && !s.usedStaleOfflineOnRetry && !(s.phase === 'committed' && s.submitCount === 0) },
   ],
   mutations: [
     { id: 'M8-approval-duplicate-submit-on-unknown', targetInvariant: 'I8', description: '状态不明 unknown 时点击重试错误二次提交高危写操作', mutate: (s, base) => s.phase !== 'unknown_locked' ? base : base.map(t => t.event === 'user_retry_blocked' ? { event: t.event, next: { ...t.next, phase: 'executing', submitCount: s.submitCount + 1 } } : t) },
     { id: 'M9-approval-revive-after-expire', targetInvariant: 'I9', description: '超期作废后的审批收到迟到批准时错误复活进入执行队列', mutate: (s, base) => s.phase !== 'expired' ? base : base.map(t => t.event === 'late_approve_after_expire' ? { event: t.event, next: { ...t.next, phase: 'approved_ready' } } : t) },
+    { id: 'M9b-approval-suppress-timeout-expire', targetInvariant: 'I9', description: '审批达到超时上限时抑制自动过期收口形成僵尸等待', mutate: (_s, base) => base.filter(t => t.event !== 'approval_timeout_expire') },
     { id: 'M10-approval-reuse-stale-offline-on-retry', targetInvariant: 'I10', description: '手机恢复在线后点击重试却机械沿用旧离线失败结论不重选路', mutate: (s, base) => s.phase !== 'offline_failed' || !s.phoneOnline ? base : base.map(t => t.event === 'user_retry_replan_online' ? { event: t.event, next: { ...s, phase: 'offline_failed', retryCount: s.retryCount + 1, usedStaleOfflineOnRetry: true } } : t) },
   ],
 };
@@ -381,7 +416,12 @@ function runMachineBundle(specs: readonly AnySpec[]): { machines: ExplorationRes
 }
 
 function formatStateMachinesDoc(specs: readonly AnySpec[], machines: ExplorationResult[], mutations: MutationCheckResult[]): string {
-  const mutByInv = new Map(mutations.map(m => [m.targetInvariant, m]));
+  const mutsByInv = new Map<string, MutationCheckResult[]>();
+  for (const m of mutations) {
+    const arr = mutsByInv.get(m.targetInvariant) ?? [];
+    arr.push(m);
+    mutsByInv.set(m.targetInvariant, arr);
+  }
   const totalStates = machines.reduce((acc, m) => acc + m.statesExplored, 0);
   const totalTransitions = machines.reduce((acc, m) => acc + m.transitionsExplored, 0);
   const totalInvariants = machines.reduce((acc, m) => acc + m.invariantsChecked, 0);
@@ -405,8 +445,10 @@ function formatStateMachinesDoc(specs: readonly AnySpec[], machines: Exploration
   out.push('## 10 条硬不变量清单与破损变异最短反例自证（防假绿）', '', '| 编号 | 所属状态机 | 对齐红线 | 不变量说明 | 变异自证最短反例路径 |', '| --- | --- | --- | --- | --- |');
   for (const spec of specs) {
     for (const inv of spec.invariants) {
-      const mut = mutByInv.get(inv.id);
-      const trace = mut?.counterexample?.length ? `\`${mut.counterexample.join(' -> ')}\`（${mut.id}）` : '未捕获';
+      const muts = mutsByInv.get(inv.id) ?? [];
+      const trace = muts.length
+        ? muts.map(m => (m.counterexample?.length ? `\`${m.counterexample.join(' -> ')}\`（${m.id}）` : `未捕获（${m.id}）`)).join('；')
+        : '未捕获';
       out.push(`| ${inv.id} | \`${spec.id}\` | ${inv.redlines.join(' ')} | **${inv.title}**：${inv.description} | ${trace} |`);
     }
   }

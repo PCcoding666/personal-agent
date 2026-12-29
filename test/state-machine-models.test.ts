@@ -7,7 +7,9 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import {
   ALL_STATE_MACHINES,
+  APPROVAL_RETRY_MACHINE,
   STATE_MACHINES_DOC_REL,
+  VIRTUAL_DISPLAY_MACHINE,
   exploreStateMachine,
   renderStateMachinesDoc,
   verifyAllStateMachines,
@@ -56,9 +58,10 @@ test('三大高危并发状态机确定性穷举：零截断、零违背、探�
 test('反例变异自证（防假绿）：I1–I10 全部 10 条不变量各自注入破损变体均能检出最短反例路径', () => {
   const report = verifyAllStateMachines(REPO_ROOT);
   const expectedInvariants = ['I1', 'I2', 'I3', 'I4', 'I5', 'I6', 'I7', 'I8', 'I9', 'I10'];
-  const caughtInvariants = report.mutations.map(m => m.targetInvariant);
+  const covered = [...new Set(report.mutations.map(m => m.targetInvariant))];
 
-  assert.deepEqual(caughtInvariants, expectedInvariants, '10 条硬不变量须逐条具备破损变异自证');
+  assert.deepEqual(covered, expectedInvariants, '10 条硬不变量须逐条具备破损变异自证');
+  assert.ok(report.mutations.length >= 12, '应覆盖 I1–I10 及混配选路与超时抑制变异');
   for (const mut of report.mutations) {
     assert.equal(mut.caught, true, `变异 ${mut.id} 未被目标不变量 ${mut.targetInvariant} 捕获`);
     assert.ok(mut.counterexample && mut.counterexample.length > 0, `变异 ${mut.id} 缺少最短反例路径`);
@@ -129,7 +132,7 @@ test('CLI 集成：pa verify state-machines --json 输出完整指标且退出�
   assert.equal(parsed.ok, true);
   assert.equal(parsed.docInSync, true);
   assert.equal(parsed.machines.length, 3);
-  assert.equal(parsed.mutations.length, 10);
+  assert.ok(parsed.mutations.length >= 12);
   assert.ok(parsed.mutations.every(m => m.caught));
 
   assert.throws(() => {
@@ -161,4 +164,27 @@ test('结构性死锁检测与截断检测：exploreStateMachine 能抓出非终
   const truncRes = exploreStateMachine(ALL_STATE_MACHINES[0], { maxStates: 5 });
   assert.equal(truncRes.truncated, true);
   assert.equal(truncRes.statesExplored, 5);
+});
+
+test('审查回归 1（I9 强制超期收口）：删除全部 approval_timeout_expire 迁移后 I9 必须立刻检出违背', () => {
+  const res = exploreStateMachine(APPROVAL_RETRY_MACHINE, {
+    mutate: (_s, base) => base.filter(t => t.event !== 'approval_timeout_expire'),
+  });
+  const hit = res.violations.find(v => v.invariantId === 'I9');
+  assert.ok(hit, '即使存在手机在线/离线切换保持活跃，抑制超期迁移也必须被 I9 抓出');
+  assert.ok(hit.trace.length > 0);
+});
+
+test('审查回归 2（I7 混配双结果对齐 usesPortalVirtualDisplay）：覆盖 dual_auto->adb 与 dual_portal->portal，错选即违背 I7', () => {
+  const clean = exploreStateMachine(VIRTUAL_DISPLAY_MACHINE);
+  assert.ok(clean.mermaid.includes('select_config_dual_auto'), '须覆盖 dual_auto 混配路径');
+  assert.ok(clean.mermaid.includes('select_config_dual_portal'), '须覆盖 dual_portal 混配路径');
+  assert.equal(clean.violations.length, 0);
+
+  const wrongDualAuto = exploreStateMachine(VIRTUAL_DISPLAY_MACHINE, {
+    mutate: (s, base) => s.phase !== 'lock_wait' || s.configMode !== 'dual_auto'
+      ? base
+      : base.map(t => t.event === 'acquire_lock_ok' ? { event: t.event, next: { ...t.next, effectiveBackend: 'portal' } } : t),
+  });
+  assert.ok(wrongDualAuto.violations.some(v => v.invariantId === 'I7'), 'dual_auto 错选 portal 必须触发 I7 违背');
 });
