@@ -6,7 +6,7 @@ export type AntiRotCategory = 'blocked_prerequisite' | 'missing_path' | 'invalid
 export interface AntiRotFinding { category: AntiRotCategory; file: string; line?: number; ref?: string; message: string }
 export interface AntiRotResult { name: 'anti-rot'; status: AntiRotStatus; ok: boolean; checkedAt: string; scannedFiles: string[]; registeredSubcommands: string[]; findings: AntiRotFinding[]; summary: string }
 const CORE_FILES = ['package.json', 'src/verify/cli.ts', 'AGENTS.md', 'docs/ACCEPTANCE_CONSTITUTION.md', 'docs/SHIPPING_PLAYBOOK.md', 'docs/feature-map.json', '.github/workflows/ci.yml'] as const;
-const PLAYBOOK_CMDS = new Set(['pr-gate', 'html-check', 'live-gate', 'anti-rot']);
+const PLAYBOOK_CMDS = new Set(['pr-gate', 'html-check', 'live-gate', 'anti-rot', 'trust-metrics', 'audit-ledger']);
 const VERIFY_SUB_RE = /\bsub\s*===\s*['"]([a-z][a-z0-9-]*)['"]/g, PA_VERIFY_RE = /(?:(?:\.\/bin\/)?pa|src\/main\.ts)\s+verify\s+([a-z][a-z0-9-]*)/g;
 const NPM_RUN_RE = /\bnpm\s+run\s+([a-zA-Z0-9:_-]+)/g, MD_LINK_RE = /\[[^\]]*\]\(([^)#?\s]+)(?:[#?][^)\s]*)?\)/g;
 const REPO_PATH_RE = /(?:^|[\s`"'(（\[:=])((?:src|scripts|docs|test|bin|config|benchmarks|\.github)\/[A-Za-z0-9_./*<>{}$-]+)/g;

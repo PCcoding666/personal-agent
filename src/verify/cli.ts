@@ -9,6 +9,8 @@ import { runSmoke } from './smoke.ts';
 import { runAntiRot } from './anti-rot.ts';
 import { parseLiveProbeNames, runLiveGate } from './live-gate.ts';
 import { verifyAllStateMachines } from './state-machines.ts';
+import { AUTO_MERGE_POLICY, classifyPrTier, formatTrustMetricsMarkdown, formatTrustMetricsText, runTrustMetrics } from './trust-metrics.ts';
+import { auditDecisionLedger, formatAuditLedgerMarkdown, formatAuditLedgerText } from './audit-ledger.ts';
 import { captureWorkbenchScenario, renderRegressionHtml, verifyHtmlFile } from './visual-e2e.ts';
 
 function flagValue(args: string[], flag: string): string | undefined {
@@ -41,7 +43,9 @@ export async function verifyCommand(args: string[], config: AppConfig, root = pr
   pa verify visual [--before <dir>] [--after <dir>] [--out <htmlPath>] [--title <标题>]  运行真实无头 Chrome 前后对比视觉回归
   pa verify html-check <htmlPath>                            使用无头 Chrome 检查归档 HTML 是否零破图、零报错
   pa verify live-gate [--probes search,router,redmi] [--timeout-ms 90000] [--json]  运行红线 #10/#11/#12 真实世界只读探活（缺依赖退出 2，失败退出 1）
-  pa verify anti-rot [--json]                                运行每日验证防腐只读巡检，检出文档/技能/CLI/CI 漂移`);
+  pa verify anti-rot [--json]                                运行每日验证防腐只读巡检，检出文档/技能/CLI/CI 漂移
+  pa verify trust-metrics [--days 30] [--repo <owner/name>] [--json|--markdown]  统计近 N 天 4 项信任指标与低危自动合并准入评估
+  pa verify audit-ledger <path-to-tsv> [--json|--markdown]   校验过夜决策账本 TSV 格式与隐私安全并输出晨间 Attention 摘要`);
     return;
   }
 
@@ -98,7 +102,8 @@ export async function verifyCommand(args: string[], config: AppConfig, root = pr
         checkFixRegressionTestGuard(root, { baseRef, headRef: explicitHead, prTitle: extra.prTitle }),
       ];
       const failed = checks.flatMap(c => (c.ok ? [] : c.details));
-      return { name: 'pr-local-gate', ok: failed.length === 0, details: failed.length ? failed : checks.flatMap(c => c.details), checks, size };
+      const tierDetail = size.ok || size.changedFiles.length > 0 ? classifyPrTier(size.changedFiles, size.prodChangedLines, size.prodModules) : null;
+      return { name: 'pr-local-gate', ok: failed.length === 0, details: failed.length ? failed : checks.flatMap(c => c.details), checks, size, mergeTier: tierDetail?.tier ?? null, mergeTierDetail: tierDetail, autoMergePolicy: AUTO_MERGE_POLICY };
     };
     if (!hasPrFlag) {
       if (remoteOnly || wantReq) {
@@ -154,6 +159,8 @@ export async function verifyCommand(args: string[], config: AppConfig, root = pr
         name: 'pr-gate',
         ok: remote.ok,
         details: remote.details,
+        mergeTier: null,
+        autoMergePolicy: AUTO_MERGE_POLICY,
         remote,
       };
       if (asJson) console.log(JSON.stringify(res, null, 2));
@@ -166,6 +173,9 @@ export async function verifyCommand(args: string[], config: AppConfig, root = pr
       name: 'pr-gate',
       ok: local.ok && remote.ok,
       details: [...local.details, ...remote.details],
+      mergeTier: local.mergeTier,
+      mergeTierDetail: local.mergeTierDetail,
+      autoMergePolicy: AUTO_MERGE_POLICY,
       local,
       remote,
     };
@@ -286,6 +296,45 @@ export async function verifyCommand(args: string[], config: AppConfig, root = pr
     const res = runAntiRot(root);
     if (asJson) console.log(JSON.stringify(res, null, 2));
     else { console.log(`${res.ok ? '✓' : '✖'} [anti-rot · ${res.status}] ${res.summary}`); for (const f of res.findings) console.log(`  - ${f.file}${f.line ? `:${f.line}` : ''} [${f.category}] ${f.message}`); }
+    if (!res.ok) process.exitCode = 1; return;
+  }
+
+  if (sub === 'trust-metrics') {
+    const asMd = rest.includes('--markdown');
+    if (asJson && asMd) throw new Error('不能同时传入 --json 与 --markdown');
+    const seen = new Set<string>();
+    for (let i = 0; i < rest.length; i++) {
+      const tok = rest[i], key = tok.startsWith('--days=') ? '--days' : tok.startsWith('--repo=') ? '--repo' : tok;
+      if (tok === '--json' || tok === '--markdown') continue;
+      if ((key === '--days' || key === '--repo') && !seen.has(key)) {
+        seen.add(key);
+        const val = tok === key ? rest[++i] : tok.slice(key.length + 1);
+        if (!val || (tok === key && val.startsWith('--'))) throw new Error(`参数 ${key} 缺少有效取值`);
+        continue;
+      }
+      throw new Error(`无效或重复的 trust-metrics 参数：${tok}`);
+    }
+    const rawDays = hasFlag(rest, '--days') ? (flagValue(rest, '--days') ?? '') : undefined;
+    const days = rawDays !== undefined ? (/^[1-9]\d*$/.test(rawDays) ? Number(rawDays) : NaN) : 30;
+    const res = runTrustMetrics(root, { days, repo: flagValue(rest, '--repo') });
+    if (asJson) console.log(JSON.stringify(res, null, 2));
+    else console.log(asMd ? formatTrustMetricsMarkdown(res) : formatTrustMetricsText(res));
+    if (!res.ok) process.exitCode = 1; return;
+  }
+
+  if (sub === 'audit-ledger') {
+    const asMd = rest.includes('--markdown');
+    if (asJson && asMd) throw new Error('不能同时传入 --json 与 --markdown');
+    const pos: string[] = [];
+    for (const tok of rest) {
+      if (tok === '--json' || tok === '--markdown') continue;
+      if (tok.startsWith('--')) throw new Error(`未知 audit-ledger 参数：${tok}`);
+      pos.push(tok);
+    }
+    if (pos.length !== 1) throw new Error('用法：pa verify audit-ledger <path-to-tsv> [--json|--markdown]');
+    const res = auditDecisionLedger(pos[0]);
+    if (asJson) console.log(JSON.stringify(res, null, 2));
+    else console.log(asMd ? formatAuditLedgerMarkdown(res) : formatAuditLedgerText(res));
     if (!res.ok) process.exitCode = 1; return;
   }
 

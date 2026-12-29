@@ -10,6 +10,7 @@ import {
   type VerifierCommentNode, type VerifierVerdict,
 } from './pr-guards.ts';
 export * from './pr-guards.ts';
+export { AUTO_MERGE_POLICY, classifyPrTier, type MergeTier, type PrTierClassification } from './trust-metrics.ts';
 
 export interface GuardCheckResult {
   name: string;
@@ -741,7 +742,7 @@ const REMOTE_PR_GRAPHQL = `query($owner:String!, $name:String!, $number:Int!, $t
   }
 }`;
 
-function resolveGitHubRepo(root: string, explicitRepo?: string): { owner: string; name: string } | undefined {
+export function resolveGitHubRepo(root: string, explicitRepo?: string): { owner: string; name: string } | undefined {
   if (explicitRepo) {
     const m = explicitRepo.trim().match(/^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/);
     return m ? { owner: m[1], name: m[2] } : undefined;

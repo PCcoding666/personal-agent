@@ -8,7 +8,7 @@ export interface VerifierCommentNode { id?: string; url?: string; body?: string;
 export interface PrNumstatEntry { file: string; additions: number; deletions: number }
 export interface PrSizeGuardResult extends GuardCheckResult {
   prodAdditions: number; prodDeletions: number; prodChangedLines: number;
-  prodModules: string[]; prodFiles: string[]; exempted: boolean;
+  prodModules: string[]; prodFiles: string[]; changedFiles: string[]; exempted: boolean;
 }
 export const MAX_PR_PROD_LINES = 600;
 export const MAX_PR_PROD_MODULES = 3;
@@ -329,16 +329,17 @@ export function checkPrSizeGuard(
         entries.push({ file: toPosix(m[3]), additions: m[1] === '-' ? 0 : Number(m[1]), deletions: m[2] === '-' ? 0 : Number(m[2]) });
       }
     } catch (e) {
-      return { name: 'pr-size-guard', ok: false, details: [`无法统计相对 ${baseRef} 的生产代码变更体积：${(e as Error).message}`], prodAdditions: 0, prodDeletions: 0, prodChangedLines: 0, prodModules: [], prodFiles: [], exempted: false };
+      return { name: 'pr-size-guard', ok: false, details: [`无法统计相对 ${baseRef} 的生产代码变更体积：${(e as Error).message}`], prodAdditions: 0, prodDeletions: 0, prodChangedLines: 0, prodModules: [], prodFiles: [], changedFiles: [], exempted: false };
     }
   }
+  const changedFiles = entries.map(e => toPosix(e.file)).sort();
   const prod = entries.filter(e => isProductionCodeFile(e.file));
   const prodAdditions = prod.reduce((s, e) => s + e.additions, 0); const prodDeletions = prod.reduce((s, e) => s + e.deletions, 0);
   const prodChangedLines = prodAdditions + prodDeletions; const prodFiles = prod.map(e => e.file).sort();
   const prodModules = [...new Set(prodFiles.map(topLevelProdModule))].sort();
   const overLines = prodChangedLines > MAX_PR_PROD_LINES; const overMods = prodModules.length > MAX_PR_PROD_MODULES;
   const labels = opts.labels ?? readCiEventPullRequest()?.labels ?? [];
-  const baseRes = { name: 'pr-size-guard', prodAdditions, prodDeletions, prodChangedLines, prodModules, prodFiles };
+  const baseRes = { name: 'pr-size-guard', prodAdditions, prodDeletions, prodChangedLines, prodModules, prodFiles, changedFiles };
   if ((overLines || overMods) && labels.includes(LARGE_PR_LABEL)) return { ...baseRes, ok: true, exempted: true, details: [`已检测到 ${LARGE_PR_LABEL} 豁免标签，放行生产代码 ${prodChangedLines} 行、${prodModules.length} 个顶层模块`] };
   const errors: string[] = [];
   if (overLines) errors.push(`生产代码改动 ${prodChangedLines} 行（+${prodAdditions}/-${prodDeletions}）超过单 PR 上限 ${MAX_PR_PROD_LINES} 行；请拆成窄 PR 栈或经审批加 ${LARGE_PR_LABEL} 标签`);

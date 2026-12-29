@@ -47,3 +47,12 @@ Verdict: PASS
 
 - **合后真实世界回验（红线 #10/#11/#12）**：涉及核心路由、手机、通话或网页入口的 PR 合并到 `main` 后及升级 8788 生产服务前后，在 `main` 上执行 `./bin/pa verify live-gate --json`；缺真实依赖时诚实返回 `inconclusive`（退出码 `2`），仅全项真调通过才返回 `0`。
 - **每日只读防腐巡检**：定期运行 `./bin/pa verify anti-rot --json` 校验文档、技能、`docs/feature-map.json`、CLI 子命令、测试基线与 CI 门禁零漂移（严格只读，零漂移返回 `0`，检出漂移返回 `1`）。
+
+## 五、三级 PR 合并分级、自动化信任指标与过夜决策账本
+
+- **三级 PR 合并分级（`pa verify pr-gate` 自动输出 `mergeTier` 与 `autoMergePolicy: disabled_until_14d_zero_leak`）**：
+  - `tier3_high_risk`（高危档，永不自动合，强制人工深审）：改动触及 `src/control/`、`src/plugins/workers/phone.ts`、`portal-realtime`、`portal-call`、`weixin`、`private`、`.github/workflows/`、`docs/ACCEPTANCE_CONSTITUTION.md`，或生产代码 `> 600` 行 / 顶层模块 `> 3` 个。
+  - `tier1_low_risk`（低危档，两周零漏网后自动合并候选）：纯文档/纯测试/纯报告，或未触及高危路径且生产代码 `< 200` 行且顶层模块 `<= 1` 个。
+  - `tier2_standard`（中危档，独立验收 + 探活后由主人确认）：其余 `200–600` 行常规功能或性能优化 PR。
+- **自动化信任指标周报**：运行 `./bin/pa verify trust-metrics --days 30 --json`（支持 `--markdown`）只读统计 48 小时返工率、未解决审查线程漏合数、PR 生产代码体积分布与独立验收覆盖率，并按「窗口 `>= 14` 天、合入 `>= 5` PR、零未解决线程、100% 独立验收、48h 返工率 `<= 10%`」输出只读准入建议（绝不自动修改仓库 `allow_auto_merge` 设置）。
+- **过夜决策账本审计**：运行 `./bin/pa verify audit-ledger <path-to-tsv> --markdown`（支持 `--json`）严格校验 TSV 表头、列对齐、单调时间戳、非空理由与证据及零密钥/个人路径泄露，输出 2 分钟晨间 Attention 摘要并置顶异常项。
