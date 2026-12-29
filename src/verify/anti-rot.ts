@@ -167,8 +167,9 @@ export function runAntiRot(root: string, opts: { now?: () => Date } = {}): AntiR
   if (existsSync(join(root, 'docs/verification-contracts.json'))) checkJsonPaths('docs/verification-contracts.json', v => (Array.isArray(v) ? v : []).flatMap((x: { paths?: string[] }) => x.paths ?? []));
   const ci = inspectCiWorkflow(texts.get('.github/workflows/ci.yml') ?? ''), hasCmd = (re: RegExp) => ci.cmds.some(x => re.test(x.cmd));
   if (!ci.hasPrTrigger) findings.push({ category: 'ci_gate_missing', file: '.github/workflows/ci.yml', ref: 'pull_request', message: 'CI 工作流顶层 on.pull_request 触发条件缺失或未覆盖主分支正常 PR 路径' });
-  const hasVerify = hasCmd(/^npm\s+run\s+verify$/) || [/^npm\s+run\s+typecheck$/, /^npm\s+run\s+verify:guards$/, /^npm\s+run\s+verify:smoke$/, /^npm\s+run\s+verify:mutations$/, /^npm\s+test$/].every(hasCmd);
-  if (!hasVerify) findings.push({ category: 'ci_gate_missing', file: '.github/workflows/ci.yml', ref: 'npm run verify', message: 'CI jobs.verify 有效阻断步骤缺少核心验证门禁（npm run verify 或完整 5 项步骤）' });
+  const needSm = regSet.has('state-machines') || 'verify:state-machines' in npmScripts;
+  const hasVerify = hasCmd(/^npm\s+run\s+verify$/) || [/^npm\s+run\s+typecheck$/, /^npm\s+run\s+verify:guards$/, ...(needSm ? [/^(?:npm\s+run\s+verify:state-machines|(?:node(?:\s+--no-(?:warnings|deprecation))*\s+src\/main\.ts|(?:\.\/bin\/)?pa)\s+verify\s+state-machines(?:\s+--json)?)$/] : []), /^npm\s+run\s+verify:smoke$/, /^npm\s+run\s+verify:mutations$/, /^npm\s+test$/].every(hasCmd);
+  if (!hasVerify) findings.push({ category: 'ci_gate_missing', file: '.github/workflows/ci.yml', ref: 'npm run verify', message: `CI jobs.verify 有效阻断步骤缺少核心验证门禁（npm run verify 或完整${needSm ? '含 state-machines 的 6' : ' 5'} 项步骤）` });
   if (!ci.cmds.some(x => isPrGateCmd(x.cmd, x.env))) findings.push({ category: 'ci_gate_missing', file: '.github/workflows/ci.yml', ref: 'pr-gate', message: 'CI jobs.verify 有效阻断步骤缺少 PR 硬门禁（verify pr-gate）' });
   if (!ci.cmds.some(x => isMobileTestCmd(x.cmd))) findings.push({ category: 'ci_gate_missing', file: '.github/workflows/ci.yml', ref: 'scripts/mobile', message: 'CI jobs.verify 有效阻断步骤缺少 Python mobile 单测门禁' });
   const status: AntiRotStatus = findings.length ? 'drift_detected' : 'clean';
