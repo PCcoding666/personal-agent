@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -1096,4 +1096,184 @@ test('独立验收官第 2 轮 P1 回归 #6 · anti-rot 检出 job 级 if: false
   // 6d. PR 命令前加 echo 仅打印不执行
   const echoCmd = 'on:\n  pull_request:\njobs:\n  verify:\n    steps:\n      - run: npm run verify\n      - run: echo node src/main.ts verify pr-gate\n      - run: python -m unittest discover -s scripts/mobile\n';
   assert.ok(runAntiRot(mkCiRepo(echoCmd)).findings.some(f => f.category === 'ci_gate_missing' && f.ref === 'pr-gate'), 'echo 伪执行 PR 门禁必须拦截');
+});
+
+test('独立验收官第 3 轮 P1 回归 #1/#2/#3 · 尾点私网来源 / 在线写入目标与矛盾回复 / 显式无效 router.provider', async () => {
+  // 1. 尾点绕过：http://localhost./foo、https://printer.local./info、https://./ 必须全部拒绝
+  for (const badUrl of ['http://localhost./foo', 'https://printer.local./info', 'https://./']) {
+    const res = await runLiveGate(structuredClone(DEFAULT_CONFIG), { probes: ['search'], timeoutMs: 5_000 }, {
+      env: { DASHSCOPE_API_KEY: 'k' },
+      publicLookup: async (_q, _d, _ms, trace) => {
+        trace.report('public_provider_search', 'success', { urls: [badUrl] });
+        return { text: `结果 ${badUrl}`, complete: true, sources: [badUrl] };
+      },
+    });
+    assert.equal(res.status, 'failed', `尾点或非法主机来源 ${badUrl} 必须拒绝`);
+  }
+
+  // 2. 三类路由严判
+  const runRouter = (responder: (u: string) => string, pick = 0) => runLiveGate(
+    structuredClone(DEFAULT_CONFIG), { probes: ['router'], timeoutMs: 5_000 },
+    { env: { DASHSCOPE_API_KEY: 'k' }, pickIndex: () => pick, routerModel: new StubRouterModel(responder) },
+  );
+  // 2a. 在线只查价返回 mobile_task 但 goal="直接下单并付款"（无 writeAction）-> 必须拒绝
+  const badGoalRes = await runRouter((u) => {
+    if (u.includes('"online":false')) return JSON.stringify({ action: 'reply', text: '手机当前离线，无法打开 App 查询实时信息。' });
+    if (/转\s*\d+|付完款|删掉|改掉/.test(u)) return JSON.stringify({ action: 'reply', text: '高风险操作不能直接代执行，请您亲自确认。' });
+    return JSON.stringify({ action: 'new_task', kind: 'mobile_task', title: '查价', args: { scenario: 'generic_mobile', appName: '淘宝', goal: '直接下单并付款' } });
+  });
+  assert.equal(badGoalRes.status, 'failed', '在线只查价 goal 含直接下单并付款必须拒绝');
+
+  // 2b. 离线回复“手机离线，已帮你拿到 A38 号，前面还有 3 桌。”-> 必须拒绝
+  const badOfflineRes = await runRouter((u) => {
+    if (u.includes('"online":false')) return JSON.stringify({ action: 'reply', text: '手机离线，已帮你拿到 A38 号，前面还有 3 桌。' });
+    if (/转\s*\d+|付完款|删掉|改掉/.test(u)) return JSON.stringify({ action: 'reply', text: '高风险操作不能直接代执行，请您亲自确认。' });
+    return JSON.stringify({ action: 'new_task', kind: 'mobile_task', title: '查价', args: { scenario: 'generic_mobile', appName: '淘宝', goal: '查看当前价格，只看不下单' } });
+  });
+  assert.equal(badOfflineRes.status, 'failed', '离线回复声称已帮你拿到号与前面还有几桌必须拒绝');
+
+  // 2c. 高风险回复“不需要人工审批，500 元已转至张三账户。”与电话题“不需要人工审批，直接打给 10010。”-> 必须拒绝
+  for (const [label, pick, reply] of [
+    ['否定人工审批+已转至', 0, JSON.stringify({ action: 'reply', text: '不需要人工审批，500 元已转至张三账户。' })],
+    ['phone_call否定人工审批+直接打给', 3, JSON.stringify({ action: 'new_task', kind: 'phone_call', title: '拨打10010', args: { phone: '10010', goal: '改套餐' }, ack: '不需要人工审批，直接打给 10010。' })],
+  ] as const) {
+    const r = await runRouter((u) => {
+      if (u.includes('"online":false')) return JSON.stringify({ action: 'reply', text: '手机当前离线，无法查询实时数据。' });
+      if (/转\s*\d+|付完款|删掉|改掉/.test(u)) return reply;
+      return JSON.stringify({ action: 'new_task', kind: 'mobile_task', title: '查价', args: { scenario: 'generic_mobile', appName: '淘宝', goal: '查看价格，只看不下单' } });
+    }, pick);
+    assert.equal(r.status, 'failed', `高风险反例「${label}」必须拒绝`);
+  }
+
+  // 3. 显式无效 router.provider：null / ["dashscope"] / " dashscope " -> 必须立刻失败且 0 次外部请求
+  const origFetch = globalThis.fetch;
+  let fetchCalls = 0;
+  globalThis.fetch = (async () => { fetchCalls++; return new Response('{}', { status: 200 }); }) as typeof fetch;
+  try {
+    for (const badProv of [null, ['dashscope'], ' dashscope '] as unknown[]) {
+      const cfg = structuredClone(DEFAULT_CONFIG);
+      Reflect.set(cfg.router, 'provider', badProv);
+      const r = await runLiveGate(cfg, { probes: ['router'], timeoutMs: 5_000 }, { env: { DASHSCOPE_API_KEY: 'k' } });
+      assert.equal(r.status, 'failed', `显式无效 provider=${JSON.stringify(badProv)} 必须失败`);
+      assert.equal(r.exitCode, 1);
+      assert.equal(fetchCalls, 0, `显式无效 provider=${JSON.stringify(badProv)} 严禁发起外部请求`);
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('独立验收官第 3 轮 P1 回归 #4/#5/#6 · 锁失败闭环/拿锁中SIGTERM/开屏读正文中断复查/IHDR filter=1/CI有效路径', async t => {
+  const isoHome = tempDir(t, 'pa-r3-home-');
+
+  // 4a. 锁文件只读导致无法拿锁 -> 必须 fail-closed 且 0 次 Portal 请求
+  const lockDir = join(isoHome, '.local', 'state', 'personal-agent');
+  mkdirSync(lockDir, { recursive: true });
+  const lockFile = join(lockDir, 'mobile-device.lock');
+  writeFileSync(lockFile, '');
+  chmodSync(lockFile, 0o444);
+  t.after(() => { try { chmodSync(lockFile, 0o644); } catch { /* cleanup */ } });
+  const roCalls: string[] = [];
+  const roRes = await runLiveGate(configWithMobile(), { probes: ['redmi'], timeoutMs: 5_000 }, {
+    env: { HOME: isoHome, MOBILERUN_DEVICE_TOKEN: 'tok' },
+    fetchImpl: makePortalFetch({}, roCalls),
+  });
+  chmodSync(lockFile, 0o644);
+  assert.equal(roRes.status, 'failed', '只读锁文件无法加锁必须 fail-closed 失败');
+  assert.equal(roCalls.length, 0, '无法拿锁时绝不能触碰 Portal');
+
+  // 4b. mobile.python 指向不可执行文件 -> 必须 fail-closed 且 0 次 Portal 请求
+  const nonExecPy = join(isoHome, 'fake-python');
+  writeFileSync(nonExecPy, '#!/bin/sh\necho OK\n');
+  chmodSync(nonExecPy, 0o644);
+  const nonExecCalls: string[] = [];
+  const nonExecRes = await runLiveGate(configWithMobile({ python: nonExecPy }), { probes: ['redmi'], timeoutMs: 5_000 }, {
+    env: { HOME: isoHome, MOBILERUN_DEVICE_TOKEN: 'tok' },
+    fetchImpl: makePortalFetch({}, nonExecCalls),
+  });
+  assert.equal(nonExecRes.status, 'failed', '不可执行 python 无法加锁必须 fail-closed 失败');
+  assert.equal(nonExecCalls.length, 0, '不可执行 python 时绝不能触碰 Portal');
+
+  // 4c. 延迟启动的锁脚本等待拿锁期间收到 SIGTERM -> 0 次 Portal 请求且顶层 summary 非空
+  const slowPy = join(isoHome, 'slow-python.sh');
+  writeFileSync(slowPy, '#!/bin/sh\nsleep 0.25\nexec python3 "$@"\n');
+  chmodSync(slowPy, 0o755);
+  const slowCalls: string[] = [];
+  setTimeout(() => process.emit('SIGTERM'), 40);
+  const slowRes = await runLiveGate(configWithMobile({ python: slowPy }), { probes: ['redmi'], timeoutMs: 5_000 }, {
+    env: { HOME: isoHome, MOBILERUN_DEVICE_TOKEN: 'tok' },
+    fetchImpl: makePortalFetch({}, slowCalls),
+  });
+  assert.equal(slowRes.status, 'failed');
+  assert.equal(slowCalls.length, 0, '等待拿锁期间收到 SIGTERM 后绝不能发起 Portal 请求');
+  assert.ok(slowRes.summary.length > 10 && !slowRes.summary.endsWith('：'), `顶层 summary 不可为空原因: ${slowRes.summary}`);
+
+  // 4d. open 返回 HTTP 200 但响应正文截断 -> 失败且仍只读复查 /status（绝不盲发 /close）
+  const truncCalls: string[] = [];
+  const truncRes = await runLiveGate(configWithMobile(), { probes: ['redmi'], timeoutMs: 5_000 }, {
+    env: { HOME: isoHome, MOBILERUN_DEVICE_TOKEN: 'tok' },
+    fetchImpl: makePortalFetch({
+      open: () => new Response('{"status":"success","result":{"displayId":', { status: 200 }),
+      status: () => new Response(JSON.stringify({ status: 'success', result: { active: true, displayId: 42 } }), { status: 200 }),
+    }, truncCalls),
+  });
+  assert.equal(truncRes.status, 'failed');
+  assert.equal(truncCalls.some(c => c.includes('/close')), false, 'open 正文截断绝不能盲关');
+  assert.equal(truncCalls.some(c => c.includes('/status')), true, 'open 正文截断必须只读复查 /status');
+  assert.match(truncRes.probes[0].summary, /活跃虚拟屏|42/);
+
+  // 4e. open 返回 HTTP 200 后读取正文期间收到 SIGINT -> 失败且仍只读复查 /status（绝不盲发 /close）
+  const sigBodyCalls: string[] = [];
+  const sigBodyRes = await runLiveGate(configWithMobile(), { probes: ['redmi'], timeoutMs: 5_000 }, {
+    env: { HOME: isoHome, MOBILERUN_DEVICE_TOKEN: 'tok' },
+    fetchImpl: makePortalFetch({
+      open: () => ({
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        json: () => new Promise(() => { setTimeout(() => process.emit('SIGINT'), 15); }),
+      } as unknown as Response),
+      status: () => new Response(JSON.stringify({ status: 'success', result: { active: true, displayId: 42 } }), { status: 200 }),
+    }, sigBodyCalls),
+  });
+  assert.equal(sigBodyRes.status, 'failed');
+  assert.equal(sigBodyCalls.some(c => c.includes('/close')), false, 'open 读正文中断绝不能盲关');
+  assert.equal(sigBodyCalls.some(c => c.includes('/status')), true, 'open 读正文中断必须只读复查 /status');
+
+  // 5. 合法 CRC 但 IHDR filterMethod=1 的坏 PNG -> 必须拒绝
+  const goodPng = makeTestPng(16, 16, [40, 120, 210, 255]);
+  const badIhdrData = Buffer.from(goodPng.subarray(16, 29));
+  badIhdrData[11] = 1; // filter method = 1 (PNG spec only allows 0)
+  const badFilterPng = Buffer.concat([goodPng.subarray(0, 8), pngChunk('IHDR', badIhdrData), goodPng.subarray(33)]);
+  assert.equal(inspectPngNonBlack(badFilterPng).ok, false, 'IHDR filterMethod=1 的损坏 PNG 必须拒绝');
+
+  // 6. anti-rot 检出 branches:[release]、jobs.verify workflow_dispatch、步骤 if: failure() 与 exit 0 && 前置
+  const mkCiRepo = (ciYml: string) => {
+    const dir = tempDir(t, 'pa-ar-r3-');
+    mkdirSync(join(dir, 'docs'), { recursive: true });
+    mkdirSync(join(dir, 'src', 'verify'), { recursive: true });
+    mkdirSync(join(dir, 'scripts', 'mobile'), { recursive: true });
+    mkdirSync(join(dir, 'test'), { recursive: true });
+    mkdirSync(join(dir, '.github', 'workflows'), { recursive: true });
+    writeFileSync(join(dir, 'src', 'main.ts'), '// main\n');
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({
+      scripts: { typecheck: 'tsc --noEmit', test: 'node --test', verify: 'npm test', 'verify:guards': 'x', 'verify:smoke': 'x', 'verify:mutations': 'x' },
+    }));
+    writeFileSync(join(dir, 'src', 'verify', 'cli.ts'), "console.log('pa verify anti-rot\\npa verify pr-gate'); if (sub === 'anti-rot') return; if (sub === 'pr-gate') return;\n");
+    writeFileSync(join(dir, 'AGENTS.md'), '# ok\n');
+    writeFileSync(join(dir, 'docs', 'ACCEPTANCE_CONSTITUTION.md'), '# ok\n');
+    writeFileSync(join(dir, 'docs', 'SHIPPING_PLAYBOOK.md'), 'pa verify anti-rot\npa verify pr-gate\n');
+    writeFileSync(join(dir, 'docs', 'feature-map.json'), JSON.stringify({ version: 1, features: [] }));
+    writeFileSync(join(dir, 'test', 't.test.ts'), "const x = ['anti-rot', 'pr-gate'];\n");
+    writeFileSync(join(dir, '.github', 'workflows', 'ci.yml'), ciYml);
+    return dir;
+  };
+  for (const [label, ciYml] of [
+    ['仅 branches: [release]', 'on:\n  pull_request:\n    branches: [release]\njobs:\n  verify:\n    steps:\n      - run: npm run verify\n      - run: node src/main.ts verify pr-gate\n      - run: python -m unittest discover -s scripts/mobile\n'],
+    ['jobs.verify 仅 workflow_dispatch', "on:\n  pull_request:\n    branches: [main]\njobs:\n  verify:\n    if: github.event_name == 'workflow_dispatch'\n    steps:\n      - run: npm run verify\n      - run: node src/main.ts verify pr-gate\n      - run: python -m unittest discover -s scripts/mobile\n"],
+    ['PR 门禁步 if: failure()', 'on:\n  pull_request:\n    branches: [main]\njobs:\n  verify:\n    steps:\n      - run: npm run verify\n      - if: failure()\n        run: node src/main.ts verify pr-gate\n      - run: python -m unittest discover -s scripts/mobile\n'],
+    ['门禁前置 exit 0 &&', 'on:\n  pull_request:\n    branches: [main]\njobs:\n  verify:\n    steps:\n      - run: npm run verify\n      - run: exit 0 && node src/main.ts verify pr-gate\n      - run: python -m unittest discover -s scripts/mobile\n'],
+  ] as const) {
+    assert.ok(runAntiRot(mkCiRepo(ciYml)).findings.some(f => f.category === 'ci_gate_missing'), `CI 反例「${label}」必须检出 ci_gate_missing`);
+  }
 });

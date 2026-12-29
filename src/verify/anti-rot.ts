@@ -1,34 +1,24 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
-
 export type AntiRotStatus = 'clean' | 'drift_detected' | 'blocked';
 export type AntiRotCategory = 'blocked_prerequisite' | 'missing_path' | 'invalid_subcommand' | 'invalid_npm_script' | 'cli_doc_drift' | 'cli_test_drift' | 'ci_gate_missing' | 'feature_map_drift';
 export interface AntiRotFinding { category: AntiRotCategory; file: string; line?: number; ref?: string; message: string }
 export interface AntiRotResult { name: 'anti-rot'; status: AntiRotStatus; ok: boolean; checkedAt: string; scannedFiles: string[]; registeredSubcommands: string[]; findings: AntiRotFinding[]; summary: string }
-
 const CORE_FILES = ['package.json', 'src/verify/cli.ts', 'AGENTS.md', 'docs/ACCEPTANCE_CONSTITUTION.md', 'docs/SHIPPING_PLAYBOOK.md', 'docs/feature-map.json', '.github/workflows/ci.yml'] as const;
 const PLAYBOOK_CMDS = new Set(['pr-gate', 'html-check', 'live-gate', 'anti-rot']);
 const VERIFY_SUB_RE = /\bsub\s*===\s*['"]([a-z][a-z0-9-]*)['"]/g, PA_VERIFY_RE = /(?:(?:\.\/bin\/)?pa|src\/main\.ts)\s+verify\s+([a-z][a-z0-9-]*)/g;
 const NPM_RUN_RE = /\bnpm\s+run\s+([a-zA-Z0-9:_-]+)/g, MD_LINK_RE = /\[[^\]]*\]\(([^)#?\s]+)(?:[#?][^)\s]*)?\)/g;
 const REPO_PATH_RE = /(?:^|[\s`"'(（\[:=])((?:src|scripts|docs|test|bin|config|benchmarks|\.github)\/[A-Za-z0-9_./*<>{}$-]+)/g;
-const FALSE_IF_RE = /^\s*(?:-\s+)?if\s*:\s*['"]?(?:\$\{\{\s*)?false(?:\s*\}\})?['"]?\s*$/i;
-const CONT_ERR_RE = /^\s*(?:-\s+)?continue-on-error\s*:\s*['"]?(?:\$\{\{\s*)?true(?:\s*\}\})?['"]?\s*$/i;
-const NO_PR_IF_RE = /github\.event_name\s*==\s*['"]push['"]|github\.event_name\s*!=\s*['"]pull_request['"]/i;
+const CONT_ERR_LINE_RE = /^\s*(?:-\s+)?continue-on-error\s*:\s*(.*)$/i, IF_LINE_RE = /^\s*(?:-\s+)?if\s*:\s*(.*)$/i;
+const SAFE_PR_IF_RE = /^(?:true|success\(\)|always\(\)|(?:success\(\)\s*&&\s*)?github\.event_name\s*==\s*['"]pull_request['"])$/i;
 const toPosix = (p: string): string => p.split('\\').join('/');
-
+const readSafe = (abs: string): { ok: true; text: string } | { ok: false; err: string } => { try { return { ok: true, text: readFileSync(abs, 'utf8') }; } catch (e) { return { ok: false, err: (e as Error).message }; } };
 function walkExt(dir: string, pred: (name: string) => boolean): string[] {
   if (!existsSync(dir)) return [];
   const out: string[] = [];
-  for (const e of readdirSync(dir, { withFileTypes: true })) {
-    const full = join(dir, e.name);
-    if (e.isDirectory()) out.push(...walkExt(full, pred)); else if (pred(e.name)) out.push(full);
-  }
+  for (const e of readdirSync(dir, { withFileTypes: true })) { const full = join(dir, e.name); if (e.isDirectory()) out.push(...walkExt(full, pred)); else if (pred(e.name)) out.push(full); }
   return out.sort();
 }
-
-const readSafe = (abs: string): { ok: true; text: string } | { ok: false; err: string } => {
-  try { return { ok: true, text: readFileSync(abs, 'utf8') }; } catch (e) { return { ok: false, err: (e as Error).message }; }
-};
 
 function stripHashComment(line: string): string {
   for (let i = 0, q = ''; i < line.length; i++) {
@@ -40,42 +30,67 @@ function stripHashComment(line: string): string {
   return line;
 }
 
-/** 解析 CI workflow 顶层 on:pull_request 与 jobs.verify 有效阻断执行的命令列表。 */
+function isNonBlockingCond(line: string): boolean {
+  const cm = line.match(CONT_ERR_LINE_RE);
+  if (cm) return !/^['"]?(?:\$\{\{\s*)?false(?:\s*\}\})?['"]?$/i.test(cm[1].trim());
+  const im = line.match(IF_LINE_RE);
+  if (!im) return false;
+  const expr = im[1].trim().replace(/^(['"])(.*)\1$/, '$2').replace(/^\$\{\{\s*|\s*\}\}$/g, '').trim();
+  return !SAFE_PR_IF_RE.test(expr);
+}
+
+/** 解析 CI workflow 顶层 on:pull_request（须覆盖 main）与 jobs.verify 有效阻断执行的命令列表。 */
 function inspectCiWorkflow(ciText: string): { hasPrTrigger: boolean; cmds: string[] } {
-  const lines = ciText.split('\n').map(stripHashComment).filter(l => l.trim().length > 0);
+  const lines = ciText.split('\n').map(stripHashComment).filter(l => l.trim().length > 0), indOf = (s: string) => s.match(/^(\s*)/)?.[1].length ?? 0;
   let hasPrTrigger = false, inOn = false, inJobs = false, inVerify = false, verifyIndent = -1;
-  const verifyLines: string[] = [];
+  const onLines: string[] = [], verifyLines: string[] = [];
   for (const raw of lines) {
-    const ind = raw.match(/^(\s*)/)?.[1].length ?? 0, trim = raw.trim();
+    const ind = indOf(raw), trim = raw.trim();
     if (ind === 0) { inOn = /^on\s*:/.test(trim); inJobs = /^jobs\s*:/.test(trim); inVerify = false; if (inOn && /\bpull_request\b/.test(trim)) hasPrTrigger = true; continue; }
-    if (inOn && /\bpull_request\b/.test(trim)) hasPrTrigger = true;
+    if (inOn) onLines.push(raw);
     if (inJobs) { if (!inVerify && /^verify\s*:/.test(trim)) { inVerify = true; verifyIndent = ind; } else if (inVerify) { if (ind <= verifyIndent) inVerify = false; else verifyLines.push(raw); } }
   }
-  const stepsIdx = verifyLines.findIndex(l => /^\s*steps\s*:/.test(l));
-  const stepsInd = stepsIdx >= 0 ? (verifyLines[stepsIdx].match(/^(\s*)/)?.[1].length ?? 0) : -1;
-  const isDisabled = (l: string) => FALSE_IF_RE.test(l) || CONT_ERR_RE.test(l) || (/^\s*(?:-\s+)?if\s*:/.test(l) && NO_PR_IF_RE.test(l));
-  if (stepsIdx < 0 || verifyLines.some(l => (l.match(/^(\s*)/)?.[1].length ?? 0) <= stepsInd && isDisabled(l))) return { hasPrTrigger, cmds: [] };
+  const prIdx = onLines.findIndex(l => /^\s*(?:-\s+)?pull_request(?:\s*:|\s*$)/.test(l));
+  if (prIdx >= 0) {
+    const prInd = indOf(onLines[prIdx]), prSub: string[] = [];
+    for (let i = prIdx + 1; i < onLines.length && indOf(onLines[i]) > prInd; i++) prSub.push(onLines[i]);
+    const readList = (key: string): string[] | null => {
+      const re = new RegExp(`^\\s*${key}\\s*:\\s*`), kIdx = prSub.findIndex(l => re.test(l));
+      if (kIdx < 0) return null;
+      const kInd = indOf(prSub[kIdx]), rest = prSub[kIdx].replace(re, '').trim(), stripQ = (s: string) => s.trim().replace(/^(['"])(.*)\1$/, '$2');
+      if (rest.startsWith('[')) return rest.slice(1, rest.lastIndexOf(']')).split(',').map(stripQ).filter(Boolean);
+      if (rest) return [stripQ(rest)];
+      const items: string[] = [];
+      for (let j = kIdx + 1; j < prSub.length && indOf(prSub[j]) > kInd; j++) { const m = prSub[j].match(/^\s*-\s+(.+)$/); if (m) items.push(stripQ(m[1])); }
+      return items;
+    };
+    const branches = readList('branches'), ignored = readList('branches-ignore'), coversMain = (xs: string[]) => xs.some(b => b === 'main' || b === '*' || b === '**') && !xs.includes('!main');
+    hasPrTrigger = (!branches || coversMain(branches)) && (!ignored || !coversMain(ignored));
+  }
+  const stepsIdx = verifyLines.findIndex(l => /^\s*steps\s*:/.test(l)), stepsInd = stepsIdx >= 0 ? indOf(verifyLines[stepsIdx]) : -1;
+  if (stepsIdx < 0 || verifyLines.some(l => indOf(l) <= stepsInd && isNonBlockingCond(l))) return { hasPrTrigger, cmds: [] };
   const steps: string[][] = []; let cur: string[] | null = null, stepIndent = -1;
   for (const raw of verifyLines.slice(stepsIdx + 1)) {
-    const ind = raw.match(/^(\s*)/)?.[1].length ?? 0, isItem = /^\s*-\s+/.test(raw);
+    const ind = indOf(raw), isItem = /^\s*-\s+/.test(raw);
     if (isItem && (stepIndent < 0 || ind <= stepIndent)) { if (cur) steps.push(cur); cur = [raw]; stepIndent = ind; }
-    else if (cur && ind > stepIndent) cur.push(raw);
-    else if (cur && !isItem && ind <= stepIndent) { steps.push(cur); cur = null; stepIndent = -1; }
+    else if (cur && ind > stepIndent) cur.push(raw); else if (cur && !isItem && ind <= stepIndent) { steps.push(cur); cur = null; stepIndent = -1; }
   }
   if (cur) steps.push(cur);
   const cmds: string[] = [];
   for (const blk of steps) {
-    if (blk.some(isDisabled)) continue;
+    if (blk.some(isNonBlockingCond)) continue;
     for (let i = 0; i < blk.length; i++) {
       const m = blk[i].match(/^(\s*)(?:-\s+)?run\s*:\s*(.*)$/);
       if (!m) continue;
       const val = m[2].trim(), runLines: string[] = [];
-      if (/^[|>][+-]?$/.test(val)) { for (let j = i + 1; j < blk.length && (blk[j].match(/^(\s*)/)?.[1].length ?? 0) > m[1].length; j++) { runLines.push(blk[j].trim()); i = j; } }
+      if (/^[|>][+-]?$/.test(val)) { for (let j = i + 1; j < blk.length && indOf(blk[j]) > m[1].length; j++) { runLines.push(blk[j].trim()); i = j; } }
       else if (val) runLines.push(val);
-      for (const rl of runLines) for (const seg of rl.split(/\s*(?:&&|;)\s*/)) {
+      for (let stopped = false, r = 0; r < runLines.length && !stopped; r++) for (const seg of runLines[r].split(/\s*(?:&&|;)\s*/)) {
         if (seg.includes('||')) continue;
         const c = seg.trim().replace(/^(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|"[^"]*"|\S+)\s+)+/, '');
-        if (c) cmds.push(c);
+        if (!c) continue;
+        if (/^(?:exit|return|false)\b/.test(c)) { stopped = true; break; }
+        cmds.push(c);
       }
     }
   }
