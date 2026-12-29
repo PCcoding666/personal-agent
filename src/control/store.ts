@@ -421,6 +421,34 @@ export class Store {
     this.db.prepare("UPDATE actions SET state='prepared', updated_at=? WHERE id=? AND task_id=? AND state='unknown'").run(this.ts(),id,taskId);
   }
 
+  /** 按当前步骤的 actionId / approvalId（或时间+插入顺序）查询最新一条电话拨号操作记录，避免误选中历史已完成步骤。 */
+  latestPhoneAction(
+    taskId: string,
+    opts?: { actionId?: string; approvalId?: string },
+  ): { id: string; state: string; result?: string; idemKey: string } | undefined {
+    let row: Row | undefined;
+    if (opts?.actionId) {
+      row = this.db
+        .prepare("SELECT id, state, result, idem_key FROM actions WHERE task_id = ? AND kind = 'phone_call' AND id = ?")
+        .get(taskId, opts.actionId) as Row | undefined;
+    } else if (opts?.approvalId) {
+      row = this.db
+        .prepare("SELECT id, state, result, idem_key FROM actions WHERE task_id = ? AND kind = 'phone_call' AND idem_key = ?")
+        .get(taskId, opts.approvalId) as Row | undefined;
+    } else {
+      row = this.db
+        .prepare("SELECT id, state, result, idem_key FROM actions WHERE task_id = ? AND kind = 'phone_call' ORDER BY updated_at DESC, rowid DESC LIMIT 1")
+        .get(taskId) as Row | undefined;
+    }
+    if (!row) return undefined;
+    return {
+      id: String(row.id),
+      state: String(row.state),
+      result: typeof row.result === 'string' ? row.result : undefined,
+      idemKey: String(row.idem_key),
+    };
+  }
+
   // ---------- 操作权互斥 ----------
   /** 获取资源操作权。人工接管（human:*）可抢占 Agent；Agent 不能抢占人。 */
   acquireLease(resource: string, holder: string): string | null {

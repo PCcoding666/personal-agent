@@ -575,4 +575,61 @@ process.stdout.write(${JSON.stringify(mkPage({ headRefOid: remoteSha, commitOid:
     },
   });
   assert.equal(threadsOverflow.ok, false, '翻 checks 页时 reviewThreads hasNextPage 变为 true 必须 fail-closed');
+
+  // 8. R4-4：翻页期间 reviewThreads.totalCount 发生变化，或完整 checks 快照中 verify 意外消失 -> 均必须 fail-closed
+  let driftTotalCalls = 0;
+  const totalCountDrift = checkRemotePrGate(project, {
+    pr: 131,
+    repo: 'owner/repo',
+    execGh: () => {
+      driftTotalCalls++;
+      if (driftTotalCalls === 1) {
+        return mkPage({
+          headRefOid: sha,
+          commitOid: sha,
+          reviewThreads: { totalCount: 101, pageInfo: { hasNextPage: true, endCursor: 't1' }, nodes: [{ isResolved: true }] },
+          contexts: { pageInfo: { hasNextPage: true, endCursor: 'chk1' }, nodes: [{ __typename: 'CheckRun', name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS' }] },
+        });
+      }
+      if (driftTotalCalls === 2) {
+        return mkPage({
+          headRefOid: sha,
+          commitOid: sha,
+          reviewThreads: { totalCount: 101, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ isResolved: true }] },
+          contexts: { pageInfo: { hasNextPage: true, endCursor: 'chk1' }, nodes: [{ __typename: 'CheckRun', name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS' }] },
+        });
+      }
+      return mkPage({
+        headRefOid: sha,
+        commitOid: sha,
+        reviewThreads: { totalCount: 102, pageInfo: { hasNextPage: true, endCursor: 't1' }, nodes: [{ isResolved: true }] },
+        contexts: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ __typename: 'CheckRun', name: 'lint', status: 'COMPLETED', conclusion: 'SUCCESS' }] },
+      });
+    },
+  });
+  assert.equal(totalCountDrift.ok, false, '翻页期间 reviewThreads.totalCount 变化必须 fail-closed');
+
+  let verifyGoneCalls = 0;
+  const verifyDisappeared = checkRemotePrGate(project, {
+    pr: 131,
+    repo: 'owner/repo',
+    execGh: () => {
+      verifyGoneCalls++;
+      if (verifyGoneCalls === 1) {
+        return mkPage({
+          headRefOid: sha,
+          commitOid: sha,
+          reviewThreads: { totalCount: 101, pageInfo: { hasNextPage: true, endCursor: 't1' }, nodes: [{ isResolved: true }] },
+          contexts: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ __typename: 'CheckRun', name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS' }] },
+        });
+      }
+      return mkPage({
+        headRefOid: sha,
+        commitOid: sha,
+        reviewThreads: { totalCount: 101, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ isResolved: true }] },
+        contexts: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ __typename: 'CheckRun', name: 'lint', status: 'COMPLETED', conclusion: 'SUCCESS' }] },
+      });
+    },
+  });
+  assert.equal(verifyDisappeared.ok, false, '完整 checks 快照中 verify 意外消失必须 fail-closed');
 });

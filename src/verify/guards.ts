@@ -694,6 +694,7 @@ const REMOTE_PR_GRAPHQL = `query($owner:String!, $name:String!, $number:Int!, $t
       number
       headRefOid
       reviewThreads(first:100, after:$threadsAfter) {
+        totalCount
         pageInfo { hasNextPage endCursor }
         nodes { isResolved }
       }
@@ -818,7 +819,7 @@ export function checkRemotePrGate(root: string, opts: RemotePrGateOptions): Remo
     return { headSha: prData.headRefOid, commit: latestCommit };
   };
 
-  const readThreadsPage = (prData: any): { unresolved: number; hasNextPage: boolean; endCursor?: string } => {
+  const readThreadsPage = (prData: any): { unresolved: number; hasNextPage: boolean; endCursor?: string; totalCount?: number } => {
     const rt = prData.reviewThreads;
     if (!rt || !Array.isArray(rt.nodes) || typeof rt.pageInfo?.hasNextPage !== 'boolean') {
       throw new Error(`PR #${opts.pr} 响应缺少完整的 reviewThreads 分页数据，拒绝放行`);
@@ -827,8 +828,16 @@ export function checkRemotePrGate(root: string, opts: RemotePrGateOptions): Remo
     if (rt.pageInfo.hasNextPage && (typeof rt.pageInfo.endCursor !== 'string' || !rt.pageInfo.endCursor)) {
       throw new Error(`PR #${opts.pr} 审查线程分页游标缺失，拒绝放行`);
     }
-    return { unresolved: unresolvedCount, hasNextPage: rt.pageInfo.hasNextPage, endCursor: rt.pageInfo.endCursor };
+    const totalCount = typeof rt.totalCount === 'number' && Number.isInteger(rt.totalCount) && rt.totalCount >= 0
+      ? rt.totalCount
+      : undefined;
+    return { unresolved: unresolvedCount, hasNextPage: rt.pageInfo.hasNextPage, endCursor: rt.pageInfo.endCursor, totalCount };
   };
+
+  const isVerifyContext = (c: Record<string, unknown>): boolean =>
+    (c?.__typename === 'CheckRun' && c.name === 'verify')
+    || (c?.__typename === 'StatusContext' && c.context === 'verify')
+    || (!c?.__typename && (c?.name === 'verify' || c?.context === 'verify'));
 
   const readContextsPage = (commit: any): { nodes: Array<Record<string, unknown>>; hasNextPage: boolean; endCursor?: string } => {
     const ctx = commit?.statusCheckRollup?.contexts;
@@ -851,6 +860,7 @@ export function checkRemotePrGate(root: string, opts: RemotePrGateOptions): Remo
     const threads0 = readThreadsPage(page0);
     unresolved += threads0.unresolved;
     const checks0 = readContextsPage(id0.commit);
+    const page0FullHadVerify = !checks0.hasNextPage && checks0.nodes.some(isVerifyContext);
     allContexts.push(...checks0.nodes);
 
     let threadsCursor = threads0.hasNextPage ? threads0.endCursor : undefined;
@@ -858,11 +868,17 @@ export function checkRemotePrGate(root: string, opts: RemotePrGateOptions): Remo
       const next = queryPage({ threadsAfter: threadsCursor });
       const idN = validatePageIdentity(next, lockedSha);
       const tPage = readThreadsPage(next);
+      if (threads0.totalCount !== undefined && tPage.totalCount !== undefined && tPage.totalCount !== threads0.totalCount) {
+        throw new Error(`PR #${opts.pr} 在分页校验期间审查评论总数发生变化（${threads0.totalCount} -> ${tPage.totalCount}），请重新运行门禁`);
+      }
       unresolved += tPage.unresolved;
-      // 翻审查线程页时同步校验最新提交检查快照，防止同 SHA 下 verify 已失败或新增第 101 项检查被漏检
+      // 翻审查线程页时同步校验最新提交检查快照，防止同 SHA 下 verify 已失败、消失或新增第 101 项检查被漏检
       const cSnap = readContextsPage(idN.commit);
       if (cSnap.hasNextPage !== checks0.hasNextPage) {
         throw new Error(`PR #${opts.pr} 在分页校验期间状态检查分页状态发生变化（可能新增检查项），请重新运行门禁`);
+      }
+      if (page0FullHadVerify && !cSnap.hasNextPage && !cSnap.nodes.some(isVerifyContext)) {
+        throw new Error(`PR #${opts.pr} 在分页校验期间 CI verify 检查从完整状态快照中消失，请重新运行门禁`);
       }
       allContexts.push(...cSnap.nodes);
       threadsCursor = tPage.hasNextPage ? tPage.endCursor : undefined;
@@ -875,13 +891,16 @@ export function checkRemotePrGate(root: string, opts: RemotePrGateOptions): Remo
     for (let page = 1; checksCursor && page < 20; page++) {
       const next = queryPage({ checksAfter: checksCursor });
       const idN = validatePageIdentity(next, lockedSha);
-      // 翻状态检查页时同步校验审查线程快照，防止同 SHA 下新增未解决线程或新增第 101 条线程被漏检
+      // 翻状态检查页时同步校验审查线程快照，防止同 SHA 下新增未解决线程或 totalCount / 分页状态漂移
       const tSnap = readThreadsPage(next);
       if (tSnap.unresolved > 0) {
         return fail(`PR #${opts.pr} 在分页校验期间检测到 ${tSnap.unresolved} 条未解决审查评论线程（要求为 0）`, {
           headSha: lockedSha,
           unresolvedReviewThreads: tSnap.unresolved,
         });
+      }
+      if (threads0.totalCount !== undefined && tSnap.totalCount !== undefined && tSnap.totalCount !== threads0.totalCount) {
+        throw new Error(`PR #${opts.pr} 在分页校验期间审查评论总数发生变化（${threads0.totalCount} -> ${tSnap.totalCount}），请重新运行门禁`);
       }
       if (tSnap.hasNextPage !== threads0.hasNextPage) {
         throw new Error(`PR #${opts.pr} 在分页校验期间审查评论线程分页状态发生变化（可能新增未解决线程），请重新运行门禁`);
@@ -906,11 +925,7 @@ export function checkRemotePrGate(root: string, opts: RemotePrGateOptions): Remo
     problems.push(`PR #${opts.pr} 仍有 ${unresolved} 条未解决审查评论线程（要求为 0）`);
   }
 
-  const verifyEntries = allContexts.filter(c =>
-    (c?.__typename === 'CheckRun' && c.name === 'verify')
-    || (c?.__typename === 'StatusContext' && c.context === 'verify')
-    || (!c?.__typename && (c?.name === 'verify' || c?.context === 'verify')),
-  );
+  const verifyEntries = allContexts.filter(isVerifyContext);
 
   let verifyPassed = false;
   if (verifyEntries.length === 0) {

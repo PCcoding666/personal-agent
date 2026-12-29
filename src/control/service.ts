@@ -807,16 +807,20 @@ export class ControlService {
     this.dispatch(task.id);
   }
 
-  private latestCommittedPhoneCallId(taskId: string): string | undefined {
-    const row = this.store.db
-      .prepare("SELECT result FROM actions WHERE task_id = ? AND kind = 'phone_call' AND state = 'committed' ORDER BY id DESC LIMIT 1")
-      .get(taskId) as { result?: unknown } | undefined;
-    return normalizeCallId(row?.result);
+  private currentPhoneAction(
+    task: Pick<Task, 'id' | 'kind'>,
+    subCp?: Record<string, any>,
+  ): { id: string; state: string; result?: string; idemKey: string } | undefined {
+    const actionId = typeof subCp?.actionId === 'string' && subCp.actionId ? subCp.actionId : undefined;
+    const approvalId = typeof subCp?.approvalId === 'string' && subCp.approvalId ? subCp.approvalId : undefined;
+    // 多步 orchestrate 在当前步骤尚无 actionId/approvalId 时绝不回退查整任务 actions，防止误选中前置已完成步骤的 call-1
+    if (task.kind === 'orchestrate' && !actionId && !approvalId) return undefined;
+    return this.store.latestPhoneAction(task.id, { actionId, approvalId });
   }
 
   private async reconcileCancelledPhoneCall(taskId: string, outcome?: WorkerOutcome): Promise<void> {
     const latest = this.store.getTask(taskId);
-    if (!latest || latest.state !== 'cancelled' || latest.outcome === 'stopped') return;
+    if (!latest || latest.state !== 'cancelled') return;
     const isPhone = latest.kind === 'phone_call'
       || (latest.kind === 'orchestrate' && (latest.checkpoint as any)?.activeTool === 'phone_call');
     if (!isPhone) return;
@@ -828,13 +832,33 @@ export class ControlService {
       ? (existingCp?.subCheckpoint as Record<string, any> | undefined)
       : existingCp;
 
+    const stepCp = (subOutcomeCp && typeof subOutcomeCp === 'object' ? subOutcomeCp : existingSubCp) as Record<string, any> | undefined;
+    const phoneAction = this.currentPhoneAction(latest, stepCp);
+    const committedStepCallId = phoneAction?.state === 'committed' ? normalizeCallId(phoneAction.result) : undefined;
+    const existingCallId = normalizeCallId(existingSubCp?.callId);
     const lateCallId = normalizeCallId(subOutcomeCp?.callId)
-      ?? normalizeCallId(existingSubCp?.callId)
-      ?? this.latestCommittedPhoneCallId(taskId);
-    if (!lateCallId) return;
+      ?? existingCallId
+      ?? committedStepCallId;
 
-    // 若 command(cancel) 已基于同一 callId 处理完挂断并进入 stop_pending，不再重复处理
-    if (latest.outcome === 'stop_pending' && normalizeCallId(existingSubCp?.callId) === lateCallId) return;
+    // 拨号已发出但在途取消期间回执断连或无有效 callId（state=unknown）：绝不静默收敛或标 stopped，必须明示提醒核对手机
+    if (!lateCallId) {
+      const dialUnknown = (outcome?.status === 'failed' && outcome.outcome === 'unknown')
+        || phoneAction?.state === 'unknown';
+      if (!dialUnknown) return;
+      if (latest.outcome === 'unknown') return;
+      const warnNote = '拨号请求已发出但未获得有效通话编号，无法自动挂断，请立即核对手机通话记录并手动挂断，系统不会盲挂或重拨。';
+      this.store.updateTask(taskId, { outcome: 'unknown', wakeAt: undefined, result: warnNote }, true);
+      await this.send(latest.ownerId, {
+        type: 'text',
+        text: `「${latest.title}」${warnNote}`,
+        taskId: latest.id,
+      });
+      return;
+    }
+
+    // 仅当同一 callId 已经确认 stopped 或已由 command(cancel) 进入 stop_pending 时跳过，绝不拿历史步骤的 call-1 跳过新 call-2
+    if (latest.outcome === 'stopped' && existingCallId === lateCallId) return;
+    if (latest.outcome === 'stop_pending' && existingCallId === lateCallId) return;
 
     const nextCheckpoint = latest.kind === 'orchestrate'
       ? {
@@ -867,13 +891,15 @@ export class ControlService {
         .catch(() => undefined);
       receipt = typeof workerReceipt === 'object' && workerReceipt
         ? workerReceipt
-        : { confirmed: false, note: typeof workerReceipt === 'string' && workerReceipt ? workerReceipt : `尚未确认手机端挂断（Portal 通话 ${lateCallId}），请立刻核对手机通话状态。` };
+        : { confirmed: false, note: typeof workerReceipt === 'string' && workerReceipt ? workerReceipt : `尚未确认通话已挂断（${lateCallId}），请立刻核对手机通话状态。` };
     }
 
     const before = this.store.getTask(taskId);
-    const alreadyStopped = before?.state === 'cancelled' && before.outcome === 'stopped';
-    const stop = this.saveStop(updated, receipt);
-    if (!alreadyStopped && stop.state === 'stop_pending') {
+    const alreadyStoppedSameCall = before?.state === 'cancelled'
+      && before.outcome === 'stopped'
+      && existingCallId === lateCallId;
+    const stop = this.saveStop(updated, receipt, existingCallId !== lateCallId);
+    if (!alreadyStoppedSameCall && stop.state === 'stop_pending') {
       await this.send(updated.ownerId, {
         type: 'text',
         text: `「${updated.title}」取消期间已发出拨号（${lateCallId}），${receipt.note}`,
@@ -883,9 +909,9 @@ export class ControlService {
   }
 
   // ---------------- 用户操作 ----------------
-  private saveStop(task: Task, receipt: StopReceipt) {
+  private saveStop(task: Task, receipt: StopReceipt, allowOverrideStopped = false) {
     const latest = this.store.getTask(task.id);
-    if (latest?.state === 'cancelled' && latest.outcome === 'stopped') {
+    if (!allowOverrideStopped && latest?.state === 'cancelled' && latest.outcome === 'stopped') {
       return {state:'stopped' as const, result:latest.result};
     }
     const outcome = receipt.confirmed ? 'stopped' : 'stop_pending';
@@ -996,7 +1022,10 @@ export class ControlService {
         const verifyPhone = !cloud && this.store.hasIssuedMobileWrite(t.id)
           ? '已停止后续步骤，此前操作可能已处理，请在手机核对。' : undefined;
         const isPhone = t.kind==='phone_call' || (t.kind==='orchestrate' && (t.checkpoint as any)?.activeTool==='phone_call');
-        const committedCallId = isPhone && !normalizeCallId(current?.callId) ? this.latestCommittedPhoneCallId(t.id) : undefined;
+        const currentPhoneAct = isPhone && !normalizeCallId(current?.callId)
+          ? this.currentPhoneAction(t, current as Record<string, any> | undefined)
+          : undefined;
+        const committedCallId = currentPhoneAct?.state === 'committed' ? normalizeCallId(currentPhoneAct.result) : undefined;
         const cancelCheckpoint = committedCallId
           ? (t.kind==='orchestrate'
               ? { ...((t.checkpoint as object) ?? {}), activeTool: 'phone_call', subCheckpoint: { ...((current as object) ?? {}), callId: committedCallId } }

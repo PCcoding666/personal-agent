@@ -530,15 +530,23 @@ async function pollPortalCall(
   };
 }
 
-/** 取消正在进行的电话任务：立即停掉 Portal 实时语音桥并向手机发起挂断，仅在获手机端确认后才回报已挂断。 */
+/** 取消正在进行的电话任务：Portal 立即停掉语音桥并向手机挂断；非 Portal 后端真查状态确认，绝不零请求误报已挂断。 */
 export async function cancelPhoneCall(
-  _task: Pick<Task, 'id'>,
+  task: Pick<Task, 'id'>,
   cp: PhoneCheckpoint | undefined,
   opts: PhoneOptions,
 ): Promise<{ confirmed: boolean; note: string } | undefined> {
   const backend = resolvePhoneBackend(opts);
   const callId = normalizeCallId(cp?.callId);
-  if (backend !== 'portal-call' || !callId) return undefined;
+  if (!callId) return undefined;
+  if (backend !== 'portal-call') {
+    const status = await checkPhoneStop(task, cp, opts);
+    if (status.confirmed) return status;
+    return {
+      confirmed: false,
+      note: `${backend} 线路（${callId}）不支持远程主动挂断，${status.note}`,
+    };
+  }
   const registry = opts.realtimeRegistry ?? defaultPortalRealtimeRegistry;
   const bridgeReceipt = await registry.hangup(callId, 'user_cancelled');
   let confirmed = bridgeReceipt?.confirmed ?? false;
@@ -569,7 +577,7 @@ export async function cancelPhoneCall(
   };
 }
 
-/** 只读复查已取消的 Portal 通话是否已在手机端结束。 */
+/** 只读复查已取消通话是否已在远端结束：覆盖 portal-call / ai-caller / voice-bot，绝不对未确认通话零请求报 confirmed=true。 */
 export async function checkPhoneStop(
   _task: Pick<Task, 'id'>,
   cp: PhoneCheckpoint | undefined,
@@ -577,8 +585,52 @@ export async function checkPhoneStop(
 ): Promise<{ confirmed: boolean; note: string }> {
   const backend = resolvePhoneBackend(opts);
   const callId = normalizeCallId(cp?.callId);
-  if (backend !== 'portal-call' || !callId) {
-    return { confirmed: true, note: '没有需要复核的 Portal 通话。' };
+  if (!callId) {
+    return { confirmed: false, note: '缺少通话编号，无法复核通话是否已结束，请核对手机通话状态。' };
+  }
+  if (backend === 'ai-caller') {
+    const f = opts.fetch ?? fetch;
+    const base = opts.baseUrl.replace(/\/+$/, '');
+    try {
+      const res = await f(`${base}/v1/conversations/${encodeURIComponent(callId)}`, { signal: AbortSignal.timeout(5_000) });
+      if (!res.ok) {
+        return { confirmed: false, note: `暂时无法确认 ai-caller 通话（${callId}）状态（HTTP ${res.status}），请核对手机通话状态。` };
+      }
+      const item = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+      const state = typeof item?.state === 'string' ? item.state.trim() : '';
+      if (!state) {
+        return { confirmed: false, note: `ai-caller 状态回执缺少有效状态（${callId}），请核对手机通话状态。` };
+      }
+      if (state === 'ended' || !AI_CALLER_LIVE_STATES.has(state)) {
+        return { confirmed: true, note: `已确认 ai-caller 通话已结束（${callId}，状态 ${state}）。` };
+      }
+      return { confirmed: false, note: `ai-caller 通话（${callId}）仍处于 ${state} 状态，请立刻在手机核对并手动挂断。` };
+    } catch (err) {
+      const detail = (err as Error)?.message || '未知网络错误';
+      return { confirmed: false, note: `无法连接 ai-caller 网关核实通话（${callId}）（${detail}），请立刻核对手机通话状态。` };
+    }
+  }
+  if (backend === 'voice-bot') {
+    const f = opts.fetch ?? fetch;
+    const base = opts.baseUrl.replace(/\/+$/, '');
+    try {
+      const res = await f(`${base}/calls/${encodeURIComponent(callId)}`, { signal: AbortSignal.timeout(5_000) });
+      if (!res.ok) {
+        return { confirmed: false, note: `暂时无法确认 voice-bot 通话（${callId}）状态（HTTP ${res.status}），请核对手机通话状态。` };
+      }
+      const item = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+      const st = typeof item?.status === 'string' ? item.status.trim() : '';
+      if (!st) {
+        return { confirmed: false, note: `voice-bot 状态回执缺少有效状态（${callId}），请核对手机通话状态。` };
+      }
+      if (st === 'done' || st === 'failed' || st === 'ended' || st === 'cancelled') {
+        return { confirmed: true, note: `已确认 voice-bot 通话已结束（${callId}，状态 ${st}）。` };
+      }
+      return { confirmed: false, note: `voice-bot 通话（${callId}）仍处于 ${st} 状态，请立刻核对并手动挂断。` };
+    } catch (err) {
+      const detail = (err as Error)?.message || '未知网络错误';
+      return { confirmed: false, note: `无法连接 voice-bot 服务核实通话（${callId}）（${detail}），请立刻核对手机通话状态。` };
+    }
   }
   const portalUrl = (opts.portalUrl ?? opts.baseUrl).replace(/\/+$/, '');
   const token = resolvePortalToken(opts);
@@ -845,9 +897,10 @@ export async function phoneCall(task: Task, cp: PhoneCheckpoint, answers: string
           cp.actionId = undefined;
           return { status: 'waiting_event', checkpoint: cp, wakeAt: new Date(tools.now().getTime() + opts.pollSec * 2000).toISOString(), note: '线路忙，稍后再拨' };
         }
-        const callId = backend === 'ai-caller' ? body?.id : body?.call_id;
+        const rawCallId = backend === 'ai-caller' ? body?.id : body?.call_id;
+        const placedId = normalizeCallId(rawCallId);
         const isSafePredial503 = backend === 'ai-caller' && res.status === 503 && AI_CALLER_PREDIAL_503_CODES.has(errCode);
-        if ((res.status >= 500 && !isSafePredial503) || (res.ok && !callId)) {
+        if ((res.status >= 500 && !isSafePredial503) || (res.ok && !placedId)) {
           return { status: 'failed', outcome: 'unknown', traceStatus: 'incomplete', error: '拨号回执不完整。请先核对通话记录，不会再次拨打。' };
         }
         if (!res.ok) {
@@ -855,9 +908,22 @@ export async function phoneCall(task: Task, cp: PhoneCheckpoint, answers: string
           const detail = typeof body?.detail === 'string' ? `（${body.detail}）` : '';
           return { status: 'failed', error: FAIL_HINT[errCode] ?? `电话服务拒绝了请求：${errCode}${detail}` };
         }
-        cp.callId = String(callId);
+        cp.callId = placedId!;
         cp.startedAt = tools.now().toISOString();
         tools.actions.commit(act.id, cp.callId);
+        if (tools.mobileSignal?.aborted) {
+          const receipt = await cancelPhoneCall(task, cp, opts) ?? {
+            confirmed: false,
+            note: `${backend} 线路（${cp.callId}）不支持远程主动挂断，请立刻核对手机通话状态并手动挂断。`,
+          };
+          cp.cancelHangup = receipt;
+          return {
+            status: 'waiting_event',
+            checkpoint: cp,
+            wakeAt: new Date(tools.now().getTime() + 30_000).toISOString(),
+            note: receipt.note,
+          };
+        }
         const lineLabel = backend === 'ai-caller'
           ? `蓝牙 HFP · ${aiCallerDevice?.name ?? aiCallerDevice?.address ?? '默认手机'}`
           : (body.dialer ?? opts.dialer ?? '默认');

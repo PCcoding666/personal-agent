@@ -70,6 +70,7 @@ interface MockPortalCallServer {
     failHangupWithCode?: string;
     failWsUpgradeWithStatus?: number;
     hangupReturnCallId?: string;
+    placeReturnCallId?: string;
     statusReturnBlankCallId?: boolean;
     statusCallIdPad?: boolean;
     delayNextStatusMs?: number;
@@ -185,7 +186,7 @@ async function startMockPortalCallServer(token = 'portal-test-token-pa5'): Promi
             sendJson(res, 409, { status: 'error', error: 'default_dialer_required', message: 'ROLE_DIALER required' });
             return;
           }
-          const callId = `call-${++callCounter}`;
+          const callId = state.placeReturnCallId !== undefined ? state.placeReturnCallId : `call-${++callCounter}`;
           const silent = body.silent !== false;
           recordedPlaces.push({ to: String(body.to), silent });
           state.activeCall = { callId, state: 'dialing', to: String(body.to), silent };
@@ -2089,5 +2090,303 @@ test('PR#131-R3-4: HTTP 二次取消挂断成功后同步更新 callsDir/result.
     await registry.closeAll();
     rmSync(callsDir, { recursive: true, force: true });
     await mock.close();
+  }
+});
+
+test('PR#131-R4-1: 多步 orchestrate 取消第 2 通电话绝不误用第 1 通 call-1 确认，必须接管 call-2 进入 stop_pending 并可二次取消挂断', async () => {
+  const mock = await startMockPortalCallServer('portal-r4-orch-2calls');
+  const registry = new PortalRealtimeRegistry();
+  const waitFor = async (pred: () => boolean, timeoutMs = 2500) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!pred()) {
+      if (Date.now() > deadline) throw new Error('waitFor timeout');
+      await new Promise((r) => setTimeout(r, 15));
+    }
+  };
+  try {
+    const phoneOpts: PhoneOptions = {
+      baseUrl: mock.baseUrl,
+      backend: 'portal-call',
+      portalToken: mock.token,
+      realtimeRegistry: registry,
+      env: { PA_REALTIME_API_KEY: 'test-rt-key', PA_REALTIME_WORKSPACE_ID: 'llm-demo123456' },
+      createRealtimeWs: (url, headers) => new FakeRealtimeWs(url, headers),
+      pollSec: 5,
+      maxMinutes: 10,
+    };
+    const app = await setup({}, [
+      {
+        name: 'router-r4-orch-2calls',
+        apply(ctx) {
+          ctx.router = {
+            async decide() {
+              return {
+                action: 'new_task',
+                title: '依次致电 10010 与 10086',
+                kind: 'orchestrate',
+                args: {
+                  goal: '依次拨打两通客服电话',
+                  steps: [
+                    { id: 'step_1', title: '致电 10010', tool: 'phone_call', args: { phone: '10010', callee: '联通客服', goal: '查套餐' } },
+                    { id: 'step_2', title: '致电 10086', tool: 'phone_call', args: { phone: '10086', callee: '移动客服', goal: '查套餐' } },
+                  ],
+                },
+              };
+            },
+          };
+        },
+      },
+      builtinWorkerPlugin({ defaultCwd: '/tmp', handoffDir: '/tmp/pa-handoffs', phone: phoneOpts }),
+    ]);
+
+    await app.control.ingest(dm('帮我依次打 10010 和 10086'));
+    await app.control.idle();
+    const task = app.store.activeTasks('me')[0];
+    const card1 = app.last()!;
+    assert.equal(card1.type, 'approval_card');
+
+    // 第 1 通电话：批准 -> 拨通 call-1 -> 正常结束
+    await app.control.command('me', { type: 'approval', approvalId: card1.approvalId!, approve: true, cmdId: 'r4-1-approve-1' });
+    await app.control.idle();
+    assert.equal(mock.recordedPlaces.length, 1);
+    mock.emitCallState('active');
+    await waitFor(() => registry.get('call-1')?.snapshot().state === 'active');
+    mock.emitCallState('ended');
+    await waitFor(() => registry.get('call-1')?.isFinished === true);
+    await registry.get('call-1')?.waitUntilFinalized();
+    app.advance(6);
+    app.control.wakeDue();
+    await app.control.idle();
+
+    // 应推进到第 2 步并弹出第 2 张审批卡
+    const card2 = app.last()!;
+    assert.equal(card2.type, 'approval_card');
+    assert.match(card2.text, /10086/);
+
+    // 第 2 通电话：批准后在 POST /pa/call/place 在途期间取消，且挂断返回 503
+    let cancelInFlight: Promise<unknown> | undefined;
+    mock.state.delayNextPlaceMs = 150;
+    mock.state.failHangupWithStatus = 503;
+    mock.state.failHangupWithCode = 'hangup_503';
+    mock.state.onPlaceStart = () => {
+      mock.state.onPlaceStart = undefined;
+      cancelInFlight = app.control.command('me', { type: 'cancel', taskId: task.id, cmdId: 'r4-1-cancel-1' });
+    };
+    await app.control.command('me', { type: 'approval', approvalId: card2.approvalId!, approve: true, cmdId: 'r4-1-approve-2' });
+    await app.control.idle();
+    if (cancelInFlight) await cancelInFlight;
+    await app.control.idle();
+
+    assert.equal(mock.recordedPlaces.length, 2);
+    const afterCancel = app.store.getTask(task.id)!;
+    assert.equal(afterCancel.state, 'cancelled');
+    assert.equal(afterCancel.outcome, 'stop_pending', '第 2 通在途取消且挂断 503 必须进入 stop_pending，绝不能用第 1 通 call-1 误判 stopped');
+    assert.equal((afterCancel.checkpoint as any)?.subCheckpoint?.callId, 'call-2', '必须保留第 2 通 call-2 而不是第 1 通 call-1');
+    assert.ok(afterCancel.wakeAt, '必须设置唤醒复查时间');
+    assert.equal(mock.state.activeCall?.callId, 'call-2');
+
+    // 恢复挂断接口后二次取消 -> 挂断 call-2 并收敛为 stopped
+    mock.state.failHangupWithStatus = undefined;
+    mock.state.failHangupWithCode = undefined;
+    const retryRes = await app.control.command('me', { type: 'cancel', taskId: task.id, cmdId: 'r4-1-cancel-2' });
+    await app.control.idle();
+    assert.equal(retryRes.outcome, 'routed');
+    assert.equal(mock.recordedPlaces.length, 2, '二次取消绝不能重拨');
+    assert.equal(mock.state.activeCall, null, 'call-2 必须被真实挂断');
+    assert.equal(app.store.getTask(task.id)!.outcome, 'stopped');
+    await app.close();
+  } finally {
+    await registry.closeAll();
+    await mock.close();
+  }
+});
+
+test('PR#131-R4-2: 拨号在途取消后回执断连或返回全空格 callId，必须保留 unknown 告警并明确提醒用户核对手机', async () => {
+  for (const mode of ['drop_socket', 'blank_call_id'] as const) {
+    const mock = await startMockPortalCallServer(`portal-r4-unknown-${mode}`);
+    const registry = new PortalRealtimeRegistry();
+    try {
+      const phoneOpts: PhoneOptions = {
+        baseUrl: mock.baseUrl,
+        backend: 'portal-call',
+        portalToken: mock.token,
+        realtimeRegistry: registry,
+        env: { PA_REALTIME_API_KEY: 'test-rt-key', PA_REALTIME_WORKSPACE_ID: 'llm-demo123456' },
+        createRealtimeWs: (url, headers) => new FakeRealtimeWs(url, headers),
+        pollSec: 10,
+        maxMinutes: 10,
+      };
+      const app = await setup({}, [
+        builtinWorkerPlugin({ defaultCwd: '/tmp', handoffDir: '/tmp/pa-handoffs', phone: phoneOpts }),
+      ]);
+      await app.control.ingest(dm('帮我给联通客服 10010 打电话问套餐情况'));
+      await app.control.idle();
+      const card = app.last()!;
+      const task = app.store.activeTasks('me')[0];
+
+      let cancelInFlight: Promise<unknown> | undefined;
+      mock.state.delayNextPlaceMs = 120;
+      if (mode === 'drop_socket') {
+        mock.state.dropNextPlaceSocket = true;
+      } else {
+        mock.state.placeReturnCallId = '   ';
+      }
+      mock.state.onPlaceStart = () => {
+        mock.state.onPlaceStart = undefined;
+        cancelInFlight = app.control.command('me', { type: 'cancel', taskId: task.id, cmdId: `r4-2-cancel-${mode}` });
+      };
+      await app.control.command('me', { type: 'approval', approvalId: card.approvalId!, approve: true, cmdId: `r4-2-approve-${mode}` });
+      await app.control.idle();
+      if (cancelInFlight) await cancelInFlight;
+      await app.control.idle();
+
+      const finalTask = app.store.getTask(task.id)!;
+      assert.equal(finalTask.state, 'cancelled');
+      assert.equal(finalTask.outcome, 'unknown', `${mode} 必须保留 unknown 未确认状态，绝不静默收敛或标 stopped`);
+      assert.match(finalTask.result ?? '', /未获得有效通话编号|核对手机通话记录/);
+      assert.match(app.last()?.text ?? '', /未获得有效通话编号|核对手机通话记录/, `${mode} 必须明确向用户发出核对提醒`);
+      await app.close();
+    } finally {
+      await registry.closeAll();
+      await mock.close();
+    }
+  }
+});
+
+test('PR#131-R4-3: 非 Portal 后端（ai-caller / voice-bot）在途取消绝不零复查误报 stopped，须真实查询后端状态并区分文案', async () => {
+  // 1) ai-caller 后端
+  {
+    let convState = 'active';
+    let statusQueries = 0;
+    let triggerCancel: (() => void) | undefined;
+    let cancelPromise: Promise<unknown> | undefined;
+    const fakeFetch: typeof fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/v1/console')) {
+        return new Response(JSON.stringify({ devices: [{ address: 'AA:BB:CC:DD:EE:FF', name: 'iPhone', paired: true, connected: true, hfp: true }] }), { status: 200 });
+      }
+      if (url.endsWith('/v1/conversations') && init?.method === 'POST') {
+        triggerCancel?.();
+        await new Promise((r) => setTimeout(r, 120));
+        return new Response(JSON.stringify({ id: 'conv_live_1', state: 'dialing' }), { status: 200 });
+      }
+      if (url.endsWith('/v1/conversations/conv_live_1')) {
+        statusQueries++;
+        return new Response(JSON.stringify({ id: 'conv_live_1', state: convState }), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch;
+
+    const phoneOpts: PhoneOptions = {
+      baseUrl: 'http://127.0.0.1:18881',
+      backend: 'ai-caller',
+      pollSec: 10,
+      maxMinutes: 10,
+      fetch: fakeFetch,
+    };
+    const app = await setup({}, [
+      builtinWorkerPlugin({ defaultCwd: '/tmp', handoffDir: '/tmp/pa-handoffs', phone: phoneOpts }),
+    ]);
+    await app.control.ingest(dm('帮我给联通客服 10010 打电话问套餐情况'));
+    await app.control.idle();
+    const card = app.last()!;
+    const task = app.store.activeTasks('me')[0];
+    triggerCancel = () => {
+      triggerCancel = undefined;
+      cancelPromise = app.control.command('me', { type: 'cancel', taskId: task.id, cmdId: 'r4-3-ai-cancel' });
+    };
+    await app.control.command('me', { type: 'approval', approvalId: card.approvalId!, approve: true, cmdId: 'r4-3-ai-approve' });
+    await app.control.idle();
+    if (cancelPromise) await cancelPromise;
+    await app.control.idle();
+
+    const afterCancel = app.store.getTask(task.id)!;
+    assert.equal(afterCancel.state, 'cancelled');
+    assert.equal(afterCancel.outcome, 'stop_pending', 'ai-caller 通话仍 active 时绝不能误报 stopped');
+    assert.equal((afterCancel.checkpoint as any)?.callId, 'conv_live_1');
+    assert.doesNotMatch(app.last()?.text ?? '', /Portal 通话/, 'ai-caller 不得误用 Portal 通话文案');
+    assert.match(app.last()?.text ?? '', /ai-caller/);
+
+    // 35s 后 wakeDue 复查仍 active -> 必须真调状态接口且维持 stop_pending
+    const beforeWakeQueries = statusQueries;
+    app.advance(35);
+    app.control.wakeDue();
+    await app.control.idle();
+    assert.ok(statusQueries > beforeWakeQueries, 'checkPhoneStop 必须真调 ai-caller 状态接口');
+    assert.equal(app.store.getTask(task.id)!.outcome, 'stop_pending');
+
+    // 手机端通话结束后复查 -> 收敛为 stopped
+    convState = 'ended';
+    app.advance(35);
+    app.control.wakeDue();
+    await app.control.idle();
+    assert.equal(app.store.getTask(task.id)!.outcome, 'stopped');
+    await app.close();
+  }
+
+  // 2) voice-bot 后端
+  {
+    let vbStatus = 'calling';
+    let statusQueries = 0;
+    let triggerCancel: (() => void) | undefined;
+    let cancelPromise: Promise<unknown> | undefined;
+    const fakeFetch: typeof fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/calls') && init?.method === 'POST') {
+        triggerCancel?.();
+        await new Promise((r) => setTimeout(r, 120));
+        return new Response(JSON.stringify({ call_id: 'vb_live_1', dialer: 'redmi' }), { status: 200 });
+      }
+      if (url.endsWith('/calls/vb_live_1')) {
+        statusQueries++;
+        return new Response(JSON.stringify({ call_id: 'vb_live_1', status: vbStatus }), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch;
+
+    const phoneOpts: PhoneOptions = {
+      baseUrl: 'http://127.0.0.1:18882',
+      backend: 'voice-bot',
+      dialer: 'redmi',
+      pollSec: 10,
+      maxMinutes: 10,
+      fetch: fakeFetch,
+    };
+    const app = await setup({}, [
+      builtinWorkerPlugin({ defaultCwd: '/tmp', handoffDir: '/tmp/pa-handoffs', phone: phoneOpts }),
+    ]);
+    await app.control.ingest(dm('帮我给联通客服 10010 打电话问套餐情况'));
+    await app.control.idle();
+    const card = app.last()!;
+    const task = app.store.activeTasks('me')[0];
+    triggerCancel = () => {
+      triggerCancel = undefined;
+      cancelPromise = app.control.command('me', { type: 'cancel', taskId: task.id, cmdId: 'r4-3-vb-cancel' });
+    };
+    await app.control.command('me', { type: 'approval', approvalId: card.approvalId!, approve: true, cmdId: 'r4-3-vb-approve' });
+    await app.control.idle();
+    if (cancelPromise) await cancelPromise;
+    await app.control.idle();
+
+    const afterCancel = app.store.getTask(task.id)!;
+    assert.equal(afterCancel.state, 'cancelled');
+    assert.equal(afterCancel.outcome, 'stop_pending', 'voice-bot 通话仍 calling 时绝不能误报 stopped');
+    assert.equal((afterCancel.checkpoint as any)?.callId, 'vb_live_1');
+    assert.doesNotMatch(app.last()?.text ?? '', /Portal 通话/, 'voice-bot 不得误用 Portal 通话文案');
+    assert.match(app.last()?.text ?? '', /voice-bot/);
+
+    const beforeWakeQueries = statusQueries;
+    app.advance(35);
+    app.control.wakeDue();
+    await app.control.idle();
+    assert.ok(statusQueries > beforeWakeQueries, 'checkPhoneStop 必须真调 voice-bot 状态接口');
+    assert.equal(app.store.getTask(task.id)!.outcome, 'stop_pending');
+
+    vbStatus = 'done';
+    app.advance(35);
+    app.control.wakeDue();
+    await app.control.idle();
+    assert.equal(app.store.getTask(task.id)!.outcome, 'stopped');
+    await app.close();
   }
 });
