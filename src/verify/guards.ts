@@ -51,7 +51,7 @@ const HARNESS_FORBIDDEN_WRITE_RE =
 const ANDROID_PACKAGE_RE = /^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+$/;
 const DATA_IMAGE_RE = /data:image\/[a-zA-Z0-9+.-]+;base64,[A-Za-z0-9+/=]+/g;
 
-function walkFiles(dir: string, exts: string[]): string[] {
+export function walkFiles(dir: string, exts: string[]): string[] {
   if (!existsSync(dir)) return [];
   const out: string[] = [];
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -718,7 +718,7 @@ const REMOTE_PR_GRAPHQL = `query($owner:String!, $name:String!, $number:Int!, $t
       comments(first:100, after:$commentsAfter) {
         totalCount
         pageInfo { hasNextPage endCursor }
-        nodes { url body createdAt author { login } authorAssociation }
+        nodes { id url body createdAt author { login } authorAssociation }
       }
       commits(last:1) {
         nodes {
@@ -865,15 +865,9 @@ export function checkRemotePrGate(root: string, opts: RemotePrGateOptions): Remo
 
   const readCommentsPage = (prData: any): { nodes: VerifierCommentNode[]; hasNextPage: boolean; endCursor?: string; totalCount: number } => {
     const cm = prData.comments;
-    if (!cm || !Array.isArray(cm.nodes) || typeof cm.pageInfo?.hasNextPage !== 'boolean') {
-      throw new Error(`PR #${opts.pr} 响应缺少完整的 comments 分页数据，拒绝放行`);
-    }
-    if (typeof cm.totalCount !== 'number' || !Number.isInteger(cm.totalCount) || cm.totalCount < 0) {
-      throw new Error(`PR #${opts.pr} 响应缺少有效的 comments.totalCount，拒绝放行`);
-    }
-    if (cm.pageInfo.hasNextPage && (typeof cm.pageInfo.endCursor !== 'string' || !cm.pageInfo.endCursor)) {
-      throw new Error(`PR #${opts.pr} PR 评论分页游标缺失，拒绝放行`);
-    }
+    if (!cm || !Array.isArray(cm.nodes) || typeof cm.pageInfo?.hasNextPage !== 'boolean') throw new Error(`PR #${opts.pr} 响应缺少完整的 comments 分页数据，拒绝放行`);
+    if (typeof cm.totalCount !== 'number' || !Number.isInteger(cm.totalCount) || cm.totalCount < 0) throw new Error(`PR #${opts.pr} 响应缺少有效的 comments.totalCount，拒绝放行`);
+    if (cm.pageInfo.hasNextPage && (typeof cm.pageInfo.endCursor !== 'string' || !cm.pageInfo.endCursor)) throw new Error(`PR #${opts.pr} PR 评论分页游标缺失，拒绝放行`);
     return { nodes: cm.nodes, hasNextPage: cm.pageInfo.hasNextPage, endCursor: cm.pageInfo.endCursor, totalCount: cm.totalCount };
   };
 
@@ -914,6 +908,16 @@ export function checkRemotePrGate(root: string, opts: RemotePrGateOptions): Remo
   let labels: string[] = [];
   const allContexts: Array<Record<string, unknown>> = [];
   const allComments: VerifierCommentNode[] = [];
+  const seenCommentKeys = new Set<string>();
+  const pushComments = (nodes: VerifierCommentNode[]) => {
+    for (const c of nodes) {
+      const key = (typeof c.id === 'string' && c.id) || (typeof c.url === 'string' && c.url) || '';
+      if (!key) throw new Error(`PR #${opts.pr} 评论响应缺少唯一标识 id/url，拒绝放行`);
+      if (seenCommentKeys.has(key)) throw new Error(`PR #${opts.pr} 在分页校验期间检测到重复评论条目（${key}），拒绝放行`);
+      seenCommentKeys.add(key);
+      allComments.push(c);
+    }
+  };
   try {
     const page0 = queryPage({});
     const id0 = validatePageIdentity(page0);
@@ -930,13 +934,11 @@ export function checkRemotePrGate(root: string, opts: RemotePrGateOptions): Remo
     const page0VerifyFp = verifyFingerprint(checks0.nodes);
     allContexts.push(...checks0.nodes);
     const comments0 = readCommentsPage(page0);
-    allComments.push(...comments0.nodes);
+    pushComments(comments0.nodes);
 
     const assertCommentsSnap = (next: any) => {
       const cmSnap = readCommentsPage(next);
-      if (cmSnap.totalCount !== comments0.totalCount || cmSnap.hasNextPage !== comments0.hasNextPage) {
-        throw new Error(`PR #${opts.pr} 在分页校验期间 PR 评论总数或分页状态发生变化，请重新运行门禁`);
-      }
+      if (cmSnap.totalCount !== comments0.totalCount || cmSnap.hasNextPage !== comments0.hasNextPage) throw new Error(`PR #${opts.pr} 在分页校验期间 PR 评论总数或分页状态发生变化，请重新运行门禁`);
     };
 
     let threadsCursor = threads0.hasNextPage ? threads0.endCursor : undefined;
@@ -1001,26 +1003,16 @@ export function checkRemotePrGate(root: string, opts: RemotePrGateOptions): Remo
       const next = queryPage({ commentsAfter: commentsCursor });
       const idN = validatePageIdentity(next, lockedSha);
       const tSnap = readThreadsPage(next);
-      if (tSnap.unresolved !== threads0.unresolved || tSnap.totalCount !== threads0.totalCount || tSnap.hasNextPage !== threads0.hasNextPage) {
-        throw new Error(`PR #${opts.pr} 在分页校验期间审查评论线程状态发生变化，请重新运行门禁`);
-      }
+      if (tSnap.unresolved !== threads0.unresolved || tSnap.totalCount !== threads0.totalCount || tSnap.hasNextPage !== threads0.hasNextPage) throw new Error(`PR #${opts.pr} 在分页校验期间审查评论线程状态发生变化，请重新运行门禁`);
       const cSnap = readContextsPage(idN.commit);
-      if (cSnap.hasNextPage !== checks0.hasNextPage || verifyFingerprint(cSnap.nodes) !== page0VerifyFp || (page0FullHadVerify && !cSnap.hasNextPage && !cSnap.nodes.some(isVerifyContext))) {
-        throw new Error(`PR #${opts.pr} 在分页校验期间状态检查快照发生漂移，请重新运行门禁`);
-      }
+      if (cSnap.hasNextPage !== checks0.hasNextPage || verifyFingerprint(cSnap.nodes) !== page0VerifyFp || (page0FullHadVerify && !cSnap.hasNextPage && !cSnap.nodes.some(isVerifyContext))) throw new Error(`PR #${opts.pr} 在分页校验期间状态检查快照发生漂移，请重新运行门禁`);
       const cmPage = readCommentsPage(next);
-      if (cmPage.totalCount !== comments0.totalCount) {
-        throw new Error(`PR #${opts.pr} 在分页校验期间 PR 评论总数发生变化（${comments0.totalCount} -> ${cmPage.totalCount}），请重新运行门禁`);
-      }
-      allComments.push(...cmPage.nodes);
+      if (cmPage.totalCount !== comments0.totalCount) throw new Error(`PR #${opts.pr} 在分页校验期间 PR 评论总数发生变化（${comments0.totalCount} -> ${cmPage.totalCount}），请重新运行门禁`);
+      pushComments(cmPage.nodes);
       commentsCursor = cmPage.hasNextPage ? cmPage.endCursor : undefined;
     }
-    if (commentsCursor) {
-      return fail(`PR #${opts.pr} 评论页数超过上限，无法确认全部验收签章`, { headSha: lockedSha, unresolvedReviewThreads: unresolved, labels, prTitle });
-    }
-    if (allComments.length !== comments0.totalCount) {
-      return fail(`PR #${opts.pr} PR 评论总数（${comments0.totalCount}）与实际拉取条数（${allComments.length}）不一致，拒绝放行`, { headSha: lockedSha, unresolvedReviewThreads: unresolved, labels, prTitle });
-    }
+    if (commentsCursor) return fail(`PR #${opts.pr} 评论页数超过上限，无法确认全部验收签章`, { headSha: lockedSha, unresolvedReviewThreads: unresolved, labels, prTitle });
+    if (seenCommentKeys.size !== comments0.totalCount) return fail(`PR #${opts.pr} PR 评论总数（${comments0.totalCount}）与实际去重拉取条数（${seenCommentKeys.size}）不一致，拒绝放行`, { headSha: lockedSha, unresolvedReviewThreads: unresolved, labels, prTitle });
   } catch (err) {
     return fail((err as Error).message, { headSha: lockedSha || null, labels, prTitle });
   }
@@ -1147,7 +1139,7 @@ export function checkFts5Launcher(root: string): GuardCheckResult {
 }
 
 /** 从开 '/' 起扫描正则字面量的收尾（处理字符类 [...] 与反斜杠转义），返回收尾（含 flags）后的位置；不合法返回 -1。 */
-function scanRegexEnd(code: string, start: number): number {
+export function scanRegexEnd(code: string, start: number): number {
   let i = start + 1;
   const n = code.length;
   let inClass = false;

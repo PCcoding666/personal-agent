@@ -12,7 +12,7 @@
 ## 二、3 道硬闸门交付流程
 
 ### 闸门 1 · 作者提测（Author）
-1. 在独立工作树分支开发，先写失败测试再修复，遵守倒金字塔静态守卫（架构跨层隔离、零泄漏/零公司侧耦合、只读/审批不变量、`no-silent-catch` 禁新增空吞错、`no-hardcoded-app-playbook` 禁写死具体 App 剧本）。
+1. Issue 按 `plan-proposed` → `in-progress` → `in-review` → `ready-to-merge` 流转；方案确认后在独立工作树（如 `codex/issue-<编号>` 或主题分支）开发，先写失败测试再修复，遵守倒金字塔静态守卫（架构跨层隔离、零泄漏/零公司侧耦合、只读/审批不变量、`no-silent-catch` 禁新增或删行变空吞错、`no-hardcoded-app-playbook` 禁写死具体 App 剧本）。
 2. 全量跑通本地验证：`npm run verify` + `python -m unittest discover -s scripts/mobile -p 'test_*.py'`。
 3. 生成前后对比自包含视觉报告 `docs/pr-reports/pr-<编号>-<主题>.html` 并通过 `./bin/pa verify html-check <报告路径> --json`。
 4. 推送并提 PR：正文**必须**包含对照 `ACCEPTANCE_CONSTITUTION.md` 的红线打勾条目（标明「已验 / 未验」）与完整 3 句验真说明（真外部依赖、Mock 环节、上线 1～2 处踩坑点）。

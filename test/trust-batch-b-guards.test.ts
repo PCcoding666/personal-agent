@@ -679,3 +679,175 @@ test('Codex Review 回归 · P1 签章鉴权 / P2 删除测试不算回归测试
   const bodyErrors = validatePrBodyContract(emptyLinesBody);
   assert.ok(bodyErrors.length >= 2, `期望检出第 1、2 句未填写，实际：${bodyErrors.join('；')}`);
 });
+
+test('独立验收官 P1 回归 · 缩进示例/引用/跨行 Verdict 绝不能反转 FAIL，且重复分页评论必须拦截', () => {
+  // P1-1a: 第一条真实 FAIL，第二条缩进 4 空格示例 PASS -> 必须保持 FAIL
+  const indentedExample = checkRemotePrGate(REPO_ROOT, {
+    pr: 132,
+    repo: 'owner/repo',
+    execGh: () => mkRemotePayload({
+      comments: {
+        totalCount: 2,
+        nodes: [
+          {
+            url: 'https://github.com/owner/repo/pull/132#issuecomment-201',
+            body: `<!-- pa-non-author-verifier:v1 sha=${SHA_A} agent=codex -->\nVerdict: FAIL`,
+            author: { login: 'verifier-bot' },
+            authorAssociation: 'COLLABORATOR',
+          },
+          {
+            url: 'https://github.com/owner/repo/pull/132#issuecomment-202',
+            body: `Example:\n\n    <!-- pa-non-author-verifier:v1 sha=${SHA_A} agent=codex -->\n    Verdict: PASS`,
+            author: { login: 'verifier-bot' },
+            authorAssociation: 'COLLABORATOR',
+          },
+        ],
+      },
+    }),
+  });
+  assert.equal(indentedExample.ok, false, '缩进 4 空格的 Markdown 示例绝不能覆盖前一条真实 FAIL');
+  assert.equal(indentedExample.verifierVerdict, 'FAIL');
+
+  // P1-1b: 引用块 > 里的示例不能当作真实签章
+  const quotedExample = checkRemotePrGate(REPO_ROOT, {
+    pr: 132,
+    repo: 'owner/repo',
+    execGh: () => mkRemotePayload({
+      comments: {
+        totalCount: 1,
+        nodes: [{
+          url: 'https://github.com/owner/repo/pull/132#issuecomment-203',
+          body: `> <!-- pa-non-author-verifier:v1 sha=${SHA_A} agent=codex -->\n> Verdict: PASS`,
+          author: { login: 'verifier-bot' },
+          authorAssociation: 'COLLABORATOR',
+        }],
+      },
+    }),
+  });
+  assert.equal(quotedExample.ok, false, '引用块内的示例绝不能当作真实签章');
+
+  // P1-1c: Verdict: 与 PASS 拆成两行绝不能通过
+  const splitVerdict = checkRemotePrGate(REPO_ROOT, {
+    pr: 132,
+    repo: 'owner/repo',
+    execGh: () => mkRemotePayload({
+      comments: {
+        totalCount: 1,
+        nodes: [{
+          url: 'https://github.com/owner/repo/pull/132#issuecomment-204',
+          body: `<!-- pa-non-author-verifier:v1 sha=${SHA_A} agent=codex -->\nVerdict:\nPASS`,
+          author: { login: 'verifier-bot' },
+          authorAssociation: 'COLLABORATOR',
+        }],
+      },
+    }),
+  });
+  assert.equal(splitVerdict.ok, false, '跨行拆分的 Verdict: 与 PASS 绝不能放行');
+
+  // 边界 6a: 两页返回重复评论（相同 url/id）即使 totalCount=2 也必须 fail-closed 拦截
+  let dupCalls = 0;
+  const dupComment = {
+    url: 'https://github.com/owner/repo/pull/132#issuecomment-205',
+    body: `<!-- pa-non-author-verifier:v1 sha=${SHA_A} agent=codex -->\nVerdict: PASS`,
+    author: { login: 'verifier-bot' },
+    authorAssociation: 'COLLABORATOR',
+  };
+  const dupPageRes = checkRemotePrGate(REPO_ROOT, {
+    pr: 132,
+    repo: 'owner/repo',
+    execGh: () => {
+      dupCalls++;
+      return mkRemotePayload({
+        comments: {
+          totalCount: 2,
+          hasNextPage: dupCalls === 1,
+          endCursor: dupCalls === 1 ? 'c1' : null,
+          nodes: [dupComment],
+        },
+      });
+    },
+  });
+  assert.equal(dupPageRes.ok, false, '分页返回重复评论条目必须 fail-closed 报错');
+  assert.match(dupPageRes.details.join(' '), /重复/);
+});
+
+test('独立验收官 P1 回归 · 中文文件名逃逸 / 删日志变空 catch / catch 注释绕过 / 模板占位符 / 跨行剧本精修', t => {
+  // P1-2 & P1-3: 默认 core.quotePath=true 下中文文件名 + 删日志变空 catch + catch /* best effort */ {}
+  const dir = temp(t, 'pa-p1-repro-');
+  const git = initGit(dir);
+  git('config', 'core.quotePath', 'true');
+  mkdirSync(join(dir, 'src', 'router'), { recursive: true });
+  writeFileSync(join(dir, 'src', 'legacy.ts'), [
+    'export function oldEmpty() { try { return 1; } catch {} }',
+    'export function hadLog() {',
+    '  try { return 1; } catch (e) {',
+    '    console.error(e);',
+    '  }',
+    '}',
+  ].join('\n') + '\n');
+  git('add', '.');
+  git('commit', '-qm', 'base');
+  const baseRef = git('rev-parse', 'HEAD');
+
+  // 新增中文文件名（含 1 个空 catch + 600 行导出 => 共 601 行）
+  const cnLines = ['try { throw 0; } catch {}', ...Array.from({ length: 600 }, (_, i) => `export const v${i} = ${i};`)];
+  writeFileSync(join(dir, 'src', 'router', '路由.ts'), cnLines.join('\n') + '\n');
+  // 删除旧 catch 内唯一日志行（无新增 + 行）+ 新增 catch /* best effort */ {}
+  writeFileSync(join(dir, 'src', 'legacy.ts'), [
+    'export function oldEmpty() { try { return 1; } catch {} }',
+    'export function hadLog() {',
+    '  try { return 1; } catch (e) {',
+    '  }',
+    '}',
+  ].join('\n') + '\n');
+  writeFileSync(join(dir, 'src', 'comment-bypass.ts'), 'export function b() { try { throw 0; } catch /* best effort */ {} }\n');
+  git('add', '.');
+  git('commit', '-qm', 'feat: repro p1-2 and p1-3');
+
+  const sizeRes = checkPrSizeGuard(dir, { baseRef, headRef: 'HEAD', labels: [] });
+  assert.equal(sizeRes.ok, false, '中文文件名 601 行必须被体积守卫拦截');
+  assert.ok(sizeRes.prodChangedLines >= 601, `期望 >=601 行，实际 ${sizeRes.prodChangedLines}`);
+  assert.ok(sizeRes.prodModules.includes('src/router'));
+
+  const catchRes = checkNoSilentCatch(dir, { baseRef, headRef: 'HEAD' });
+  assert.equal(catchRes.ok, false, '中文文件空 catch、删日志变空 catch 与 catch /* best effort */ {} 必须全部拦截');
+  assert.ok(catchRes.details.some(d => d.includes('路由.ts')), catchRes.details.join('\n'));
+  assert.ok(catchRes.details.some(d => d.includes('src/legacy.ts:3')), catchRes.details.join('\n'));
+  assert.ok(catchRes.details.some(d => d.includes('src/comment-bypass.ts:1')), catchRes.details.join('\n'));
+  assert.equal(catchRes.details.some(d => d.includes('src/legacy.ts:1')), false, '未改动的存量空 catch 不应误报');
+
+  // P1-4: 未填写的空白模板（红线 <编号>：已验 / 未验 + （填写））必须全部拦截
+  const unfilledTpl = [
+    '- [ ] 红线 <编号>：已验 / 未验',
+    '1. 真外部依赖：（填写）',
+    '2. Mock：（填写）',
+    '3. 风险：（填写）',
+  ].join('\n');
+  const tplErrors = validatePrBodyContract(unfilledTpl);
+  assert.equal(tplErrors.length, 4, `期望 4 项模板错误全部拦截，实际 ${tplErrors.length}：${tplErrors.join('；')}`);
+
+  // 顺手收口 5: 跨行 if (app === "美团")、提示词写死美团步骤拦截；通用步骤与同目录 *.test.ts 放行
+  const pdir = temp(t, 'pa-playbook-v2-');
+  mkdirSync(join(pdir, 'src', 'router'), { recursive: true });
+  writeFileSync(join(pdir, 'src', 'router', 'ok.ts'), 'export const P = "步骤1：点击按钮确认结果";\n');
+  writeFileSync(join(pdir, 'src', 'router', 'router.test.ts'), 'if (app === "美团") console.log("test");\n');
+  assert.equal(checkNoHardcodedAppPlaybook(pdir).ok, true, '无具体 App 的通用步骤与同目录 *.test.ts 不应误报');
+
+  writeFileSync(join(pdir, 'src', 'router', 'multiline.ts'), 'export function f(app: string) {\n  if (\n    app === "美团"\n  ) return ["点击首页", "点击搜索框"];\n}\n');
+  writeFileSync(join(pdir, 'src', 'router', 'prompt.ts'), 'export const P = "在美团先点击首页搜索框，再输入店名，然后点击搜索按钮";\n');
+  const pbBad = checkNoHardcodedAppPlaybook(pdir);
+  assert.equal(pbBad.ok, false);
+  assert.ok(pbBad.details.some(d => d.includes('multiline.ts')), pbBad.details.join('\n'));
+  assert.ok(pbBad.details.some(d => d.includes('prompt.ts')), pbBad.details.join('\n'));
+
+  // 顺手收口 6: 任意层级 package-lock.json 排除 + test/helpers.ts 不算 fix 回归测试 + SHIPPING_PLAYBOOK 含 Issue 流转
+  assert.equal(isProductionCodeFile('src/b/package-lock.json'), false);
+  const helpersOnly = checkFixRegressionTestGuard(REPO_ROOT, {
+    prTitle: 'fix(verify): x',
+    changedFiles: ['src/verify/guards.ts', 'test/helpers.ts'],
+  });
+  assert.equal(helpersOnly.ok, false, '仅改 test/helpers.ts 不能算有效回归测试');
+  const pbText = readFileSync(join(REPO_ROOT, 'docs', 'SHIPPING_PLAYBOOK.md'), 'utf8');
+  assert.match(pbText, /plan-proposed/);
+  assert.match(pbText, /codex\/issue-<编号>/);
+});
