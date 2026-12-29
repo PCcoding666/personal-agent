@@ -12,7 +12,7 @@ const NPM_RUN_RE = /\bnpm\s+run\s+([a-zA-Z0-9:_-]+)/g, MD_LINK_RE = /\[[^\]]*\]\
 const REPO_PATH_RE = /(?:^|[\s`"'(（\[:=])((?:src|scripts|docs|test|bin|config|benchmarks|\.github)\/[A-Za-z0-9_./*<>{}$-]+)/g;
 const SAFE_PR_IF_RE = /^(?:true|success\(\)|always\(\)|(?:success\(\)\s*&&\s*)?github\.event_name\s*==\s*['"]pull_request['"])$/i;
 const SAFE_NODE_FLAG_RE = /^--(?:no-warnings|no-deprecation|enable-source-maps|experimental-[a-z-]+|max-old-space-size=\d+)$/;
-const UNVERIFIABLE_SHELL_RE = /(?:^|[\s;&|])(?:set\s+[^\n]*\+e|set\s+\+o\s+errexit|if|then|elif|else|fi|case|esac|while|until|for|trap)(?=$|[\s;&|])|\|\|/;
+const UNVERIFIABLE_SHELL_RE = /[;|&<>`]|\$\(|^\s*(?:\[|set\s+[^\n]*\+e|set\s+\+o\s+errexit|(?:if|then|elif|else|fi|case|esac|while|until|for|trap|test|exit|return|false)\b)/m;
 const YAML_KV_RE = /^(?:'([A-Za-z0-9_.-]+)'|"([A-Za-z0-9_.-]+)"|([A-Za-z0-9_.-]+))\s*:\s*(.*)$/;
 const PY_YAML_SCRIPT = 'import json,sys,yaml\ndef n(x,t=False):\n if isinstance(x,dict): return {("on" if t and k is True else str(k)):n(v) for k,v in x.items()}\n return [n(i) for i in x] if isinstance(x,list) else x\nprint(json.dumps(n(yaml.safe_load(sys.stdin.read()),True)))';
 const toPosix = (p: string): string => p.split('\\').join('/');
@@ -98,7 +98,8 @@ function inspectCiWorkflow(ciText: string): { hasPrTrigger: boolean; cmds: strin
     if (pr === null || pr === undefined) hasPrTrigger = true;
     else if (typeof pr === 'object' && !Array.isArray(pr)) {
       const p = pr as Record<string, unknown>, br = toArr(p.branches), brIg = toArr(p['branches-ignore']), ty = toArr(p.types), pa = toArr(p.paths), paIg = toArr(p['paths-ignore']);
-      const coversMain = (xs: string[]) => xs.some(b => b === 'main' || b === '*' || b === '**') && !xs.includes('!main');
+      const globMain = (pat: string) => new RegExp(`^${pat.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*\*/g, '.*').replace(/\*/g, '[^/]*').replace(/\?/g, '.')}$`).test('main');
+      const coversMain = (xs: string[]) => xs.some(b => !b.startsWith('!') && globMain(b)) && !xs.some(b => b.startsWith('!') && globMain(b.slice(1)));
       hasPrTrigger = (!br || coversMain(br)) && (!brIg || !coversMain(brIg)) && (!ty || (ty.includes('opened') && ty.includes('synchronize')))
         && (!pa || pa.some(x => x === '**' || x === '*')) && (!paIg || !paIg.some(x => x === '**' || x === '*' || x === '**/*' || /^(?:src|test|scripts|\.github)\/\*\*/.test(x)));
     }
@@ -108,15 +109,13 @@ function inspectCiWorkflow(ciText: string): { hasPrTrigger: boolean; cmds: strin
   const cmds: string[] = [];
   for (const step of verify.steps) {
     if (!step || typeof step !== 'object' || !isBlockingCond(step as Record<string, unknown>)) continue;
-    const run = (step as Record<string, unknown>).run;
+    const sObj = step as Record<string, unknown>, run = sObj.run, sh = typeof sObj.shell === 'string' ? sObj.shell.trim() : undefined;
     if (typeof run !== 'string') continue;
     const runLines = run.split('\n').map(stripHashComment).map(s => s.trim()).filter(Boolean);
-    if (UNVERIFIABLE_SHELL_RE.test(runLines.join('\n'))) continue;
-    for (let stopped = false, r = 0; r < runLines.length && !stopped; r++) for (const seg of runLines[r].split(/\s*(?:&&|;)\s*/)) {
-      const c = seg.trim().replace(/^(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|"[^"]*"|\S+)\s+)+/, '');
-      if (!c) continue;
-      if (/^(?:exit|return|false)\b/.test(c)) { stopped = true; break; }
-      cmds.push(c);
+    if (!runLines.length || UNVERIFIABLE_SHELL_RE.test(runLines.join('\n')) || (sh && !/^(?:bash|sh)$/.test(sh) && (runLines.length > 1 || !/(?:^|\s)-[a-zA-Z]*e\b/.test(sh)))) continue;
+    for (const rl of runLines) {
+      const c = rl.replace(/^(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|"[^"]*"|\S+)\s+)+/, '');
+      if (c) cmds.push(c);
     }
   }
   return { hasPrTrigger, cmds };
