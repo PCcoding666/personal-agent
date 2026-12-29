@@ -109,7 +109,8 @@ function isPrGateCmd(c: string, env: Record<string, string>): boolean {
   if (ts[i] !== 'verify' || ts[i + 1] !== 'pr-gate') return false;
   for (let j = i + 2; j < ts.length; j++) { const t = ts[j]; if (t === '--json' || t === '--no-require-verifier' || t.startsWith('--pr=')) continue; if (t === '--base' || t === '--head' || t === '--pr') { const v = ts[++j]; if (!v) return false; if (t === '--base') base = v; else if (t === '--head') head = v; } else if (t.startsWith('--base=')) base = t.slice(7); else if (t.startsWith('--head=')) head = t.slice(7); else return false; }
   const res = (v: string) => { const m = v.match(/^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/); return m ? (env[m[1]] ?? v) : v; }, norm = (v: string) => res(v).trim().replace(/^refs\/(?:heads|remotes\/origin)\/|^origin\//, '');
-  if (head) { const h = res(head).trim(); if (!h || (/^\$\{?[A-Za-z_]/.test(h) && !/^\$\{?(?:GITHUB_SHA|GITHUB_HEAD_REF)\}?$/.test(h)) || norm(base) === norm(h)) return false; }
+  const h = head ? res(head).trim() : 'HEAD';
+  if (!h || (head && /^\$\{?[A-Za-z_]/.test(h) && !/^\$\{?(?:GITHUB_SHA|GITHUB_HEAD_REF)\}?$/.test(h)) || norm(base) === norm(h)) return false;
   return Boolean(norm(base));
 }
 function isMobileTestCmd(c: string): boolean {

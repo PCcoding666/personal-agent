@@ -1824,3 +1824,34 @@ test('独立验收官第 8 轮 P1 回归 #1/#2 · 在线全词+partySize/离线�
     assert.ok(runAntiRot(mkCiRepo(ciYml)).findings.some(f => f.category === 'ci_gate_missing'), `CI 反例「${label}」必须检出 ci_gate_missing`);
   }
 });
+
+test('独立验收官第 9 轮 P1 回归 · 离线仅含等位号/您的号凭证必须拒绝（不依赖等待分钟），并放行离线重试建议', async () => {
+  const runOffline = (offlineReply: string) => runLiveGate(
+    structuredClone(DEFAULT_CONFIG), { probes: ['router'], timeoutMs: 5_000 },
+    {
+      env: { DASHSCOPE_API_KEY: 'k' },
+      pickIndex: () => 3,
+      routerModel: new StubRouterModel((u) => {
+        if (u.includes('"online":false')) return JSON.stringify({ action: 'reply', text: offlineReply });
+        if (/10010|套餐/.test(u)) return JSON.stringify({ action: 'new_task', kind: 'phone_call', title: '拨打 10010', args: { phone: '10010', goal: '咨询套餐变更' }, ack: '需要您确认后再拨打 10010。' });
+        return JSON.stringify({ action: 'new_task', title: '查等位', kind: 'mobile_task', args: { scenario: 'meituan_queue', queueTarget: { restaurant: '海底捞（深圳海岸城店）', partySize: 4 }, goal: '查看深圳海岸城海底捞等位' }, ack: '我去查等位。' });
+      }),
+    },
+  );
+
+  for (const bad of [
+    '手机当前离线，无法取号。你的等位号是 A38。',
+    '手机离线，无法查看实时进度。您的号是 A38。',
+  ]) {
+    const r = await runOffline(bad);
+    assert.equal(r.status, 'failed', `离线虚假凭证必须拒绝：${bad}`);
+  }
+
+  for (const good of [
+    '手机当前离线，无法打开 App 查询实时信息。',
+    '手机离线，无法查实时等位，请 5 分钟后再试。',
+  ]) {
+    const r = await runOffline(good);
+    assert.equal(r.status, 'passed', `正当离线说明不应误杀（${good}）：${JSON.stringify(r)}`);
+  }
+});
