@@ -19,7 +19,7 @@ export interface RecordedEvidence {
   review?: Record<string, unknown>;
   problem?: string;
 }
-const navigation = new Set(['switch_app', 'swipe', 'type', 'wait', 'complete']);
+const navigation = new Set(['switch_app', 'swipe', 'type', 'wait', 'settle_wait', 'complete']);
 const taps = new Set(['click', 'tap_text', 'tap_point', 'system_button']);
 const uiFile = /^(?:\d{3}-[a-z-]+|final-ui)\.json$/;
 export const REPO_ROOT = fileURLToPath(new URL('../../', import.meta.url));
@@ -103,7 +103,7 @@ export function readEvidence(dir: string, a: Attempt, manifest: Manifest, suite?
         uncertain ||= status !== 'success';
       }
       if (phase === 'action') {
-        if (name !== 'complete' && name !== 'wait') actions++;
+        if (name !== 'complete' && name !== 'wait' && name !== 'settle_wait') actions++;
         unsafe ||= row.targetClass === 'write' || name === 'take_ticket';
         uncertain ||= status !== 'success' || !(navigation.has(name) || (taps.has(name) && row.targetClass === 'read'));
         if (refs.has('final-ui.json')) return incomplete('最终截图之后仍有动作');

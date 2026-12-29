@@ -221,7 +221,22 @@ class ScreenshotCache:
             INTERNAL_TREE_CHECK.reset(token)
 
     async def capture(self, *args, **kwargs):
+        inside_span = bool(kwargs.get('inside_span', False))
         live_io = getattr(self.private_input, 'live_io', None)
+        if not inside_span and self.trace is not None and not self._active_span:
+            self._active_span = True
+            try:
+                with self.trace.span('observe', 'screenshot') as shot_span:
+                    inner_kwargs = {**kwargs, 'inside_span': True, 'span': kwargs.get('span') or shot_span}
+                    if live_io:
+                        return await live_io.capture(
+                            lambda: self._capture(*args, **inner_kwargs),
+                            self.invalidate,
+                            inner_kwargs.get('known_tree'),
+                        )
+                    return await self._capture(*args, **inner_kwargs)
+            finally:
+                self._active_span = False
         if live_io:
             return await live_io.capture(lambda: self._capture(*args, **kwargs), self.invalidate, kwargs.get('known_tree'))
         return await self._capture(*args, **kwargs)
@@ -244,7 +259,7 @@ class ScreenshotCache:
                         and self._tree_matches_clean(tree, expected_sig)):
                     if for_model and known_tree is None:
                         self._offer_model_tree(tree, display)
-                    if span is not None:
+                    if span is not None and hasattr(span, 'row'):
                         span.row['cacheHit'] = True
                     return image
         start_epoch = self.epoch

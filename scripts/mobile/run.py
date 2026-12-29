@@ -870,7 +870,14 @@ def event_metadata(event):
     if name == 'FastAgentResponseEvent':
         row.update(tool_call_status=str(event.tool_call_status) if str(event.tool_call_status) in {'valid','no_markup','malformed','ToolCallParseStatus.VALID','ToolCallParseStatus.NO_MARKUP','ToolCallParseStatus.MALFORMED'} else 'unknown', has_tools=bool(event.code), response_text_chars=len(event.thought or ''))
     elif name == 'ToolExecutionEvent':
-        row.update(tool_name=event.tool_name if event.tool_name in {'click','type','system_button','swipe','complete'} else 'unknown', success=bool(event.success))
+        row.update(
+            tool_name=event.tool_name if event.tool_name in {
+                'click', 'type', 'system_button', 'swipe', 'complete',
+                'tap_point', 'tap_text', 'switch_app', 'wait',
+                'read_screen_text', 'request_human_takeover', 'call_user', 'take_queue_ticket',
+            } else 'unknown',
+            success=bool(event.success),
+        )
     elif name == 'FastAgentEndEvent':
         row.update(success=bool(event.success), tool_call_count=event.tool_call_count, error=diagnostic_error(event.reason))
     else: return None
@@ -1479,17 +1486,38 @@ async def choose_transport(req, virtual):
     return device, False
 
 
-async def execute(req, trace=None):
-    # Lazy imports keep policy tests independent of the large runtime.
-    from mobilerun import MobileAgent, MobileConfig, DeviceConfig, AgentConfig, FastAgentConfig, ToolsConfig, LoggingConfig, TelemetryConfig, AppCardConfig
-    from mobilerun.tools import AndroidDriver
-    from portal_connection import connect_read_only, portal_driver
-    from mobilerun.agent.utils import actions
-    from mobilerun.agent.action_result import ActionResult
-    from mobilerun.tools.ui.provider import AndroidStateProvider
-    from mobilerun.tools.filters import DetailedFilter
+class _TracedSettleAsyncio:
+    """Proxy over asyncio that wraps FastAgent's post-action settle sleep in action/settle_wait."""
+    def __init__(self, base_module, trace):
+        self._base = base_module
+        self._trace = trace
 
+    def __getattr__(self, name):
+        return getattr(self._base, name)
+
+    async def sleep(self, delay, result=None):
+        if self._trace is not None and isinstance(delay, (int, float)) and delay > 0:
+            with self._trace.span('action', 'settle_wait'):
+                return await self._base.sleep(delay, result)
+        return await self._base.sleep(delay, result)
+
+
+async def execute(req, trace=None):
     root = Path(req['artifactDir'])
+    trace = trace or Trajectory(root, req.get("runId"))
+    # Lazy imports keep policy tests independent of the large runtime.
+    with trace.span('init', 'python_import') as imp_span:
+        from mobilerun import MobileAgent, MobileConfig, DeviceConfig, AgentConfig, FastAgentConfig, ToolsConfig, LoggingConfig, TelemetryConfig, AppCardConfig
+        from mobilerun.tools import AndroidDriver
+        from portal_connection import connect_read_only, portal_driver
+        from mobilerun.agent.utils import actions
+        from mobilerun.agent.action_result import ActionResult
+        from mobilerun.tools.ui.provider import AndroidStateProvider
+        from mobilerun.tools.filters import DetailedFilter
+        if isinstance(req.get('_prewarmImportMs'), (int, float)):
+            imp_span.row['prewarmed'] = True
+            imp_span.row['prewarmImportMs'] = round(float(req['_prewarmImportMs']), 1)
+
     device = req['device']
     # A global lock intentionally serializes USB and HTTP aliases of the same phone.
     lock_path = Path.home() / '.local/state/personal-agent/mobile-device.lock'
@@ -1523,7 +1551,6 @@ async def execute(req, trace=None):
             raise ValueError('commit_action 模式需要有效的 writeAction')
         if fill_only:
             raise ValueError('私密填写模式不能同时执行业务写入')
-    trace = trace or Trajectory(root,req.get("runId"))
     latch = SafetyLatch(trace,req.get('controlFile'),(req.get('privateContext') or {}).get('cancelFile'),open_rules=generic and not commit_mode)
     if isinstance(req.get('allowedPackages'), list) and isinstance(req.get('registrationTarget'), dict):
         req['registrationTarget'] = {**req['registrationTarget'], 'allowedPackages': req['allowedPackages']}
@@ -2542,6 +2569,8 @@ async def execute(req, trace=None):
         agent = MobileAgent(goal=goal, config=config, llms=llm, driver=driver, custom_tools=custom,
                             state_provider=provider, timeout=agent_timeout)
         fast_module.acall_with_retries = inference
+        original_fast_asyncio = fast_module.asyncio
+        fast_module.asyncio = _TracedSettleAsyncio(original_fast_asyncio, trace)
         result = None
         def finish_lookup_stop(exc):
             # The last pre-action frame is already on disk. Do not perform
@@ -2580,6 +2609,7 @@ async def execute(req, trace=None):
                 raise
         finally:
             fast_module.acall_with_retries = original_call
+            fast_module.asyncio = original_fast_asyncio
             if preview_budget:
                 save(root/'step-budget.json', dict(initial=35, limit=preview_budget.limit, turns=preview_budget.turns,
                                                    decisions=preview_budget.decisions))
@@ -2699,6 +2729,11 @@ async def execute(req, trace=None):
         handoff = virtual_screen is not None and not cancelled
         raise
     finally:
+        # Flush collected trajectory before cleanup so even a hung/killed teardown preserves pre-cleanup timings.
+        try:
+            trace.summary(process_outcome='cleaning_up', request_id=req.get('requestId'))
+        except Exception:
+            pass
         # HTTP mode uses only Portal APIs; it never changes the keyboard through ADB.
         try:
             try:
@@ -2744,7 +2779,7 @@ async def execute(req, trace=None):
                             raise
         finally:
             lock.close()
-            trace.summary()
+            trace.summary(request_id=req.get('requestId'))
 
 
 def lookup_outcome(lookup, root, reason, steps, *, interrupted=False):
@@ -2825,8 +2860,22 @@ async def run_timed(req, trace):
         return await run_with_fallback(req, trace)
 
 
-def run_request(req, *, started=None, wall_start=None):
+_WARM_STANDBY_CTX = {}
+
+
+def run_request(req, *, started=None, wall_start=None, prewarm_import_ms=None, startup_mode=None):
     os.umask(0o077)
+    warm_ctx = _WARM_STANDBY_CTX.copy()
+    _WARM_STANDBY_CTX.clear()
+    if prewarm_import_ms is None and 'import_ms' in warm_ctx:
+        prewarm_import_ms = warm_ctx['import_ms']
+    if startup_mode is None and 'startup_mode' in warm_ctx:
+        startup_mode = warm_ctx['startup_mode']
+    if prewarm_import_ms is not None and '_prewarmImportMs' not in req:
+        req = {**req, '_prewarmImportMs': prewarm_import_ms}
+    resolved_startup_mode = startup_mode or req.get('_startupMode') or ('warm_standby' if prewarm_import_ms is not None else 'cold_spawn')
+    if resolved_startup_mode not in ('warm_standby', 'cold_spawn', 'fallback_cold'):
+        resolved_startup_mode = 'cold_spawn'
     from portal_connection import bypass_proxy_for_loopback
     from mac_power import hold_awake, note_sleep
     bypass_proxy_for_loopback()
@@ -2899,7 +2948,10 @@ def run_request(req, *, started=None, wall_start=None):
             else:
                 result = lookup_outcome(req['_lookup'], root, reason, observed_steps)
             code = 0
-    trace.summary()
+    trace.summary(
+        process_outcome='completed' if code == 0 else 'error',
+        request_id=req.get('requestId'),
+    )
     if result['status'] == 'waiting_user' and req.get('_handedOver'):
         result['summary'] += '已把这个页面移到手机主屏，解锁后可以直接接着操作。'
         result['handedOver'] = True
@@ -2933,7 +2985,14 @@ def run_request(req, *, started=None, wall_start=None):
         result['appFrozen'] = req['_appFrozen']
     if req.get('_transport'):
         result['transport'] = req['_transport']
-    result.update(artifactDir=str(root), device=req['device'], model=req.get('model',''), submitted=pressed, elapsedSec=round(time.monotonic()-started,2))
+    result.update(
+        artifactDir=str(root),
+        device=req['device'],
+        model=req.get('model',''),
+        submitted=pressed,
+        startupMode=resolved_startup_mode,
+        elapsedSec=round(time.monotonic()-started,2),
+    )
     save(root / 'result.json', result)
     print('PA_RESULT '+json.dumps(result,ensure_ascii=False),flush=True)
     if awake: awake.terminate()
@@ -2976,7 +3035,12 @@ def run_warm_standby():
             return 0
         if kind == 'run' and isinstance(cmd.get('request'), dict):
             # Strict single-use isolation: execute exactly one request and exit immediately.
-            return run_request(cmd['request'])
+            _WARM_STANDBY_CTX.clear()
+            _WARM_STANDBY_CTX.update(import_ms=import_ms, startup_mode='warm_standby')
+            try:
+                return run_request(cmd['request'])
+            finally:
+                _WARM_STANDBY_CTX.clear()
         print('PA_WARM_ERROR ' + json.dumps({'reason': 'unknown_command'}, ensure_ascii=False), flush=True)
         return 2
 

@@ -225,3 +225,109 @@ class TraceTests(unittest.IsolatedAsyncioTestCase):
             raw = Path(root, 'trajectory.jsonl').read_text(encoding='utf-8')
             self.assertNotIn('secret.invalid', raw)
             self.assertNotIn('secret123', raw)
+
+    async def test_p0_stage_breakdown_deduplicates_nested_and_inverted_spans(self):
+        import mobile_trace
+        run_id = '00000000-0000-4000-8000-000000000099'
+        rows = [
+            {'runId': run_id, 'stepId': '1', 'event': 'start', 'phase': 'run', 'name': 'execute', 'monotonicMs': 0},
+            # Legacy inverted: screenshot_io -> screenshot
+            {'runId': run_id, 'stepId': '2', 'event': 'start', 'phase': 'observe', 'name': 'screenshot_io', 'monotonicMs': 100},
+            {'runId': run_id, 'stepId': '3', 'event': 'start', 'phase': 'observe', 'name': 'screenshot', 'monotonicMs': 110},
+            {'runId': run_id, 'stepId': '3', 'event': 'end', 'phase': 'observe', 'name': 'screenshot', 'monotonicMs': 600, 'durationMs': 490},
+            {'runId': run_id, 'stepId': '2', 'event': 'end', 'phase': 'observe', 'name': 'screenshot_io', 'monotonicMs': 610, 'durationMs': 510},
+            # Canonical: screenshot -> screenshot_io
+            {'runId': run_id, 'stepId': '4', 'event': 'start', 'phase': 'observe', 'name': 'screenshot', 'monotonicMs': 700},
+            {'runId': run_id, 'stepId': '5', 'event': 'start', 'phase': 'observe', 'name': 'screenshot_io', 'monotonicMs': 710},
+            {'runId': run_id, 'stepId': '5', 'event': 'end', 'phase': 'observe', 'name': 'screenshot_io', 'monotonicMs': 1100, 'durationMs': 390},
+            {'runId': run_id, 'stepId': '4', 'event': 'end', 'phase': 'observe', 'name': 'screenshot', 'monotonicMs': 1110, 'durationMs': 410},
+            {'runId': run_id, 'stepId': '6', 'event': 'start', 'phase': 'action', 'name': 'settle_wait', 'monotonicMs': 1200},
+            {'runId': run_id, 'stepId': '6', 'event': 'end', 'phase': 'action', 'name': 'settle_wait', 'monotonicMs': 2200, 'durationMs': 1000},
+            {'runId': run_id, 'stepId': '7', 'event': 'start', 'phase': 'init', 'name': 'python_import', 'monotonicMs': 0},
+            {'runId': run_id, 'stepId': '7', 'event': 'end', 'phase': 'init', 'name': 'python_import', 'monotonicMs': 100, 'durationMs': 100},
+            {'runId': run_id, 'stepId': '1', 'event': 'end', 'phase': 'run', 'name': 'execute', 'monotonicMs': 2500, 'durationMs': 2500},
+        ]
+        sb = mobile_trace.compute_stage_breakdown(rows)
+        self.assertEqual(sb['totalRunMs'], 2500.0)
+        self.assertEqual(sb['observeMs'], 920.0)
+        self.assertEqual(sb['settleWaitMs'], 1000.0)
+        self.assertEqual(sb['pythonImportMs'], 100.0)
+        self.assertEqual(sb['unaccountedGapMs'], 480.0)
+
+    async def test_p0_screenshot_cache_never_inverts_screenshot_and_screenshot_io(self):
+        from unittest.mock import AsyncMock
+        from live_io import LiveIO
+        from observation_cache import ScreenshotCache
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as root:
+            trace = self.trace(root)
+            latch = run.SafetyLatch(trace)
+            driver = SimpleNamespace(
+                display_id=3,
+                get_ui_tree=AsyncMock(return_value={'phone_state': {'packageName': 'com.example.a'}, 'a11y_tree': {'text': 'ok'}}),
+                screenshot=AsyncMock(return_value=b'\x89PNG\r\n\x1a\n' + b'\x00' * 32),
+            )
+            private = SimpleNamespace(
+                driver=driver, latch=latch, package='com.example.a', protected=False,
+                screenshot_changed=False, live_io=None, last_clean_tree=None,
+                fields=lambda _d: [], allow_screenshot=lambda _f: True,
+            )
+            LiveIO(private).install()
+            cache = ScreenshotCache(driver, private, latch, trace).install()
+            # Path 1: FastAgent calls driver.screenshot() (inside_span=False)
+            await driver.screenshot()
+            # Path 2: explicit outer observe/screenshot span (inside_span=True)
+            with trace.span('observe', 'screenshot') as outer:
+                await cache.capture(fresh=True, inside_span=True, span=outer)
+
+            starts = [r for r in trace.rows if r['event'] == 'start' and r['name'] in ('screenshot', 'screenshot_io')]
+            self.assertEqual([r['name'] for r in starts], ['screenshot', 'screenshot_io', 'screenshot', 'screenshot_io'])
+
+    async def test_p0_traced_settle_sleep_and_unified_summary_schema(self):
+        with tempfile.TemporaryDirectory() as root:
+            trace = self.trace(root)
+            proxy = run._TracedSettleAsyncio(asyncio, trace)
+            await proxy.sleep(0.015)
+            await proxy.sleep(0)
+            summary = trace.summary(process_outcome='completed', request_id='req_0123456789ab')
+            self.assertEqual(summary['runId'], trace.run_id)
+            self.assertEqual(summary['processOutcome'], 'completed')
+            self.assertEqual(summary['requestId'], 'req_0123456789ab')
+            self.assertEqual(summary['invalidRows'], 0)
+            self.assertIsNotNone(summary['stageBreakdown'])
+            self.assertGreaterEqual(summary['stageBreakdown']['settleWaitMs'], 10.0)
+            ends = [r for r in trace.rows if r['event'] == 'end' and r['phase'] == 'action' and r['name'] == 'settle_wait']
+            self.assertEqual(len(ends), 1)
+
+    def test_p0_run_request_persists_startup_mode_and_flushes_trace_before_cleanup(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as root:
+            events = []
+            async def fake_execute(req, trace):
+                with trace.span('init', 'python_import'):
+                    pass
+                try:
+                    raise TimeoutError('budget_hit')
+                finally:
+                    trace.summary(process_outcome='cleaning_up', request_id=req.get('requestId'))
+                    events.append(('pre_cleanup_exists', Path(root, 'trajectory-summary.json').exists()))
+                    with trace.span('cleanup', 'virtual_display'):
+                        events.append(('cleanup_ran', True))
+            req = {
+                'artifactDir': root,
+                'device': 'fixture',
+                'model': 'fixture-model',
+                'runId': '00000000-0000-4000-8000-000000000077',
+                'requestId': 'req_0123456789cd',
+                'timeoutSec': 10,
+                '_startupMode': 'fallback_cold',
+            }
+            with patch.object(run, 'execute', fake_execute):
+                code = run.run_request(req)
+            self.assertEqual(code, 1)
+            self.assertEqual(events, [('pre_cleanup_exists', True), ('cleanup_ran', True)])
+            result = json.loads(Path(root, 'result.json').read_text(encoding='utf-8'))
+            self.assertEqual(result['startupMode'], 'fallback_cold')
+            summary = json.loads(Path(root, 'trajectory-summary.json').read_text(encoding='utf-8'))
+            self.assertEqual(summary['invalidRows'], 0)
+            self.assertIsNotNone(summary['stageBreakdown']['pythonImportMs'])
