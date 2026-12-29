@@ -8,6 +8,7 @@ import {
 import { runSmoke } from './smoke.ts';
 import { runAntiRot } from './anti-rot.ts';
 import { parseLiveProbeNames, runLiveGate } from './live-gate.ts';
+import { verifyAllStateMachines } from './state-machines.ts';
 import { captureWorkbenchScenario, renderRegressionHtml, verifyHtmlFile } from './visual-e2e.ts';
 
 function flagValue(args: string[], flag: string): string | undefined {
@@ -34,6 +35,7 @@ export async function verifyCommand(args: string[], config: AppConfig, root = pr
   if (!sub || sub === 'help' || sub === '-h' || sub === '--help') {
     console.log(`用法：
   pa verify guards [--json]                                  运行架构分层、清洁脱敏与 feature-map 静态护栏
+  pa verify state-machines [--write-docs] [--json]           穷举校验三大高危并发状态机、反例变异自证与状态图零漂移
   pa verify pr-gate [--base origin/main] [--head HEAD] [--pr <number>] [--repo <owner/name>] [--remote-only] [--require-verifier|--no-require-verifier] [--json]  校验 PR 视觉报告、体积与静态契约及远端审查/CI/验收签章门禁
   pa verify smoke [--dry-run] [--cases OL-01,RM-02] [--model ...] [--name ...]  执行只读冒烟并复核结果，--dry-run 仅预检
   pa verify visual [--before <dir>] [--after <dir>] [--out <htmlPath>] [--title <标题>]  运行真实无头 Chrome 前后对比视觉回归
@@ -50,6 +52,25 @@ export async function verifyCommand(args: string[], config: AppConfig, root = pr
       for (const c of res.checks) {
         console.log(`${c.ok ? '✓' : '✖'} [${c.name}] ${c.details.join('；')}`);
       }
+    }
+    if (!res.ok) process.exitCode = 1;
+    return;
+  }
+
+  if (sub === 'state-machines') {
+    for (const flag of rest) {
+      if (flag !== '--write-docs' && flag !== '--json') throw new Error(`无效的 state-machines 参数：${flag}`);
+    }
+    const res = verifyAllStateMachines(root, { writeDocs: rest.includes('--write-docs') });
+    if (asJson) console.log(JSON.stringify(res, null, 2));
+    else {
+      for (const m of res.machines) {
+        console.log(`${m.violations.length === 0 && m.deadlocks.length === 0 && !m.truncated ? '✓' : '✖'} [${m.id}] states=${m.statesExplored}, transitions=${m.transitionsExplored}, invariants=${m.invariantsChecked}, violations=${m.violations.length}`);
+      }
+      const caught = res.mutations.filter(m => m.caught).length;
+      console.log(`${caught === res.mutations.length ? '✓' : '✖'} [mutations] ${caught}/${res.mutations.length} 破损变异均检出最短反例`);
+      console.log(`${res.docInSync ? '✓' : '✖'} [docs] ${res.docPath} ${res.docInSync ? '与模型逐字节一致' : '缺失或发生漂移'}`);
+      for (const err of res.errors) console.error(`  - ${err}`);
     }
     if (!res.ok) process.exitCode = 1;
     return;

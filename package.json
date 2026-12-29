@@ -15,9 +15,10 @@
     "test": "node --no-warnings --test test/*.test.ts test/property/*.test.ts",
     "typecheck": "tsc --noEmit",
     "verify:guards": "node --no-warnings src/main.ts verify guards",
+    "verify:state-machines": "node --no-warnings src/main.ts verify state-machines",
     "verify:smoke": "node --no-warnings src/main.ts verify smoke --dry-run",
     "verify:mutations": "node scripts/verify-mutations.mjs",
-    "verify": "npm run typecheck && npm run verify:guards && npm run verify:smoke && npm run verify:mutations && npm test"
+    "verify": "npm run typecheck && npm run verify:guards && npm run verify:state-machines && npm run verify:smoke && npm run verify:mutations && npm test"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

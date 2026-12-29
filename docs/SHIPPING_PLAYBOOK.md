@@ -19,7 +19,7 @@
 5. 提测自检：`./bin/pa verify pr-gate --base origin/main --pr <PR号> --no-require-verifier --json`（显式跳过独立签章，先确认其余门禁全绿）。
 
 ### 闸门 2 · 自动审码与 CI（CI + Review Bot）
-1. GitHub Actions `CI/verify` 在最新 HEAD 必须全绿（`typecheck`、`verify:guards`、`verify:smoke`、`verify:mutations`、`pr-gate`、Node 与 Python 全量单测）。
+1. GitHub Actions `CI/verify` 在最新 HEAD 必须全绿（`typecheck`、`verify:guards`、`verify:state-machines`、`verify:smoke`、`verify:mutations`、`pr-gate`、Node 与 Python 全量单测）。
 2. 若 `chatgpt-codex-connector` 等自动审查提出有效意见，逐条先红后绿修复、刷新视觉报告并解决所有审查线程，直至未解决审查线程数为 `0`。
 
 ### 闸门 3 · 跨模型独立非作者验收官签章（Non-Author Verifier）

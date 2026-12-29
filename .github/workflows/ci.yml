@@ -40,6 +40,9 @@ jobs:
       - name: Run static & feature-map guards
         run: npm run verify:guards
 
+      - name: Verify concurrent state-machine models & Mermaid docs
+        run: npm run verify:state-machines
+
       - name: Preflight smoke cases (offline)
         run: npm run verify:smoke
 
