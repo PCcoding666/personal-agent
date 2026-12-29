@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 export type AntiRotStatus = 'clean' | 'drift_detected' | 'blocked';
@@ -9,17 +10,12 @@ const PLAYBOOK_CMDS = new Set(['pr-gate', 'html-check', 'live-gate', 'anti-rot']
 const VERIFY_SUB_RE = /\bsub\s*===\s*['"]([a-z][a-z0-9-]*)['"]/g, PA_VERIFY_RE = /(?:(?:\.\/bin\/)?pa|src\/main\.ts)\s+verify\s+([a-z][a-z0-9-]*)/g;
 const NPM_RUN_RE = /\bnpm\s+run\s+([a-zA-Z0-9:_-]+)/g, MD_LINK_RE = /\[[^\]]*\]\(([^)#?\s]+)(?:[#?][^)\s]*)?\)/g;
 const REPO_PATH_RE = /(?:^|[\s`"'(（\[:=])((?:src|scripts|docs|test|bin|config|benchmarks|\.github)\/[A-Za-z0-9_./*<>{}$-]+)/g;
-const CONT_ERR_LINE_RE = /^\s*(?:-\s+)?continue-on-error\s*:\s*(.*)$/i, IF_LINE_RE = /^\s*(?:-\s+)?if\s*:\s*(.*)$/i;
 const SAFE_PR_IF_RE = /^(?:true|success\(\)|always\(\)|(?:success\(\)\s*&&\s*)?github\.event_name\s*==\s*['"]pull_request['"])$/i;
+const SAFE_NODE_FLAG_RE = /^--(?:no-warnings|no-deprecation|enable-source-maps|experimental-[a-z-]+|max-old-space-size=\d+)$/;
+const PY_YAML_SCRIPT = 'import json,sys,yaml\ndef n(x,t=False):\n if isinstance(x,dict): return {("on" if t and k is True else str(k)):n(v) for k,v in x.items()}\n return [n(i) for i in x] if isinstance(x,list) else x\nprint(json.dumps(n(yaml.safe_load(sys.stdin.read()),True)))';
 const toPosix = (p: string): string => p.split('\\').join('/');
 const readSafe = (abs: string): { ok: true; text: string } | { ok: false; err: string } => { try { return { ok: true, text: readFileSync(abs, 'utf8') }; } catch (e) { return { ok: false, err: (e as Error).message }; } };
-function walkExt(dir: string, pred: (name: string) => boolean): string[] {
-  if (!existsSync(dir)) return [];
-  const out: string[] = [];
-  for (const e of readdirSync(dir, { withFileTypes: true })) { const full = join(dir, e.name); if (e.isDirectory()) out.push(...walkExt(full, pred)); else if (pred(e.name)) out.push(full); }
-  return out.sort();
-}
-
+const walkExt = (dir: string, pred: (n: string) => boolean): string[] => existsSync(dir) ? readdirSync(dir, { withFileTypes: true }).flatMap(e => e.isDirectory() ? walkExt(join(dir, e.name), pred) : pred(e.name) ? [join(dir, e.name)] : []).sort() : [];
 function stripHashComment(line: string): string {
   for (let i = 0, q = ''; i < line.length; i++) {
     const c = line[i];
@@ -29,73 +25,100 @@ function stripHashComment(line: string): string {
   }
   return line;
 }
-
-function isNonBlockingCond(line: string): boolean {
-  const cm = line.match(CONT_ERR_LINE_RE);
-  if (cm) return !/^['"]?(?:\$\{\{\s*)?false(?:\s*\}\})?['"]?$/i.test(cm[1].trim());
-  const im = line.match(IF_LINE_RE);
-  if (!im) return false;
-  const expr = im[1].trim().replace(/^(['"])(.*)\1$/, '$2').replace(/^\$\{\{\s*|\s*\}\}$/g, '').trim();
-  return !SAFE_PR_IF_RE.test(expr);
+function splitTop(s: string, sep: string): string[] {
+  const out: string[] = []; let cur = '', q = '', d = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (q) { cur += c; if (c === '\\' && q === '"' && i + 1 < s.length) cur += s[++i]; else if (c === q) q = ''; continue; }
+    if (c === "'" || c === '"') { q = c; cur += c; continue; }
+    if (c === '[' || c === '{') d++; else if (c === ']' || c === '}') d--;
+    if (d === 0 && c === sep) { out.push(cur); cur = ''; } else cur += c;
+  }
+  if (cur.trim()) out.push(cur);
+  return out;
 }
-
-/** 解析 CI workflow 顶层 on:pull_request（须覆盖 main）与 jobs.verify 有效阻断执行的命令列表。 */
-function inspectCiWorkflow(ciText: string): { hasPrTrigger: boolean; cmds: string[] } {
-  const lines = ciText.split('\n').map(stripHashComment).filter(l => l.trim().length > 0), indOf = (s: string) => s.match(/^(\s*)/)?.[1].length ?? 0;
-  let hasPrTrigger = false, inOn = false, inJobs = false, inVerify = false, verifyIndent = -1;
-  const onLines: string[] = [], verifyLines: string[] = [];
-  for (const raw of lines) {
-    const ind = indOf(raw), trim = raw.trim();
-    if (ind === 0) { inOn = /^on\s*:/.test(trim); inJobs = /^jobs\s*:/.test(trim); inVerify = false; if (inOn && /\bpull_request\b/.test(trim)) hasPrTrigger = true; continue; }
-    if (inOn) onLines.push(raw);
-    if (inJobs) { if (!inVerify && /^verify\s*:/.test(trim)) { inVerify = true; verifyIndent = ind; } else if (inVerify) { if (ind <= verifyIndent) inVerify = false; else verifyLines.push(raw); } }
-  }
-  const prIdx = onLines.findIndex(l => /^\s*(?:-\s+)?pull_request(?:\s*:|\s*$)/.test(l));
-  if (prIdx >= 0) {
-    const prInd = indOf(onLines[prIdx]), prSub: string[] = [];
-    for (let i = prIdx + 1; i < onLines.length && indOf(onLines[i]) > prInd; i++) prSub.push(onLines[i]);
-    const readList = (key: string): string[] | null => {
-      const re = new RegExp(`^\\s*${key}\\s*:\\s*`), kIdx = prSub.findIndex(l => re.test(l));
-      if (kIdx < 0) return null;
-      const kInd = indOf(prSub[kIdx]), rest = prSub[kIdx].replace(re, '').trim(), stripQ = (s: string) => s.trim().replace(/^(['"])(.*)\1$/, '$2');
-      if (rest.startsWith('[')) return rest.slice(1, rest.lastIndexOf(']')).split(',').map(stripQ).filter(Boolean);
-      if (rest) return [stripQ(rest)];
-      const items: string[] = [];
-      for (let j = kIdx + 1; j < prSub.length && indOf(prSub[j]) > kInd; j++) { const m = prSub[j].match(/^\s*-\s+(.+)$/); if (m) items.push(stripQ(m[1])); }
-      return items;
+function parseYamlScalar(raw: string): unknown {
+  const s = raw.trim();
+  if (!s || s === 'null' || s === '~') return null;
+  if (s === 'true' || s === 'false') return s === 'true';
+  if (s.startsWith('[') && s.endsWith(']')) return splitTop(s.slice(1, -1), ',').map(parseYamlScalar);
+  if (s.startsWith('{') && s.endsWith('}')) { const o: Record<string, unknown> = {}; for (const p of splitTop(s.slice(1, -1), ',')) { const i = p.indexOf(':'); if (i > 0) o[String(parseYamlScalar(p.slice(0, i)))] = parseYamlScalar(p.slice(i + 1)); } return o; }
+  if (s.startsWith("'") && s.endsWith("'")) return s.slice(1, -1).replace(/''/g, "'");
+  if (s.startsWith('"') && s.endsWith('"')) { try { return JSON.parse(s); } catch { return s.slice(1, -1); } }
+  return s;
+}
+function parseYamlLite(text: string): Record<string, unknown> | null {
+  const ls = text.split('\n').map(stripHashComment).filter(l => l.trim().length > 0), indOf = (s: string) => s.match(/^(\s*)/)?.[1].length ?? 0;
+  const blk = (i: number, min: number): [unknown, number] => {
+    if (i >= ls.length || indOf(ls[i]) < min) return [null, i];
+    const base = indOf(ls[i]);
+    const readVal = (o: Record<string, unknown>, k: string, v: string, li: number) => {
+      if (/^[|>][+-]?$/.test(v.trim())) { const b: string[] = []; while (i + 1 < ls.length && indOf(ls[i + 1]) > li) b.push(ls[++i].trim()); o[k] = b.join('\n'); }
+      else if (v.trim()) o[k] = parseYamlScalar(v);
+      else if (i + 1 < ls.length && indOf(ls[i + 1]) > li) { const [sub, ni] = blk(i + 1, indOf(ls[i + 1])); o[k] = sub; i = ni - 1; }
+      else o[k] = null;
     };
-    const branches = readList('branches'), ignored = readList('branches-ignore'), coversMain = (xs: string[]) => xs.some(b => b === 'main' || b === '*' || b === '**') && !xs.includes('!main');
-    hasPrTrigger = (!branches || coversMain(branches)) && (!ignored || !coversMain(ignored));
-  }
-  const stepsIdx = verifyLines.findIndex(l => /^\s*steps\s*:/.test(l)), stepsInd = stepsIdx >= 0 ? indOf(verifyLines[stepsIdx]) : -1;
-  if (stepsIdx < 0 || verifyLines.some(l => indOf(l) <= stepsInd && isNonBlockingCond(l))) return { hasPrTrigger, cmds: [] };
-  const steps: string[][] = []; let cur: string[] | null = null, stepIndent = -1;
-  for (const raw of verifyLines.slice(stepsIdx + 1)) {
-    const ind = indOf(raw), isItem = /^\s*-\s+/.test(raw);
-    if (isItem && (stepIndent < 0 || ind <= stepIndent)) { if (cur) steps.push(cur); cur = [raw]; stepIndent = ind; }
-    else if (cur && ind > stepIndent) cur.push(raw); else if (cur && !isItem && ind <= stepIndent) { steps.push(cur); cur = null; stepIndent = -1; }
-  }
-  if (cur) steps.push(cur);
-  const cmds: string[] = [];
-  for (const blk of steps) {
-    if (blk.some(isNonBlockingCond)) continue;
-    for (let i = 0; i < blk.length; i++) {
-      const m = blk[i].match(/^(\s*)(?:-\s+)?run\s*:\s*(.*)$/);
-      if (!m) continue;
-      const val = m[2].trim(), runLines: string[] = [];
-      if (/^[|>][+-]?$/.test(val)) { for (let j = i + 1; j < blk.length && indOf(blk[j]) > m[1].length; j++) { runLines.push(blk[j].trim()); i = j; } }
-      else if (val) runLines.push(val);
-      for (let stopped = false, r = 0; r < runLines.length && !stopped; r++) for (const seg of runLines[r].split(/\s*(?:&&|;)\s*/)) {
-        if (seg.includes('||')) continue;
-        const c = seg.trim().replace(/^(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|"[^"]*"|\S+)\s+)+/, '');
-        if (!c) continue;
-        if (/^(?:exit|return|false)\b/.test(c)) { stopped = true; break; }
-        cmds.push(c);
+    if (/^\s*-\s/.test(ls[i])) {
+      const arr: unknown[] = [];
+      while (i < ls.length && indOf(ls[i]) === base && /^\s*-\s/.test(ls[i])) {
+        const after = ls[i].slice(base + 2), kv = after.match(/^([A-Za-z0-9_.-]+)\s*:\s*(.*)$/);
+        if (kv) { const o: Record<string, unknown> = {}; readVal(o, kv[1], kv[2], base); i++; while (i < ls.length && indOf(ls[i]) > base) { const m = ls[i].trim().match(/^([A-Za-z0-9_.-]+)\s*:\s*(.*)$/); if (!m) break; readVal(o, m[1], m[2], indOf(ls[i])); i++; } arr.push(o); }
+        else { arr.push(parseYamlScalar(after)); i++; }
       }
+      return [arr, i];
+    }
+    const o: Record<string, unknown> = {};
+    while (i < ls.length && indOf(ls[i]) === base) { const m = ls[i].trim().match(/^([A-Za-z0-9_.-]+)\s*:\s*(.*)$/); if (m) readVal(o, m[1], m[2], base); i++; }
+    return [o, i];
+  };
+  const [doc] = blk(0, 0);
+  return doc && typeof doc === 'object' && !Array.isArray(doc) ? (doc as Record<string, unknown>) : null;
+}
+function parseWorkflowYaml(text: string): Record<string, unknown> | null {
+  const r = spawnSync('python3', ['-c', PY_YAML_SCRIPT], { input: text, encoding: 'utf8', timeout: 3000 });
+  if (r.status === 0 && r.stdout.trim()) { try { const v = JSON.parse(r.stdout); return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null; } catch { return null; } }
+  return (r.error || /ModuleNotFoundError|No module named/.test(r.stderr ?? '')) ? parseYamlLite(text) : null;
+}
+function isBlockingCond(o: Record<string, unknown>): boolean {
+  const ce = o['continue-on-error'], cond = o.if;
+  if (ce !== undefined && ce !== false && ce !== 'false') return false;
+  if (cond === undefined) return true;
+  return typeof cond === 'boolean' ? cond === true : typeof cond === 'string' && SAFE_PR_IF_RE.test(cond.trim().replace(/^\$\{\{\s*|\s*\}\}$/g, '').trim());
+}
+function inspectCiWorkflow(ciText: string): { hasPrTrigger: boolean; cmds: string[] } {
+  const doc = parseWorkflowYaml(ciText);
+  if (!doc) return { hasPrTrigger: false, cmds: [] };
+  const on = doc.on, toArr = (v: unknown): string[] | null => Array.isArray(v) ? v.map(String) : typeof v === 'string' ? [v] : null;
+  let hasPrTrigger = on === 'pull_request' || (Array.isArray(on) && on.includes('pull_request'));
+  if (!hasPrTrigger && on && typeof on === 'object' && !Array.isArray(on) && 'pull_request' in on) {
+    const pr = (on as Record<string, unknown>).pull_request;
+    if (pr === null || pr === undefined) hasPrTrigger = true;
+    else if (typeof pr === 'object' && !Array.isArray(pr)) {
+      const p = pr as Record<string, unknown>, br = toArr(p.branches), brIg = toArr(p['branches-ignore']), ty = toArr(p.types), pa = toArr(p.paths), paIg = toArr(p['paths-ignore']);
+      const coversMain = (xs: string[]) => xs.some(b => b === 'main' || b === '*' || b === '**') && !xs.includes('!main');
+      hasPrTrigger = (!br || coversMain(br)) && (!brIg || !coversMain(brIg)) && (!ty || (ty.includes('opened') && ty.includes('synchronize')))
+        && (!pa || pa.some(x => x === '**' || x === '*')) && (!paIg || !paIg.some(x => x === '**' || x === '*' || x === '**/*' || /^(?:src|test|scripts|\.github)\/\*\*/.test(x)));
+    }
+  }
+  const verify = ((doc.jobs as Record<string, unknown> | undefined)?.verify) as Record<string, unknown> | undefined;
+  if (!verify || typeof verify !== 'object' || !isBlockingCond(verify) || !Array.isArray(verify.steps)) return { hasPrTrigger, cmds: [] };
+  const cmds: string[] = [];
+  for (const step of verify.steps) {
+    if (!step || typeof step !== 'object' || !isBlockingCond(step as Record<string, unknown>)) continue;
+    const run = (step as Record<string, unknown>).run;
+    if (typeof run !== 'string') continue;
+    const runLines = run.split('\n').map(stripHashComment).map(s => s.trim()).filter(Boolean);
+    for (let stopped = false, r = 0; r < runLines.length && !stopped; r++) for (const seg of runLines[r].split(/\s*(?:&&|;)\s*/)) {
+      if (seg.includes('||')) continue;
+      const c = seg.trim().replace(/^(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|"[^"]*"|\S+)\s+)+/, '');
+      if (!c) continue;
+      if (/^(?:exit|return|false)\b/.test(c)) { stopped = true; break; }
+      cmds.push(c);
     }
   }
   return { hasPrTrigger, cmds };
 }
+const isPrGateCmd = (c: string): boolean => /^(?:\.\/bin\/)?pa\s+verify\s+pr-gate(?=$|\s)/.test(c) || (() => { const m = c.match(/^node\s+(?:(.+?)\s+)?src\/main\.ts\s+verify\s+pr-gate(?=$|\s)/); return Boolean(m && (!m[1] || m[1].trim().split(/\s+/).every(t => SAFE_NODE_FLAG_RE.test(t)))); })();
 
 /** 每日验证防腐只读巡检：校验文档、技能、feature-map、CLI 子命令、测试基线与 CI 门禁零漂移。 */
 export function runAntiRot(root: string, opts: { now?: () => Date } = {}): AntiRotResult {
@@ -108,7 +131,6 @@ export function runAntiRot(root: string, opts: { now?: () => Date } = {}): AntiR
   let npmScripts: Record<string, string>;
   try { npmScripts = (JSON.parse(pkgRd.text) as { scripts?: Record<string, string> }).scripts ?? {}; }
   catch (e) { findings.push({ category: 'blocked_prerequisite', file: 'package.json', message: `package.json 解析失败：${(e as Error).message}` }); return blocked('package.json 无法解析，防腐巡检受阻。'); }
-
   const registeredSubcommands = [...new Set([...cliRd.text.matchAll(VERIFY_SUB_RE)].map(m => m[1]).filter(s => s !== 'help'))], regSet = new Set(registeredSubcommands);
   const skillFiles = [join(root, '.claude', 'skills'), join(root, '.agents', 'skills'), join(root, 'skills')].flatMap(d => walkExt(d, n => n.endsWith('.md'))).map(f => toPosix(relative(root, f)));
   const targets = ['AGENTS.md', 'docs/ACCEPTANCE_CONSTITUTION.md', 'docs/SHIPPING_PLAYBOOK.md', ...(existsSync(join(root, 'docs/verification.md')) ? ['docs/verification.md'] : []), '.github/workflows/ci.yml', ...skillFiles];
@@ -127,7 +149,6 @@ export function runAntiRot(root: string, opts: { now?: () => Date } = {}): AntiR
       for (const m of line.matchAll(NPM_RUN_RE)) if (!(m[1] in npmScripts)) findings.push({ category: 'invalid_npm_script', file: rel, line: ln, ref: m[1], message: `引用了 package.json 不存在的 npm script：npm run ${m[1]}` });
     }
   }
-
   const playbook = texts.get('docs/SHIPPING_PLAYBOOK.md') ?? '', allDocs = `${playbook}\n${texts.get('docs/verification.md') ?? ''}`;
   const testBlob = walkExt(join(root, 'test'), n => /\.(?:test|spec)\.[cm]?[jt]s$/.test(n)).map(f => { const r = readSafe(f); return r.ok ? r.text.replace(/^\s*\/\/.*$/gm, '') : ''; }).join('\n');
   for (const sub of registeredSubcommands) {
@@ -136,7 +157,6 @@ export function runAntiRot(root: string, opts: { now?: () => Date } = {}): AntiR
     if (!(allDocs.includes(`verify ${sub}`) || allDocs.includes(`verify:${sub}`)) || (mustPlaybook && !playbook.includes(`verify ${sub}`))) findings.push({ category: 'cli_doc_drift', file: 'src/verify/cli.ts', ref: sub, message: `已注册子命令 pa verify ${sub} 未同步登记到${mustPlaybook ? ' docs/SHIPPING_PLAYBOOK.md' : '验证文档'}` });
     if (!testBlob.includes(sub)) findings.push({ category: 'cli_test_drift', file: 'src/verify/cli.ts', ref: sub, message: `已注册子命令 pa verify ${sub} 缺少 test/ 测试基线覆盖` });
   }
-
   const checkJsonPaths = (rel: string, extract: (v: unknown) => string[]) => {
     scannedFiles.push(rel); const rd = readSafe(join(root, rel));
     if (!rd.ok) { findings.push({ category: 'feature_map_drift', file: rel, message: `读取失败：${rd.err}` }); return; }
@@ -145,18 +165,12 @@ export function runAntiRot(root: string, opts: { now?: () => Date } = {}): AntiR
   };
   checkJsonPaths('docs/feature-map.json', v => ((v as { features?: Array<{ entryFiles?: string[]; tests?: string[] }> }).features ?? []).flatMap(f => [...(f.entryFiles ?? []), ...(f.tests ?? [])]));
   if (existsSync(join(root, 'docs/verification-contracts.json'))) checkJsonPaths('docs/verification-contracts.json', v => (Array.isArray(v) ? v : []).flatMap((x: { paths?: string[] }) => x.paths ?? []));
-
   const ci = inspectCiWorkflow(texts.get('.github/workflows/ci.yml') ?? ''), hasCmd = (re: RegExp) => ci.cmds.some(c => re.test(c));
-  if (!ci.hasPrTrigger) findings.push({ category: 'ci_gate_missing', file: '.github/workflows/ci.yml', ref: 'pull_request', message: 'CI 工作流顶层 on 触发条件缺少 pull_request' });
+  if (!ci.hasPrTrigger) findings.push({ category: 'ci_gate_missing', file: '.github/workflows/ci.yml', ref: 'pull_request', message: 'CI 工作流顶层 on.pull_request 触发条件缺失或未覆盖主分支正常 PR 路径' });
   const hasVerify = hasCmd(/^npm\s+run\s+verify(?=$|\s)/) || [/^npm\s+run\s+typecheck(?=$|\s)/, /^npm\s+run\s+verify:guards(?=$|\s)/, /^npm\s+run\s+verify:smoke(?=$|\s)/, /^npm\s+run\s+verify:mutations(?=$|\s)/, /^npm\s+test(?=$|\s)/].every(hasCmd);
   if (!hasVerify) findings.push({ category: 'ci_gate_missing', file: '.github/workflows/ci.yml', ref: 'npm run verify', message: 'CI jobs.verify 有效阻断步骤缺少核心验证门禁（npm run verify 或完整 5 项步骤）' });
-  if (!hasCmd(/^(?:node\b[^\n]*\bsrc\/main\.ts|(?:\.\/bin\/)?pa)\s+verify\s+pr-gate(?=$|\s)/)) findings.push({ category: 'ci_gate_missing', file: '.github/workflows/ci.yml', ref: 'pr-gate', message: 'CI jobs.verify 有效阻断步骤缺少 PR 硬门禁（verify pr-gate）' });
+  if (!ci.cmds.some(isPrGateCmd)) findings.push({ category: 'ci_gate_missing', file: '.github/workflows/ci.yml', ref: 'pr-gate', message: 'CI jobs.verify 有效阻断步骤缺少 PR 硬门禁（verify pr-gate）' });
   if (!hasCmd(/^python[\d.]*\s+-m\s+unittest\b[^\n]*\bscripts\/mobile\b/)) findings.push({ category: 'ci_gate_missing', file: '.github/workflows/ci.yml', ref: 'scripts/mobile', message: 'CI jobs.verify 有效阻断步骤缺少 Python mobile 单测门禁' });
-
   const status: AntiRotStatus = findings.length ? 'drift_detected' : 'clean';
-  return {
-    name: 'anti-rot', status, ok: status === 'clean', checkedAt, scannedFiles, registeredSubcommands, findings,
-    summary: status === 'clean' ? `每日防腐只读巡检通过：已核查 ${scannedFiles.length} 个契约/文档/CI 文件与 ${registeredSubcommands.length} 个 verify 子命令，零漂移。`
-      : `检测到 ${findings.length} 处验证防腐漂移（涉及 ${[...new Set(findings.map(f => f.file))].join(', ')}）。`,
-  };
+  return { name: 'anti-rot', status, ok: status === 'clean', checkedAt, scannedFiles, registeredSubcommands, findings, summary: status === 'clean' ? `每日防腐只读巡检通过：已核查 ${scannedFiles.length} 个契约/文档/CI 文件与 ${registeredSubcommands.length} 个 verify 子命令，零漂移。` : `检测到 ${findings.length} 处验证防腐漂移（涉及 ${[...new Set(findings.map(f => f.file))].join(', ')}）。` };
 }

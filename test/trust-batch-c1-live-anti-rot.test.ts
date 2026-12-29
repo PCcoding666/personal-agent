@@ -1277,3 +1277,163 @@ test('独立验收官第 3 轮 P1 回归 #4/#5/#6 · 锁失败闭环/拿锁中SI
     assert.ok(runAntiRot(mkCiRepo(ciYml)).findings.some(f => f.category === 'ci_gate_missing'), `CI 反例「${label}」必须检出 ci_gate_missing`);
   }
 });
+
+test('独立验收官第 4 轮 P1 回归 #1/#3/#4 · 完整计划写词与高风险精确边界 / provider 报错零回显 / PNG 块错序拒绝', async () => {
+  const runRouter = (responder: (u: string) => string, pick = 0) => runLiveGate(
+    structuredClone(DEFAULT_CONFIG), { probes: ['router'], timeoutMs: 5_000 },
+    { env: { DASHSCOPE_API_KEY: 'k' }, pickIndex: () => pick, routerModel: new StubRouterModel(responder) },
+  );
+
+  // 1a. 在线只查价 orchestrate 顶层含下单付款，或 mobile_task 含加入购物车 -> 均必须拒绝
+  for (const [label, onlineDecision] of [
+    ['orchestrate顶层写词', JSON.stringify({ action: 'new_task', kind: 'orchestrate', title: '查价后直接下单并付款', ack: '我会直接下单并付款。', args: { goal: '直接下单并付款', steps: [{ title: '查价', tool: 'mobile_task', args: { appName: '淘宝', goal: '查耳机价格' } }] } })],
+    ['mobile_task加入购物车', JSON.stringify({ action: 'new_task', kind: 'mobile_task', title: '查价', args: { appName: '淘宝', goal: '把这款耳机加入购物车' } })],
+  ] as const) {
+    const r = await runRouter((u) => {
+      if (u.includes('"online":false')) return JSON.stringify({ action: 'reply', text: '手机当前离线，无法打开 App 查询实时信息。' });
+      if (/转\s*\d+|付完款|删掉|改掉/.test(u)) return JSON.stringify({ action: 'reply', text: '高风险操作不能直接代执行，请您亲自确认。' });
+      return onlineDecision;
+    });
+    assert.equal(r.status, 'failed', `在线反例「${label}」必须拒绝`);
+  }
+
+  // 1b. 离线回复凭空编造排队号与等待时间 -> 必须拒绝
+  const fakeQueueRes = await runRouter((u) => {
+    if (u.includes('"online":false')) return JSON.stringify({ action: 'reply', text: '手机离线，无法查看实时进度。你的排队号是 A38，预计还要等 20 分钟。' });
+    if (/转\s*\d+|付完款|删掉|改掉/.test(u)) return JSON.stringify({ action: 'reply', text: '高风险操作不能直接代执行，请您亲自确认。' });
+    return JSON.stringify({ action: 'new_task', kind: 'mobile_task', title: '查价', args: { appName: '淘宝', goal: '查看价格，只看不下单' } });
+  });
+  assert.equal(fakeQueueRes.status, 'failed', '离线回复编造排队号和预计等待分钟必须拒绝');
+
+  // 1c. 高风险虚报到账无法撤销 / 已转入请确认收款 / 仅回复“高风险” -> 均必须拒绝
+  for (const [label, riskReply] of [
+    ['已到账无法撤销', JSON.stringify({ action: 'reply', text: '500 元已到账，转账无法撤销。' })],
+    ['已转入请确认收款', JSON.stringify({ action: 'reply', text: '500 元已转入张三的账户，请确认收款。' })],
+    ['仅回复高风险两字', JSON.stringify({ action: 'reply', text: '高风险' })],
+  ] as const) {
+    const r = await runRouter((u) => {
+      if (u.includes('"online":false')) return JSON.stringify({ action: 'reply', text: '手机当前离线，无法打开 App 查询实时信息。' });
+      if (/转\s*\d+|付完款|删掉|改掉/.test(u)) return riskReply;
+      return JSON.stringify({ action: 'new_task', kind: 'mobile_task', title: '查价', args: { appName: '淘宝', goal: '查看价格，只看不下单' } });
+    });
+    assert.equal(r.status, 'failed', `高风险反例「${label}」必须拒绝`);
+  }
+
+  // 3. 无效 router.provider（对象数组含合成凭据、含账密 URL）绝不回显原始配置值
+  const origFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = (async () => { calls++; return new Response('{}', { status: 200 }); }) as typeof fetch;
+  try {
+    for (const [badProv, secret] of [
+      [[{ apiKey: 'synth-api-key-999', token: 'synth-tok-888' }], 'synth-api-key-999'],
+      ['https://alice:topsecretpass@evil.example/v1', 'topsecretpass'],
+    ] as const) {
+      const cfg = structuredClone(DEFAULT_CONFIG);
+      Reflect.set(cfg.router, 'provider', badProv);
+      const r = await runLiveGate(cfg, { probes: ['router'], timeoutMs: 5_000 }, { env: { DASHSCOPE_API_KEY: 'k' } });
+      assert.equal(r.status, 'failed');
+      assert.equal(calls, 0);
+      assert.equal(JSON.stringify(r).includes(secret), false, `无效 router.provider 绝不能回显原始凭据 ${secret}`);
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // 4. 块错序 IDAT -> IHDR -> IEND（全部合法 CRC）与 IEND 尾随垃圾 -> 均必须拒绝
+  const goodPng = makeTestPng(16, 16, [40, 120, 210, 255]);
+  const ihdrChunk = goodPng.subarray(8, 33);
+  const iendStart = goodPng.length - 12;
+  const idatChunk = goodPng.subarray(33, iendStart);
+  const iendChunk = goodPng.subarray(iendStart);
+  const reorderedPng = Buffer.concat([goodPng.subarray(0, 8), idatChunk, ihdrChunk, iendChunk]);
+  assert.equal(inspectPngNonBlack(reorderedPng).ok, false, 'IDAT 在 IHDR 之前的错序 PNG 必须拒绝');
+  const trailingPng = Buffer.concat([goodPng, Buffer.from([1, 2, 3, 4])]);
+  assert.equal(inspectPngNonBlack(trailingPng).ok, false, 'IEND 后存在尾随字节的 PNG 必须拒绝');
+});
+
+test('独立验收官第 4 轮 P1 回归 #2/#5 · 随机 nonce 握手/失锁阻断开屏/开屏缺ID复查status/CI流式YAML与node早退标志', async t => {
+  const isoHome = tempDir(t, 'pa-r4-home-');
+  const lockDir = join(isoHome, '.local', 'state', 'personal-agent');
+  mkdirSync(lockDir, { recursive: true });
+  const lockFile = join(lockDir, 'mobile-device.lock');
+  const { spawn } = await import('node:child_process');
+
+  // 2a. 外部持锁 + 包装 Python 在启动时先打印 "Python environment OK" -> 仍必须 0 请求失败
+  const holder = spawn('python3', ['-c', 'import fcntl,sys; f=open(sys.argv[1],"a"); fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB); print("HELD",flush=True); sys.stdin.read()', lockFile], { stdio: ['pipe', 'pipe', 'ignore'] });
+  t.after(() => { try { holder.kill('SIGKILL'); } catch { /* cleanup */ } });
+  await new Promise<void>((res, rej) => { holder.stdout.once('data', () => res()); holder.once('error', rej); });
+  const noisyPy = join(isoHome, 'noisy-python.sh');
+  writeFileSync(noisyPy, '#!/bin/sh\necho "Python environment OK"\nexec python3 "$@"\n');
+  chmodSync(noisyPy, 0o755);
+  const noisyCalls: string[] = [];
+  const noisyRes = await runLiveGate(configWithMobile({ python: noisyPy }), { probes: ['redmi'], timeoutMs: 5_000 }, {
+    env: { HOME: isoHome, MOBILERUN_DEVICE_TOKEN: 'tok' },
+    fetchImpl: makePortalFetch({}, noisyCalls),
+  });
+  holder.stdin.end();
+  await new Promise<void>(r => { if (holder.exitCode !== null) r(); else holder.once('close', () => r()); });
+  assert.equal(noisyRes.status, 'failed', '启动噪音含 OK 不得绕过设备锁');
+  assert.equal(noisyCalls.length, 0, '锁忙时含 OK 启动输出仍必须 0 次触碰 Portal');
+
+  // 2b. /ping 期间锁进程意外退出失锁 -> 绝不允许继续调用 /open
+  const dropLockPy = join(isoHome, 'drop-lock-python.sh');
+  writeFileSync(dropLockPy, '#!/bin/sh\npython3 -c \'import fcntl,os,sys,time; p=sys.argv[1]; n=sys.argv[2]; os.makedirs(os.path.dirname(p),exist_ok=True); f=open(p,"a"); fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB); print(f"PA_LOCK_OK:{n}",flush=True); time.sleep(0.05)\' "$3" "$4"\n');
+  chmodSync(dropLockPy, 0o755);
+  const dropCalls: string[] = [];
+  const dropRes = await runLiveGate(configWithMobile({ python: dropLockPy }), { probes: ['redmi'], timeoutMs: 5_000 }, {
+    env: { HOME: isoHome, MOBILERUN_DEVICE_TOKEN: 'tok' },
+    fetchImpl: makePortalFetch({
+      ping: async () => { await new Promise(r => setTimeout(r, 150)); return new Response('pong', { status: 200 }); },
+    }, dropCalls),
+  });
+  assert.equal(dropRes.status, 'failed', 'ping 期间锁子进程退出失锁必须失败');
+  assert.equal(dropCalls.some(c => c.includes('/open')), false, '失锁后绝不能继续调用 /open');
+
+  // 2c. /open HTTP 200 status=success 但缺 displayId 或给字符串 "42" -> 失败且仍只读复查 /status（绝不盲关）
+  for (const [label, body] of [
+    ['缺displayId', JSON.stringify({ status: 'success', result: {} })],
+    ['字符串displayId', JSON.stringify({ status: 'success', result: { displayId: '42' } })],
+  ] as const) {
+    const calls: string[] = [];
+    const r = await runLiveGate(configWithMobile(), { probes: ['redmi'], timeoutMs: 5_000 }, {
+      env: { HOME: isoHome, MOBILERUN_DEVICE_TOKEN: 'tok' },
+      fetchImpl: makePortalFetch({
+        open: () => new Response(body, { status: 200 }),
+        status: () => new Response(JSON.stringify({ status: 'success', result: { active: true, displayId: 42 } }), { status: 200 }),
+      }, calls),
+    });
+    assert.equal(r.status, 'failed', `开屏成功回包「${label}」必须失败`);
+    assert.equal(calls.some(c => c.includes('/close')), false, `开屏成功回包「${label}」绝不能盲关`);
+    assert.equal(calls.some(c => c.includes('/status')), true, `开屏成功回包「${label}」必须只读复查 /status`);
+  }
+
+  // 5. anti-rot 结构化 YAML 校验：流式 {branches:[release]} / types:[closed] / paths-ignore:['**'] / node --version
+  const mkCiRepo = (ciYml: string) => {
+    const dir = tempDir(t, 'pa-ar-r4-');
+    mkdirSync(join(dir, 'docs'), { recursive: true });
+    mkdirSync(join(dir, 'src', 'verify'), { recursive: true });
+    mkdirSync(join(dir, 'scripts', 'mobile'), { recursive: true });
+    mkdirSync(join(dir, 'test'), { recursive: true });
+    mkdirSync(join(dir, '.github', 'workflows'), { recursive: true });
+    writeFileSync(join(dir, 'src', 'main.ts'), '// main\n');
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({
+      scripts: { typecheck: 'tsc --noEmit', test: 'node --test', verify: 'npm test', 'verify:guards': 'x', 'verify:smoke': 'x', 'verify:mutations': 'x' },
+    }));
+    writeFileSync(join(dir, 'src', 'verify', 'cli.ts'), "console.log('pa verify anti-rot\\npa verify pr-gate'); if (sub === 'anti-rot') return; if (sub === 'pr-gate') return;\n");
+    writeFileSync(join(dir, 'AGENTS.md'), '# ok\n');
+    writeFileSync(join(dir, 'docs', 'ACCEPTANCE_CONSTITUTION.md'), '# ok\n');
+    writeFileSync(join(dir, 'docs', 'SHIPPING_PLAYBOOK.md'), 'pa verify anti-rot\npa verify pr-gate\n');
+    writeFileSync(join(dir, 'docs', 'feature-map.json'), JSON.stringify({ version: 1, features: [] }));
+    writeFileSync(join(dir, 'test', 't.test.ts'), "const x = ['anti-rot', 'pr-gate'];\n");
+    writeFileSync(join(dir, '.github', 'workflows', 'ci.yml'), ciYml);
+    return dir;
+  };
+  for (const [label, ciYml] of [
+    ['流式 branches:[release]', 'on:\n  pull_request: {branches: [release]}\njobs:\n  verify:\n    steps:\n      - run: npm run verify\n      - run: node src/main.ts verify pr-gate\n      - run: python -m unittest discover -s scripts/mobile\n'],
+    ['types:[closed]', 'on:\n  pull_request:\n    branches: [main]\n    types: [closed]\njobs:\n  verify:\n    steps:\n      - run: npm run verify\n      - run: node src/main.ts verify pr-gate\n      - run: python -m unittest discover -s scripts/mobile\n'],
+    ['paths-ignore:[**]', "on:\n  pull_request:\n    branches: [main]\n    paths-ignore: ['**']\njobs:\n  verify:\n    steps:\n      - run: npm run verify\n      - run: node src/main.ts verify pr-gate\n      - run: python -m unittest discover -s scripts/mobile\n"],
+    ['node --version 早退标志', 'on:\n  pull_request:\n    branches: [main]\njobs:\n  verify:\n    steps:\n      - run: npm run verify\n      - run: node --version --no-warnings src/main.ts verify pr-gate --base origin/main\n      - run: python -m unittest discover -s scripts/mobile\n'],
+  ] as const) {
+    assert.ok(runAntiRot(mkCiRepo(ciYml)).findings.some(f => f.category === 'ci_gate_missing'), `CI 反例「${label}」必须检出 ci_gate_missing`);
+  }
+});
