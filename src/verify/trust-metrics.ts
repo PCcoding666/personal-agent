@@ -41,8 +41,8 @@ const CLEANUP_TITLE_RE = /\b(?:cleanup|clean-up)\b|清理/i;
 const SHA_RE = /^[0-9a-f]{7,40}$/i;
 const DAY_MS = 24 * 3600 * 1000, REWORK_WINDOW_MS = 48 * 3600 * 1000, MAX_PAGES = 20;
 const CRITERIA = { minWindowDays: 14, minMergedPrs: 5, maxUnresolvedThreadLeaks: 0, minVerifierCoverageRate: 1, maxRework48hRate: 0.1 } as const;
-const MERGED_PRS_GQL = `query($owner:String!,$name:String!,$after:String){repository(owner:$owner,name:$name){pullRequests(states:MERGED,first:50,orderBy:{field:UPDATED_AT,direction:DESC},after:$after){pageInfo{hasNextPage endCursor}nodes{number title url mergedAt updatedAt headRefOid author{login} files(first:100){totalCount pageInfo{hasNextPage endCursor}nodes{path additions deletions}} reviewThreads(first:100){totalCount pageInfo{hasNextPage endCursor}nodes{isResolved}} comments(first:100){totalCount pageInfo{hasNextPage endCursor}nodes{id url body author{login} authorAssociation}}}}}}`;
-const PR_EXTRA_GQL = `query($owner:String!,$name:String!,$number:Int!,$filesAfter:String,$threadsAfter:String,$commentsAfter:String){repository(owner:$owner,name:$name){pullRequest(number:$number){files(first:100,after:$filesAfter){totalCount pageInfo{hasNextPage endCursor}nodes{path additions deletions}} reviewThreads(first:100,after:$threadsAfter){totalCount pageInfo{hasNextPage endCursor}nodes{isResolved}} comments(first:100,after:$commentsAfter){totalCount pageInfo{hasNextPage endCursor}nodes{id url body author{login} authorAssociation}}}}}`;
+const MERGED_PRS_GQL = `query($owner:String!,$name:String!,$after:String){repository(owner:$owner,name:$name){pullRequests(states:MERGED,first:50,orderBy:{field:UPDATED_AT,direction:DESC},after:$after){pageInfo{hasNextPage endCursor}nodes{number title url mergedAt updatedAt headRefOid author{login} files(first:100){totalCount pageInfo{hasNextPage endCursor}nodes{path additions deletions}} reviewThreads(first:100){totalCount pageInfo{hasNextPage endCursor}nodes{isResolved}} comments(first:100){totalCount pageInfo{hasNextPage endCursor}nodes{id url body createdAt lastEditedAt author{login} authorAssociation}}}}}}`;
+const PR_EXTRA_GQL = `query($owner:String!,$name:String!,$number:Int!,$filesAfter:String,$threadsAfter:String,$commentsAfter:String){repository(owner:$owner,name:$name){pullRequest(number:$number){files(first:100,after:$filesAfter){totalCount pageInfo{hasNextPage endCursor}nodes{path additions deletions}} reviewThreads(first:100,after:$threadsAfter){totalCount pageInfo{hasNextPage endCursor}nodes{isResolved}} comments(first:100,after:$commentsAfter){totalCount pageInfo{hasNextPage endCursor}nodes{id url body createdAt lastEditedAt author{login} authorAssociation}}}}}`;
 
 const toPosix = (p: string): string => p.split('\\').join('/').replace(/^\.\//, '');
 const round4 = (n: number): number => Math.round(n * 10000) / 10000;
@@ -81,9 +81,11 @@ function invokeGhGraphql(root: string, args: string[], execGh?: (a: string[]) =>
   return parsed?.data?.repository;
 }
 
+interface TimedCommentNode extends VerifierCommentNode { createdAt?: string; lastEditedAt?: string | null }
 interface ParsedPr {
   number: number; title: string; mergedAt: string; mergedAtMs: number; headRefOid: string; author: string | null;
-  allFiles: string[]; prodFiles: string[]; prodModules: string[]; prodLines: number; unresolvedThreads: number; comments: VerifierCommentNode[];
+  allFiles: string[]; prodFiles: string[]; prodModules: string[]; prodLines: number; unresolvedThreads: number;
+  preMergeComments: VerifierCommentNode[]; postMergeComments: VerifierCommentNode[];
 }
 
 function hydratePr(root: string, repo: { owner: string; name: string }, node: any, needMeta: boolean, execGh?: (a: string[]) => string): ParsedPr {
@@ -97,7 +99,7 @@ function hydratePr(root: string, repo: { owner: string; name: string }, node: an
   if (needMeta && (!threadsConn || !Array.isArray(threadsConn.nodes) || typeof threadsConn.pageInfo?.hasNextPage !== 'boolean' || !commentsConn || !Array.isArray(commentsConn.nodes) || typeof commentsConn.pageInfo?.hasNextPage !== 'boolean')) {
     throw new Error(`PR #${node.number} 缺少 reviewThreads/comments 分页结构`);
   }
-  const files: any[] = [...filesConn.nodes], threads: any[] = needMeta ? [...threadsConn.nodes] : [], comments: VerifierCommentNode[] = needMeta ? [...commentsConn.nodes] : [];
+  const files: any[] = [...filesConn.nodes], threads: any[] = needMeta ? [...threadsConn.nodes] : [], comments: TimedCommentNode[] = needMeta ? [...commentsConn.nodes] : [];
   const paginate = (field: 'files' | 'reviewThreads' | 'comments', cursorArg: string, conn0: any, target: any[]) => {
     if (!conn0.pageInfo.hasNextPage) return;
     let cur = conn0.pageInfo.endCursor as string | null | undefined;
@@ -129,12 +131,25 @@ function hydratePr(root: string, repo: { owner: string; name: string }, node: an
     allFiles.push(p);
     if (isProductionCodeFile(p)) { prodFileSet.add(p); prodLines += f.additions + f.deletions; }
   }
+  const preTimed: Array<{ idx: number; ms: number; node: TimedCommentNode }> = [], postMergeComments: VerifierCommentNode[] = [];
+  if (needMeta) {
+    for (let i = 0; i < comments.length; i++) {
+      const c = comments[i], cMs = typeof c?.createdAt === 'string' ? Date.parse(c.createdAt) : NaN;
+      if (!Number.isFinite(cMs)) throw new Error(`PR #${node.number} comments 条目缺少合法 createdAt 时间戳`);
+      const eMs = c.lastEditedAt != null ? (typeof c.lastEditedAt === 'string' ? Date.parse(c.lastEditedAt) : NaN) : null;
+      if (eMs !== null && !Number.isFinite(eMs)) throw new Error(`PR #${node.number} comments 条目 lastEditedAt 时间戳非法`);
+      if (cMs <= mergedAtMs && (eMs === null || eMs <= mergedAtMs)) preTimed.push({ idx: i, ms: cMs, node: c });
+      else postMergeComments.push(c);
+    }
+    preTimed.sort((a, b) => a.ms - b.ms || a.idx - b.idx);
+  }
   const prodFiles = [...prodFileSet].sort();
   return {
     number: node.number, title: node.title, mergedAt: node.mergedAt, mergedAtMs, headRefOid: node.headRefOid,
     author: typeof node.author?.login === 'string' ? node.author.login : null,
     allFiles, prodFiles, prodModules: [...new Set(prodFiles.map(topLevelProdModule))].sort(), prodLines,
-    unresolvedThreads: threads.filter(t => t?.isResolved !== true).length, comments,
+    unresolvedThreads: threads.filter(t => t?.isResolved !== true).length,
+    preMergeComments: preTimed.map(x => x.node), postMergeComments,
   };
 }
 
@@ -206,9 +221,13 @@ export function runTrustMetrics(root: string, opts: TrustMetricsOptions = {}): T
     }
     if (p.unresolvedThreads > 0) { totalUnresolvedThreads += p.unresolvedThreads; leakedPrs.push({ number: p.number, title: p.title, unresolvedThreads: p.unresolvedThreads }); }
     if (p.prodLines > MAX_PR_PROD_LINES) oversizedPrs.push({ number: p.number, title: p.title, prodLines: p.prodLines });
-    const v = evaluateVerifierComments(p.comments, p.headRefOid, { prAuthor: p.author });
+    const v = evaluateVerifierComments(p.preMergeComments, p.headRefOid, { prAuthor: p.author });
     if (v.verdict === 'PASS' || v.verdict === 'PASS+NOTES') verifierCoveredCount++;
-    else verifierUncoveredPrs.push({ number: p.number, title: p.title, reason: v.invalidReason ?? (v.hasStaleOnly ? '仅旧 SHA 签章' : '缺独立非作者验收签章') });
+    else {
+      const postV = p.postMergeComments.length ? evaluateVerifierComments(p.postMergeComments, p.headRefOid, { prAuthor: p.author }) : null;
+      const reason = v.invalidReason ?? (postV && (postV.verdict === 'PASS' || postV.verdict === 'PASS+NOTES') ? '仅存在合入后补发或编辑的签章（合入前未通过独立验收）' : v.hasStaleOnly ? '仅旧 SHA 签章' : '缺独立非作者验收签章');
+      verifierUncoveredPrs.push({ number: p.number, title: p.title, reason });
+    }
     tierDistribution[classifyPrTier(p.allFiles, p.prodLines, p.prodModules).tier]++;
   }
 

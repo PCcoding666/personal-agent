@@ -64,11 +64,19 @@ interface FakePrOpts {
   commentsTotalCount?: number;
 }
 
-function mkVerifierComment(sha: string, verdict: 'PASS' | 'PASS+NOTES' | 'FAIL' = 'PASS', agent = 'codex', idx = 1) {
+function mkVerifierComment(
+  sha: string,
+  verdict: 'PASS' | 'PASS+NOTES' | 'FAIL' = 'PASS',
+  agent = 'codex',
+  idx = 1,
+  opts: { createdAt?: string; lastEditedAt?: string | null } = {},
+) {
   return {
     id: `IC_${sha.slice(0, 8)}_${idx}`,
     url: `https://github.com/owner/repo/pull/1#issuecomment-${idx}`,
     body: `<!-- pa-non-author-verifier:v1 sha=${sha} agent=${agent} -->\nVerdict: ${verdict}\n\n已核验。`,
+    createdAt: opts.createdAt ?? '2026-12-01T00:00:00Z',
+    lastEditedAt: opts.lastEditedAt ?? null,
     author: { login: 'owner-bot' },
     authorAssociation: 'OWNER',
   };
@@ -346,6 +354,32 @@ test('auditDecisionLedger · 检出未脱敏 Bearer/sk-/ghp_/本机用户路径�
   assert.equal(tsLeakCli.status, 1);
   assert.equal(tsLeakCli.stdout.includes(fakeSk), false);
   assert.equal(tsLeakCli.stdout.includes(fakeBearer), false);
+
+  // P1 回归：真实账户名 alice / bob / me 下的个人路径必须拦截，仅允许明确占位符 <user> 或 [REDACTED]
+  for (const samplePath of [
+    '/home/alice/private/secrets.json',
+    '/Users/bob/Desktop/notes.txt',
+    '/Users/me/work/token.json',
+    'C:\\Users\\alice\\Documents\\a.txt',
+  ]) {
+    const pAcc = join(dir, `acc-${Math.random().toString(36).slice(2, 8)}.tsv`);
+    writeFileSync(
+      pAcc,
+      'timestamp\tstage\tdecision\trationale\tevidence\toutcome\n'
+        + `2026-12-30T01:00:00Z\tbatch-d\t记录阻断\t路径检查\t${samplePath}\tblocked\n`,
+    );
+    const rAcc = auditDecisionLedger(pAcc);
+    assert.equal(rAcc.ok, false, `expected leak rejection for ${samplePath}`);
+    assert.equal(JSON.stringify(rAcc).includes(samplePath), false);
+  }
+  const redactedPath = join(dir, 'redacted-placeholder.tsv');
+  writeFileSync(
+    redactedPath,
+    'timestamp\tstage\tdecision\trationale\tevidence\toutcome\n'
+      + '2026-12-30T01:00:00Z\tbatch-d\t占位符路径\t脱敏引用\t/Users/<user>/project/log.txt\tdone\n'
+      + '2026-12-30T01:05:00Z\tbatch-d\t脱敏路径\t脱敏引用\t/home/[REDACTED]/app/log.txt\tdone\n',
+  );
+  assert.equal(auditDecisionLedger(redactedPath).ok, true);
 });
 
 // =====================================================================
@@ -605,4 +639,41 @@ test('runTrustMetrics · 48h 精确边界：48h00m 计入、48h01m 不计入、�
   assert.equal(res.ok, true);
   assert.equal(res.rework48hCount, 1);
   assert.deepEqual(res.rework48hPrs.map(p => p.number), [402]);
+});
+
+test('runTrustMetrics · P1 回归：仅统计 mergedAt 之前有效且未被合后篡改的独立验收签章，事后补签或编辑不计入覆盖', () => {
+  const now = new Date('2026-12-30T00:00:00Z');
+  // 5 个 PR 全部在合入之后才补发 PASS（或合入后编辑评论），覆盖率必须为 0% 且 ready=false
+  const postMergePrs = [
+    mkPrNode({ number: 501, title: 'feat(verify): A', mergedAt: '2026-12-17T00:00:00Z', headRefOid: SHA_1, files: [{ path: 'src/verify/a.ts', additions: 20, deletions: 0 }], comments: [mkVerifierComment(SHA_1, 'PASS', 'codex', 1, { createdAt: '2026-12-17T00:00:01Z' })] }),
+    mkPrNode({ number: 502, title: 'feat(verify): B', mergedAt: '2026-12-19T00:00:00Z', headRefOid: SHA_2, files: [{ path: 'src/verify/b.ts', additions: 20, deletions: 0 }], comments: [mkVerifierComment(SHA_2, 'PASS', 'codex', 2, { createdAt: '2026-12-20T12:00:00Z' })] }),
+    mkPrNode({ number: 503, title: 'feat(verify): C', mergedAt: '2026-12-21T00:00:00Z', headRefOid: SHA_3, files: [{ path: 'src/verify/c.ts', additions: 20, deletions: 0 }], comments: [mkVerifierComment(SHA_3, 'PASS', 'codex', 3, { createdAt: '2026-12-20T23:00:00Z', lastEditedAt: '2026-12-21T00:05:00Z' })] }),
+    mkPrNode({ number: 504, title: 'feat(verify): D', mergedAt: '2026-12-24T00:00:00Z', headRefOid: SHA_4, files: [{ path: 'src/verify/d.ts', additions: 20, deletions: 0 }], comments: [mkVerifierComment(SHA_4, 'PASS+NOTES', 'codex', 4, { createdAt: '2026-12-25T00:00:00Z' })] }),
+    mkPrNode({ number: 505, title: 'feat(verify): E', mergedAt: '2026-12-28T00:00:00Z', headRefOid: SHA_5, files: [{ path: 'src/verify/e.ts', additions: 20, deletions: 0 }], comments: [mkVerifierComment(SHA_5, 'PASS', 'codex', 5, { createdAt: '2026-12-29T00:00:00Z' })] }),
+  ];
+  const postRes = runTrustMetrics(REPO_ROOT, { days: 14, repo: 'owner/repo', now: () => now, execGh: () => mkListResponse(postMergePrs) });
+  assert.equal(postRes.ok, true);
+  assert.equal(postRes.verifierCoveredCount, 0);
+  assert.equal(postRes.verifierCoverageRate, 0);
+  assert.equal(postRes.tier1AutoMergeReadiness.ready, false);
+  assert.ok(postRes.verifierUncoveredPrs.every(p => p.reason.includes('合入后')));
+
+  // 合入前签章 PASS 且合入后未篡改 -> 正常计入覆盖；合入前先 FAIL 后在合入前 PASS -> 计入覆盖
+  const preMergePrs = [
+    mkPrNode({
+      number: 511,
+      title: 'feat(verify): pre-merge ok',
+      mergedAt: '2026-12-28T10:00:00Z',
+      headRefOid: SHA_1,
+      files: [{ path: 'src/verify/a.ts', additions: 10, deletions: 0 }],
+      comments: [
+        mkVerifierComment(SHA_1, 'FAIL', 'codex', 1, { createdAt: '2026-12-28T08:00:00Z' }),
+        mkVerifierComment(SHA_1, 'PASS', 'codex', 2, { createdAt: '2026-12-28T09:59:00Z' }),
+      ],
+    }),
+  ];
+  const preRes = runTrustMetrics(REPO_ROOT, { days: 14, repo: 'owner/repo', now: () => now, execGh: () => mkListResponse(preMergePrs) });
+  assert.equal(preRes.ok, true);
+  assert.equal(preRes.verifierCoveredCount, 1);
+  assert.equal(preRes.verifierCoverageRate, 1);
 });

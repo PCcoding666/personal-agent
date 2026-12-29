@@ -24,7 +24,7 @@ const LEAK_RULES: Array<[string, RegExp]> = [
   ['未脱敏 GitHub Token', new RegExp('\\b(?:gh' + 'p|gh' + 'o|gh' + 'u|gh' + 's|gh' + 'r)_[A-Za-z0-9]{20,}|\\bgithub_p' + 'at_[A-Za-z0-9_]{20,}')],
   ['未脱敏云厂商密钥', new RegExp('\\bAK' + 'IA[0-9A-Z]{16}\\b')],
   ['私钥内容', new RegExp('-----BEGIN (?:RSA |EC |OPENSSH )?PRI' + 'VATE KEY-----')],
-  ['本机绝对用户路径', new RegExp('\\/Us' + 'ers\\/(?!me\\/|alice\\/|bob\\/|<)[A-Za-z0-9._-]+\\/|\\/ho' + 'me\\/(?!me\\/|alice\\/|bob\\/|<)[A-Za-z0-9._-]+\\/|[A-Za-z]:\\\\Us' + 'ers\\\\(?!me\\\\|alice\\\\|bob\\\\|<)[A-Za-z0-9._-]+\\\\|~\\/My' + 'Project\\/')],
+  ['本机绝对用户路径', new RegExp('(?<![A-Za-z0-9.-])\\/Us' + 'ers\\/(?!<[^/\\s>]+>\\/|\\[REDACTED\\]\\/)[A-Za-z0-9._-]+\\/|(?<![A-Za-z0-9.-])\\/ho' + 'me\\/(?!<[^/\\s>]+>\\/|\\[REDACTED\\]\\/)[A-Za-z0-9._-]+\\/|[A-Za-z]:\\\\Us' + 'ers\\\\(?!<[^\\\\\\s>]+>\\\\|\\[REDACTED\\]\\\\)[A-Za-z0-9._-]+\\\\|~\\/My' + 'Project\\/')],
 ];
 
 function parseStrictIsoMs(raw: string): number | null {
