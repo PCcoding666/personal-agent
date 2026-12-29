@@ -585,7 +585,8 @@ export class LocalLab {
     if(guest)for(const m of messages)delete m.previewImage;
     const view:any={session:{id:session.id,title:protectedText(session.title),created_at:session.created_at,updated_at:session.updated_at},messages,cases:this.app.control.cases.list(),tasks:tasks.map(t=>{
       const deg=isTaskDegradation((t!.checkpoint as any)?.degradation)?(t!.checkpoint as any).degradation:undefined;
-      return {id:t!.id,requestId:t!.requestId,title:protectedText(t!.title),state:t!.state,waitingFor:t!.waitingFor,result:protectedText(t!.result),waitReason:(t!.checkpoint as any)?.waitReason,...(deg?{degradedFrom:deg.from,degradedReason:deg.reason}:{}),canCancel:this.ownsTask(id,t!.id)&&!['done','failed','cancelled'].includes(t!.state)};
+      const canRetryPhoneStop=!guest&&t!.state==='cancelled'&&t!.outcome==='stop_pending'&&(t!.kind==='phone_call'||(t!.kind==='orchestrate'&&(t!.checkpoint as any)?.activeTool==='phone_call'));
+      return {id:t!.id,requestId:t!.requestId,title:protectedText(t!.title),state:t!.state,waitingFor:t!.waitingFor,result:protectedText(t!.result),waitReason:(t!.checkpoint as any)?.waitReason,...(deg?{degradedFrom:deg.from,degradedReason:deg.reason}:{}),canCancel:this.ownsTask(id,t!.id)&&(!['done','failed','cancelled'].includes(t!.state)||canRetryPhoneStop)};
     }),trace,runs:runs.filter(r=>traceIds.has(r.traceId)),approvals,phone,
       ...labStatus(this.app,id,new Set(tasks.map(t=>t!.id)),phone,runs,messages,guest),capabilities:{mobile:!!this.app.config.mobile.enabled,computer:!!this.app.config.computer?.enabled&&!guest,voiceAsr:Boolean(this.asrTranscribe()),liveDuplex:!guest,query:true,privateForm:true,submitBooking:false,queueTicket:false,cancelTicket:false},localOnly:true};
     // 失败、未完成或因手机离线/暂停降级完成的任务卡片上的「重试」「换一种方式」「改一下再发」；管理员视图同时附带智能挑选的关键截图画廊。
@@ -1179,7 +1180,8 @@ export class LocalLab {
       if(action==='cancel') {
         if(typeof input.taskId!=='string'||!this.ownsTask(id,input.taskId))throw new Error('本会话没有此任务');
         const task=this.app.store.getTask(input.taskId);
-        if(!task||['done','failed','cancelled'].includes(task.state))throw new Error('任务已结束');
+        const retryPhoneStop=!guest&&task?.state==='cancelled'&&task.outcome==='stop_pending'&&(task.kind==='phone_call'||(task.kind==='orchestrate'&&(task.checkpoint as any)?.activeTool==='phone_call'));
+        if(!task||(['done','failed','cancelled'].includes(task.state)&&!retryPhoneStop))throw new Error('任务已结束');
         json(res,200,await this.app.control.command(this.app.config.owner.id,{type:'cancel',taskId:task.id,cmdId:randomUUID()}));return true;
       }
       json(res,404,{error:'接口不存在'});

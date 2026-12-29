@@ -856,9 +856,12 @@ export function checkRemotePrGate(root: string, opts: RemotePrGateOptions): Remo
     let threadsCursor = threads0.hasNextPage ? threads0.endCursor : undefined;
     for (let page = 1; threadsCursor && page < 20; page++) {
       const next = queryPage({ threadsAfter: threadsCursor });
-      validatePageIdentity(next, lockedSha);
+      const idN = validatePageIdentity(next, lockedSha);
       const tPage = readThreadsPage(next);
       unresolved += tPage.unresolved;
+      // 翻审查线程页时同步校验最新提交检查快照，防止同 SHA 下 verify 已失败却沿用首页旧绿灯
+      const cSnap = readContextsPage(idN.commit);
+      allContexts.push(...cSnap.nodes);
       threadsCursor = tPage.hasNextPage ? tPage.endCursor : undefined;
     }
     if (threadsCursor) {
@@ -869,6 +872,14 @@ export function checkRemotePrGate(root: string, opts: RemotePrGateOptions): Remo
     for (let page = 1; checksCursor && page < 20; page++) {
       const next = queryPage({ checksAfter: checksCursor });
       const idN = validatePageIdentity(next, lockedSha);
+      // 翻状态检查页时同步校验审查线程快照，防止同 SHA 下新增未解决线程被忽略
+      const tSnap = readThreadsPage(next);
+      if (tSnap.unresolved > 0) {
+        return fail(`PR #${opts.pr} 在分页校验期间检测到 ${tSnap.unresolved} 条未解决审查评论线程（要求为 0）`, {
+          headSha: lockedSha,
+          unresolvedReviewThreads: tSnap.unresolved,
+        });
+      }
       const cPage = readContextsPage(idN.commit);
       allContexts.push(...cPage.nodes);
       checksCursor = cPage.hasNextPage ? cPage.endCursor : undefined;

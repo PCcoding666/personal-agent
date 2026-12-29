@@ -325,7 +325,9 @@ export class PortalCallHttpClient {
       typeof active === 'object'
       && !Array.isArray(active)
       && typeof (active as Record<string, unknown>).callId === 'string'
+      && String((active as Record<string, unknown>).callId).trim().length > 0
       && typeof (active as Record<string, unknown>).state === 'string'
+      && String((active as Record<string, unknown>).state).trim().length > 0
     );
     if (
       typeof data.defaultDialer !== 'boolean'
@@ -373,8 +375,15 @@ export async function confirmPortalHangup(
   callId: string,
   timeoutMs = 5_000,
 ): Promise<PortalHangupReceipt> {
+  const expectedId = callId.trim();
+  if (!expectedId) {
+    return { confirmed: false, reason: '缺少目标通话 callId' };
+  }
   try {
-    const snap = await client.hangup(callId, timeoutMs);
+    const snap = await client.hangup(expectedId, timeoutMs);
+    if (snap.callId.trim() !== expectedId) {
+      return { confirmed: false, reason: `Portal 挂断回执 callId 不匹配（请求 ${expectedId}，返回 ${snap.callId}）` };
+    }
     if (snap.state !== 'ended') {
       return { confirmed: false, reason: `Portal 挂断回执状态未结束（state=${snap.state}）` };
     }

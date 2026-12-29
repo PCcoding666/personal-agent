@@ -470,4 +470,60 @@ process.stdout.write(${JSON.stringify(mkPage({ headRefOid: remoteSha, commitOid:
   });
   assert.equal(remoteOnly.status, 0, remoteOnly.stdout + remoteOnly.stderr);
   assert.equal(JSON.parse(remoteOnly.stdout).ok, true);
+
+  // 5. 同 SHA 交叉状态冲突：翻 reviewThreads 第 2 页时 verify 变失败 / 翻 checks 第 2 页时出现未解决线程 -> 均必须 fail-closed
+  let crossCalls1 = 0;
+  const crossVerifyFail = checkRemotePrGate(project, {
+    pr: 131,
+    repo: 'owner/repo',
+    execGh: () => {
+      crossCalls1++;
+      if (crossCalls1 === 1) {
+        return mkPage({
+          headRefOid: sha,
+          commitOid: sha,
+          reviewThreads: { pageInfo: { hasNextPage: true, endCursor: 't1' }, nodes: [{ isResolved: true }] },
+          contexts: fullContexts,
+        });
+      }
+      return mkPage({
+        headRefOid: sha,
+        commitOid: sha,
+        reviewThreads: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ isResolved: true }] },
+        contexts: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ __typename: 'CheckRun', name: 'verify', status: 'COMPLETED', conclusion: 'FAILURE' }] },
+      });
+    },
+  });
+  assert.equal(crossVerifyFail.ok, false, '翻 reviewThreads 第 2 页时同 SHA 出现 verify 失败绝不能假绿');
+
+  let crossCalls2 = 0;
+  const crossNewThread = checkRemotePrGate(project, {
+    pr: 131,
+    repo: 'owner/repo',
+    execGh: () => {
+      crossCalls2++;
+      if (crossCalls2 === 1) {
+        return mkPage({
+          headRefOid: sha,
+          commitOid: sha,
+          reviewThreads: fullThreads,
+          contexts: { pageInfo: { hasNextPage: true, endCursor: 'chk1' }, nodes: [{ __typename: 'CheckRun', name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS' }] },
+        });
+      }
+      return mkPage({
+        headRefOid: sha,
+        commitOid: sha,
+        reviewThreads: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ isResolved: false }] },
+        contexts: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ __typename: 'CheckRun', name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS' }] },
+      });
+    },
+  });
+  assert.equal(crossNewThread.ok, false, '翻 checks 第 2 页时同 SHA 出现新未解决线程绝不能假绿');
+
+  // 6. --remote-only 漏传 --pr 时必须报错退出 1，绝不能静默退化为本地检查退出 0
+  const remoteOnlyNoPr = spawnSync(process.execPath, ['--no-warnings', 'src/main.ts', 'verify', 'pr-gate', '--remote-only', '--json'], {
+    cwd: project, encoding: 'utf8', timeout: 10_000, env: envWithFakeGh,
+  });
+  assert.equal(remoteOnlyNoPr.status, 1, '--remote-only 缺 --pr 必须 fail-closed 退出 1');
+  assert.equal(JSON.parse(remoteOnlyNoPr.stdout).ok, false);
 });

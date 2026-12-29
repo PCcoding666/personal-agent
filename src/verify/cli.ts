@@ -55,6 +55,17 @@ export async function verifyCommand(args: string[], config: AppConfig, root = pr
     const rawPr = flagValue(rest, '--pr');
     const remoteOnly = rest.includes('--remote-only');
     if (!hasPrFlag) {
+      if (remoteOnly) {
+        const errRes = {
+          name: 'pr-gate',
+          ok: false,
+          details: ['--remote-only 必须配合 --pr <number> 使用'],
+        };
+        if (asJson) console.log(JSON.stringify(errRes, null, 2));
+        else console.log(`✖ [${errRes.name}] ${errRes.details.join('；')}`);
+        process.exitCode = 1;
+        return;
+      }
       const local = checkPrReportGate(root, { baseRef, headRef: flagValue(rest, '--head') });
       if (asJson) console.log(JSON.stringify(local, null, 2));
       else console.log(`${local.ok ? '✓' : '✖'} [${local.name}] ${local.details.join('；')}`);

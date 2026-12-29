@@ -563,7 +563,7 @@ export async function checkPhoneStop(
     const client = new PortalCallHttpClient({ baseUrl: portalUrl, token });
     const st = await client.getStatus(5_000);
     const active = st.activeCall;
-    if (!active || active.callId !== cp.callId || active.state === 'ended') {
+    if (!active || active.callId.trim() !== cp.callId.trim() || active.state === 'ended') {
       return { confirmed: true, note: `已确认手机端 Portal 通话已挂断（${cp.callId}）。` };
     }
     return { confirmed: false, note: `手机端 Portal 通话（${cp.callId}）仍处于 ${active.state} 状态，请核对手机。` };
@@ -673,6 +673,14 @@ export async function phoneCall(task: Task, cp: PhoneCheckpoint, answers: string
             try {
               await preparedBridge.attachCall(cp.callId);
             } catch (wsErr) {
+              if (preparedBridge.isPhoneHangupPending) {
+                return {
+                  status: 'waiting_event',
+                  checkpoint: cp,
+                  wakeAt: new Date(tools.now().getTime() + opts.pollSec * 1000).toISOString(),
+                  note: `已拨号但无法接通手机音频流（${(wsErr as Error).message}），且尚未确认手机端挂断，正在持续重试；可取消再次请求挂断`,
+                };
+              }
               registry.delete(cp.callId);
               return { status: 'failed', error: `已尝试拨号但无法接通手机音频流（已自动挂断）：${(wsErr as Error).message}` };
             }

@@ -812,6 +812,23 @@ test('PR#126-P2: 跨 App 比价重试不误落单 App 恢复路径而交回完�
     const pddTarget = resolveRetryMobileTarget(app, sid, pddTask.id, pddText, { isLlmRouter: true });
     assert.ok(pddTarget, '拼多多 App 单 App 查询应正常命中确定性恢复');
     assert.equal(pddTarget.fallback.args.expectedPackage, 'com.xunmeng.pinduoduo');
+
+    // 4. R2-6：京东+天猫、京东+苏宁易购识别为多 App；“美团上这家店的用户点评怎么样”不被“用户点评”误判为大众点评
+    for (const multiText of [
+      '帮我比一下京东和天猫这款手机的价格',
+      '帮我在京东和苏宁易购比一下这台冰箱的价格',
+      '美团和点评对比一下陶陶居排队多久',
+    ]) {
+      assert.equal(isMultiAppMobileQuery(multiText), true, `应识别为多 App：${multiText}`);
+    }
+    const jdTmallTask = createFailedLookup('cross-app-retry-04', '帮我比一下京东和天猫这款手机的价格');
+    assert.equal(resolveRetryMobileTarget(app, sid, jdTmallTask.id, '帮我比一下京东和天猫这款手机的价格', { isLlmRouter: true }), undefined);
+    const meituanReviewText = '美团上这家店的用户点评怎么样';
+    const meituanReviewTask = createFailedLookup('single-app-retry-03', meituanReviewText);
+    assert.equal(isMultiAppMobileQuery(meituanReviewText), false, '“用户点评”不能误判为大众点评 App');
+    const meituanReviewTarget = resolveRetryMobileTarget(app, sid, meituanReviewTask.id, meituanReviewText, { isLlmRouter: true });
+    assert.ok(meituanReviewTarget, '美团单 App 查用户点评应正常命中美团恢复');
+    assert.equal(meituanReviewTarget.fallback.args.expectedPackage, 'com.sankuai.meituan');
   } finally {
     await app.control.idle();
     server.close();

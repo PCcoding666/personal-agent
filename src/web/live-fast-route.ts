@@ -20,7 +20,7 @@ export { FAST_MOBILE_UNSAFE_RE, FAST_READONLY_SUFFIX_RE, stripAppTitlePrefix } f
 
 export const FAST_MOBILE_APPS: ReadonlyArray<readonly [RegExp, string, string]> = [
   [/美团/u, '美团', 'com.sankuai.meituan'],
-  [/大众点评|点评/u, '大众点评', 'com.dianping.v1'],
+  [/大众点评|(?:^|[在用去开和跟与及、比对，,。\s])点评(?!(?:怎么样|如何|好不好|多不多|内容|区))/u, '大众点评', 'com.dianping.v1'],
   [/高德(?:地图)?/u, '高德地图', 'com.autonavi.minimap'],
   [/百度地图/u, '百度地图', 'com.baidu.BaiduMap'],
   [/淘宝/u, '淘宝', 'com.taobao.taobao'],

@@ -10,7 +10,7 @@ export type Transport = 'usb' | 'network_adb' | 'portal' | 'offline' | 'mismatch
 export function usesPortalVirtualDisplay(
   mobile: Pick<MobileOptions, 'device'|'virtualDisplay'|'virtualDisplayBackend'|'adbSerial'|'usbSerial'>,
 ): boolean {
-  if (!mobile.virtualDisplay || !/^https?:\/\//i.test(String(mobile.device ?? ''))) return false;
+  if (!mobile.virtualDisplay || !/^https?:\/\//i.test(String(mobile.device ?? '').trim())) return false;
   const backend = String(mobile.virtualDisplayBackend || 'auto').trim().toLowerCase();
   if (backend === 'portal') return true;
   if (backend === 'adb') return false;

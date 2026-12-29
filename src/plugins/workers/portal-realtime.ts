@@ -568,6 +568,7 @@ export class PortalRealtimeBridge {
 
   markPhoneEnded(): void {
     this.hangupConfirmed = true;
+    if (this.finalized) this.persistArtifacts();
   }
 
   snapshot(): PortalRealtimeSessionSnapshot {
@@ -778,8 +779,7 @@ export class PortalRealtimeBridge {
     } catch (err) {
       const msg = (err as Error).message;
       this.addLine('system', `连接 Portal /pa/call/ws 失败：${msg}`);
-      try { await this.portalHttp.hangup(callId); } catch { /* ignore */ }
-      await this.finish('portal_ws_connect_failed', `无法连接手机通话音频流（/pa/call/ws）：${msg}`);
+      await this.hangupAndClose('portal_ws_connect_failed', `无法连接手机通话音频流（/pa/call/ws）：${msg}`);
       throw err;
     }
 
@@ -831,6 +831,7 @@ export class PortalRealtimeBridge {
       }
       if (receipt.confirmed) this.hangupConfirmed = true;
       await this.finish(reason, error);
+      if (receipt.confirmed && this.finalized) this.persistArtifacts();
       return receipt;
     })();
     this.inFlightHangup = p;
@@ -1454,12 +1455,14 @@ export class PortalRealtimeBridge {
       this.resultPath = resultPath;
 
       const snap = this.snapshot();
+      const pendingHangup = this.isPhoneHangupPending;
       writeFileSync(
         resultPath,
         JSON.stringify(
           maskMobilePhones({
             callId: snap.callId,
-            state: snap.state,
+            state: pendingHangup ? 'stop_pending' : snap.state,
+            phoneHangupConfirmed: !pendingHangup,
             reason: snap.reason,
             error: snap.error,
             provider: snap.provider,
@@ -1471,7 +1474,9 @@ export class PortalRealtimeBridge {
             uplinkFrames: snap.uplinkFrames,
             turns: snap.transcript.length,
             summary: snap.summary ?? null,
-            formatted: formatPortalCallOutcome(snap),
+            formatted: pendingHangup
+              ? `Portal 实时语音连接已断开（尚未确认手机端挂断，callId=${snap.callId}，请核对手机通话状态）。`
+              : formatPortalCallOutcome(snap),
           }),
           null,
           2,
@@ -1490,7 +1495,8 @@ export function readPersistedPortalCallResult(callsDir: string | undefined, call
   const safeId = callId.replace(/[^a-zA-Z0-9._-]/g, '_');
   const resultPath = join(callsDir, safeId, 'result.json');
   try {
-    const parsed = JSON.parse(readFileSync(resultPath, 'utf8')) as { formatted?: string };
+    const parsed = JSON.parse(readFileSync(resultPath, 'utf8')) as { state?: string; phoneHangupConfirmed?: boolean; formatted?: string };
+    if (parsed?.state === 'stop_pending' || parsed?.phoneHangupConfirmed === false) return undefined;
     return typeof parsed?.formatted === 'string' && parsed.formatted.trim() ? parsed.formatted : undefined;
   } catch {
     return undefined;

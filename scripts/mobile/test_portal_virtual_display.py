@@ -350,6 +350,8 @@ class PortalManagedVirtualDisplayTests(unittest.IsolatedAsyncioTestCase):
         from portal_virtual_display import portal_virtual_display_driver
 
         self.assertTrue(run.uses_portal_virtual_display({'virtualDisplayBackend': 'portal'}, 'http://198.51.100.10:8080', True))
+        self.assertTrue(run.uses_portal_virtual_display({'virtualDisplayBackend': ' PORTAL ', 'adbSerial': '203.0.113.10:5555'}, 'HTTP://198.51.100.10:8080', True))
+        self.assertTrue(run.uses_portal_virtual_display({}, 'HTTPS://198.51.100.10:8080', True))
         self.assertTrue(run.uses_portal_virtual_display({}, 'http://198.51.100.10:8080', True))
         self.assertFalse(run.uses_portal_virtual_display({'adbSerial': '203.0.113.10:5555'}, 'http://203.0.113.10:8080', True))
         self.assertFalse(run.uses_portal_virtual_display({'virtualDisplayBackend': 'adb'}, 'http://198.51.100.10:8080', True))

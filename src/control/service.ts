@@ -137,6 +137,7 @@ export class ControlService {
   readonly unavailableRunners = new Map<string, string>(); // 运行时发现不可用的执行器 → 原因
   private inflight = new Set<Promise<void>>();
   private checkingStops = new Set<string>();
+  private inFlightStopRetries = new Map<string, Promise<IngestResult | { outcome: 'error'; error: string }>>();
   private localRouting = new Map<string,Promise<IngestResult>>();
   private requests = new Map<number,'queued'|'routing'>();
   private logs: string[] = [];
@@ -807,11 +808,15 @@ export class ControlService {
 
   // ---------------- 用户操作 ----------------
   private saveStop(task: Task, receipt: StopReceipt) {
+    const latest = this.store.getTask(task.id);
+    if (latest?.state === 'cancelled' && latest.outcome === 'stopped') {
+      return {state:'stopped' as const, result:latest.result};
+    }
     const outcome = receipt.confirmed ? 'stopped' : 'stop_pending';
     const next = this.store.updateTask(task.id, {
       outcome, result:receipt.note,
       wakeAt:receipt.confirmed ? undefined : new Date(this.now().getTime()+30_000).toISOString(),
-      ...(receipt.runId ? {checkpoint:{...(task.checkpoint as object),stopRunId:receipt.runId}} : {}),
+      ...(receipt.runId ? {checkpoint:{...((latest ?? task).checkpoint as object),stopRunId:receipt.runId}} : {}),
     }, receipt.confirmed);
     return {state:outcome, result:next.result};
   }
@@ -828,8 +833,10 @@ export class ControlService {
     try {
       const worker = this.ctx.workers.get(this.config.worker.runtime);
       const receipt = await worker?.checkStop?.(task).catch(()=>undefined);
+      const before = this.store.getTask(taskId);
+      const alreadyStopped = before?.state === 'cancelled' && before.outcome === 'stopped';
       const status = this.saveStop(task, receipt ?? {confirmed:false,note:'暂时无法确认停止，云端任务可能仍在运行。'});
-      if (receipt?.confirmed) {
+      if (receipt?.confirmed && !alreadyStopped) {
         await this.send(ownerId,{type:'text',text:receipt.note,taskId,requestId:task.requestId,data:quietFor(task)});
       }
       return status;
@@ -870,20 +877,33 @@ export class ControlService {
           && (t.kind==='phone_call' || (t.kind==='orchestrate' && (t.checkpoint as any)?.activeTool==='phone_call'));
         if (['done','failed','cancelled'].includes(t.state) && !retryPhoneStop) throw new Error('任务已结束。');
         if (retryPhoneStop) {
-          this.checkingStops.add(t.id);
-          try {
-            const receipt:StopReceipt|string|undefined = await Promise.resolve()
-              .then(() => this.ctx.workers.get(this.config.worker.runtime)?.cancel?.(t)).catch(()=>undefined);
-            const resolved:StopReceipt = typeof receipt==='object' && receipt
-              ? receipt
-              : {confirmed:false, note:typeof receipt==='string' && receipt ? receipt : '暂时无法确认手机端挂断，请核对手机通话状态。'};
-            const stop = this.saveStop(t, resolved);
-            const prefix = stop.state==='stop_pending' ? '已再次请求停止' : '已取消任务';
-            await this.send(ownerId,{type:'text',text:`${prefix}「${t.title}」\n${resolved.note}`,taskId:t.id});
-          } finally {
-            this.checkingStops.delete(t.id);
-          }
-          return { outcome: 'routed', decision: 'cancel', taskId: t.id };
+          const existingRetry = this.inFlightStopRetries.get(t.id);
+          if (existingRetry) return existingRetry;
+          const runRetry = (async (): Promise<IngestResult | { outcome: 'error'; error: string }> => {
+            this.checkingStops.add(t.id);
+            try {
+              const receipt:StopReceipt|string|undefined = await Promise.resolve()
+                .then(() => this.ctx.workers.get(this.config.worker.runtime)?.cancel?.(t)).catch(()=>undefined);
+              const resolved:StopReceipt = typeof receipt==='object' && receipt
+                ? receipt
+                : {confirmed:false, note:typeof receipt==='string' && receipt ? receipt : '暂时无法确认手机端挂断，请核对手机通话状态。'};
+              const before = this.store.getTask(t.id);
+              const alreadyStopped = before?.state === 'cancelled' && before.outcome === 'stopped';
+              const stop = this.saveStop(t, resolved);
+              if (!alreadyStopped) {
+                const prefix = stop.state==='stop_pending' ? '已再次请求停止' : '已取消任务';
+                await this.send(ownerId,{type:'text',text:`${prefix}「${t.title}」\n${resolved.note}`,taskId:t.id});
+              }
+            } finally {
+              this.checkingStops.delete(t.id);
+            }
+            return { outcome: 'routed', decision: 'cancel', taskId: t.id };
+          })();
+          this.inFlightStopRetries.set(t.id, runRetry);
+          void runRetry.finally(() => {
+            if (this.inFlightStopRetries.get(t.id) === runRetry) this.inFlightStopRetries.delete(t.id);
+          });
+          return runRetry;
         }
         this.clearQueueDeadline(t.id);
         const traceId=this.trace.lookup(`task:${t.id}`);

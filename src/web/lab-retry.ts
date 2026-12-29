@@ -16,6 +16,13 @@ import { labTaskOrigin } from './lab-status.ts';
 const MULTI_APP_CUE_RE = /(?:跨\s*(?:app|应用|平台)|(?<!拼多)多\s*(?:个|款|家)?\s*(?:app|应用|平台)|(?:两|几|各)[个家]\s*(?:app|应用|平台)|哪个\s*(?:app|应用|平台)|哪家\s*(?:app|平台))/iu;
 
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const EXTRA_COMPARE_APPS: ReadonlyArray<readonly [string, RegExp]> = [
+  ['com.sdu.didi.psnger', /滴滴/u],
+  ['com.tmall.wireless', /天猫/u],
+  ['com.suning.mobile.ebuy', /苏宁(?:易购)?/u],
+  ['com.achievo.vipshop', /唯品会/u],
+  ['com.shizhuang.duapp', /得物/u],
+];
 const MULTI_APP_BY_PACKAGE: ReadonlyArray<readonly RegExp[]> = (() => {
   const byPkg = new Map<string, RegExp[]>();
   const push = (pkg: string, re: RegExp) => {
@@ -28,7 +35,7 @@ const MULTI_APP_BY_PACKAGE: ReadonlyArray<readonly RegExp[]> = (() => {
     const isAscii = /^[A-Za-z0-9]+$/.test(name);
     push(pkg, isAscii ? new RegExp(`\\b${escapeRe(name)}\\b`, 'iu') : new RegExp(escapeRe(name), 'u'));
   }
-  push('com.sdu.didi.psnger', /滴滴/u);
+  for (const [pkg, re] of EXTRA_COMPARE_APPS) push(pkg, re);
   return [...byPkg.values()];
 })();
 

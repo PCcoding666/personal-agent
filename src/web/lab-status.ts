@@ -324,7 +324,7 @@ export function labStatus(app:App, sessionId:string, sessionTaskIds:Set<string>,
       queuePosition:mobileQueue.get(t.id),waitingSince:t.state==='waiting_user'?(wait?.at??t.updatedAt):undefined,
       ...waiting,waitingFor:t.waitingFor,waitReason:waiting?.waitReason??t.waitingFor,canAnswer:!!local&&!!waiting?.canAnswer,
       canCheckStop:!!local&&!guest&&state==='stop_pending',
-      canCancel:!!local&&ACTIVE.has(t.state),
+      canCancel:!!local&&(ACTIVE.has(t.state)||(!guest&&t.state==='cancelled'&&t.outcome==='stop_pending'&&(t.kind==='phone_call'||(t.kind==='orchestrate'&&(t.checkpoint as any)?.activeTool==='phone_call')))),
       canDismiss:!guest&&!local&&t.state==='waiting_user',reason:worker?.reason,result:safeLabText(t.result)};
   };
   // Global badges only need active work. Terminal history is read for the selected session.
