@@ -25,6 +25,7 @@ import { ContextStore, renderBundle } from '../context/store.ts';
 import { PreferencesStore, defaultPreferencesPath } from '../core/preferences.ts';
 import { RuntimeHealthCache } from './runtime-health.ts';
 import { answerPausedQuestion, isValidWriteAction, normalizeBookingTarget, type MobileRequest } from '../mobile/runtime.ts';
+import { normalizeCallId } from '../plugins/workers/portal-call.ts';
 
 export type IngestResult =
   | { outcome: 'duplicate'; requestId?: string }
@@ -806,6 +807,81 @@ export class ControlService {
     this.dispatch(task.id);
   }
 
+  private latestCommittedPhoneCallId(taskId: string): string | undefined {
+    const row = this.store.db
+      .prepare("SELECT result FROM actions WHERE task_id = ? AND kind = 'phone_call' AND state = 'committed' ORDER BY id DESC LIMIT 1")
+      .get(taskId) as { result?: unknown } | undefined;
+    return normalizeCallId(row?.result);
+  }
+
+  private async reconcileCancelledPhoneCall(taskId: string, outcome?: WorkerOutcome): Promise<void> {
+    const latest = this.store.getTask(taskId);
+    if (!latest || latest.state !== 'cancelled' || latest.outcome === 'stopped') return;
+    const isPhone = latest.kind === 'phone_call'
+      || (latest.kind === 'orchestrate' && (latest.checkpoint as any)?.activeTool === 'phone_call');
+    if (!isPhone) return;
+
+    const outcomeCp = outcome && 'checkpoint' in outcome ? (outcome as { checkpoint?: any }).checkpoint : undefined;
+    const subOutcomeCp = latest.kind === 'orchestrate' ? outcomeCp?.subCheckpoint : outcomeCp;
+    const existingCp = latest.checkpoint as Record<string, any> | undefined;
+    const existingSubCp = latest.kind === 'orchestrate'
+      ? (existingCp?.subCheckpoint as Record<string, any> | undefined)
+      : existingCp;
+
+    const lateCallId = normalizeCallId(subOutcomeCp?.callId)
+      ?? normalizeCallId(existingSubCp?.callId)
+      ?? this.latestCommittedPhoneCallId(taskId);
+    if (!lateCallId) return;
+
+    // 若 command(cancel) 已基于同一 callId 处理完挂断并进入 stop_pending，不再重复处理
+    if (latest.outcome === 'stop_pending' && normalizeCallId(existingSubCp?.callId) === lateCallId) return;
+
+    const nextCheckpoint = latest.kind === 'orchestrate'
+      ? {
+          ...(existingCp ?? {}),
+          activeTool: 'phone_call',
+          subCheckpoint: {
+            ...(existingSubCp ?? {}),
+            ...(subOutcomeCp && typeof subOutcomeCp === 'object' ? subOutcomeCp : {}),
+            callId: lateCallId,
+            cancelHangup: undefined,
+          },
+        }
+      : {
+          ...(existingCp ?? {}),
+          ...(subOutcomeCp && typeof subOutcomeCp === 'object' ? subOutcomeCp : {}),
+          callId: lateCallId,
+          cancelHangup: undefined,
+        };
+    const updated = this.store.updateTask(taskId, { checkpoint: nextCheckpoint }, true);
+
+    let receipt: StopReceipt | undefined;
+    if (subOutcomeCp?.cancelHangup && typeof subOutcomeCp.cancelHangup.confirmed === 'boolean') {
+      receipt = {
+        confirmed: subOutcomeCp.cancelHangup.confirmed,
+        note: String(subOutcomeCp.cancelHangup.note ?? ''),
+      };
+    } else {
+      const workerReceipt = await Promise.resolve()
+        .then(() => this.ctx.workers.get(this.config.worker.runtime)?.cancel?.(updated))
+        .catch(() => undefined);
+      receipt = typeof workerReceipt === 'object' && workerReceipt
+        ? workerReceipt
+        : { confirmed: false, note: typeof workerReceipt === 'string' && workerReceipt ? workerReceipt : `尚未确认手机端挂断（Portal 通话 ${lateCallId}），请立刻核对手机通话状态。` };
+    }
+
+    const before = this.store.getTask(taskId);
+    const alreadyStopped = before?.state === 'cancelled' && before.outcome === 'stopped';
+    const stop = this.saveStop(updated, receipt);
+    if (!alreadyStopped && stop.state === 'stop_pending') {
+      await this.send(updated.ownerId, {
+        type: 'text',
+        text: `「${updated.title}」取消期间已发出拨号（${lateCallId}），${receipt.note}`,
+        taskId: updated.id,
+      });
+    }
+  }
+
   // ---------------- 用户操作 ----------------
   private saveStop(task: Task, receipt: StopReceipt) {
     const latest = this.store.getTask(task.id);
@@ -919,21 +995,30 @@ export class ControlService {
         // Snapshot before aborting. An in-flight write may already have reached the app.
         const verifyPhone = !cloud && this.store.hasIssuedMobileWrite(t.id)
           ? '已停止后续步骤，此前操作可能已处理，请在手机核对。' : undefined;
+        const isPhone = t.kind==='phone_call' || (t.kind==='orchestrate' && (t.checkpoint as any)?.activeTool==='phone_call');
+        const committedCallId = isPhone && !normalizeCallId(current?.callId) ? this.latestCommittedPhoneCallId(t.id) : undefined;
+        const cancelCheckpoint = committedCallId
+          ? (t.kind==='orchestrate'
+              ? { ...((t.checkpoint as object) ?? {}), activeTool: 'phone_call', subCheckpoint: { ...((current as object) ?? {}), callId: committedCallId } }
+              : { ...((t.checkpoint as object) ?? {}), callId: committedCallId })
+          : undefined;
         this.store.updateTask(t.id,{
           state:'cancelled', waitingFor:undefined,wakeAt:undefined,
+          ...(cancelCheckpoint ? { checkpoint: cancelCheckpoint } : {}),
           ...(cloud ? {outcome:'stop_pending',result:'本地已停止，尚未确认云端任务是否停下。'} : {}),
           ...(verifyPhone ? {outcome:'unknown',result:verifyPhone} : {}),
         },true);
+        const cancelTask = cancelCheckpoint ? this.store.getTask(t.id)! : t;
         this.store.unsubscribeTask(t.id);
         this.taskCancellations.get(t.id)?.abort();
-        if (cloud) this.checkingStops.add(t.id);
+        if (cloud || isPhone) this.checkingStops.add(t.id);
         try {
           if (t.kind === 'mobile_task' || t.kind === 'orchestrate'){
             await this.profiles.taskCancelled(t.id);
           }
           const receipt:StopReceipt|string|undefined = unsubmitted
             ? {confirmed:true,note:'云电脑上还没有开始执行，已确保不会再执行。'}
-            : await Promise.resolve().then(() => this.ctx.workers.get(this.config.worker.runtime)?.cancel?.(t)).catch(()=>undefined);
+            : await Promise.resolve().then(() => this.ctx.workers.get(this.config.worker.runtime)?.cancel?.(cancelTask)).catch(()=>undefined);
           const note = typeof receipt==='string' ? receipt : receipt?.note;
           const stop = cloud
             ? this.saveStop(t, typeof receipt==='object' ? receipt : {confirmed:false, note:note || '暂时无法确认停止，云端任务可能仍在运行。'})
@@ -1136,7 +1221,7 @@ export class ControlService {
       ?? (task.checkpoint as { requestId?: string } | undefined)?.requestId;
     const execTask = requestId && requestId !== task.requestId ? { ...task, requestId } : task;
     this.taskLogs.delete(task.id);
-    if (['mobile_task','orchestrate','computer_task'].includes(task.kind)) this.taskCancellations.set(task.id,new AbortController());
+    if (['mobile_task','orchestrate','computer_task','phone_call'].includes(task.kind)) this.taskCancellations.set(task.id,new AbortController());
     const tools = this.makeTools(execTask);
     const reqTag = requestId ? `[${requestId}] ` : '';
     this.log(`${reqTag}Worker 开始：${taskId}（收件 ${inbox.length} 条）`);
@@ -1157,7 +1242,14 @@ export class ControlService {
     try {
       outcome = await runtime.run(execTask, inbox, tools);
       if(span) this.trace.end(span,outcome.status==='failed'?(outcome.traceStatus ?? 'error'):outcome.status==='waiting_user'?'waiting_user':outcome.status==='waiting_device'?'queued':'success',outcome.status);
-    } catch(e) {if(span) this.trace.end(span,'error','worker_exception'); throw e;}
+    } catch(e) {
+      if(span) this.trace.end(span,'error','worker_exception');
+      if (this.store.getTask(taskId)?.state === 'cancelled') {
+        await this.reconcileCancelledPhoneCall(taskId);
+        return;
+      }
+      throw e;
+    }
     finally{clearTimeout(notice);this.taskCancellations.delete(task.id);this.taskLogs.delete(task.id);this.lookupReaders.delete(task.id);}
     // A read-only mobile search may receive time/headcount while it is running.
     // Finish the current read safely, then consume the updated request once.
@@ -1166,8 +1258,11 @@ export class ControlService {
       this.store.updateTask(task.id,{state:'queued'});
       return;
     }
-    // 运行期间被用户取消：丢弃结果
-    if (this.store.getTask(taskId)?.state === 'cancelled') return;
+    // 运行期间被用户取消：丢弃结果（若为拨号在途取消并迟到返回 callId，必须接管挂断并保留重试入口）
+    if (this.store.getTask(taskId)?.state === 'cancelled') {
+      await this.reconcileCancelledPhoneCall(taskId, outcome);
+      return;
+    }
     await this.applyOutcome(execTask, outcome);
   }
 

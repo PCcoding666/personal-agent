@@ -859,8 +859,11 @@ export function checkRemotePrGate(root: string, opts: RemotePrGateOptions): Remo
       const idN = validatePageIdentity(next, lockedSha);
       const tPage = readThreadsPage(next);
       unresolved += tPage.unresolved;
-      // 翻审查线程页时同步校验最新提交检查快照，防止同 SHA 下 verify 已失败却沿用首页旧绿灯
+      // 翻审查线程页时同步校验最新提交检查快照，防止同 SHA 下 verify 已失败或新增第 101 项检查被漏检
       const cSnap = readContextsPage(idN.commit);
+      if (cSnap.hasNextPage !== checks0.hasNextPage) {
+        throw new Error(`PR #${opts.pr} 在分页校验期间状态检查分页状态发生变化（可能新增检查项），请重新运行门禁`);
+      }
       allContexts.push(...cSnap.nodes);
       threadsCursor = tPage.hasNextPage ? tPage.endCursor : undefined;
     }
@@ -872,13 +875,16 @@ export function checkRemotePrGate(root: string, opts: RemotePrGateOptions): Remo
     for (let page = 1; checksCursor && page < 20; page++) {
       const next = queryPage({ checksAfter: checksCursor });
       const idN = validatePageIdentity(next, lockedSha);
-      // 翻状态检查页时同步校验审查线程快照，防止同 SHA 下新增未解决线程被忽略
+      // 翻状态检查页时同步校验审查线程快照，防止同 SHA 下新增未解决线程或新增第 101 条线程被漏检
       const tSnap = readThreadsPage(next);
       if (tSnap.unresolved > 0) {
         return fail(`PR #${opts.pr} 在分页校验期间检测到 ${tSnap.unresolved} 条未解决审查评论线程（要求为 0）`, {
           headSha: lockedSha,
           unresolvedReviewThreads: tSnap.unresolved,
         });
+      }
+      if (tSnap.hasNextPage !== threads0.hasNextPage) {
+        throw new Error(`PR #${opts.pr} 在分页校验期间审查评论线程分页状态发生变化（可能新增未解决线程），请重新运行门禁`);
       }
       const cPage = readContextsPage(idN.commit);
       allContexts.push(...cPage.nodes);

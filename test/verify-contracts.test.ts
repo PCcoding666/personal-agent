@@ -526,4 +526,53 @@ process.stdout.write(${JSON.stringify(mkPage({ headRefOid: remoteSha, commitOid:
   });
   assert.equal(remoteOnlyNoPr.status, 1, '--remote-only 缺 --pr 必须 fail-closed 退出 1');
   assert.equal(JSON.parse(remoteOnlyNoPr.stdout).ok, false);
+
+  // 7. R3-3：同 SHA 翻页期间交叉快照 hasNextPage 从 false 变为 true（100->101 项）必须 fail-closed 拒绝放行
+  let drift101Checks = 0;
+  const checksOverflow = checkRemotePrGate(project, {
+    pr: 131,
+    repo: 'owner/repo',
+    execGh: () => {
+      drift101Checks++;
+      if (drift101Checks === 1) {
+        return mkPage({
+          headRefOid: sha,
+          commitOid: sha,
+          reviewThreads: { pageInfo: { hasNextPage: true, endCursor: 't1' }, nodes: [{ isResolved: true }] },
+          contexts: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ __typename: 'CheckRun', name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS' }] },
+        });
+      }
+      return mkPage({
+        headRefOid: sha,
+        commitOid: sha,
+        reviewThreads: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ isResolved: true }] },
+        contexts: { pageInfo: { hasNextPage: true, endCursor: 'chk101' }, nodes: [{ __typename: 'CheckRun', name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS' }] },
+      });
+    },
+  });
+  assert.equal(checksOverflow.ok, false, '翻 reviewThreads 页时 checks hasNextPage 变为 true 必须 fail-closed');
+
+  let drift101Threads = 0;
+  const threadsOverflow = checkRemotePrGate(project, {
+    pr: 131,
+    repo: 'owner/repo',
+    execGh: () => {
+      drift101Threads++;
+      if (drift101Threads === 1) {
+        return mkPage({
+          headRefOid: sha,
+          commitOid: sha,
+          reviewThreads: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ isResolved: true }] },
+          contexts: { pageInfo: { hasNextPage: true, endCursor: 'chk1' }, nodes: [{ __typename: 'CheckRun', name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS' }] },
+        });
+      }
+      return mkPage({
+        headRefOid: sha,
+        commitOid: sha,
+        reviewThreads: { pageInfo: { hasNextPage: true, endCursor: 't101' }, nodes: [{ isResolved: true }] },
+        contexts: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ __typename: 'CheckRun', name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS' }] },
+      });
+    },
+  });
+  assert.equal(threadsOverflow.ok, false, '翻 checks 页时 reviewThreads hasNextPage 变为 true 必须 fail-closed');
 });

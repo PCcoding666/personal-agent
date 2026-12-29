@@ -1,4 +1,4 @@
-import { canRestoreMobile, hasManualChannelChoice, resolveRetryMobileTarget } from './lab-retry.ts';
+import { canRestoreMobile, hasManualChannelChoice, isMultiAppMobileQuery, resolveRetryMobileTarget } from './lab-retry.ts';
 import { detectRealtimeMobileIntent, isTaskDegradation } from '../router/live-intent.ts';
 import { personalRequest, importWeixin } from './lab-personal.ts';
 import { initHome, markSeen, results } from './lab-home.ts';
@@ -1030,13 +1030,19 @@ export class LocalLab {
         const isLlmRouter=this.app.ctx.router instanceof LlmRouter;
         const ownerGuest=this.app.control.access.guestOfSource(`lab:${id}`);
         const manualChoice=option.path==='retry'&&hasManualChannelChoice(this.app,id,input.taskId,offer.instruction);
+        const protectedMobile=offer.task.kind==='mobile_task'&&Boolean(
+          offer.task.args?.writeAction||offer.task.args?.takeTicket||offer.task.args?.privateFormOnly
+          ||offer.task.args?.currentApp||offer.task.args?.scenario==='event_registration',
+        );
+        const multiAppMobileReroute=option.path==='retry'&&isLlmRouter&&offer.task.kind==='mobile_task'
+          &&!protectedMobile&&!manualChoice&&isMultiAppMobileQuery(offer.instruction);
         const mobileTarget=option.path==='retry'&&offer.task.kind!=='mobile_task'
           ?resolveRetryMobileTarget(this.app,id,input.taskId,offer.instruction,{
             isLlmRouter,
             guestApps:ownerGuest?.perms.apps,
           }):undefined;
         const fallback=mobileTarget?.fallback;
-        const wantsMobile=option.path==='retry'&&(offer.task.kind==='mobile_task'||Boolean(fallback));
+        const wantsMobile=option.path==='retry'&&!multiAppMobileReroute&&(offer.task.kind==='mobile_task'||Boolean(fallback));
         const sourceTask=fallback?{...offer.task,...fallback,kind:'mobile_task'}:offer.task;
         if(wantsMobile){
           const mobile=this.app.config.mobile;
@@ -1063,10 +1069,6 @@ export class LocalLab {
           check();
           if(!this.followUps(id,input.taskId)?.options.some(o=>o.path==='retry'))throw new Denied('任务或权限已变化，请刷新后再看。',409);
         }
-        const protectedMobile=offer.task.kind==='mobile_task'&&Boolean(
-          offer.task.args?.writeAction||offer.task.args?.takeTicket||offer.task.args?.privateFormOnly
-          ||offer.task.args?.currentApp||offer.task.args?.scenario==='event_registration',
-        );
         const useReroute=option.path==='retry'&&!wantsMobile&&!manualChoice&&offer.task.kind!=='run'&&!protectedMobile;
         let followUpData:Record<string,unknown>;
         let extraPayload:Record<string,unknown>={};

@@ -15,6 +15,7 @@ import {
   PortalCallHttpClient,
   PortalCallWsClient,
   confirmPortalHangup,
+  normalizeCallId,
   resamplePcm16Mono,
   type PortalCallWsEvent,
   type PortalHangupReceipt,
@@ -750,7 +751,7 @@ export class PortalRealtimeBridge {
 
   /** 拨号拿到 callId 后立刻接入 Portal `/pa/call/ws` 并启动全双工音频循环。 */
   async attachCall(callId: string): Promise<void> {
-    this.callId = callId;
+    this.callId = normalizeCallId(callId) ?? callId.trim();
     this.state = 'dialing';
     this.startedMono = Date.now();
     this.startedAtIso = new Date(this.startedMono).toISOString();
@@ -781,6 +782,11 @@ export class PortalRealtimeBridge {
       this.addLine('system', `连接 Portal /pa/call/ws 失败：${msg}`);
       await this.hangupAndClose('portal_ws_connect_failed', `无法连接手机通话音频流（/pa/call/ws）：${msg}`);
       throw err;
+    }
+
+    if (this.closed) {
+      portalWs.close();
+      return;
     }
 
     // 启动 20 ms 匀速上行播音队列，确保不挤爆手机端 PortalCallAudioEngine 的 100 帧（2 秒）缓冲
@@ -915,8 +921,10 @@ export class PortalRealtimeBridge {
     if (this.closed) return;
     if (ev.type === 'hello') {
       const activeCall = ev.activeCall as { callId?: string; state?: string } | null | undefined;
-      if (activeCall && (!this.callId || activeCall.callId === this.callId)) {
-        if (activeCall.state === 'active') {
+      const expectedId = normalizeCallId(this.callId);
+      const activeId = normalizeCallId(activeCall?.callId);
+      if (activeCall && (!expectedId || (activeId && activeId === expectedId))) {
+        if (typeof activeCall.state === 'string' && activeCall.state.trim() === 'active') {
           this.markCallActive();
         } else {
           this.sendSilenceKickOnce();
@@ -925,15 +933,23 @@ export class PortalRealtimeBridge {
       return;
     }
     if (ev.type === 'call.state') {
-      const evCallId = typeof ev.callId === 'string' ? ev.callId : '';
-      if (this.callId && evCallId && evCallId !== this.callId) return;
-      const st = typeof ev.state === 'string' ? ev.state : '';
-      if (st === 'active') {
-        this.markCallActive();
-      } else if (st === 'ended') {
+      const expectedId = normalizeCallId(this.callId);
+      const evCallId = normalizeCallId(ev.callId);
+      const st = typeof ev.state === 'string' ? ev.state.trim() : '';
+      if (st === 'ended') {
+        // 严格校验 callId：缺失/空串/全空格或不匹配的 ended 事件绝不直接判定当前通话已结束
+        if (!expectedId || !evCallId || evCallId !== expectedId) {
+          this.log(`忽略缺少或错配 callId 的 WS ended 事件（expected=${expectedId ?? 'none'}, got=${String(ev.callId ?? '')}）`);
+          return;
+        }
         this.hangupConfirmed = true;
         this.addLine('system', '通话已挂断');
         void this.finish('remote_or_local_ended');
+        return;
+      }
+      if (expectedId && (!evCallId || evCallId !== expectedId)) return;
+      if (st === 'active') {
+        this.markCallActive();
       }
       return;
     }
@@ -1491,8 +1507,9 @@ export class PortalRealtimeBridge {
 
 /** 从落盘目录读取上次已完成通话的结果（进程重启后兜底恢复摘要与转写）。 */
 export function readPersistedPortalCallResult(callsDir: string | undefined, callId: string): string | undefined {
-  if (!callsDir || !callId) return undefined;
-  const safeId = callId.replace(/[^a-zA-Z0-9._-]/g, '_');
+  const normalizedId = normalizeCallId(callId);
+  if (!callsDir || !normalizedId) return undefined;
+  const safeId = normalizedId.replace(/[^a-zA-Z0-9._-]/g, '_');
   const resultPath = join(callsDir, safeId, 'result.json');
   try {
     const parsed = JSON.parse(readFileSync(resultPath, 'utf8')) as { state?: string; phoneHangupConfirmed?: boolean; formatted?: string };
@@ -1500,6 +1517,39 @@ export function readPersistedPortalCallResult(callsDir: string | undefined, call
     return typeof parsed?.formatted === 'string' && parsed.formatted.trim() ? parsed.formatted : undefined;
   } catch {
     return undefined;
+  }
+}
+
+/** 当 HTTP 二次取消或状态复核确认挂断后，同步将本地落盘的 stop_pending 归档更新为 ended。 */
+export function markPersistedPortalCallEnded(callsDir: string | undefined, callId: string, reason = 'hangup_confirmed'): void {
+  const normalizedId = normalizeCallId(callId);
+  if (!callsDir || !normalizedId) return;
+  const safeId = normalizedId.replace(/[^a-zA-Z0-9._-]/g, '_');
+  const resultPath = join(callsDir, safeId, 'result.json');
+  try {
+    const parsed = JSON.parse(readFileSync(resultPath, 'utf8')) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+    if (parsed.state !== 'stop_pending' && parsed.phoneHangupConfirmed !== false) return;
+    const nextFormatted = typeof parsed.formatted === 'string' && !/尚未确认手机端挂断/.test(parsed.formatted)
+      ? parsed.formatted
+      : `Portal 实时语音通话已结束（callId=${normalizedId}，已确认手机端挂断）。`;
+    writeFileSync(
+      resultPath,
+      JSON.stringify(
+        {
+          ...parsed,
+          state: 'ended',
+          phoneHangupConfirmed: true,
+          hangupConfirmedReason: reason,
+          formatted: nextFormatted,
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+  } catch {
+    /* 归档不存在时跳过 */
   }
 }
 

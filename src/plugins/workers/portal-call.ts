@@ -321,14 +321,12 @@ export class PortalCallHttpClient {
   async getStatus(timeoutMs?: number): Promise<PortalCallStatus> {
     const data = await this.requestJson<Record<string, unknown>>('GET', '/pa/call/status', undefined, timeoutMs);
     const active = data.activeCall;
-    const validActive = active === null || (
-      typeof active === 'object'
-      && !Array.isArray(active)
-      && typeof (active as Record<string, unknown>).callId === 'string'
-      && String((active as Record<string, unknown>).callId).trim().length > 0
-      && typeof (active as Record<string, unknown>).state === 'string'
-      && String((active as Record<string, unknown>).state).trim().length > 0
-    );
+    const activeObj = active && typeof active === 'object' && !Array.isArray(active)
+      ? (active as Record<string, unknown>)
+      : null;
+    const normalizedActiveId = activeObj ? normalizeCallId(activeObj.callId) : undefined;
+    const normalizedActiveState = activeObj && typeof activeObj.state === 'string' ? activeObj.state.trim() : '';
+    const validActive = active === null || (Boolean(normalizedActiveId) && Boolean(normalizedActiveState));
     if (
       typeof data.defaultDialer !== 'boolean'
       || typeof data.shellRunning !== 'boolean'
@@ -337,6 +335,16 @@ export class PortalCallHttpClient {
       || !validActive
     ) {
       throw new PortalCallError('invalid_response', 502, 'Portal 通话状态回执缺少必要字段');
+    }
+    if (activeObj && normalizedActiveId) {
+      return {
+        ...(data as unknown as PortalCallStatus),
+        activeCall: {
+          ...(activeObj as unknown as PortalCallSnapshot),
+          callId: normalizedActiveId,
+          state: normalizedActiveState,
+        },
+      };
     }
     return data as unknown as PortalCallStatus;
   }
@@ -350,11 +358,19 @@ export class PortalCallHttpClient {
   }
 
   async hangup(callId?: string, timeoutMs?: number): Promise<PortalCallSnapshot> {
-    const data = await this.requestJson<Record<string, unknown>>('POST', '/pa/call/hangup', callId ? { callId } : {}, timeoutMs);
-    if (typeof data.callId !== 'string' || !data.callId.trim() || typeof data.state !== 'string' || !data.state.trim()) {
+    const normalizedReqId = callId ? normalizeCallId(callId) : undefined;
+    const data = await this.requestJson<Record<string, unknown>>(
+      'POST',
+      '/pa/call/hangup',
+      normalizedReqId ? { callId: normalizedReqId } : {},
+      timeoutMs,
+    );
+    const returnedId = normalizeCallId(data.callId);
+    const returnedState = typeof data.state === 'string' ? data.state.trim() : '';
+    if (!returnedId || !returnedState) {
       throw new PortalCallError('invalid_response', 502, 'Portal 挂断回执缺少 callId 或 state 字段');
     }
-    return data as unknown as PortalCallSnapshot;
+    return { ...(data as unknown as PortalCallSnapshot), callId: returnedId, state: returnedState };
   }
 
   async dtmf(digits: string, callId?: string): Promise<{ callId: string; digits: string; sent: boolean }> {
@@ -362,6 +378,13 @@ export class PortalCallHttpClient {
     if (callId) body.callId = callId;
     return this.requestJson('POST', '/pa/call/dtmf', body);
   }
+}
+
+/** 规范化并校验通话 callId：去除首尾空白，拒绝空串与非字符串。 */
+export function normalizeCallId(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : undefined;
 }
 
 export interface PortalHangupReceipt {
@@ -375,16 +398,17 @@ export async function confirmPortalHangup(
   callId: string,
   timeoutMs = 5_000,
 ): Promise<PortalHangupReceipt> {
-  const expectedId = callId.trim();
+  const expectedId = normalizeCallId(callId);
   if (!expectedId) {
     return { confirmed: false, reason: '缺少目标通话 callId' };
   }
   try {
     const snap = await client.hangup(expectedId, timeoutMs);
-    if (snap.callId.trim() !== expectedId) {
-      return { confirmed: false, reason: `Portal 挂断回执 callId 不匹配（请求 ${expectedId}，返回 ${snap.callId}）` };
+    const returnedId = normalizeCallId(snap.callId);
+    if (!returnedId || returnedId !== expectedId) {
+      return { confirmed: false, reason: `Portal 挂断回执 callId 不匹配（请求 ${expectedId}，返回 ${String(snap.callId ?? '')}）` };
     }
-    if (snap.state !== 'ended') {
+    if ((typeof snap.state === 'string' ? snap.state.trim() : '') !== 'ended') {
       return { confirmed: false, reason: `Portal 挂断回执状态未结束（state=${snap.state}）` };
     }
     return { confirmed: true };

@@ -8,49 +8,9 @@ import { FOLLOW_UP_LIMIT } from '../control/follow-ups.ts';
 import { nearbyDecision } from '../mobile/nearby.ts';
 import { SCENARIO_PACKAGE } from '../mobile/runtime.ts';
 import { buildMobileFallbackFromIntent, detectRealtimeMobileIntent } from '../router/live-intent.ts';
-import { KNOWN_APPS } from '../mobile/phone-health.ts';
-import { FAST_MOBILE_APPS, resolveFastMobileApp } from './live-fast-route.ts';
+import { isMultiAppMobileQuery, resolveFastMobileApp } from './live-fast-route.ts';
 import { labTaskOrigin } from './lab-status.ts';
-
-// 收紧“多”的前文边界，避免“拼多多 App / 拼多多平台”被误命中
-const MULTI_APP_CUE_RE = /(?:跨\s*(?:app|应用|平台)|(?<!拼多)多\s*(?:个|款|家)?\s*(?:app|应用|平台)|(?:两|几|各)[个家]\s*(?:app|应用|平台)|哪个\s*(?:app|应用|平台)|哪家\s*(?:app|平台))/iu;
-
-const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-const EXTRA_COMPARE_APPS: ReadonlyArray<readonly [string, RegExp]> = [
-  ['com.sdu.didi.psnger', /滴滴/u],
-  ['com.tmall.wireless', /天猫/u],
-  ['com.suning.mobile.ebuy', /苏宁(?:易购)?/u],
-  ['com.achievo.vipshop', /唯品会/u],
-  ['com.shizhuang.duapp', /得物/u],
-];
-const MULTI_APP_BY_PACKAGE: ReadonlyArray<readonly RegExp[]> = (() => {
-  const byPkg = new Map<string, RegExp[]>();
-  const push = (pkg: string, re: RegExp) => {
-    const list = byPkg.get(pkg) ?? [];
-    list.push(re);
-    byPkg.set(pkg, list);
-  };
-  for (const [re, _name, pkg] of FAST_MOBILE_APPS) push(pkg, re);
-  for (const [pkg, name] of Object.entries(KNOWN_APPS)) {
-    const isAscii = /^[A-Za-z0-9]+$/.test(name);
-    push(pkg, isAscii ? new RegExp(`\\b${escapeRe(name)}\\b`, 'iu') : new RegExp(escapeRe(name), 'u'));
-  }
-  for (const [pkg, re] of EXTRA_COMPARE_APPS) push(pkg, re);
-  return [...byPkg.values()];
-})();
-
-/** 识别提及多个 App（按包名去重合并 FAST_MOBILE_APPS 与 KNOWN_APPS）或明确要求跨 App/跨平台比价的指令。 */
-export function isMultiAppMobileQuery(text: string): boolean {
-  const trimmed = text.trim();
-  if (!trimmed) return false;
-  if (MULTI_APP_CUE_RE.test(trimmed)) return true;
-  let hits = 0;
-  for (const patterns of MULTI_APP_BY_PACKAGE) {
-    if (patterns.some(re => re.test(trimmed))) hits += 1;
-    if (hits > 1) return true;
-  }
-  return false;
-}
+export { isMultiAppMobileQuery } from './live-fast-route.ts';
 
 function hasMultiAppSwitch(fallback: MobileFallback): boolean {
   const args = fallback.args as Record<string, unknown> | undefined;

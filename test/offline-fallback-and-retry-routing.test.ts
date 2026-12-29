@@ -829,6 +829,56 @@ test('PR#126-P2: 跨 App 比价重试不误落单 App 恢复路径而交回完�
     const meituanReviewTarget = resolveRetryMobileTarget(app, sid, meituanReviewTask.id, meituanReviewText, { isLlmRouter: true });
     assert.ok(meituanReviewTarget, '美团单 App 查用户点评应正常命中美团恢复');
     assert.equal(meituanReviewTarget.fallback.args.expectedPackage, 'com.sankuai.meituan');
+
+    // 5. R3-5：在线会话直接发“京东和天猫/京东和苏宁易购”比价时，首发快轨绝不锁死单 App，手机失败后重试也必须走 Router
+    for (const multiText of [
+      '帮我比一下京东和天猫这款手机的价格',
+      '帮我在京东和苏宁易购比一下这台冰箱的价格',
+    ]) {
+      assert.equal(resolveFastMobileApp(multiText, 'auto'), undefined, `首发快轨不能锁死单 App：${multiText}`);
+      assert.equal(
+        buildFastReadOnlyPayload(multiText, { mobileEnabled: true, mobileOnline: true }),
+        undefined,
+        `buildFastReadOnlyPayload 必须交回 Router：${multiText}`,
+      );
+    }
+
+    // 模拟已落成单 App mobile_task 的多 App 比价失败任务 -> 点击 /lab followup 重试必须走 reroute=true 交给 LlmRouter
+    const multiGoal = '帮我比一下京东和天猫这款手机的价格';
+    const ev = app.store.insertEvent({
+      source: `lab:${sid}`, externalId: 'r3-5-mobile-origin', ownerId: app.config.owner.id, kind: 'dm', senderId: app.config.owner.id, text: multiGoal,
+    })!;
+    const failedMobile = app.store.createTask(app.config.owner.id, '京东查价', 'mobile_task', 'dm', ev.requestId);
+    app.store.setEventStatus(ev.id, 'delivered', failedMobile.id);
+    app.store.enqueueForTask(failedMobile.id, ev.id);
+    app.store.updateTask(failedMobile.id, {
+      state: 'failed',
+      result: '查价失败',
+      checkpoint: { args: { scenario: 'generic_mobile', appName: '京东', expectedPackage: 'com.jingdong.app.mall', goal: multiGoal } },
+    });
+    app.ctx.router = new LlmRouter({
+      name: 'fake-r3-5',
+      async chat() {
+        return JSON.stringify({
+          action: 'new_task',
+          kind: 'mobile_task',
+          title: '京东和天猫比价',
+          args: { scenario: 'generic_mobile', appName: '京东', switchAppNames: ['天猫'], goal: multiGoal },
+          ack: '正在京东和天猫比价。',
+        });
+      },
+    }, 'fake-model');
+    app.config.mobile = { ...app.config.mobile, enabled: true, device: 'http://127.0.0.1:9999' };
+    app.control.health.refreshForRetry = async () => undefined;
+
+    const retryResp = await fetch(`${server.url}/api/lab/sessions/${sid}/followup`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ taskId: failedMobile.id, path: 'retry' }),
+    });
+    assert.equal(retryResp.status, 202);
+    const followEv = app.store.getEventByExternalId(`lab:${sid}`, `followup-${failedMobile.id}`);
+    assert.equal((followEv?.payload as any)?.followUp?.reroute, true, '多 App 失败手机任务重试必须走 Router 重规划（reroute=true）');
   } finally {
     await app.control.idle();
     server.close();
