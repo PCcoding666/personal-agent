@@ -535,7 +535,8 @@ export class PortalRealtimeBridge {
   private recordingPath?: string;
   private transcriptPath?: string;
   private resultPath?: string;
-  private hangupPromise?: Promise<PortalHangupReceipt>;
+  private hangupConfirmed = false;
+  private inFlightHangup?: Promise<PortalHangupReceipt>;
   private finalizePromise?: Promise<void>;
 
   constructor(opts: PortalRealtimeBridgeOptions) {
@@ -795,11 +796,15 @@ export class PortalRealtimeBridge {
     this.maxDurationTimer.unref?.();
   }
 
-  /** 主动挂断并完成录音、转写与摘要落盘（幂等），透传手机端真实挂断确认结果。 */
+  /** 主动挂断并完成录音、转写与摘要落盘：合并并发调用、缓存已确认结果，但未确认的失败允许后续显式取消重试挂断。 */
   async hangupAndClose(reason = 'hangup', error?: string): Promise<PortalHangupReceipt> {
-    if (this.hangupPromise) return this.hangupPromise;
+    if (this.inFlightHangup) return this.inFlightHangup;
+    if (this.hangupConfirmed) {
+      await this.finish(reason, error);
+      return { confirmed: true };
+    }
     this.closed = true;
-    this.hangupPromise = (async () => {
+    const p = (async (): Promise<PortalHangupReceipt> => {
       let receipt: PortalHangupReceipt = { confirmed: true };
       if (this.portalWs?.isConnected) {
         try {
@@ -813,10 +818,15 @@ export class PortalRealtimeBridge {
           this.log(`Portal 挂断未获手机端确认（callId=${this.callId}）：${receipt.reason ?? '未知原因'}`);
         }
       }
+      if (receipt.confirmed) this.hangupConfirmed = true;
       await this.finish(reason, error);
       return receipt;
     })();
-    return this.hangupPromise;
+    this.inFlightHangup = p;
+    void p.finally(() => {
+      if (this.inFlightHangup === p) this.inFlightHangup = undefined;
+    });
+    return p;
   }
 
   /** 取消预连但尚未拨号时的模型连接。 */
@@ -828,7 +838,7 @@ export class PortalRealtimeBridge {
   }
 
   async waitUntilFinalized(): Promise<void> {
-    if (this.hangupPromise) await this.hangupPromise;
+    if (this.inFlightHangup) await this.inFlightHangup;
     if (this.finalizePromise) await this.finalizePromise;
   }
 

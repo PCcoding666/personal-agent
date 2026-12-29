@@ -1350,4 +1350,48 @@ test('PR#125-P1-2: Portal 挂断 HTTP 失败或不可达时绝不误报已挂断
     await registryOk.closeAll();
     await mockOk.close();
   }
+
+  // Case 4: 自动断连首次挂断遇短暂 503 未确认后，Portal 恢复时显式取消必须重新发挂断并确认成功
+  const mockRetry = await startMockPortalCallServer('portal-hangup-retry-token');
+  const registryRetry = new PortalRealtimeRegistry();
+  try {
+    const bridge = new PortalRealtimeBridge({
+      portalUrl: mockRetry.baseUrl,
+      portalToken: mockRetry.token,
+      plan: { phone: '10010', callee: '联通', goal: '查套餐' },
+      realtime: { provider: 'qwen', model: 'qwen3.8-omni-flash-realtime' },
+      maxMinutes: 10,
+      env: { PA_REALTIME_API_KEY: 'test-rt-key', PA_REALTIME_WORKSPACE_ID: 'llm-demo123456' },
+      createModelWs: (url, headers) => new FakeRealtimeWs(url, headers),
+    });
+    await bridge.prepareModel();
+    const placed = await new PortalCallHttpClient({ baseUrl: mockRetry.baseUrl, token: mockRetry.token }).place('10010', true);
+    await bridge.attachCall(placed.callId);
+    registryRetry.set(placed.callId, bridge, 'task-retry');
+
+    // 首次自动断连时 Portal 短暂返回 503，挂断未确认
+    mockRetry.state.failHangupWithStatus = 503;
+    mockRetry.state.failHangupWithCode = 'temporary_unavailable';
+    mockRetry.forceDisconnectWs();
+    await new Promise((r) => setTimeout(r, 80));
+    await bridge.waitUntilFinalized();
+    assert.equal(mockRetry.recordedHangups, 0);
+    assert.ok(mockRetry.state.activeCall, '首次 503 失败后通话仍在手机上活跃');
+
+    // Portal 恢复后用户显式取消 -> 必须发出新的挂断请求，不能复读缓存的旧失败回执
+    mockRetry.state.failHangupWithStatus = undefined;
+    mockRetry.state.failHangupWithCode = undefined;
+    const retryReceipt = await cancelPhoneCall(
+      { id: 'task-retry' },
+      { callId: placed.callId },
+      { baseUrl: mockRetry.baseUrl, backend: 'portal-call', portalToken: mockRetry.token, realtimeRegistry: registryRetry, pollSec: 5, maxMinutes: 10 },
+    );
+    assert.ok(retryReceipt);
+    assert.equal(retryReceipt!.confirmed, true, 'Portal 恢复后显式取消必须重试挂断并拿到确认');
+    assert.equal(mockRetry.recordedHangups, 1);
+    assert.equal(mockRetry.state.activeCall, null);
+  } finally {
+    await registryRetry.closeAll();
+    await mockRetry.close();
+  }
 });
