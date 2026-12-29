@@ -1,7 +1,10 @@
 import { execFileSync, execSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import type { AppConfig } from '../core/config.ts';
-import { checkPrReportGate, checkRemotePrGate, runAllGuards } from './guards.ts';
+import {
+  checkFixRegressionTestGuard, checkNoHardcodedAppPlaybook, checkNoSilentCatch,
+  checkPrReportGate, checkPrSizeGuard, checkRemotePrGate, runAllGuards,
+} from './guards.ts';
 import { runSmoke } from './smoke.ts';
 import { captureWorkbenchScenario, renderRegressionHtml, verifyHtmlFile } from './visual-e2e.ts';
 
@@ -29,7 +32,7 @@ export async function verifyCommand(args: string[], config: AppConfig, root = pr
   if (!sub || sub === 'help' || sub === '-h' || sub === '--help') {
     console.log(`用法：
   pa verify guards [--json]                                  运行架构分层、清洁脱敏与 feature-map 静态护栏
-  pa verify pr-gate [--base origin/main] [--head HEAD] [--pr <number>] [--repo <owner/name>] [--remote-only] [--json]  校验 PR 视觉报告及（可选）远端审查线程与 CI verify 门禁
+  pa verify pr-gate [--base origin/main] [--head HEAD] [--pr <number>] [--repo <owner/name>] [--remote-only] [--require-verifier|--no-require-verifier] [--json]  校验 PR 视觉报告、体积与静态契约及远端审查/CI/验收签章门禁
   pa verify smoke [--dry-run] [--cases OL-01,RM-02] [--model ...] [--name ...]  执行只读冒烟并复核结果，--dry-run 仅预检
   pa verify visual [--before <dir>] [--after <dir>] [--out <htmlPath>] [--title <标题>]  运行真实无头 Chrome 前后对比视觉回归
   pa verify html-check <htmlPath>                            使用无头 Chrome 检查归档 HTML 是否零破图、零报错`);
@@ -54,21 +57,33 @@ export async function verifyCommand(args: string[], config: AppConfig, root = pr
     const hasPrFlag = hasFlag(rest, '--pr');
     const rawPr = flagValue(rest, '--pr');
     const remoteOnly = rest.includes('--remote-only');
+    const wantReq = rest.includes('--require-verifier');
+    const wantNoReq = rest.includes('--no-require-verifier');
+    if (wantReq && wantNoReq) {
+      const errRes = { name: 'pr-gate', ok: false, details: ['不能同时传入 --require-verifier 与 --no-require-verifier'] };
+      if (asJson) console.log(JSON.stringify(errRes, null, 2)); else console.log(`✖ [pr-gate] ${errRes.details[0]}`);
+      process.exitCode = 1; return;
+    }
+    const runLocal = (extra: { labels?: string[]; prTitle?: string } = {}) => {
+      const explicitHead = flagValue(rest, '--head');
+      const size = checkPrSizeGuard(root, { baseRef, headRef: explicitHead, labels: extra.labels });
+      const checks = [
+        checkPrReportGate(root, { baseRef, headRef: explicitHead }), size,
+        checkNoSilentCatch(root, { baseRef, headRef }), checkNoHardcodedAppPlaybook(root),
+        checkFixRegressionTestGuard(root, { baseRef, headRef: explicitHead, prTitle: extra.prTitle }),
+      ];
+      const failed = checks.flatMap(c => (c.ok ? [] : c.details));
+      return { name: 'pr-local-gate', ok: failed.length === 0, details: failed.length ? failed : checks.flatMap(c => c.details), checks, size };
+    };
     if (!hasPrFlag) {
-      if (remoteOnly) {
-        const errRes = {
-          name: 'pr-gate',
-          ok: false,
-          details: ['--remote-only 必须配合 --pr <number> 使用'],
-        };
-        if (asJson) console.log(JSON.stringify(errRes, null, 2));
-        else console.log(`✖ [${errRes.name}] ${errRes.details.join('；')}`);
-        process.exitCode = 1;
-        return;
+      if (remoteOnly || wantReq) {
+        const errRes = { name: 'pr-gate', ok: false, details: [`${remoteOnly ? '--remote-only' : '--require-verifier'} 必须配合 --pr <number> 使用`] };
+        if (asJson) console.log(JSON.stringify(errRes, null, 2)); else console.log(`✖ [${errRes.name}] ${errRes.details.join('；')}`);
+        process.exitCode = 1; return;
       }
-      const local = checkPrReportGate(root, { baseRef, headRef: flagValue(rest, '--head') });
+      const local = runLocal();
       if (asJson) console.log(JSON.stringify(local, null, 2));
-      else console.log(`${local.ok ? '✓' : '✖'} [${local.name}] ${local.details.join('；')}`);
+      else for (const c of local.checks) console.log(`${c.ok ? '✓' : '✖'} [${c.name}] ${c.details.join('；')}`);
       if (!local.ok) process.exitCode = 1;
       return;
     }
@@ -96,8 +111,9 @@ export async function verifyCommand(args: string[], config: AppConfig, root = pr
               unresolvedReviewThreads: null,
               headSha: null,
               verifyPassed: false,
+              verifierVerdict: null, verifierAgent: null, verifierCommentUrl: null, labels: [] as string[], prTitle: null,
             }
-          : checkRemotePrGate(root, { pr: prNum, repo: flagValue(rest, '--repo'), expectedHeadSha: localHeadSha }))
+          : checkRemotePrGate(root, { pr: prNum, repo: flagValue(rest, '--repo'), expectedHeadSha: localHeadSha, requireVerifier: !wantNoReq }))
       : {
           name: 'pr-remote-gate',
           ok: false,
@@ -106,6 +122,7 @@ export async function verifyCommand(args: string[], config: AppConfig, root = pr
           unresolvedReviewThreads: null,
           headSha: null,
           verifyPassed: false,
+          verifierVerdict: null, verifierAgent: null, verifierCommentUrl: null, labels: [] as string[], prTitle: null,
         };
     if (remoteOnly) {
       const res = {
@@ -119,7 +136,7 @@ export async function verifyCommand(args: string[], config: AppConfig, root = pr
       if (!res.ok) process.exitCode = 1;
       return;
     }
-    const local = checkPrReportGate(root, { baseRef, headRef: flagValue(rest, '--head') });
+    const local = runLocal({ labels: remote.labels, prTitle: remote.prTitle ?? undefined });
     const combined = {
       name: 'pr-gate',
       ok: local.ok && remote.ok,
@@ -129,7 +146,7 @@ export async function verifyCommand(args: string[], config: AppConfig, root = pr
     };
     if (asJson) console.log(JSON.stringify(combined, null, 2));
     else {
-      console.log(`${local.ok ? '✓' : '✖'} [${local.name}] ${local.details.join('；')}`);
+      for (const c of local.checks) console.log(`${c.ok ? '✓' : '✖'} [${c.name}] ${c.details.join('；')}`);
       console.log(`${remote.ok ? '✓' : '✖'} [${remote.name}] ${remote.details.join('；')}`);
     }
     if (!combined.ok) process.exitCode = 1;

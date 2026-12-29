@@ -247,17 +247,32 @@ test('smoke · 真实 CLI 和 runMobile 跑同一题，子进程均成功时仍�
 });
 
 test('pr-gate --pr · 远端审查线程与 CI verify 门禁（有未解决线程 / 0 未解决线程 / gh 失败）', t => {
+  const testSha = '1111111111111111111111111111111111111111';
+  const validBody = [
+    '- [x] 红线 3：已验 — 零泄漏。',
+    '1. 碰了哪些真外部依赖：0',
+    '2. 哪些关键外部环节仍用了假数据 / Mock：GraphQL 桩。',
+    '3. 因为这些 Mock，上线真用最可能在哪 1～2 处踩坑：分页边界。',
+  ].join('\n');
   const graphqlPayload = (threads: Array<{ isResolved: boolean }>, checks: Array<Record<string, unknown>>) => JSON.stringify({
     data: {
       repository: {
         pullRequest: {
           number: 129,
-          headRefOid: 'abc1234567890',
-          reviewThreads: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: threads },
+          title: 'feat(verify): gate test',
+          body: validBody,
+          headRefOid: testSha,
+          labels: { nodes: [] },
+          reviewThreads: { totalCount: threads.length, pageInfo: { hasNextPage: false, endCursor: null }, nodes: threads },
+          comments: {
+            totalCount: 1,
+            pageInfo: { hasNextPage: false, endCursor: null },
+            nodes: [{ url: 'https://github.com/owner/repo/pull/129#issuecomment-1', body: `<!-- pa-non-author-verifier:v1 sha=${testSha} agent=codex -->\nVerdict: PASS` }],
+          },
           commits: {
             nodes: [{
               commit: {
-                oid: 'abc1234567890',
+                oid: testSha,
                 statusCheckRollup: { contexts: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: checks } },
               },
             }],
@@ -351,30 +366,52 @@ test('pr-gate --pr · 远端审查线程与 CI verify 门禁（有未解决线�
 });
 
 test('pr-gate --pr · P1-5 分页换 SHA / 缺字段 / checks 分页 / 本地与远端 HEAD 绑定 / --pr= 语法', t => {
+  const validBody = [
+    '- [x] 红线 3：已验 — 零泄漏。',
+    '1. 碰了哪些真外部依赖：0',
+    '2. 哪些关键外部环节仍用了假数据 / Mock：GraphQL 桩。',
+    '3. 因为这些 Mock，上线真用最可能在哪 1～2 处踩坑：分页边界。',
+  ].join('\n');
   const mkPage = (opts: {
     headRefOid?: string | null;
     commitOid?: string | null;
     reviewThreads?: Record<string, unknown> | null;
     contexts?: Record<string, unknown> | null;
-  }) => JSON.stringify({
-    data: {
-      repository: {
-        pullRequest: {
-          number: 131,
-          ...(opts.headRefOid !== undefined ? { headRefOid: opts.headRefOid } : {}),
-          ...(opts.reviewThreads !== undefined ? { reviewThreads: opts.reviewThreads } : {}),
-          commits: {
-            nodes: [{
-              commit: {
-                ...(opts.commitOid !== undefined ? { oid: opts.commitOid } : {}),
-                statusCheckRollup: opts.contexts === null ? null : { contexts: opts.contexts },
-              },
-            }],
+  }) => {
+    const rt = opts.reviewThreads && !('totalCount' in opts.reviewThreads) && Array.isArray(opts.reviewThreads.nodes)
+      ? { totalCount: opts.reviewThreads.nodes.length, ...opts.reviewThreads }
+      : opts.reviewThreads;
+    const shaForComment = typeof opts.headRefOid === 'string' && /^[0-9a-f]{40}$/i.test(opts.headRefOid)
+      ? opts.headRefOid
+      : 'cccccccccccccccccccccccccccccccccccccccc';
+    return JSON.stringify({
+      data: {
+        repository: {
+          pullRequest: {
+            number: 131,
+            title: 'feat(verify): gate pagination test',
+            body: validBody,
+            labels: { nodes: [] },
+            ...(opts.headRefOid !== undefined ? { headRefOid: opts.headRefOid } : {}),
+            ...(rt !== undefined ? { reviewThreads: rt } : {}),
+            comments: {
+              totalCount: 1,
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: [{ url: 'https://github.com/owner/repo/pull/131#issuecomment-1', body: `<!-- pa-non-author-verifier:v1 sha=${shaForComment} agent=codex -->\nVerdict: PASS` }],
+            },
+            commits: {
+              nodes: [{
+                commit: {
+                  ...(opts.commitOid !== undefined ? { oid: opts.commitOid } : {}),
+                  statusCheckRollup: opts.contexts === null ? null : { contexts: opts.contexts },
+                },
+              }],
+            },
           },
         },
       },
-    },
-  });
+    });
+  };
 
   // 1. 多页翻页途中 PR 换新 commit B（且 verify 失败）-> 绝不能沿用第 1 页 commit A 的绿灯
   let calls = 0;
@@ -387,14 +424,14 @@ test('pr-gate --pr · P1-5 分页换 SHA / 缺字段 / checks 分页 / 本地与
         return mkPage({
           headRefOid: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
           commitOid: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-          reviewThreads: { pageInfo: { hasNextPage: true, endCursor: 'c1' }, nodes: [{ isResolved: true }] },
+          reviewThreads: { totalCount: 2, pageInfo: { hasNextPage: true, endCursor: 'c1' }, nodes: [{ isResolved: true }] },
           contexts: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ __typename: 'CheckRun', name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS' }] },
         });
       }
       return mkPage({
         headRefOid: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
         commitOid: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
-        reviewThreads: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ isResolved: true }] },
+        reviewThreads: { totalCount: 2, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ isResolved: true }] },
         contexts: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ __typename: 'CheckRun', name: 'verify', status: 'COMPLETED', conclusion: 'FAILURE' }] },
       });
     },
