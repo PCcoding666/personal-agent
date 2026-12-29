@@ -261,13 +261,14 @@ test('pr-gate --pr · 远端审查线程与 CI verify 门禁（有未解决线�
           number: 129,
           title: 'feat(verify): gate test',
           body: validBody,
+          author: { login: 'pr-author' },
           headRefOid: testSha,
           labels: { nodes: [] },
           reviewThreads: { totalCount: threads.length, pageInfo: { hasNextPage: false, endCursor: null }, nodes: threads },
           comments: {
             totalCount: 1,
             pageInfo: { hasNextPage: false, endCursor: null },
-            nodes: [{ url: 'https://github.com/owner/repo/pull/129#issuecomment-1', body: `<!-- pa-non-author-verifier:v1 sha=${testSha} agent=codex -->\nVerdict: PASS` }],
+            nodes: [{ url: 'https://github.com/owner/repo/pull/129#issuecomment-1', author: { login: 'verifier' }, authorAssociation: 'OWNER', body: `<!-- pa-non-author-verifier:v1 sha=${testSha} agent=codex -->\nVerdict: PASS` }],
           },
           commits: {
             nodes: [{
@@ -391,13 +392,14 @@ test('pr-gate --pr · P1-5 分页换 SHA / 缺字段 / checks 分页 / 本地与
             number: 131,
             title: 'feat(verify): gate pagination test',
             body: validBody,
+            author: { login: 'pr-author' },
             labels: { nodes: [] },
             ...(opts.headRefOid !== undefined ? { headRefOid: opts.headRefOid } : {}),
             ...(rt !== undefined ? { reviewThreads: rt } : {}),
             comments: {
               totalCount: 1,
               pageInfo: { hasNextPage: false, endCursor: null },
-              nodes: [{ url: 'https://github.com/owner/repo/pull/131#issuecomment-1', body: `<!-- pa-non-author-verifier:v1 sha=${shaForComment} agent=codex -->\nVerdict: PASS` }],
+              nodes: [{ url: 'https://github.com/owner/repo/pull/131#issuecomment-1', author: { login: 'verifier' }, authorAssociation: 'OWNER', body: `<!-- pa-non-author-verifier:v1 sha=${shaForComment} agent=codex -->\nVerdict: PASS` }],
             },
             commits: {
               nodes: [{

@@ -47,11 +47,12 @@ function initGit(dir: string): (...args: string[]) => string {
 
 function mkRemotePayload(opts: {
   headSha?: string;
+  prAuthor?: string;
   title?: string;
   body?: string;
   labels?: string[];
   threads?: { totalCount?: number; hasNextPage?: boolean; endCursor?: string | null; nodes: Array<{ isResolved: boolean }> };
-  comments?: { totalCount?: number; hasNextPage?: boolean; endCursor?: string | null; nodes: Array<{ url: string; body: string; createdAt?: string }> } | null;
+  comments?: { totalCount?: number; hasNextPage?: boolean; endCursor?: string | null; nodes: Array<{ url: string; body: string; createdAt?: string; author?: { login: string } | null; authorAssociation?: string }> } | null;
   checks?: Array<Record<string, unknown>>;
 } = {}): string {
   const sha = opts.headSha ?? SHA_A;
@@ -65,6 +66,8 @@ function mkRemotePayload(opts: {
           url: 'https://github.com/owner/repo/pull/132#issuecomment-1',
           body: `<!-- pa-non-author-verifier:v1 sha=${sha} agent=claude-opus-4-7 -->\n\n独立验收完成。\n\nVerdict: PASS`,
           createdAt: '2026-12-30T01:00:00Z',
+          author: { login: 'verifier-bot' },
+          authorAssociation: 'OWNER',
         }],
       }
     : opts.comments;
@@ -76,6 +79,7 @@ function mkRemotePayload(opts: {
           number: 132,
           title: opts.title ?? 'feat(verify): 落地 B 批工程化硬门禁',
           body: opts.body ?? VALID_PR_BODY,
+          author: { login: opts.prAuthor ?? 'pr-author' },
           headRefOid: sha,
           labels: { nodes: (opts.labels ?? []).map(name => ({ name })) },
           reviewThreads: {
@@ -87,7 +91,11 @@ function mkRemotePayload(opts: {
             comments: {
               ...(comments.totalCount !== undefined ? { totalCount: comments.totalCount } : {}),
               pageInfo: { hasNextPage: comments.hasNextPage ?? false, endCursor: comments.endCursor ?? null },
-              nodes: comments.nodes,
+              nodes: comments.nodes.map(n => ({
+                author: n.author === undefined ? { login: 'verifier-bot' } : n.author,
+                authorAssociation: n.authorAssociation ?? 'OWNER',
+                ...n,
+              })),
             },
           } : {}),
           commits: {
@@ -567,5 +575,107 @@ test('Gap 2 · docs/SHIPPING_PLAYBOOK.md 为简洁单一事实源（<= 80 行）
   assert.match(text, /pa-non-author-verifier:v1/);
   assert.match(text, /Verdict:\s*PASS/);
   assert.match(text, /600/);
-  assert.match(text, /large-pr-approved/);
+  assert.equal(text.includes('large-pr-approved'), true);
+});
+
+test('Codex Review 回归 · P1 签章鉴权 / P2 删除测试不算回归测试 / P2 验真说明禁止跨行吞下一句', t => {
+  // P1: 非受信任评论者 (NONE/CONTRIBUTOR)、非 OWNER 的同作者 COLLABORATOR、以及自称 author/self 的 agent 一律拒绝
+  const untrusted = checkRemotePrGate(REPO_ROOT, {
+    pr: 132,
+    repo: 'owner/repo',
+    execGh: () => mkRemotePayload({
+      comments: {
+        totalCount: 1,
+        nodes: [{
+          url: 'https://github.com/owner/repo/pull/132#issuecomment-90',
+          body: `<!-- pa-non-author-verifier:v1 sha=${SHA_A} agent=claude-opus-4-7 -->\nVerdict: PASS`,
+          author: { login: 'random-stranger' },
+          authorAssociation: 'NONE',
+        }],
+      },
+    }),
+  });
+  assert.equal(untrusted.ok, false, '非仓库受信任身份评论者绝不能伪造验收签章');
+
+  const collabSelf = checkRemotePrGate(REPO_ROOT, {
+    pr: 132,
+    repo: 'owner/repo',
+    execGh: () => mkRemotePayload({
+      prAuthor: 'alice',
+      comments: {
+        totalCount: 1,
+        nodes: [{
+          url: 'https://github.com/owner/repo/pull/132#issuecomment-91',
+          body: `<!-- pa-non-author-verifier:v1 sha=${SHA_A} agent=codex-verifier -->\nVerdict: PASS`,
+          author: { login: 'alice' },
+          authorAssociation: 'COLLABORATOR',
+        }],
+      },
+    }),
+  });
+  assert.equal(collabSelf.ok, false, '非 OWNER 协作者不能自签自己的 PR');
+
+  const ownerSelfAgent = checkRemotePrGate(REPO_ROOT, {
+    pr: 132,
+    repo: 'owner/repo',
+    execGh: () => mkRemotePayload({
+      prAuthor: 'PCcoding666',
+      comments: {
+        totalCount: 1,
+        nodes: [{
+          url: 'https://github.com/owner/repo/pull/132#issuecomment-92',
+          body: `<!-- pa-non-author-verifier:v1 sha=${SHA_A} agent=author -->\nVerdict: PASS`,
+          author: { login: 'PCcoding666' },
+          authorAssociation: 'OWNER',
+        }],
+      },
+    }),
+  });
+  assert.equal(ownerSelfAgent.ok, false, 'agent=author 自签必须拒绝');
+
+  const ownerStrictDistinct = checkRemotePrGate(REPO_ROOT, {
+    pr: 132,
+    repo: 'owner/repo',
+    requireDistinctAuthor: true,
+    execGh: () => mkRemotePayload({
+      prAuthor: 'PCcoding666',
+      comments: {
+        totalCount: 1,
+        nodes: [{
+          url: 'https://github.com/owner/repo/pull/132#issuecomment-93',
+          body: `<!-- pa-non-author-verifier:v1 sha=${SHA_A} agent=codex-verifier -->\nVerdict: PASS`,
+          author: { login: 'PCcoding666' },
+          authorAssociation: 'OWNER',
+        }],
+      },
+    }),
+  });
+  assert.equal(ownerStrictDistinct.ok, false, '启用 requireDistinctAuthor 时同账号 OWNER 签章必须拒绝');
+
+  // P2-1: fix 提交改动生产代码并删除已有测试文件（无新增/修改测试）-> 必须拦截
+  const dir = temp(t, 'pa-del-test-');
+  const git = initGit(dir);
+  mkdirSync(join(dir, 'src'), { recursive: true });
+  mkdirSync(join(dir, 'test'), { recursive: true });
+  writeFileSync(join(dir, 'src', 'app.ts'), 'export const v = 1;\n');
+  writeFileSync(join(dir, 'test', 'app.test.ts'), 'export const t = 1;\n');
+  git('add', '.');
+  git('commit', '-qm', 'base');
+  const baseRef = git('rev-parse', 'HEAD');
+  writeFileSync(join(dir, 'src', 'app.ts'), 'export const v = 2;\n');
+  rmSync(join(dir, 'test', 'app.test.ts'));
+  git('add', '-A');
+  git('commit', '-qm', 'fix: remove broken test');
+  const delTestRes = checkFixRegressionTestGuard(dir, { baseRef, headRef: 'HEAD' });
+  assert.equal(delTestRes.ok, false, '删除已有测试文件不能满足 fix 回归测试门禁');
+
+  // P2-2: 第 1、2 句验真说明留空换行、仅填第 3 句 -> 必须拦截第 1、2 句（不可跨行吞下一句）
+  const emptyLinesBody = [
+    '- [x] 红线 3：已验 — 零泄漏。',
+    '1. 碰了哪些真外部依赖：',
+    '2. 哪些关键外部环节仍用了假数据 / Mock：',
+    '3. 因为这些 Mock，上线真用最可能在哪 1～2 处踩坑：真实分页限流边界。',
+  ].join('\n');
+  const bodyErrors = validatePrBodyContract(emptyLinesBody);
+  assert.ok(bodyErrors.length >= 2, `期望检出第 1、2 句未填写，实际：${bodyErrors.join('；')}`);
 });

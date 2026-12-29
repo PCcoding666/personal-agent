@@ -6,7 +6,8 @@ import { DEFAULT_CONFIG } from '../core/config.ts';
 import { VALID_WRITE_ACTIONS } from '../mobile/runtime.ts';
 import {
   checkFixRegressionTestGuard, checkNoHardcodedAppPlaybook, checkNoSilentCatch,
-  checkPrSizeGuard, evaluateVerifierComments, validatePrBodyContract, type VerifierVerdict,
+  checkPrSizeGuard, evaluateVerifierComments, validatePrBodyContract,
+  type VerifierCommentNode, type VerifierVerdict,
 } from './pr-guards.ts';
 export * from './pr-guards.ts';
 
@@ -684,6 +685,7 @@ export interface RemotePrGateOptions {
   repo?: string;
   expectedHeadSha?: string;
   requireVerifier?: boolean;
+  requireDistinctAuthor?: boolean;
   execGh?: (args: string[]) => string;
 }
 
@@ -705,6 +707,7 @@ const REMOTE_PR_GRAPHQL = `query($owner:String!, $name:String!, $number:Int!, $t
       number
       title
       body
+      author { login }
       headRefOid
       labels(first:100) { nodes { name } }
       reviewThreads(first:100, after:$threadsAfter) {
@@ -715,7 +718,7 @@ const REMOTE_PR_GRAPHQL = `query($owner:String!, $name:String!, $number:Int!, $t
       comments(first:100, after:$commentsAfter) {
         totalCount
         pageInfo { hasNextPage endCursor }
-        nodes { url body createdAt }
+        nodes { url body createdAt author { login } authorAssociation }
       }
       commits(last:1) {
         nodes {
@@ -860,7 +863,7 @@ export function checkRemotePrGate(root: string, opts: RemotePrGateOptions): Remo
     return { unresolved: unresolvedCount, count: rt.nodes.length, hasNextPage: rt.pageInfo.hasNextPage, endCursor: rt.pageInfo.endCursor, totalCount: rt.totalCount };
   };
 
-  const readCommentsPage = (prData: any): { nodes: Array<{ url?: string; body?: string }>; hasNextPage: boolean; endCursor?: string; totalCount: number } => {
+  const readCommentsPage = (prData: any): { nodes: VerifierCommentNode[]; hasNextPage: boolean; endCursor?: string; totalCount: number } => {
     const cm = prData.comments;
     if (!cm || !Array.isArray(cm.nodes) || typeof cm.pageInfo?.hasNextPage !== 'boolean') {
       throw new Error(`PR #${opts.pr} 响应缺少完整的 comments 分页数据，拒绝放行`);
@@ -907,15 +910,17 @@ export function checkRemotePrGate(root: string, opts: RemotePrGateOptions): Remo
   let fetchedThreads = 0;
   let prBody = '';
   let prTitle: string | null = null;
+  let prAuthor: string | null = null;
   let labels: string[] = [];
   const allContexts: Array<Record<string, unknown>> = [];
-  const allComments: Array<{ url?: string; body?: string }> = [];
+  const allComments: VerifierCommentNode[] = [];
   try {
     const page0 = queryPage({});
     const id0 = validatePageIdentity(page0);
     lockedSha = id0.headSha;
     prBody = typeof page0.body === 'string' ? page0.body : '';
     prTitle = typeof page0.title === 'string' ? page0.title : null;
+    prAuthor = typeof page0.author?.login === 'string' ? page0.author.login : null;
     labels = Array.isArray(page0.labels?.nodes) ? page0.labels.nodes.map((l: any) => (typeof l?.name === 'string' ? l.name : '')).filter(Boolean) : [];
     const threads0 = readThreadsPage(page0);
     unresolved += threads0.unresolved;
@@ -1052,7 +1057,10 @@ export function checkRemotePrGate(root: string, opts: RemotePrGateOptions): Remo
   }
 
   problems.push(...validatePrBodyContract(prBody));
-  const verifier = evaluateVerifierComments(allComments, lockedSha);
+  const verifier = evaluateVerifierComments(allComments, lockedSha, {
+    prAuthor,
+    requireDistinctAuthor: opts.requireDistinctAuthor,
+  });
   if (requireVerifier && verifier.verdict !== 'PASS' && verifier.verdict !== 'PASS+NOTES') {
     const why = verifier.invalidReason
       ?? (verifier.hasStaleOnly ? `仅找到旧提交签章，未找到针对当前 HEAD（${lockedSha}）的新签章` : `未找到针对当前 HEAD（${lockedSha}）的独立非作者验收签章`);

@@ -3,6 +3,11 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import type { GuardCheckResult } from './guards.ts';
 
+export interface VerifierCommentNode {
+  url?: string; body?: string; author?: { login?: string } | null; authorAssociation?: string;
+}
+const TRUSTED_VERIFIER_ROLES = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
+const SELF_AGENT_RE = /^(?:author|self|me|pr-author)$/i;
 export type VerifierVerdict = 'PASS' | 'PASS+NOTES' | 'FAIL' | null;
 export interface PrNumstatEntry { file: string; additions: number; deletions: number }
 export interface PrSizeGuardResult extends GuardCheckResult {
@@ -260,15 +265,24 @@ export function checkNoHardcodedAppPlaybook(root: string): GuardCheckResult {
 /** 修复必带回归测试守卫：PR 标题或提交前缀为 fix 且改动生产代码时，必须包含至少 1 个测试文件改动。 */
 export function checkFixRegressionTestGuard(
   root: string,
-  opts: { baseRef?: string; headRef?: string; prTitle?: string; changedFiles?: string[]; commitSubjects?: string[] } = {},
+  opts: { baseRef?: string; headRef?: string; prTitle?: string; changedFiles?: string[]; existingChangedFiles?: string[]; commitSubjects?: string[] } = {},
 ): GuardCheckResult {
-  let changed = opts.changedFiles; let subjects = opts.commitSubjects;
+  let changed = opts.changedFiles; let existing = opts.existingChangedFiles; let subjects = opts.commitSubjects;
   const prTitle = opts.prTitle ?? readCiEventPullRequest()?.title;
   if (!changed || !subjects) {
     const baseRef = opts.baseRef ?? 'origin/main'; const head = opts.headRef ?? 'HEAD';
     try {
       const baseline = gitOut(root, ['merge-base', baseRef, head]).trim();
-      changed ??= gitOut(root, ['diff', '--no-renames', '--name-only', '-z', baseline, head]).split('\0').filter(Boolean);
+      if (!changed) {
+        const tokens = gitOut(root, ['diff', '--no-renames', '--name-status', '-z', baseline, head]).split('\0');
+        changed = []; existing = [];
+        for (let i = 0; i + 1 < tokens.length; i += 2) {
+          const st = tokens[i]; const file = tokens[i + 1];
+          if (!st || !file) continue;
+          changed.push(file);
+          if (!st.startsWith('D')) existing.push(file);
+        }
+      }
       subjects ??= gitOut(root, ['log', '--format=%s', `${baseline}..${head}`]).split('\n').map(s => s.trim()).filter(Boolean);
     } catch (e) {
       return { name: 'fix-regression-test', ok: false, details: [`无法读取提交与变更文件列表：${(e as Error).message}`] };
@@ -277,10 +291,10 @@ export function checkFixRegressionTestGuard(
   const isFix = Boolean(prTitle && FIX_PREFIX_RE.test(prTitle.trim())) || (subjects ?? []).some(s => FIX_PREFIX_RE.test(s.trim()));
   const prod = changed.filter(isProductionCodeFile);
   if (!isFix || prod.length === 0) return { name: 'fix-regression-test', ok: true, details: ['非生产代码 fix 改动，跳过回归测试强制校验'] };
-  const tests = changed.filter(f => TEST_FILE_RE.test(toPosix(f)));
+  const tests = (existing ?? changed).filter(f => TEST_FILE_RE.test(toPosix(f)));
   return tests.length
-    ? { name: 'fix-regression-test', ok: true, details: [`fix 改动已附带 ${tests.length} 个回归测试文件`] }
-    : { name: 'fix-regression-test', ok: false, details: [`检测到 fix 类改动修改了生产代码（${prod.slice(0, 3).join(', ')}${prod.length > 3 ? ' 等' : ''}），但未包含任何 test/ 或 test_*.py 回归测试改动`] };
+    ? { name: 'fix-regression-test', ok: true, details: [`fix 改动已附带 ${tests.length} 个有效新增/修改回归测试文件`] }
+    : { name: 'fix-regression-test', ok: false, details: [`检测到 fix 类改动修改了生产代码（${prod.slice(0, 3).join(', ')}${prod.length > 3 ? ' 等' : ''}），但未包含任何新增或修改的 test/ 或 test_*.py 回归测试改动（删除已有测试不计入）`] };
 }
 
 /** PR 正文契约校验：必须含非空红线对照条目（已验/未验）与完整 3 句验真说明，拒绝未填写模板占位符。 */
@@ -295,20 +309,22 @@ export function validatePrBodyContract(body: string | null | undefined): string[
   );
   if (!hasRedline) errors.push('PR 正文缺少有效的红线对照条目（须标明涉及红线编号及「已验 / 未验」，不可留占位符）');
   const checks: Array<[string, RegExp]> = [
-    ['第 1 句验真说明（碰了哪些真外部依赖）', /(?:①|1\.)\s*(?:\*\*)?[^\n]*(?:碰了哪些真外部依赖|真外部依赖)[^\n：:]*[：:]\s*(.+)/],
-    ['第 2 句验真说明（哪些关键外部环节仍用假数据/Mock）', /(?:②|2\.)\s*(?:\*\*)?[^\n]*(?:假数据|Mock)[^\n：:]*[：:]\s*(.+)/i],
-    ['第 3 句验真说明（因这些 Mock 最可能在哪 1～2 处踩坑）', /(?:③|3\.)\s*(?:\*\*)?[^\n]*(?:踩坑|风险)[^\n：:]*[：:]\s*(.+)/],
+    ['第 1 句验真说明（碰了哪些真外部依赖）', /(?:①|1\.)[ \t]*(?:\*\*)?[^\n]*(?:碰了哪些真外部依赖|真外部依赖)[^\n：:]*[：:][ \t]*([^\n]+)/],
+    ['第 2 句验真说明（哪些关键外部环节仍用假数据/Mock）', /(?:②|2\.)[ \t]*(?:\*\*)?[^\n]*(?:假数据|Mock)[^\n：:]*[：:][ \t]*([^\n]+)/i],
+    ['第 3 句验真说明（因这些 Mock 最可能在哪 1～2 处踩坑）', /(?:③|3\.)[ \t]*(?:\*\*)?[^\n]*(?:踩坑|风险)[^\n：:]*[：:][ \t]*([^\n]+)/],
   ];
   for (const [label, re] of checks) { const m = cleaned.match(re); if (!m || !isSubstantive(m[1])) errors.push(`PR 正文缺少或未填写${label}`); }
   return errors;
 }
 
-/** 解析 PR 评论中的独立非作者验收签章：以目标 HEAD SHA 最新一条验收评论为准，忽略代码块/行内代码引用。 */
+/** 解析 PR 评论中的独立非作者验收签章：鉴权受信任仓库角色与作者独立性，以目标 HEAD SHA 最新一条有效评论为准。 */
 export function evaluateVerifierComments(
-  comments: Array<{ url?: string; body?: string }>,
+  comments: VerifierCommentNode[],
   targetSha: string,
+  opts: { prAuthor?: string | null; requireDistinctAuthor?: boolean } = {},
 ): { verdict: VerifierVerdict; agent: string | null; commentUrl: string | null; hasStaleOnly: boolean; invalidReason?: string } {
   const target = targetSha.toLowerCase();
+  const prLogin = opts.prAuthor?.trim().toLowerCase() ?? '';
   let latest: { verdict: VerifierVerdict; agent: string | null; commentUrl: string | null; invalidReason?: string } | null = null;
   let sawOtherSha = false;
   for (const c of comments) {
@@ -319,10 +335,11 @@ export function evaluateVerifierComments(
     if (!matching.length) { sawOtherSha = true; continue; }
     const url = typeof c.url === 'string' && c.url.trim() ? c.url.trim() : null;
     const agent = matching[0][2];
-    if (markers.length > 1 && (matching.length !== markers.length || new Set(matching.map(m => m[2])).size > 1)) {
-      latest = { verdict: 'FAIL', agent, commentUrl: url, invalidReason: '同一验收评论包含冲突的多条签章注释' };
-      continue;
-    }
+    const assoc = typeof c.authorAssociation === 'string' ? c.authorAssociation.toUpperCase() : '';
+    const login = typeof c.author?.login === 'string' ? c.author.login.trim().toLowerCase() : '';
+    if (!login || !TRUSTED_VERIFIER_ROLES.has(assoc)) { latest = { verdict: 'FAIL', agent, commentUrl: url, invalidReason: `评论者（${login || '未知'} / ${assoc || 'NONE'}）无受信任仓库验收权限` }; continue; }
+    if (SELF_AGENT_RE.test(agent) || (prLogin && login === prLogin && (opts.requireDistinctAuthor || assoc !== 'OWNER'))) { latest = { verdict: 'FAIL', agent, commentUrl: url, invalidReason: `签章评论者（${login} / agent=${agent}）未满足非作者独立性要求` }; continue; }
+    if (markers.length > 1 && (matching.length !== markers.length || new Set(matching.map(m => m[2])).size > 1)) { latest = { verdict: 'FAIL', agent, commentUrl: url, invalidReason: '同一验收评论包含冲突的多条签章注释' }; continue; }
     const verdicts = [...stripped.replace(/<!--[\s\S]*?-->/g, '').matchAll(VERDICT_LINE_RE)].map(m => m[1] as 'PASS' | 'PASS+NOTES' | 'FAIL');
     if (!verdicts.length) latest = { verdict: null, agent, commentUrl: url, invalidReason: '找到针对当前 HEAD 的签章注释，但缺少独立的 Verdict: PASS 或 PASS+NOTES 结论行' };
     else if (verdicts.includes('FAIL') || new Set(verdicts).size > 1) latest = { verdict: 'FAIL', agent, commentUrl: url, invalidReason: verdicts.includes('FAIL') ? '独立非作者验收官最新结论为 Verdict: FAIL' : '同一验收评论包含互相冲突的多条 Verdict 结论' };
@@ -355,18 +372,14 @@ export function checkPrSizeGuard(
   const prodChangedLines = prodAdditions + prodDeletions;
   const prodFiles = prod.map(e => e.file).sort();
   const prodModules = [...new Set(prodFiles.map(topLevelProdModule))].sort();
-  const overLines = prodChangedLines > MAX_PR_PROD_LINES;
-  const overMods = prodModules.length > MAX_PR_PROD_MODULES;
+  const overLines = prodChangedLines > MAX_PR_PROD_LINES; const overMods = prodModules.length > MAX_PR_PROD_MODULES;
   const labels = opts.labels ?? readCiEventPullRequest()?.labels ?? [];
+  const baseRes = { name: 'pr-size-guard', prodAdditions, prodDeletions, prodChangedLines, prodModules, prodFiles };
   if ((overLines || overMods) && labels.includes(LARGE_PR_LABEL)) {
-    return { name: 'pr-size-guard', ok: true, details: [`已检测到 ${LARGE_PR_LABEL} 豁免标签，放行生产代码 ${prodChangedLines} 行、${prodModules.length} 个顶层模块`], prodAdditions, prodDeletions, prodChangedLines, prodModules, prodFiles, exempted: true };
+    return { ...baseRes, ok: true, exempted: true, details: [`已检测到 ${LARGE_PR_LABEL} 豁免标签，放行生产代码 ${prodChangedLines} 行、${prodModules.length} 个顶层模块`] };
   }
   const errors: string[] = [];
   if (overLines) errors.push(`生产代码改动 ${prodChangedLines} 行（+${prodAdditions}/-${prodDeletions}）超过单 PR 上限 ${MAX_PR_PROD_LINES} 行；请拆成窄 PR 栈或经审批加 ${LARGE_PR_LABEL} 标签`);
   if (overMods) errors.push(`生产代码涉及 ${prodModules.length} 个顶层模块（${prodModules.join(', ')}）超过单 PR 上限 ${MAX_PR_PROD_MODULES} 个；请拆成窄 PR 栈或经审批加 ${LARGE_PR_LABEL} 标签`);
-  return {
-    name: 'pr-size-guard', ok: errors.length === 0,
-    details: errors.length ? errors : [`生产代码改动 ${prodChangedLines}/${MAX_PR_PROD_LINES} 行（+${prodAdditions}/-${prodDeletions}）、${prodModules.length}/${MAX_PR_PROD_MODULES} 个顶层模块（${prodModules.join(', ') || '无'}）`],
-    prodAdditions, prodDeletions, prodChangedLines, prodModules, prodFiles, exempted: false,
-  };
+  return { ...baseRes, ok: errors.length === 0, exempted: false, details: errors.length ? errors : [`生产代码改动 ${prodChangedLines}/${MAX_PR_PROD_LINES} 行（+${prodAdditions}/-${prodDeletions}）、${prodModules.length}/${MAX_PR_PROD_MODULES} 个顶层模块（${prodModules.join(', ') || '无'}）`] };
 }

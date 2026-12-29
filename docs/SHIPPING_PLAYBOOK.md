@@ -30,8 +30,8 @@
 Verdict: PASS
 ```
 
-2. 允许放行的结论仅限独立行 **`Verdict: PASS`** 或 **`Verdict: PASS+NOTES`**；`Verdict: FAIL`、旧提交 SHA、缺签章或同一 SHA 后又追加 `Verdict: FAIL` 均会被门禁严格拦截（以目标 HEAD 最新一条验收评论为准）。
-3. **严禁越权**：作者绝不允许自行合并 PR，也绝不允许伪造 `pa-non-author-verifier` 评论。
+2. 允许放行的结论仅限独立行 **`Verdict: PASS`** 或 **`Verdict: PASS+NOTES`**；`Verdict: FAIL`、旧提交 SHA、缺签章、非受信任仓库角色（须为 `OWNER`/`MEMBER`/`COLLABORATOR`，且非 `OWNER` 协作者不可自签本人 PR）、自称 `agent=author`/`self`，或同一 SHA 后又追加 `Verdict: FAIL` 均会被门禁严格拦截（以目标 HEAD 最新一条验收评论为准）。
+3. **严禁越权**：单人仓库下多 Agent 共用维护者 `OWNER` 账号鉴权，由独立跨模型验收官写入自身 `agent_id`；作者绝不允许自行合并 PR，也绝不允许伪造 `pa-non-author-verifier` 评论。
 
 ## 三、合并前终检命令
 
