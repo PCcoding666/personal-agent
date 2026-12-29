@@ -241,21 +241,15 @@ export async function verifyCommand(args: string[], config: AppConfig, root = pr
   if (sub === 'live-gate') {
     const seen = new Set<string>();
     for (let i = 0; i < rest.length; i++) {
-      const tok = rest[i];
+      const tok = rest[i], key = tok.startsWith('--probes=') ? '--probes' : tok.startsWith('--timeout-ms=') ? '--timeout-ms' : tok;
       if (tok === '--json') continue;
-      const key = tok.startsWith('--probes=') ? '--probes' : tok.startsWith('--timeout-ms=') ? '--timeout-ms' : tok;
-      if ((key === '--probes' || key === '--timeout-ms') && !seen.has(key)) {
-        seen.add(key);
-        if (tok === key) i++;
-        continue;
-      }
+      if ((key === '--probes' || key === '--timeout-ms') && !seen.has(key)) { seen.add(key); if (tok === key) i++; continue; }
       throw new Error(`无效或重复的 live-gate 参数：${tok}`);
     }
-    const rawProbes = hasFlag(rest, '--probes') ? (flagValue(rest, '--probes') ?? '') : undefined;
-    const rawTimeout = hasFlag(rest, '--timeout-ms') ? (flagValue(rest, '--timeout-ms') ?? '') : undefined;
-    const probes = parseLiveProbeNames(rawProbes);
-    const timeoutMs = rawTimeout !== undefined ? (/^[1-9]\d*$/.test(rawTimeout) ? Number(rawTimeout) : NaN) : 90_000;
-    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new Error(`--timeout-ms 必须为正整数毫秒数，收到：${rawTimeout}`);
+    const probes = parseLiveProbeNames(hasFlag(rest, '--probes') ? (flagValue(rest, '--probes') ?? '') : undefined);
+    const rawTo = hasFlag(rest, '--timeout-ms') ? (flagValue(rest, '--timeout-ms') ?? '') : undefined;
+    const timeoutMs = rawTo !== undefined ? (/^[1-9]\d*$/.test(rawTo) ? Number(rawTo) : NaN) : 90_000;
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new Error(`--timeout-ms 必须为正整数毫秒数，收到：${rawTo}`);
     const res = await runLiveGate(config, { probes, timeoutMs, root });
     if (asJson) console.log(JSON.stringify(res, null, 2));
     else {
@@ -270,10 +264,7 @@ export async function verifyCommand(args: string[], config: AppConfig, root = pr
     if (unknown) throw new Error(`未知 anti-rot 参数：${unknown}`);
     const res = runAntiRot(root);
     if (asJson) console.log(JSON.stringify(res, null, 2));
-    else {
-      console.log(`${res.ok ? '✓' : '✖'} [anti-rot · ${res.status}] ${res.summary}`);
-      for (const f of res.findings) console.log(`  - ${f.file}${f.line ? `:${f.line}` : ''} [${f.category}] ${f.message}`);
-    }
+    else { console.log(`${res.ok ? '✓' : '✖'} [anti-rot · ${res.status}] ${res.summary}`); for (const f of res.findings) console.log(`  - ${f.file}${f.line ? `:${f.line}` : ''} [${f.category}] ${f.message}`); }
     if (!res.ok) process.exitCode = 1; return;
   }
 

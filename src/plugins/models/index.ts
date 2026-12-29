@@ -290,13 +290,13 @@ export class OpenAICompatibleModel implements ModelProvider {
 
       const verified = [...new Set(checks.filter(c => c.ok && c.verifiedUrl).map(c => c.verifiedUrl))];
       const diagSummary = formatUrlCheckDiagnostics(checks, providerUrls.length, this.apiKey);
-      trace?.report('public_provider_search', verified.length ? 'success' : 'incomplete', {
+      trace?.report('public_provider_search', providerUrls.length ? 'success' : 'incomplete', {
         provider: this.name,
         model: searchModel,
         query,
-        toolStatus: verified.length ? 'completed' : 'incomplete',
-        urls: verified,
-        ...(!verified.length ? { summary: diagSummary } : {}),
+        toolStatus: providerUrls.length ? 'completed' : 'incomplete',
+        urls: providerUrls,
+        ...(!providerUrls.length ? { summary: diagSummary } : {}),
       });
       if (!verified.length) {
         throw new PublicLookupError('检索服务未返回可核对的网页来源。', 'public_missing_sources', undefined, diagSummary);

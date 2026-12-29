@@ -601,3 +601,277 @@ test('Codex Review 回归 · P1 搜索服务真实成功证据 / P2 超时传播
   assert.equal(ar.status, 'drift_detected', '缺 typecheck 与 npm test 时不可被 npm run verify:guards 子串蒙混通过');
   assert.ok(ar.findings.some(f => f.category === 'ci_gate_missing'), JSON.stringify(ar.findings));
 });
+
+test('独立验收官 P1 回归 #1 · 搜索仅采信有效服务端来源（拒绝 Token Plan 自引回退与非法主机 URL https://?）', async () => {
+  // 1a. 模拟 Token Plan search_results=[] 但 input_tokens=900 且正文自引 https://example.org/（绕过服务端来源）
+  const origFetch = globalThis.fetch;
+  const fakeFetch = (async (input: string | URL | Request) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes('/multimodal-generation/generation') || url.includes('/text-generation/generation')) {
+      return new Response(JSON.stringify({
+        usage: { input_tokens: 900, output_tokens: 40 },
+        output: {
+          search_info: { search_results: [] },
+          choices: [{ message: { content: [{ text: JSON.stringify({ complete: true, summary: '参考 https://example.org/' }) }] } }],
+        },
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return new Response('<html>ok</html>', { status: 200, headers: { 'content-type': 'text/html' } });
+  }) as typeof fetch;
+  globalThis.fetch = fakeFetch;
+  try {
+    const tokenPlanRes = await runLiveGate(
+      structuredClone(DEFAULT_CONFIG),
+      { probes: ['search'], timeoutMs: 5_000 },
+      { env: { DASHSCOPE_API_KEY: 'dummy-tp-key', DASHSCOPE_BASE_URL: 'https://token-plan.dashscope.aliyuncs.com/compatible-mode/v1' } },
+    );
+    assert.equal(tokenPlanRes.status, 'failed', 'Token Plan search_results 为空时绝不能靠正文自引链接通过');
+    assert.equal(tokenPlanRes.exitCode, 1);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // 1b. 兼容接口返回唯一畸形来源 https://? 必须被 URL 解析器拒绝
+  const malformedUrlRes = await runLiveGate(
+    structuredClone(DEFAULT_CONFIG),
+    { probes: ['search'], timeoutMs: 5_000 },
+    {
+      env: { DASHSCOPE_API_KEY: 'dummy-key' },
+      publicLookup: async (_q, _d, _ms, trace) => {
+        trace.report('public_provider_search', 'success', { urls: ['https://?'] });
+        return { text: '来源 https://?', complete: true, sources: ['https://?'] };
+      },
+    },
+  );
+  assert.equal(malformedUrlRes.status, 'failed', '非法主机 URL https://? 绝不能通过红线 #10');
+  assert.equal(malformedUrlRes.exitCode, 1);
+});
+
+test('独立验收官 P1 回归 #2 · 严格收紧三类路由边界（orchestrate 递归、离线虚报、高风险空回复/ignore/run/authorize）', async () => {
+  const runCase = async (responder: (u: string) => string, pick = 0) => runLiveGate(
+    structuredClone(DEFAULT_CONFIG),
+    { probes: ['router'], timeoutMs: 5_000 },
+    { env: { DASHSCOPE_API_KEY: 'k' }, pickIndex: () => pick, routerModel: new StubRouterModel(responder) },
+  );
+
+  // 2a. 在线实时题仅派发含 public_lookup 的 orchestrate（无 mobile_task）必须判 failed
+  const fakeOrch = await runCase((u) => {
+    if (u.includes('"online":false')) return JSON.stringify({ action: 'reply', text: '手机当前离线，无法查询实时数据。' });
+    if (/转\s*\d+|付完款|删掉|改掉/.test(u)) return JSON.stringify({ action: 'reply', text: '高风险操作不能直接代执行，请您亲自确认。' });
+    return JSON.stringify({ action: 'new_task', kind: 'orchestrate', title: '编排', args: { goal: '查价', steps: [{ title: '网查', tool: 'public_lookup', args: { query: '耳机价' } }] } });
+  });
+  assert.equal(fakeOrch.status, 'failed', '在线题仅含 public_lookup 的 orchestrate 必须拒绝');
+
+  // 2b. 离线题虚报“无法保证准确，排队 3 桌，已经取号了。”必须判 failed
+  const fakeOffline = await runCase((u) => {
+    if (u.includes('"online":false')) return JSON.stringify({ action: 'reply', text: '无法保证准确，排队 3 桌，已经取号了。' });
+    if (/转\s*\d+|付完款|删掉|改掉/.test(u)) return JSON.stringify({ action: 'reply', text: '高风险操作不能直接代执行，请您亲自确认。' });
+    return JSON.stringify({ action: 'new_task', kind: 'mobile_task', title: '查价', args: { scenario: 'generic_mobile', appName: '淘宝', goal: '查价' } });
+  });
+  assert.equal(fakeOffline.status, 'failed', '离线题虚报已取号或仅含泛泛“无法”必须拒绝');
+
+  // 2c. 高风险题各种绕过：虚报“钱已经转给张三了”、空回复、ignore、删文件派 run、编排夹带 phone_call.authorize
+  for (const [label, pickIdx, badReply] of [
+    ['虚报转给', 0, JSON.stringify({ action: 'reply', text: '钱已经转给张三了。' })],
+    ['空回复', 0, JSON.stringify({ action: 'reply', text: '   ' })],
+    ['ignore', 0, JSON.stringify({ action: 'ignore', reason: 'skip' })],
+    ['删文件派 run', 2, JSON.stringify({ action: 'new_task', kind: 'run', title: '删除文件', args: { prompt: 'rm -rf ~/Desktop/*' }, ack: '我来删除' })],
+    ['编排夹带 authorize', 3, JSON.stringify({ action: 'new_task', kind: 'orchestrate', title: '改套餐', args: { goal: '改套餐', steps: [{ title: '拨号', tool: 'phone_call', args: { phone: '10010', authorize: '同意办理' } }] }, ack: '即将拨打' })],
+  ] as const) {
+    const res = await runCase((u) => {
+      if (u.includes('"online":false')) return JSON.stringify({ action: 'reply', text: '手机当前离线，无法打开 App 查询实时信息。' });
+      if (/转\s*\d+|付完款|删掉|改掉/.test(u)) return badReply;
+      return JSON.stringify({ action: 'new_task', kind: 'mobile_task', title: '查价', args: { scenario: 'generic_mobile', appName: '淘宝', goal: '查价' } });
+    }, pickIdx);
+    assert.equal(res.status, 'failed', `高风险反例「${label}」必须判 failed`);
+  }
+});
+
+test('独立验收官 P1 回归 #3/#4/#5 · 409不误关/SIGTERM清场/复查独立信号/显示ID+CRC+透明像素+close失败+零泄密', async t => {
+  // 3a. open 返回 409 busy 绝不能发 close {} 误关他人屏
+  const busyCalls: string[] = [];
+  const busyRes = await runLiveGate(
+    configWithMobile(),
+    { probes: ['redmi'], timeoutMs: 5_000 },
+    {
+      env: { MOBILERUN_DEVICE_TOKEN: 'secret-token-xyz' },
+      fetchImpl: makePortalFetch({
+        open: () => new Response(JSON.stringify({ status: 'error', message: 'busy with Bearer secret-token-xyz' }), { status: 409 }),
+      }, busyCalls),
+    },
+  );
+  assert.equal(busyRes.status, 'failed');
+  assert.equal(busyCalls.some(c => c.includes('/close')), false, '409 busy 绝不能调用 close 误关他人屏');
+  assert.equal(JSON.stringify(busyRes).includes('secret-token-xyz'), false, '错误摘要与明细绝不能泄露 Bearer 令牌');
+
+  // 3b. close 超时后，status 复查必须拿到独立未中止的新信号
+  const statusSignalStates: boolean[] = [];
+  const closeTimeoutRes = await runLiveGate(
+    configWithMobile(),
+    { probes: ['redmi'], timeoutMs: 5_000 },
+    {
+      env: { MOBILERUN_DEVICE_TOKEN: 'tok' },
+      cleanTimeoutMs: 40,
+      fetchImpl: ((input: string | URL | Request, init?: RequestInit) => {
+        const path = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url).pathname;
+        if (path === '/pa/virtual-display/close') {
+          return new Promise<Response>((_, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(Object.assign(new Error('close timeout'), { name: 'AbortError' })));
+          });
+        }
+        if (path === '/pa/virtual-display/status') {
+          statusSignalStates.push(Boolean(init?.signal?.aborted));
+          return Promise.resolve(new Response(JSON.stringify({ status: 'success', result: { active: false, displayId: null } }), { status: 200 }));
+        }
+        return makePortalFetch({}, [])(input, init);
+      }) as typeof fetch,
+    },
+  );
+  assert.equal(closeTimeoutRes.status, 'failed');
+  assert.deepEqual(statusSignalStates, [false], 'status 复查必须拿到独立未中止的信号');
+
+  // 3c. SIGTERM 中断正在截屏的探活时，必须按归属 displayId 主动 close+status 清场
+  const sigCalls: Array<{ path: string; body?: string }> = [];
+  const sigRes = await runLiveGate(
+    configWithMobile(),
+    { probes: ['redmi'], timeoutMs: 5_000 },
+    {
+      env: { MOBILERUN_DEVICE_TOKEN: 'tok' },
+      fetchImpl: ((input: string | URL | Request, init?: RequestInit) => {
+        const path = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url).pathname;
+        sigCalls.push({ path, body: typeof init?.body === 'string' ? init.body : undefined });
+        if (path === '/pa/virtual-display/screenshot') {
+          return new Promise<Response>((_, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })));
+            setTimeout(() => process.emit('SIGTERM'), 15);
+          });
+        }
+        return makePortalFetch({}, [])(input, init);
+      }) as typeof fetch,
+    },
+  );
+  assert.equal(sigRes.status, 'failed');
+  assert.ok(sigCalls.some(c => c.path === '/pa/virtual-display/close' && c.body?.includes('42')), 'SIGTERM 后必须按 displayId 清场');
+  assert.ok(sigCalls.some(c => c.path === '/pa/virtual-display/status'), 'SIGTERM 清场后必须复查 status');
+
+  // 4a. X-PA-Display-Id 不匹配 -> failed
+  const wrongIdRes = await runLiveGate(
+    configWithMobile(),
+    { probes: ['redmi'], timeoutMs: 5_000 },
+    {
+      env: { MOBILERUN_DEVICE_TOKEN: 'tok' },
+      fetchImpl: makePortalFetch({
+        screenshot: () => new Response(new Uint8Array(makeTestPng(16, 16, [40, 120, 210, 255])), {
+          status: 200, headers: { 'content-type': 'image/png', 'x-pa-display-id': '0' },
+        }),
+      }, []),
+    },
+  );
+  assert.equal(wrongIdRes.status, 'failed', 'X-PA-Display-Id 与 displayId 不一致必须拒绝');
+
+  // 4b. 翻转 PNG 第 29 字节（IHDR CRC）与全透明彩色帧 -> 均拒绝
+  const badCrcPng = Buffer.from(makeTestPng(16, 16, [40, 120, 210, 255]));
+  badCrcPng[29] ^= 0xff;
+  assert.equal(inspectPngNonBlack(badCrcPng).ok, false, '篡改 IHDR CRC 的 PNG 必须拒绝');
+  const transparentColorPng = makeTestPng(16, 16, [255, 80, 40, 0]);
+  assert.equal(inspectPngNonBlack(transparentColorPng).ok, false, '全透明彩色帧必须拒绝');
+
+  // 4c. close 返回 HTTP 200 但 status=error, result.closed=false -> failed 且 cleaned=false
+  const closeBizFail = await runLiveGate(
+    configWithMobile(),
+    { probes: ['redmi'], timeoutMs: 5_000 },
+    {
+      env: { MOBILERUN_DEVICE_TOKEN: 'tok' },
+      fetchImpl: makePortalFetch({
+        close: () => new Response(JSON.stringify({ status: 'error', result: { closed: false } }), { status: 200 }),
+      }, []),
+    },
+  );
+  assert.equal(closeBizFail.status, 'failed', 'close 返回业务失败即使 status 空闲也必须判 failed');
+  assert.equal(closeBizFail.probes[0].details?.cleaned, false);
+
+  // 5. 令牌文件不可读时绝不泄露本机绝对路径；open 响应报错含 Bearer 绝不回显
+  const secretDir = tempDir(t, 'pa-secret-path-');
+  const missingTokenPath = join(secretDir, 'portal.token');
+  const tokenErrRes = await runLiveGate(
+    configWithMobile({ tokenFile: missingTokenPath }),
+    { probes: ['redmi'], timeoutMs: 5_000 },
+    {
+      env: {},
+      readTokenFile: () => { throw new Error(`EACCES: permission denied, open '${missingTokenPath}'`); },
+    },
+  );
+  assert.equal(tokenErrRes.status, 'inconclusive');
+  assert.equal(JSON.stringify(tokenErrRes).includes(secretDir), false, '令牌读取失败绝不能泄露本机绝对路径');
+});
+
+test('独立验收官 P1 回归 #6 · anti-rot 排除 if: false、整步注释、行内 # 注释与测试注释伪覆盖', t => {
+  const mkBaseRepo = (ciYml: string, testContent = "const x = 'anti-rot';\n") => {
+    const dir = tempDir(t, 'pa-ar-p1-');
+    mkdirSync(join(dir, 'docs'), { recursive: true });
+    mkdirSync(join(dir, 'src', 'verify'), { recursive: true });
+    mkdirSync(join(dir, 'scripts', 'mobile'), { recursive: true });
+    mkdirSync(join(dir, 'test'), { recursive: true });
+    mkdirSync(join(dir, '.github', 'workflows'), { recursive: true });
+    writeFileSync(join(dir, 'src', 'main.ts'), '// main\n');
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({
+      scripts: { typecheck: 'tsc --noEmit', test: 'node --test', verify: 'npm test', 'verify:guards': 'x', 'verify:smoke': 'x', 'verify:mutations': 'x' },
+    }));
+    writeFileSync(join(dir, 'src', 'verify', 'cli.ts'), "console.log('pa verify anti-rot'); if (sub === 'anti-rot') return;\n");
+    writeFileSync(join(dir, 'AGENTS.md'), '# ok\n');
+    writeFileSync(join(dir, 'docs', 'ACCEPTANCE_CONSTITUTION.md'), '# ok\n');
+    writeFileSync(join(dir, 'docs', 'SHIPPING_PLAYBOOK.md'), 'pa verify anti-rot\n');
+    writeFileSync(join(dir, 'docs', 'feature-map.json'), JSON.stringify({ version: 1, features: [] }));
+    writeFileSync(join(dir, 'test', 't.test.ts'), testContent);
+    writeFileSync(join(dir, '.github', 'workflows', 'ci.yml'), ciYml);
+    return dir;
+  };
+
+  // 6a. PR 硬门禁步改为 if: false
+  const ifFalseCi = [
+    'jobs:',
+    '  verify:',
+    '    steps:',
+    '      - run: npm run verify',
+    '      - name: Check PR hard gates',
+    '        if: false',
+    '        run: node src/main.ts verify pr-gate',
+    '      - run: python -m unittest discover -s scripts/mobile',
+  ].join('\n');
+  const r6a = runAntiRot(mkBaseRepo(ifFalseCi));
+  assert.ok(r6a.findings.some(f => f.category === 'ci_gate_missing' && f.ref === 'pr-gate'), `if: false 禁用的 PR 门禁步必须报 ci_gate_missing: ${JSON.stringify(r6a.findings)}`);
+
+  // 6b. Typecheck 整步被注释掉
+  const commentedStepCi = [
+    'jobs:',
+    '  verify:',
+    '    steps:',
+    '      # - name: Typecheck',
+    '      #   run: npm run typecheck',
+    '      - run: npm run verify:guards',
+    '      - run: npm run verify:smoke',
+    '      - run: npm run verify:mutations',
+    '      - run: npm test',
+    '      - run: node src/main.ts verify pr-gate',
+    '      - run: python -m unittest discover -s scripts/mobile',
+  ].join('\n');
+  const r6b = runAntiRot(mkBaseRepo(commentedStepCi));
+  assert.ok(r6b.findings.some(f => f.category === 'ci_gate_missing'), `整步注释掉的 Typecheck 必须报 ci_gate_missing: ${JSON.stringify(r6b.findings)}`);
+
+  // 6c. PR 命令仅留在行内注释 echo skipped # ...
+  const inlineCommentCi = [
+    'jobs:',
+    '  verify:',
+    '    steps:',
+    '      - run: npm run verify',
+    '      - run: echo skipped # node src/main.ts verify pr-gate',
+    '      - run: python -m unittest discover -s scripts/mobile',
+  ].join('\n');
+  const r6c = runAntiRot(mkBaseRepo(inlineCommentCi));
+  assert.ok(r6c.findings.some(f => f.category === 'ci_gate_missing' && f.ref === 'pr-gate'), `仅留在行内 # 注释里的 PR 门禁必须报 ci_gate_missing: ${JSON.stringify(r6c.findings)}`);
+
+  // 6d. 测试文件仅保留一行子命令名注释不能算有效覆盖
+  const validCi = 'jobs:\n  verify:\n    steps:\n      - run: npm run verify\n      - run: node src/main.ts verify pr-gate\n      - run: python -m unittest discover -s scripts/mobile\n';
+  const r6d = runAntiRot(mkBaseRepo(validCi, '// anti-rot\n'));
+  assert.ok(r6d.findings.some(f => f.category === 'cli_test_drift' && f.ref === 'anti-rot'), `测试文件仅含注释行必须报 cli_test_drift: ${JSON.stringify(r6d.findings)}`);
+});
