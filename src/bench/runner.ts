@@ -9,7 +9,7 @@ import { prewarmMobileWorker, shutdownMobileWarmPool } from '../mobile/warm-work
 import type { MobileOptions, MobileRequest, MobileResult } from '../mobile/runtime.ts';
 import { gradeAxes, runApiSimCase, upstreamCaseNo, vendorPin } from './apisim.ts';
 import { attemptRow, rawFromRun } from './classify.ts';
-import { buildTroubleshootTrace, writeTroubleshootTrace } from './trace.ts';
+import { buildTroubleshootTrace, safeCode, writeTroubleshootTrace } from './trace.ts';
 import { caseGoal, loadSuite, selectCases, sha256, type BenchCase, type Suite } from './suite.ts';
 import {
   BENCH_PROFILES, SCHEMA, appendAttempt, appendGrades, attemptKey, effectiveGrades, readAttempts, readManifest, runPath, scoredAttempts, writeManifest,
@@ -241,7 +241,7 @@ export async function defaultCheckHygiene(
       }
       const env = payload as Record<string, unknown>;
       if (env.status !== 'success') {
-        const errCode = typeof env.error === 'string' && env.error.trim() ? env.error.trim() : 'invalid_status';
+        const errCode = safeCode(env.error, 'upstream_error');
         return { status: 'failed', reason: `hygiene_portal_error_${errCode}` };
       }
       if (!env.result || typeof env.result !== 'object' || Array.isArray(env.result)) {

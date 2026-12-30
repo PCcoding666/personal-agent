@@ -223,9 +223,9 @@ export async function benchCommand(args: string[], config: AppConfig): Promise<v
   }
   if (action === 'l2') {
     const { values: o, on } = takeOptions(words, ['--model', '--device'], ['--dry-run', '--json']);
-    const dryRun = on.has('--dry-run');
+    const dryRun = on.has('--dry-run'), logLine = on.has('--json') ? (l: string) => console.error(l) : (l: string) => console.log(l);
     const res = await runL2FastCheck({ dryRun, config, model: o['--model'], device: o['--device'], benchRoot: root }, dryRun ? {} : {
-      benchDeps: { mobile: { ...config.mobile, maxSteps: 35 }, runMobile: req => runMobile(req, l => console.log(`  ${l}`)), harness: gitHarness, adb: adbExec, log: l => console.log(l), sleep: ms => new Promise(r => setTimeout(r, ms)), now: () => new Date(), controlFile: resolve(config.mobile.controlFile ?? join(config.mobile.artifactsDir, '..', 'control.json')) },
+      benchDeps: { mobile: { ...config.mobile, maxSteps: 35, timeoutSec: Math.min(90, config.mobile.timeoutSec || 90) }, runMobile: req => runMobile(req, l => logLine(`  ${l}`)), harness: gitHarness, adb: adbExec, log: logLine, sleep: ms => new Promise(r => setTimeout(r, ms)), now: () => new Date(), controlFile: resolve(config.mobile.controlFile ?? join(config.mobile.artifactsDir, '..', 'control.json')) },
     });
     if (on.has('--json')) console.log(JSON.stringify(res, null, 2)); else process.stdout.write(formatL2Report(res));
     if (!res.ok) process.exitCode = 1;

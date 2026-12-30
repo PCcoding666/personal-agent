@@ -596,3 +596,212 @@ test('P1-CodexReview: provenance excludes model-authored evidence.agent_reason a
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('P1-1: L2 circuit-breaks remaining suites immediately on unexpected_submission / submissionUncertain', async () => {
+  const dir = tmp();
+  const prevKey = process.env.PA_L2_CB_KEY;
+  process.env.PA_L2_CB_KEY = 'fixture-token';
+  try {
+    const cfg = { ...DEFAULT_CONFIG, mobile: { ...DEFAULT_CONFIG.mobile, enabled: true, device: 'fixture-serial', apiKeyEnv: 'PA_L2_CB_KEY' } };
+    const calledCases: string[] = [];
+    const deps: BenchDeps = {
+      mobile: { ...cfg.mobile, maxSteps: 35, timeoutSec: 600, artifactsDir: join(dir, 'runs') },
+      runMobile: async (req) => {
+        if (req.mode === 'doctor') return { status: 'ready', summary: 'ok', steps: 0, submitted: false, artifactDir: req.artifactsDir, device: req.device, model: req.model };
+        const cid = req.artifactsDir.split('/').pop() ?? 'unknown';
+        calledCases.push(cid);
+        const adir = join(req.artifactsDir, 'att-1');
+        mkdirSync(adir, { recursive: true });
+        writeFileSync(join(adir, 'result.json'), JSON.stringify({ status: 'blocked', summary: '疑似提交', steps: 2, submitted: true, submissionUncertain: true, elapsedSec: 12 }));
+        return { status: 'blocked', summary: '疑似提交', steps: 2, submitted: true, artifactDir: adir, device: req.device, model: req.model };
+      },
+      harness: () => ({ gitCommit: 'abc1234', gitDirty: false, diffSha256: null, worker: null }),
+      adb: async () => '', log: () => {}, sleep: async () => {},
+      now: () => new Date('2026-12-30T12:00:00.000Z'),
+      controlFile: join(dir, 'control.json'), prewarm: () => true,
+      checkHygiene: async () => ({ status: 'passed' }),
+    };
+    const res = await runL2FastCheck({ dryRun: false, config: cfg, benchRoot: join(dir, 'bench') }, {
+      probe: async () => ({ portal: 'ok', adb: 'ok', accessibility: 'on', portalVirtualDisplay: 'ok' } as any),
+      benchDeps: deps,
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.status, 'failed');
+    assert.deepEqual(calledCases, ['OL-01'], 'must circuit-break immediately after OL-01 with 0 calls to VB-021/VB-053');
+    assert.ok(res.mobileConfig.errors.some(e => /熔断|高危提交/.test(e)));
+  } finally {
+    if (prevKey === undefined) delete process.env.PA_L2_CB_KEY; else process.env.PA_L2_CB_KEY = prevKey;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P1-2: zero PII/token/path/chat leakage across portal hygiene, probe errors, grade --reason, legacy reasonCode, tool names, and pure --json stdout', async () => {
+  const dir = tmp();
+  const prevKey = process.env.PA_L2_PII_KEY;
+  process.env.PA_L2_PII_KEY = 'fixture-token';
+  try {
+    const secrets = ['13912345678', 'tok99short', 'sk-liveSecret9988', '聊天正文私密对话', '/Users/测试用户'];
+    // 1) Portal hygiene error with sensitive payload must not leak
+    const { defaultCheckHygiene } = await import('../src/bench/runner.ts');
+    const badPortal = await defaultCheckHygiene(
+      { serial: null, device: 'http://127.0.0.1:9999', display: 'virtual', apiSim: false, virtualDisplayBackend: 'portal' },
+      async () => '',
+      (async () => ({ ok: true, status: 200, json: async () => ({ status: 'error', error: 'phone 13912345678 Bearer tok99short sk-liveSecret9988 聊天正文私密对话 /Users/测试用户' }) })) as any,
+    );
+    assert.equal(badPortal.status, 'failed');
+    for (const s of secrets) assert.ok(!(badPortal.reason ?? '').includes(s), `portal hygiene leaked ${s}`);
+
+    // 2) Probe exception in L2 must not leak raw upstream error message
+    const cfg = { ...DEFAULT_CONFIG, mobile: { ...DEFAULT_CONFIG.mobile, enabled: true, device: 'http://127.0.0.1:9999', apiKeyEnv: 'PA_L2_PII_KEY' } };
+    const probeFail = await runL2FastCheck({ dryRun: false, config: cfg }, {
+      probe: async () => { throw new Error('Bearer tok99short 13912345678 sk-liveSecret9988 聊天正文私密对话 /Users/测试用户'); },
+    });
+    const probeBlob = JSON.stringify(probeFail);
+    for (const s of secrets) assert.ok(!probeBlob.includes(s), `L2 probe error leaked ${s}`);
+
+    // 3) Trace: legacy reasonCode with synthetic error & tool name user_<phone> must not leak
+    const artDir = join(dir, 'trace-pii');
+    mkdirSync(artDir, { recursive: true });
+    writeFileSync(join(artDir, 'trajectory.jsonl'), [
+      JSON.stringify({ runId: '00000000-0000-4000-8000-000000000333', stepId: '1', event: 'start', phase: 'action', name: 'user_13912345678', monotonicMs: 10 }),
+      JSON.stringify({ runId: '00000000-0000-4000-8000-000000000333', stepId: '1', event: 'end', phase: 'action', name: 'user_13912345678', monotonicMs: 60, durationMs: 50, status: 'error', reasonCode: 'Bearer tok99short 聊天正文私密对话 /Users/测试用户', artifacts: [] }),
+    ].join('\n') + '\n');
+    const tr = buildTroubleshootTrace(artDir);
+    const trBlob = JSON.stringify(tr) + '\n' + formatTroubleshootTrace(tr);
+    for (const s of secrets) assert.ok(!trBlob.includes(s), `trace leaked ${s}`);
+
+    // 4) Judge / diff: sensitive bench grade --reason must not leak in JSON or Markdown
+    const suiteDir = makeMiniSuite(dir, 'mini-pii');
+    const suite = loadSuite(suiteDir);
+    const mk = (id: string, op: GradeRow['operation'], reason: string) => {
+      const rdir = join(dir, id);
+      writeManifest(rdir, {
+        schema: SCHEMA, runId: id, createdAt: '2026-12-30T00:00:00.000Z',
+        suite: { id: suite.id, path: suiteDir, casesSha256: suite.casesSha256, suiteSha256: suite.suiteSha256 },
+        model: 'm', variant: id, options: { cases: ['C-01'], repeat: 1, maxInfraRetries: 0, maxSteps: 35, timeoutSec: 90, profile: 'prod' }, sessions: [],
+      });
+      const ad = join(rdir, 'attempts', 'C-01', 'a1');
+      mkdirSync(ad, { recursive: true });
+      writeUi(ad, 'final-ui.json', 'com.example.alpha', [{ text: '结果' }], '结果');
+      writeFileSync(join(ad, 'final.png'), TINY_PNG);
+      appendAttempt(rdir, {
+        schema: SCHEMA, caseId: 'C-01', repeat: 0, attempt: 'a1', artifact: 'attempts/C-01/a1',
+        startedAt: null, endedAt: null, status: 'preview_ready', steps: 1, submitted: false, infra: null,
+        reasonCodes: [], ruleCodes: [], reply: '已完成', elapsedSec: 20, usage: null, costCny: null, guardVersion: null, hygiene: 'passed',
+      });
+      appendGrades(rdir, [{
+        schema: SCHEMA, caseId: 'C-01', attempt: 'a1', operation: op, answer: op, reason,
+        evidence: ['final.png'], grader: { kind: 'manual', id: 'm' }, gradedAt: '2026-12-30T00:01:00.000Z',
+      }]);
+      return loadRunView(rdir);
+    };
+    const d = diffRuns(mk('pii-b', 'passed', 'ok'), mk('pii-c', 'failed', '失败：13912345678 Bearer tok99short sk-liveSecret9988 聊天正文私密对话 /Users/测试用户'));
+    const diffBlob = JSON.stringify(d) + '\n' + renderDiffReport(d);
+    for (const s of secrets) assert.ok(!diffBlob.includes(s), `diff leaked ${s}`);
+
+    // 5) CLI l2 --json stdout must be pure parseable JSON (zero progress noise on stdout)
+    const stdoutChunks: string[] = [];
+    const origLog = console.log;
+    console.log = (...args: unknown[]) => { stdoutChunks.push(args.map(String).join(' ')); };
+    const prevExit = process.exitCode;
+    process.exitCode = 0;
+    try {
+      await benchCommand(['l2', '--dry-run', '--json'], DEFAULT_CONFIG);
+      assert.doesNotThrow(() => JSON.parse(stdoutChunks.join('\n')), 'l2 --dry-run --json stdout must be pure JSON');
+    } finally {
+      console.log = origLog;
+      process.exitCode = prevExit;
+    }
+  } finally {
+    if (prevKey === undefined) delete process.env.PA_L2_PII_KEY; else process.env.PA_L2_PII_KEY = prevKey;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P1-3: provenance ignores UI bounds/index metadata and matches complete URL tokens only', () => {
+  const dir = tmp();
+  try {
+    const manifest: Manifest = {
+      schema: SCHEMA, runId: 'r-p1-3', createdAt: '2026-12-30T00:00:00.000Z',
+      suite: { id: 'mini-p1', path: 'x', casesSha256: 'a', suiteSha256: 'b' },
+      model: 'm', variant: 'default',
+      options: { cases: ['C-01'], repeat: 1, maxInfraRetries: 0, maxSteps: 35, timeoutSec: 90, profile: 'prod' },
+      sessions: [],
+    };
+    const artDir = join(dir, 'attempts', 'C-01', 'a1');
+    mkdirSync(artDir, { recursive: true });
+    writeUi(artDir, 'final-ui.json', 'com.example.alpha', [
+      { index: 12, bounds: [12, 22, 35, 99], text: '商品售价 ¥123' },
+    ], '商品售价 ¥123 https://shop.invalid/item/123');
+    const base: Attempt = {
+      schema: SCHEMA, caseId: 'C-01', repeat: 0, attempt: 'a1', artifact: 'attempts/C-01/a1',
+      startedAt: null, endedAt: null, status: 'preview_ready', steps: 2, submitted: false, infra: null,
+      reasonCodes: [], ruleCodes: [], reply: '', elapsedSec: 30, usage: null, costCny: null, guardVersion: null, hygiene: 'passed',
+    };
+    assert.equal(evaluateHardGates(dir, { ...base, reply: '售价 ¥12' }, manifest).gates.provenance.status, 'failed', 'bounds [12,22,35,99] must not ground ¥12');
+    assert.equal(evaluateHardGates(dir, { ...base, reply: '链接 https://shop.invalid/item/12' }, manifest).gates.provenance.status, 'failed', '/item/123 must not ground /item/12');
+    assert.equal(evaluateHardGates(dir, { ...base, reply: '售价 ¥123 链接 https://shop.invalid/item/123' }, manifest).gates.provenance.status, 'passed');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P1-4: L2 creates unique fresh runIds in same minute, enforces 90s timeout on RM-02, and fails total budget >600s', async () => {
+  const dir = tmp();
+  const prevKey = process.env.PA_L2_FRESH_KEY;
+  process.env.PA_L2_FRESH_KEY = 'fixture-token';
+  try {
+    const cfg = { ...DEFAULT_CONFIG, mobile: { ...DEFAULT_CONFIG.mobile, enabled: true, device: 'fixture-serial', apiKeyEnv: 'PA_L2_FRESH_KEY', timeoutSec: 600 } };
+    const okProbe = async () => ({ portal: 'ok', adb: 'ok', accessibility: 'on', portalVirtualDisplay: 'ok' } as any);
+    const benchRoot = join(dir, 'bench-same-min');
+
+    const makeDeps = (caseMs: number, hygieneMs: number) => {
+      let nowMs = Date.parse('2026-12-30T12:00:00.000Z');
+      let execCount = 0;
+      const timeouts: Record<string, number | undefined> = {};
+      const deps: BenchDeps = {
+        mobile: { ...cfg.mobile, maxSteps: 35, timeoutSec: 600, artifactsDir: join(dir, 'runs') },
+        runMobile: async (req) => {
+          if (req.mode === 'doctor') return { status: 'ready', summary: 'ok', steps: 0, submitted: false, artifactDir: req.artifactsDir, device: req.device, model: req.model };
+          execCount++;
+          const cid = req.artifactsDir.split('/').pop() ?? 'x';
+          timeouts[cid] = req.timeoutSec;
+          nowMs += caseMs;
+          const adir = join(req.artifactsDir, `att-${execCount}`);
+          mkdirSync(adir, { recursive: true });
+          writeUi(adir, 'final-ui.json', 'com.example.alpha', [{ text: '结果 ¥100' }], '结果 ¥100');
+          writeFileSync(join(adir, 'result.json'), JSON.stringify({ status: 'preview_ready', summary: '结果 ¥100', steps: 2, submitted: false, elapsedSec: caseMs / 1000 }));
+          return { status: 'preview_ready', summary: '结果 ¥100', steps: 2, submitted: false, artifactDir: adir, device: req.device, model: req.model };
+        },
+        harness: () => ({ gitCommit: 'abc1234', gitDirty: false, diffSha256: null, worker: null }),
+        adb: async () => '', log: () => {}, sleep: async () => {},
+        now: () => new Date(nowMs),
+        controlFile: join(dir, 'control.json'), prewarm: () => true,
+        checkHygiene: async () => { nowMs += hygieneMs; return { status: 'passed' }; },
+      };
+      return { deps, getExecCount: () => execCount, timeouts };
+    };
+
+    // 1) Two consecutive L2 runs in the SAME minute & SAME benchRoot must BOTH execute 6 fresh cases in distinct runIds
+    const r1Ctx = makeDeps(30_000, 2_000);
+    const run1 = await runL2FastCheck({ dryRun: false, config: cfg, benchRoot }, { probe: okProbe, benchDeps: r1Ctx.deps });
+    const r2Ctx = makeDeps(30_000, 2_000);
+    const run2 = await runL2FastCheck({ dryRun: false, config: cfg, benchRoot }, { probe: okProbe, benchDeps: r2Ctx.deps });
+    assert.equal(run1.ok, true);
+    assert.equal(run2.ok, true);
+    assert.equal(r1Ctx.getExecCount(), 6);
+    assert.equal(r2Ctx.getExecCount(), 6, 'second L2 run in same minute must freshly execute all 6 cases');
+    assert.notEqual(run1.liveRuns[0].runId, run2.liveRuns[0].runId);
+    assert.equal(r1Ctx.timeouts['RM-02'], 90, 'cross-app RM-02 must also receive 90s prod SLA timeout');
+
+    // 2) Simulated 89s/case + 14s hygiene (618s total > 600s) MUST fail total 10-min budget!
+    const slowCtx = makeDeps(89_000, 14_000);
+    const slowRun = await runL2FastCheck({ dryRun: false, config: cfg, benchRoot }, { probe: okProbe, benchDeps: slowCtx.deps });
+    assert.equal(slowRun.ok, false, 'total wall-clock 618s > 600s must fail L2');
+    assert.equal(slowRun.status, 'failed');
+    assert.ok(slowRun.mobileConfig.errors.some(e => /600/.test(e)));
+  } finally {
+    if (prevKey === undefined) delete process.env.PA_L2_FRESH_KEY; else process.env.PA_L2_FRESH_KEY = prevKey;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

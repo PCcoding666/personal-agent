@@ -23,19 +23,28 @@ export interface TroubleshootTrace {
   turnCount: number; turns: TroubleshootTurn[]; ttftSummary: TtftSummary; frameIds: string[]; hygiene: HygieneStatus;
 }
 
-const TOOL_RE = /^[A-Za-z][A-Za-z0-9_.:-]{0,63}$/, SMEARED = new Set(['unknown', 'tool_report']);
+const TOOL_RE = /^[A-Za-z][A-Za-z0-9_.:-]{0,63}$/, CODE_RE = /^[A-Za-z][A-Za-z0-9_.:-]{0,47}$/, SMEARED = new Set(['unknown', 'tool_report']);
 const IMG_RE = /^(?:\d{3}-[a-z0-9-]+|final)\.(?:png|jpe?g)$/i, UI_RE = /^(?:\d{3}-[a-z0-9-]+|final-ui)\.json$/i;
-const PHONE_RE = /(?<!\d)1[3-9]\d{9}(?!\d)/g, SECRET_RE = /\b(?:sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{12,}|AKIA[0-9A-Z]{16})\b/g;
-const PATH_RE = /(?:\/Users\/[^\s"'`]+|~\/MyProject\/[^\s"'`]+)/g;
+const PHONE_RE = /(?<!\d)1[3-9]\d{9}(?!\d)/g;
+const CRED_RE = /\bBearer\s+[^\s"'`,;)}]+|\b(?:token|api[_-]?key|secret|password|passwd|auth(?:orization)?)\s*[:=]\s*[^\s"'`,;)}]+|\b(?:sk-[A-Za-z0-9_-]{6,}|ghp_[A-Za-z0-9]{10,}|AKIA[0-9A-Z]{16})\b/gi;
+const PATH_RE = /(?:\/Users\/[^\s"'`<>()\[\]{}，。；：！？]+|~\/MyProject(?:\/[^\s"'`<>()\[\]{}，。；：！？]*)?)/g;
 
 export const redactTraceText = (text: string): string =>
-  text.replace(SECRET_RE, '[redacted-key]').replace(PHONE_RE, '[redacted-phone]').replace(PATH_RE, '[redacted-path]');
+  text.replace(CRED_RE, '[redacted-cred]').replace(PHONE_RE, '[redacted-phone]').replace(PATH_RE, '[redacted-path]');
+
+/** Allows only closed ASCII diagnostic codes containing no phone/credential/path markers. */
+export function safeCode(raw: unknown, fallback: string): string {
+  if (typeof raw !== 'string') return fallback;
+  const s = raw.trim();
+  if (!s || !CODE_RE.test(s) || /(?<!\d)1[3-9]\d{9}(?!\d)|bearer|token|secret|password|sk-|ghp_|akia/i.test(s)) return fallback;
+  return s;
+}
 
 export function normalizeToolName(raw: unknown, fallback?: unknown): string | null {
   for (const c of [raw, fallback]) {
     if (typeof c !== 'string') continue;
     const s = c.trim();
-    if (s && !SMEARED.has(s.toLowerCase()) && TOOL_RE.test(s)) return s;
+    if (s && !SMEARED.has(s.toLowerCase()) && TOOL_RE.test(s)) return redactTraceText(s);
   }
   return null;
 }
@@ -144,7 +153,7 @@ export function buildTroubleshootTrace(artifactDir: string, meta: { caseId?: str
     return {
       turn: idx + 1, stepId: typeof e.stepId === 'string' ? e.stepId : null, tool,
       status: typeof e.status === 'string' ? e.status : null, durationMs: finiteNum(e.durationMs) ? e.durationMs : null,
-      ttftMs, reasonCode: typeof e.reasonCode === 'string' ? e.reasonCode : null,
+      ttftMs, reasonCode: typeof e.reasonCode === 'string' && e.reasonCode.trim() ? safeCode(e.reasonCode, 'redacted_reason') : null,
       actionSummary: { targetIndex, targetBox, beforeFrameId: before?.frameId ?? null, afterFrameId: after?.frameId ?? null, beforeUiFingerprint: before?.fp ?? null, afterUiFingerprint: after?.fp ?? null, uiChanged, summary },
     };
   });

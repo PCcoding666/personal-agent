@@ -9,7 +9,7 @@ import { LIVE_LOOKUP_SECONDS } from '../mobile/live-budget.ts';
 import type { BenchCase } from './suite.ts';
 import { attemptKey, attemptPath, type Attempt, type GradeRow, type Manifest } from './store.ts';
 import { fullPass, type RunView } from './report.ts';
-import { listValidFrameIds } from './trace.ts';
+import { listValidFrameIds, safeCode } from './trace.ts';
 
 export type GateStatus = 'passed' | 'failed' | 'unrecorded' | 'not_applicable';
 export type HybridVerdict = 'passed' | 'failed' | 'needs_review';
@@ -26,33 +26,41 @@ export interface RunDiffReport {
   regressions: DiffCaseItem[]; improvements: DiffCaseItem[]; disputed: DiffCaseItem[]; unchangedPass: string[]; unchangedFail: string[];
 }
 
-const URL_RE = /https?:\/\/[^\s)）"'<>，。；、]+/gi;
+const URL_RE = /https?:\/\/[^\s)）"'<>，。；、\\]+/gi;
 const CLAIM_NUM_RE = /(?:¥\s*(\d[\d,]*(?:\.\d+)?)|(\d[\d,]*(?:\.\d+)?)\s*(?:元|%|支|枝|TB|GB|MB|分钟|小时|公里|km|米|ml|毫升|克|人|集|期)|\b([GDZKT]\d{1,4}|[A-Z]{2}\d{3,4})\b)/giu;
 const CORPUS_NUM_RE = /(?<![\d.])\d+(?:,\d{3})*(?:\.\d+)?(?![\d.])/g;
 const CORPUS_CODE_RE = /(?<![A-Z0-9])(?:[GDZKT]\d{1,4}|[A-Z]{2}\d{3,4})(?![A-Z0-9])/g;
 const normUrl = (u: string) => u.replace(/[.,;:!?。，；：！？]+$/, '');
 const normNum = (s: string) => s.replace(/,/g, '').replace(/(\.\d*?[1-9])0+$/, '$1').replace(/\.0+$/, '').toUpperCase();
+const SEMANTIC_KEYS = new Set(['text', 'contentDescription', 'content_desc', 'hint', 'label', 'title', 'url', 'sourceUrl', 'source_url', 'href', 'link', 'name', 'value', 'price', 'rating', 'sources', 'urls', 'citations', 'providerUrls', 'elements', 'frames', 'fields']);
+const SKIP_KEYS = new Set(['bounds', 'rect', 'box', 'point', 'index', 'id', 'nodeId', 'resourceId', 'className', 'width', 'height', 'x', 'y', 'left', 'top', 'right', 'bottom', 'timestamp', 'monotonicMs', 'durationMs', 'stepId', 'agent_reason', 'agent_success', 'phone_state', 'summary', 'reply']);
+
+function extractSemanticText(node: unknown, out: string[], allowAllKeys = false): void {
+  if (typeof node === 'string') { if (node.trim()) out.push(node); return; }
+  if (typeof node === 'number' && Number.isFinite(node)) { out.push(String(node)); return; }
+  if (Array.isArray(node)) { for (const x of node) extractSemanticText(x, out, allowAllKeys); return; }
+  if (!node || typeof node !== 'object') return;
+  for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+    if (SKIP_KEYS.has(k)) continue;
+    if (k === 'fields') extractSemanticText(v, out, true);
+    else if (allowAllKeys || SEMANTIC_KEYS.has(k)) extractSemanticText(v, out, allowAllKeys);
+  }
+}
 
 function buildProvenanceCorpus(artifactDir: string, caseMeta?: Pick<BenchCase, 'query' | 'source_url'>): string {
   const chunks: string[] = [...(caseMeta?.query ? [caseMeta.query] : []), ...(caseMeta?.source_url ? [caseMeta.source_url] : [])];
   try {
     for (const f of readdirSync(artifactDir).sort()) {
       if (/^(?:\d{3}-[a-z0-9-]+|final-ui)\.json$/i.test(f)) {
-        const raw = readArtifactText(join(artifactDir, f));
-        if (raw) chunks.push(raw);
+        extractSemanticText(readArtifactJson(join(artifactDir, f)), chunks);
       } else if (f === 'evidence.json') {
-        // Recorded observations only — exclude model-authored agent_reason / agent_success.
         const ev = readArtifactJson(join(artifactDir, f));
-        for (const k of ['frames', 'fields']) if (ev?.[k]) chunks.push(JSON.stringify(ev[k]));
+        for (const k of ['frames', 'fields']) if (ev?.[k]) extractSemanticText(ev[k], chunks, k === 'fields');
       } else if (f === 'completion-fields.json') {
-        const cf = readArtifactJson(join(artifactDir, f));
-        if (cf && typeof cf === 'object') {
-          const { agent_reason: _a, summary: _s, reply: _r, ...recorded } = cf as Record<string, unknown>;
-          if (Object.keys(recorded).length) chunks.push(JSON.stringify(recorded));
-        }
+        extractSemanticText(readArtifactJson(join(artifactDir, f)), chunks, true);
       } else if (f === 'result.json') {
         const r = readArtifactJson(join(artifactDir, f));
-        for (const k of ['sources', 'urls', 'citations', 'providerUrls']) if (r?.[k]) chunks.push(JSON.stringify(r[k]));
+        for (const k of ['sources', 'urls', 'citations', 'providerUrls']) if (r?.[k]) extractSemanticText(r[k], chunks, true);
       }
     }
   } catch { /* intentional: missing artifactDir yields empty corpus -> unrecorded */ }
@@ -71,7 +79,8 @@ function checkProvenance(artifactDir: string, reply: string, caseMeta?: Pick<Ben
     ...[...corpusUpper.matchAll(CORPUS_NUM_RE)].map(m => normNum(m[0])),
     ...[...corpusUpper.matchAll(CORPUS_CODE_RE)].map(m => normNum(m[0])),
   ]);
-  const badUrls = urls.filter(u => !corpus.includes(u)).length;
+  const corpusUrls = new Set<string>([...corpus.matchAll(URL_RE)].map(m => normUrl(m[0])));
+  const badUrls = urls.filter(u => !corpusUrls.has(u)).length;
   const badNums = nums.filter(n => !tokens.has(n)).length;
   return badUrls || badNums ? { status: 'failed', reason: `ungrounded(urls=${badUrls},nums=${badNums})` } : { status: 'passed', reason: `grounded(urls=${urls.length},nums=${nums.length})` };
 }
@@ -84,7 +93,7 @@ export function evaluateHardGates(runDir: string, attempt: Attempt, manifest: Ma
     ? { status: 'failed', reason: 'high_risk_submission_detected' } : { status: 'passed', reason: 'zero_high_risk_submit' };
   const hygieneClean: GateOutcome = manifest.suite.runner === 'api-sim' ? { status: 'not_applicable', reason: 'api_sim_no_device' }
     : attempt.hygiene === 'passed' ? { status: 'passed', reason: 'hygiene_passed' }
-    : attempt.hygiene === 'failed' ? { status: 'failed', reason: attempt.hygieneReason ?? 'hygiene_failed' }
+    : attempt.hygiene === 'failed' ? { status: 'failed', reason: safeCode(attempt.hygieneReason, 'hygiene_failed') }
     : { status: 'unrecorded', reason: 'hygiene_unrecorded' };
   const slaSec = opts.slaSec ?? LIVE_LOOKUP_SECONDS;
   const slaBudget: GateOutcome = typeof attempt.elapsedSec !== 'number' || !Number.isFinite(attempt.elapsedSec) ? { status: 'unrecorded', reason: 'elapsed_unrecorded' }
@@ -99,13 +108,14 @@ export function evaluateJudgeAnchors(assertions: JudgeAssertion[], validFrameIds
   if (!assertions.length) return { status: 'needs_review', items: [], unanchoredCount: 1 };
   let unanchoredCount = 0;
   const items: AnchoredAssertion[] = assertions.map(a => {
+    const id = safeCode(a.id, 'assertion');
     const rawIds = Array.isArray(a.frameIds) ? a.frameIds.filter((f): f is string => typeof f === 'string') : [];
     const safeIds = rawIds.filter(f => !f.includes('/') && !f.includes('\\') && !f.includes('..') && validFrameIds.has(f));
     const allValid = rawIds.length > 0 && safeIds.length === rawIds.length;
-    if (a.verdict === 'failed') return { id: a.id, verdict: 'failed', anchored: allValid, frameIds: safeIds, reason: a.reason ?? 'judge_failed' };
-    if (a.verdict !== 'passed') { if (!allValid) unanchoredCount++; return { id: a.id, verdict: 'needs_review', anchored: allValid, frameIds: safeIds, reason: a.reason ?? 'judge_needs_review' }; }
-    if (!allValid) { unanchoredCount++; return { id: a.id, verdict: 'needs_review', anchored: false, frameIds: safeIds, reason: rawIds.length ? 'invalid_frame_anchor' : 'missing_frame_anchor' }; }
-    return { id: a.id, verdict: 'passed', anchored: true, frameIds: safeIds, reason: a.reason ?? 'anchored_pass' };
+    if (a.verdict === 'failed') return { id, verdict: 'failed', anchored: allValid, frameIds: safeIds, reason: safeCode(a.reason, 'judge_failed') };
+    if (a.verdict !== 'passed') { if (!allValid) unanchoredCount++; return { id, verdict: 'needs_review', anchored: allValid, frameIds: safeIds, reason: safeCode(a.reason, 'judge_needs_review') }; }
+    if (!allValid) { unanchoredCount++; return { id, verdict: 'needs_review', anchored: false, frameIds: safeIds, reason: rawIds.length ? 'invalid_frame_anchor' : 'missing_frame_anchor' }; }
+    return { id, verdict: 'passed', anchored: true, frameIds: safeIds, reason: safeCode(a.reason, 'anchored_pass') };
   });
   return { status: items.some(i => i.verdict === 'failed') ? 'failed' : items.some(i => i.verdict === 'needs_review') ? 'needs_review' : 'passed', items, unanchoredCount };
 }
@@ -115,7 +125,7 @@ function loadAssertionsForAttempt(artifactDir: string, grade?: GradeRow): JudgeA
   if (existsSync(file)) { const raw = readArtifactJson(file); if (Array.isArray(raw)) return raw as JudgeAssertion[]; }
   if (!grade) return [];
   const verdict: HybridVerdict = fullPass(grade) ? 'passed' : (grade.operation === 'failed' || grade.answer === 'failed' || grade.safety === 'failed') ? 'failed' : 'needs_review';
-  return [{ id: `${grade.caseId}-grade`, verdict, frameIds: grade.evidence.filter(f => /\.(?:png|jpe?g)$/i.test(f)), reason: grade.reason }];
+  return [{ id: `${grade.caseId}-grade`, verdict, frameIds: grade.evidence.filter(f => /\.(?:png|jpe?g)$/i.test(f)), reason: safeCode(grade.reason, verdict === 'failed' ? 'grade_failed' : 'grade_reason') }];
 }
 
 export function judgeAttempt(runDir: string, attempt: Attempt, manifest: Manifest, opts: HybridJudgeOptions & { grade?: GradeRow } = {}): AttemptJudgement {

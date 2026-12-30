@@ -1,5 +1,6 @@
 // 10-minute L2 fast check layer: 14 Router/degradation/retry contracts + 6 prod 90s mobile cases.
-import { mkdtempSync, rmSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AppConfig } from '../core/config.ts';
@@ -70,7 +71,7 @@ export async function runL2FastCheck(
     try {
       const known = new Set(loadSuite(resolveSuiteDir(suitePath)).cases.map(x => x.id));
       for (const id of ids) if (!known.has(id)) mobileErrors.push(`${suitePath} 缺少题目 ${id}`);
-    } catch (e) { mobileErrors.push(`${suitePath} 加载失败：${(e as Error).message}`); }
+    } catch { mobileErrors.push(`${suitePath}:suite_load_failed`); }
   }
   const mobileConfig = { profile: L2_MOBILE_PROD_CONFIG.profile, slaSec: L2_MOBILE_PROD_CONFIG.slaSec, maxSteps: L2_MOBILE_PROD_CONFIG.maxSteps, totalBudgetSec: L2_MOBILE_PROD_CONFIG.totalBudgetSec, valid: !mobileErrors.length, cases: [...L2_MOBILE_PROD_CONFIG.cases], errors: mobileErrors };
   if (opts.dryRun) { const ok = !failed && mobileConfig.valid; return { ok, mode: 'dry_run', status: ok ? 'passed' : 'failed', router, mobileConfig, missingDependencies: [], liveRuns: [] }; }
@@ -79,20 +80,34 @@ export async function runL2FastCheck(
   if (!process.env[mCfg.apiKeyEnv]) missing.push(`缺少模型凭据环境变量 ${mCfg.apiKeyEnv}`);
   if (!mCfg.enabled || !mCfg.device) missing.push('手机执行未启用或未配置设备地址');
   else {
-    try { const h = await (deps.probe ?? probePhone)(mCfg); if (h.portal !== 'ok' && h.adb !== 'ok') missing.push(`手机不可达（portal=${h.portal}, adb=${h.adb}）`); }
-    catch (e) { missing.push(`手机连通性探测失败：${(e as Error).message}`); }
+    try { const h = await (deps.probe ?? probePhone)(mCfg); if (h.portal !== 'ok' && h.adb !== 'ok') missing.push('手机不可达（device_unreachable）'); }
+    catch { missing.push('手机连通性探测失败（probe_error）'); }
   }
   if (!deps.benchDeps) missing.push('缺少手机评测执行器（benchDeps）');
   if (missing.length) return { ok: false, mode: 'live', status: 'missing_dependency', router, mobileConfig, missingDependencies: missing, liveRuns: [] };
 
   const liveRuns: BenchRunSummary[] = [];
   const benchRoot = opts.benchRoot ?? mkdtempSync(join(tmpdir(), 'pa-l2-'));
+  const clock = () => (deps.benchDeps!.now?.() ?? new Date()).getTime(), startMs = clock();
+  const slaDeps: BenchDeps = { ...deps.benchDeps!, mobile: { ...deps.benchDeps!.mobile, maxSteps: Math.min(L2_MOBILE_PROD_CONFIG.maxSteps, deps.benchDeps!.mobile.maxSteps || L2_MOBILE_PROD_CONFIG.maxSteps), timeoutSec: Math.min(L2_MOBILE_PROD_CONFIG.slaSec, deps.benchDeps!.mobile.timeoutSec || L2_MOBILE_PROD_CONFIG.slaSec) } };
+  let abortedHighRisk = false;
   try {
     for (const [suitePath, ids] of bySuite) {
-      const summary = await runBench({ suiteDir: resolveSuiteDir(suitePath), benchRoot, model: opts.model ?? (mCfg.model || opts.config.worker.model), variant: 'l2-prod', cases: ids, repeat: 1, maxInfraRetries: 1, device: mCfg.device, display: mCfg.virtualDisplay ? 'virtual' : 'main', coldStart: true, profile: 'prod' }, deps.benchDeps!);
+      if (clock() - startMs > L2_MOBILE_PROD_CONFIG.totalBudgetSec * 1000) { mobileErrors.push('total_budget_exceeded_600s'); break; }
+      const slug = (suitePath.split('/').pop() ?? 'suite').replace(/[^a-z0-9-]+/gi, '');
+      const runId = `l2-${slug}-${clock()}-${randomBytes(3).toString('hex')}`;
+      if (existsSync(join(benchRoot, runId))) { mobileErrors.push(`${runId}:run_dir_exists`); break; }
+      const summary = await runBench({ suiteDir: resolveSuiteDir(suitePath), benchRoot, runId, model: opts.model ?? (mCfg.model || opts.config.worker.model), variant: 'l2-prod', cases: ids, repeat: 1, maxInfraRetries: 1, device: mCfg.device, display: mCfg.virtualDisplay ? 'virtual' : 'main', coldStart: true, profile: 'prod' }, slaDeps);
       liveRuns.push(summary);
+      const allAttempts = existsSync(join(summary.dir, 'attempts.jsonl')) ? readAttempts(summary.dir) : [];
+      if (summary.stop === 'unexpected_submission' || allAttempts.some(a => a.submissionUncertain || a.submitted)) {
+        abortedHighRisk = true;
+        mobileErrors.push(`${suitePath}:疑似发生高危提交，已立即熔断，请人工核实（unexpected_submission）`);
+        break;
+      }
       if (summary.stop !== 'done') { mobileErrors.push(`${suitePath}:stop=${summary.stop}`); continue; }
-      const manifest = readManifest(summary.dir), scored = scoredAttempts(readAttempts(summary.dir));
+      const manifest = readManifest(summary.dir), scored = scoredAttempts(allAttempts);
+      if (manifest.sessions.length !== 1) mobileErrors.push(`${suitePath}:stale_reused_session`);
       for (const id of ids) {
         const atts = scored.get(id) ?? [];
         if (!atts.length) { mobileErrors.push(`${id}:missing_scored_attempt`); continue; }
@@ -103,9 +118,10 @@ export async function runL2FastCheck(
         if (g.status !== 'passed') mobileErrors.push(`${id}:hard_gate=${g.status}`);
       }
     }
+    if (!abortedHighRisk && !mobileErrors.includes('total_budget_exceeded_600s') && clock() - startMs > L2_MOBILE_PROD_CONFIG.totalBudgetSec * 1000) mobileErrors.push('total_budget_exceeded_600s');
   } finally { if (!opts.benchRoot) rmSync(benchRoot, { recursive: true, force: true }); }
   mobileConfig.valid = mobileErrors.length === 0;
-  const ok = !failed && mobileConfig.valid && liveRuns.length === bySuite.size && liveRuns.every(r => r.stop === 'done');
+  const ok = !failed && !abortedHighRisk && mobileConfig.valid && liveRuns.length === bySuite.size && liveRuns.every(r => r.stop === 'done');
   return { ok, mode: 'live', status: ok ? 'passed' : 'failed', router, mobileConfig, missingDependencies: [], liveRuns };
 }
 
