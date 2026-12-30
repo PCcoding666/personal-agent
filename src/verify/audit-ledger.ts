@@ -24,12 +24,15 @@ const HOME_PATH_SRC = '(?<![A-Za-z0-9._-])\\/(?:Us' + 'ers|ho' + 'me)\\/' + PLAC
 const WIN_PATH_SRC = '[A-Za-z]:\\\\Us' + 'ers\\\\' + PLACEHOLDER_LOOKAHEAD + USER_SEG + '(?:\\\\[^\\s\'"`)\\]}，。；：]*)?';
 const TILDE_PATH_SRC = '~\\/My' + 'Project(?:\\/[^\\s\'"`)\\]}，。；：]*)?';
 
+const KV_KEY = '(?<![A-Za-z0-9])(?:\\\\?["\'])?[A-Za-z0-9_-]*(?:to' + 'ken|api[_-]?key|apikey|sec' + 'ret|pass' + 'word|cre' + 'dential|author' + 'ization)(?:\\\\?["\'])?\\s*[=:]\\s*';
+const KV_VAL = '(?:\\\\?"(?!\\[REDACTED\\]|<[^>\\s]+>|\\*{3,})[^"\\r\\n]+"|\\\\?\'(?!\\[REDACTED\\]|<[^>\\s]+>|\\*{3,})[^\'\\r\\n]+\'|(?!\\[REDACTED\\](?=$|[\\s,;)}\\]&])|<[^>\\s]+>(?=$|[\\s,;)}\\]&])|\\*{3,}(?=$|[\\s,;)}\\]&])|(?:null|true|false)(?=$|[\\s,;)}\\]&]))[^\\s\'"`,;)}\\]&，。；：]+)';
+
 const LEAK_RULES: Array<[string, RegExp, string]> = [
-  ['未脱敏授权令牌（Bearer）', new RegExp('\\bBea' + 'rer\\s+(?!\\[REDACTED\\](?=$|\\s)|<[^>\\s]+>(?=$|\\s))\\S+', 'iu'), '[REDACTED_BEARER]'],
+  ['未脱敏授权令牌（Bearer）', new RegExp('(?<![A-Za-z0-9])Bea' + 'rer(?:\\s+|[=:]\\s*)(?:["\'])?(?!\\[REDACTED\\](?=$|[\\s"\'])|<[^>\\s]+>(?=$|[\\s"\']))[^\\s\'"`)\\]}，。；：]+(?:["\'])?', 'iu'), '[REDACTED_BEARER]'],
   ['未脱敏 sk- 密钥', new RegExp('(?<![A-Za-z0-9])sk' + '-(?!\\[REDACTED\\]|<[^>\\s]+>)[^\\s\'"`)\\]}，。；：]+', 'u'), '[REDACTED_SECRET]'],
-  ['未脱敏 GitHub 凭据', new RegExp('(?<![A-Za-z0-9])(?:gh' + 'p|gh' + 'o|gh' + 'u|gh' + 's|gh' + 'r)_(?!\\[REDACTED\\]|<[^>\\s]+>)[^\\s\'"`)\\]}，。；：]+|(?<![A-Za-z0-9])github_p' + 'at_(?!\\[REDACTED\\]|<[^>\\s]+>)[^\\s\'"`)\\]}，。；：]+', 'u'), '[REDACTED_TOKEN]'],
-  ['未脱敏通用凭据键值', new RegExp('\\b(?:to' + 'ken|api[_-]?key|sec' + 'ret|pass' + 'word)\\s*[=:]\\s*(?!\\[REDACTED\\]|<[^>\\s]+>|\\*{3,})[^\\s\'"`)\\]}，。；：]+', 'iu'), '[REDACTED_CREDENTIAL]'],
-  ['未脱敏云厂商密钥', new RegExp('\\bAK' + 'IA[0-9A-Z]{16}\\b', 'u'), '[REDACTED_KEY]'],
+  ['未脱敏 GitHub/Slack 凭据', new RegExp('(?<![A-Za-z0-9])(?:(?:gh' + 'p|gh' + 'o|gh' + 'u|gh' + 's|gh' + 'r|github_p' + 'at)_|xox[baprs]-)(?!\\[REDACTED\\]|<[^>\\s]+>)[^\\s\'"`)\\]}，。；：]+', 'u'), '[REDACTED_TOKEN]'],
+  ['未脱敏通用凭据键值', new RegExp(`${KV_KEY}${KV_VAL}`, 'iu'), '[REDACTED_CREDENTIAL]'],
+  ['未脱敏云厂商密钥', new RegExp('(?<![A-Za-z0-9])AK' + 'IA[0-9A-Z]{16}(?![A-Za-z0-9])', 'u'), '[REDACTED_KEY]'],
   ['私钥内容', new RegExp('-----BEGIN (?:[A-Z0-9 ]+ )?PRI' + 'VATE KEY-----', 'u'), '[REDACTED_PRIVATE_KEY]'],
   ['本机绝对用户路径', new RegExp(`${HOME_PATH_SRC}|${WIN_PATH_SRC}|${TILDE_PATH_SRC}`, 'u'), '[REDACTED_PATH]'],
 ];

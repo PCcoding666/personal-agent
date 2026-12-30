@@ -432,6 +432,69 @@ test('auditDecisionLedger · 检出未脱敏 Bearer/sk-/ghp_/本机用户路径�
     assert.equal(rJson.stdout.includes(leak), false, `JSON echoed leak: ${leak}`);
     assert.equal(rMd.stdout.includes(leak), false, `Markdown echoed leak: ${leak}`);
   }
+
+  // 第 2 轮独立验收 P1-1 回归：下划线前缀键、带引号/JSON 凭据、URL 查询参数、下划线前缀 Bearer/sk-/ghp_（覆盖 TSV、缺失/合法文件名、gh stderr，且验证正常词/文件名不误报）
+  const randV = '9f4e2a7c8b1d6035e2a4c9f8107b3d6e';
+  for (const quotedOrUnderscore of [
+    `token="${randV}"`,
+    `token='${randV}'`,
+    `{"token":"${randV}"}`,
+    `{"access_token": "${randV}"}`,
+    `{"api_key":"${randV}"}`,
+    `{\\"token\\":\\"${randV}\\"}`,
+    `accessToken="${randV}"`,
+    `https://api.example.invalid/v1?access_token=${randV}&page=1`,
+    `foo_api_key=${randV}`,
+    `nightly_Bearer abcde`,
+    `foo_sk-${randV}`,
+    `foo_ghp_${randV}`,
+  ]) {
+    const pCase = join(dir, `r2-tsv-${Math.random().toString(36).slice(2, 8)}.tsv`);
+    writeFileSync(
+      pCase,
+      'timestamp\tstage\tdecision\trationale\tevidence\toutcome\n'
+        + `2026-12-30T01:00:00Z\tbatch-d\t记录失败\t检查回显\t${quotedOrUnderscore}\tfailed\n`,
+    );
+    for (const fmtFlag of ['--json', '--markdown', '']) {
+      const args = fmtFlag ? ['verify', 'audit-ledger', pCase, fmtFlag] : ['verify', 'audit-ledger', pCase];
+      const out = runPa(args);
+      assert.equal(out.status, 1, `expected exit 1 for ${quotedOrUnderscore} (${fmtFlag || 'text'})`);
+      assert.equal(out.stdout.includes(randV), false, `stdout echoed randV for ${quotedOrUnderscore}`);
+      assert.equal(out.stderr.includes(randV), false, `stderr echoed randV for ${quotedOrUnderscore}`);
+      assert.equal(out.stdout.includes('abcde'), false, `stdout echoed short bearer for ${quotedOrUnderscore}`);
+    }
+  }
+
+  // 下划线前缀凭据文件名：缺失与合法两种路径均绝不回显原值
+  const missingNightly = join(dir, `nightly_token=${randV}.tsv`);
+  const missingBearerFile = join(dir, `nightly_Bearer abcde.tsv`);
+  for (const p of [missingNightly, missingBearerFile]) {
+    for (const fmtFlag of ['--json', '--markdown', '']) {
+      const out = runPa(fmtFlag ? ['verify', 'audit-ledger', p, fmtFlag] : ['verify', 'audit-ledger', p]);
+      assert.equal(out.status, 1);
+      assert.equal(out.stdout.includes(randV), false);
+      assert.equal(out.stdout.includes('abcde'), false);
+    }
+  }
+  const validNightly = join(dir, `ok_nightly_token=${randV}.tsv`);
+  writeFileSync(
+    validNightly,
+    'timestamp\tstage\tdecision\trationale\tevidence\toutcome\n'
+      + '2026-12-30T01:00:00Z\tbatch-d\t正常步骤\t合法理由\tcommit:1234567\tdone\n',
+  );
+  const okNightlyJson = runPa(['verify', 'audit-ledger', validNightly, '--json']);
+  assert.equal(okNightlyJson.status, 0);
+  assert.equal(okNightlyJson.stdout.includes(randV), false);
+
+  // 正常无敏感词的文件名与英文词（tokenizer / author / monkey）不得误报
+  const cleanNormal = join(dir, 'overnight-decisions-20261230.tsv');
+  writeFileSync(
+    cleanNormal,
+    'timestamp\tstage\tdecision\trationale\tevidence\toutcome\n'
+      + '2026-12-30T01:00:00Z\tbatch-d\t检查 tokenizer=bpe 与 author=codex\tmonkey 测试通过且 tokenCount=12\tcommit:abcdef0\tdone\n',
+  );
+  const cleanOut = runPa(['verify', 'audit-ledger', cleanNormal, '--json']);
+  assert.equal(cleanOut.status, 0, cleanOut.stdout + cleanOut.stderr);
 });
 
 // =====================================================================
@@ -610,14 +673,23 @@ test('runTrustMetrics · gh 失败、GraphQL 报错与非法 CLI 参数严格 fa
   assert.equal(r3.prSizeStats, null);
   assert.match(r3.error ?? '', /JSON/);
 
-  // P1-1 回归：上游 gh stderr 含合成密钥或用户路径时必须脱敏零回显
+  // P1-1 回归：上游 gh stderr 含合成密钥、带引号/JSON 凭据、URL 查询参数或用户路径时必须脱敏零回显
   const upSecret = 'ghp_' + 'UpstreamLeakSecret1234567890';
-  const upErr = Object.assign(new Error('gh failed'), { stderr: `auth failed for Bearer ab123 ${upSecret} at /Users/张伟/cfg` });
-  const rUp = runTrustMetrics(REPO_ROOT, { repo: 'owner/repo', execGh: () => { throw upErr; } });
-  assert.equal(rUp.ok, false);
-  assert.equal(JSON.stringify(rUp).includes(upSecret), false);
-  assert.equal(JSON.stringify(rUp).includes('ab123'), false);
-  assert.equal(JSON.stringify(rUp).includes('张伟'), false);
+  const randGh = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';
+  for (const rawStderr of [
+    `auth failed for Bearer ab123 ${upSecret} at /Users/张伟/cfg`,
+    `request failed: token="${randGh}" {"access_token":"${randGh}"} https://api.example.invalid/?access_token=${randGh} nightly_Bearer zx987`,
+  ]) {
+    const upErr = Object.assign(new Error('gh failed'), { stderr: rawStderr });
+    const rUp = runTrustMetrics(REPO_ROOT, { repo: 'owner/repo', execGh: () => { throw upErr; } });
+    assert.equal(rUp.ok, false);
+    const serialized = JSON.stringify(rUp) + '\n' + formatTrustMetricsMarkdown(rUp);
+    assert.equal(serialized.includes(upSecret), false);
+    assert.equal(serialized.includes(randGh), false);
+    assert.equal(serialized.includes('ab123'), false);
+    assert.equal(serialized.includes('zx987'), false);
+    assert.equal(serialized.includes('张伟'), false);
+  }
 
   // P1-2 回归：files.totalCount 与实收条数不匹配、空节点、非法 mergedAt 必须 fail-closed（绝不出 READY 或假 0）
   const truncatedFiles = runTrustMetrics(REPO_ROOT, {
