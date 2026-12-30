@@ -491,6 +491,47 @@ function formatStateMachinesDoc(specs: readonly AnySpec[], machines: Exploration
   return out.join('\n');
 }
 
+export function buildEdgeCoveringTraces<S>(
+  spec: StateMachineSpec<S>,
+  opts: { maxStates?: number; maxDepth?: number } = {},
+): Array<{ edge: string; events: string[]; finalPhase: string }> {
+  const maxStates = opts.maxStates ?? DEFAULT_MAX_STATES;
+  const maxDepth = opts.maxDepth ?? DEFAULT_MAX_DEPTH;
+  const parents = new Map<string, { parent: string | null; event: string | null; depth: number }>();
+  const queue: Array<{ state: S; key: string; depth: number }> = [];
+  const edgeTraces = new Map<string, { edge: string; events: string[]; finalPhase: string }>();
+  const traceOf = (key: string): string[] => {
+    const rev: string[] = [];
+    for (let cur: string | null = key; cur !== null;) {
+      const meta = parents.get(cur);
+      if (!meta || meta.event === null) break;
+      rev.push(meta.event);
+      cur = meta.parent;
+    }
+    return rev.reverse();
+  };
+  const initKey = spec.encode(spec.initial);
+  parents.set(initKey, { parent: null, event: null, depth: 0 });
+  queue.push({ state: spec.initial, key: initKey, depth: 0 });
+  for (let head = 0; head < queue.length; head++) {
+    const cur = queue[head];
+    const fromPhase = spec.phaseOf(cur.state);
+    for (const tr of spec.transitions(cur.state)) {
+      const toPhase = spec.phaseOf(tr.next);
+      const edge = `${fromPhase} --${tr.event}--> ${toPhase}`;
+      if (!edgeTraces.has(edge)) {
+        edgeTraces.set(edge, { edge, events: [...traceOf(cur.key), tr.event], finalPhase: toPhase });
+      }
+      const nextKey = spec.encode(tr.next);
+      if (!parents.has(nextKey) && parents.size < maxStates && cur.depth + 1 <= maxDepth) {
+        parents.set(nextKey, { parent: cur.key, event: tr.event, depth: cur.depth + 1 });
+        queue.push({ state: tr.next, key: nextKey, depth: cur.depth + 1 });
+      }
+    }
+  }
+  return [...edgeTraces.values()].sort((a, b) => a.edge.localeCompare(b.edge));
+}
+
 export function renderStateMachinesDoc(specs: readonly AnySpec[] = ALL_STATE_MACHINES): string {
   const { machines, mutations } = runMachineBundle(specs);
   return formatStateMachinesDoc(specs, machines, mutations);

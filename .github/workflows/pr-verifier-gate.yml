@@ -1,0 +1,87 @@
+name: PR Verifier Gate
+
+# 独立非作者验收签章服务端状态门禁：
+# 在 pull_request_target 与 issue_comment 上仅检出默认分支代码（绝不执行不受信任 PR 分支代码），
+# 调用 pa verify pr-gate --only-verifier 将 verifier-gate 状态直接打到 PR 当前 headRefOid 上。
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+  issue_comment:
+    types: [created, edited, deleted]
+
+permissions:
+  contents: read
+  pull-requests: read
+  statuses: write
+
+concurrency:
+  group: verifier-gate-${{ github.event.pull_request.number || github.event.issue.number }}
+  cancel-in-progress: true
+
+jobs:
+  verifier-gate:
+    if: github.event_name == 'pull_request_target' || github.event.issue.pull_request != null
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check out default branch only
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Evaluate non-author verifier marker and post commit status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+        run: |
+          set -euo pipefail
+          if ! [[ "${PR_NUMBER}" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid PR number"
+            exit 1
+          fi
+          pr_info="$(gh pr view "${PR_NUMBER}" --repo "${REPO}" --json state,headRefOid)"
+          pr_state="$(node -e 'const d = JSON.parse(process.argv[1]); process.stdout.write(String(d.state || ""));' "${pr_info}")"
+          pr_head="$(node -e 'const d = JSON.parse(process.argv[1]); process.stdout.write(String(d.headRefOid || ""));' "${pr_info}")"
+          if [ "${pr_state}" != "OPEN" ]; then
+            echo "PR #${PR_NUMBER} is ${pr_state}; skipping verifier-gate status."
+            exit 0
+          fi
+          if ! [[ "${pr_head}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid headRefOid for PR #${PR_NUMBER}"
+            exit 1
+          fi
+          gate_out="$(node --no-warnings src/main.ts verify pr-gate --pr "${PR_NUMBER}" --repo "${REPO}" --only-verifier --json || true)"
+          status_json="$(node -e '
+            const fallbackSha = process.argv[1];
+            let parsed;
+            try { parsed = JSON.parse(process.argv[2]); } catch { parsed = { ok: false, details: ["verifier-gate JSON parse failed"] }; }
+            const ok = parsed && parsed.ok === true;
+            const sha = typeof parsed?.remote?.headSha === "string" && /^[0-9a-f]{40}$/i.test(parsed.remote.headSha) ? parsed.remote.headSha : fallbackSha;
+            const raw = ok
+              ? `PASS (${parsed.remote.verifierAgent || "verifier"}: ${parsed.remote.verifierVerdict || "PASS"})`
+              : String((parsed?.details && parsed.details[0]) || "Missing valid non-author verifier sign-off");
+            const desc = raw.replace(/\s+/g, " ").trim().slice(0, 140);
+            process.stdout.write(JSON.stringify({ sha, state: ok ? "success" : "failure", desc }));
+          ' "${pr_head}" "${gate_out}")"
+          target_sha="$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).sha)' "${status_json}")"
+          state="$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).state)' "${status_json}")"
+          desc="$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).desc)' "${status_json}")"
+          if [ "${target_sha}" != "${pr_head}" ]; then
+            echo "::warning::PR HEAD moved (${pr_head} -> ${target_sha}); posting failure pending rerun"
+            state="pending"
+            desc="PR HEAD updated during evaluation; rerun pending"
+          fi
+          gh api "repos/${REPO}/statuses/${pr_head}" \
+            -f state="${state}" \
+            -f context="verifier-gate" \
+            -f description="${desc}" >/dev/null
+          echo "Posted verifier-gate=${state} on ${pr_head}: ${desc}"

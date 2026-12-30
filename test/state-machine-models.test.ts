@@ -291,6 +291,7 @@ test('独立验收回归 4（anti-rot CI 必检 state-machines）：删掉 ci.ym
   writeFileSync(join(dir, 'test', 't.test.ts'), 'guards state-machines pr-gate smoke html-check visual live-gate anti-rot trust-metrics audit-ledger\n');
   const fullCi = readFileSync(join(REPO_ROOT, '.github', 'workflows', 'ci.yml'), 'utf8');
   writeFileSync(join(dir, '.github', 'workflows', 'ci.yml'), fullCi);
+  writeFileSync(join(dir, '.github', 'workflows', 'pr-verifier-gate.yml'), readFileSync(join(REPO_ROOT, '.github', 'workflows', 'pr-verifier-gate.yml'), 'utf8'));
   assert.equal(runAntiRot(dir).status, 'clean', '完整 ci.yml 应通过 anti-rot');
 
   const ciWithoutSm = fullCi.replace(/\n\s*- name: Verify concurrent state-machine models & Mermaid docs\n\s*run: npm run verify:state-machines\n/, '\n');

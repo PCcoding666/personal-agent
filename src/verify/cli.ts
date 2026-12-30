@@ -2,8 +2,9 @@ import { execFileSync, execSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import type { AppConfig } from '../core/config.ts';
 import {
-  checkFixRegressionTestGuard, checkNoHardcodedAppPlaybook, checkNoSilentCatch,
-  checkPrReportGate, checkPrSizeGuard, checkRemotePrGate, runAllGuards,
+  checkFixRegressionTestGuard, checkNoHardcodedAppPlaybook, checkNoNewAnyEscape, checkNoSilentCatch,
+  checkPrBodyContractGuard, checkPrReportGate, checkPrSizeGuard, checkRemotePrGate,
+  checkSilentCatchCeiling, runAllGuards,
 } from './guards.ts';
 import { runSmoke } from './smoke.ts';
 import { runAntiRot } from './anti-rot.ts';
@@ -38,7 +39,7 @@ export async function verifyCommand(args: string[], config: AppConfig, root = pr
     console.log(`用法：
   pa verify guards [--json]                                  运行架构分层、清洁脱敏与 feature-map 静态护栏
   pa verify state-machines [--write-docs] [--json]           穷举校验三大高危并发状态机、反例变异自证与状态图零漂移
-  pa verify pr-gate [--base origin/main] [--head HEAD] [--pr <number>] [--repo <owner/name>] [--remote-only] [--require-verifier|--no-require-verifier] [--json]  校验 PR 视觉报告、体积与静态契约及远端审查/CI/验收签章门禁
+  pa verify pr-gate [--base origin/main] [--head HEAD] [--pr <number>] [--repo <owner/name>] [--remote-only|--only-verifier] [--require-verifier|--no-require-verifier] [--json]  校验 PR 视觉报告、体积与静态契约及远端审查/CI/验收签章门禁
   pa verify smoke [--dry-run] [--cases OL-01,RM-02] [--model ...] [--name ...]  执行只读冒烟并复核结果，--dry-run 仅预检
   pa verify visual [--before <dir>] [--after <dir>] [--out <htmlPath>] [--title <标题>]  运行真实无头 Chrome 前后对比视觉回归
   pa verify html-check <htmlPath>                            使用无头 Chrome 检查归档 HTML 是否零破图、零报错
@@ -85,11 +86,17 @@ export async function verifyCommand(args: string[], config: AppConfig, root = pr
     const headRef = flagValue(rest, '--head') ?? 'HEAD';
     const hasPrFlag = hasFlag(rest, '--pr');
     const rawPr = flagValue(rest, '--pr');
-    const remoteOnly = rest.includes('--remote-only');
+    const onlyVerifier = rest.includes('--only-verifier');
+    const remoteOnly = rest.includes('--remote-only') || onlyVerifier;
     const wantReq = rest.includes('--require-verifier');
     const wantNoReq = rest.includes('--no-require-verifier');
     if (wantReq && wantNoReq) {
       const errRes = { name: 'pr-gate', ok: false, details: ['不能同时传入 --require-verifier 与 --no-require-verifier'] };
+      if (asJson) console.log(JSON.stringify(errRes, null, 2)); else console.log(`✖ [pr-gate] ${errRes.details[0]}`);
+      process.exitCode = 1; return;
+    }
+    if (onlyVerifier && wantNoReq) {
+      const errRes = { name: 'pr-gate', ok: false, details: ['--only-verifier 不能与 --no-require-verifier 同时使用'] };
       if (asJson) console.log(JSON.stringify(errRes, null, 2)); else console.log(`✖ [pr-gate] ${errRes.details[0]}`);
       process.exitCode = 1; return;
     }
@@ -98,8 +105,10 @@ export async function verifyCommand(args: string[], config: AppConfig, root = pr
       const size = checkPrSizeGuard(root, { baseRef, headRef: explicitHead, labels: extra.labels });
       const checks = [
         checkPrReportGate(root, { baseRef, headRef: explicitHead }), size,
-        checkNoSilentCatch(root, { baseRef, headRef }), checkNoHardcodedAppPlaybook(root),
+        checkNoSilentCatch(root, { baseRef, headRef }), checkSilentCatchCeiling(root),
+        checkNoNewAnyEscape(root, { baseRef, headRef: explicitHead }), checkNoHardcodedAppPlaybook(root),
         checkFixRegressionTestGuard(root, { baseRef, headRef: explicitHead, prTitle: extra.prTitle }),
+        checkPrBodyContractGuard(),
       ];
       const failed = checks.flatMap(c => (c.ok ? [] : c.details));
       const tierDetail = size.ok || size.changedFiles.length > 0 ? classifyPrTier(size.changedFiles, size.prodChangedLines, size.prodModules) : null;
@@ -107,7 +116,7 @@ export async function verifyCommand(args: string[], config: AppConfig, root = pr
     };
     if (!hasPrFlag) {
       if (remoteOnly || wantReq) {
-        const errRes = { name: 'pr-gate', ok: false, details: [`${remoteOnly ? '--remote-only' : '--require-verifier'} 必须配合 --pr <number> 使用`] };
+        const errRes = { name: 'pr-gate', ok: false, details: [`${onlyVerifier ? '--only-verifier' : remoteOnly ? '--remote-only' : '--require-verifier'} 必须配合 --pr <number> 使用`] };
         if (asJson) console.log(JSON.stringify(errRes, null, 2)); else console.log(`✖ [${errRes.name}] ${errRes.details.join('；')}`);
         process.exitCode = 1; return;
       }
@@ -143,7 +152,7 @@ export async function verifyCommand(args: string[], config: AppConfig, root = pr
               verifyPassed: false,
               verifierVerdict: null, verifierAgent: null, verifierCommentUrl: null, labels: [] as string[], prTitle: null,
             }
-          : checkRemotePrGate(root, { pr: prNum, repo: flagValue(rest, '--repo'), expectedHeadSha: localHeadSha, requireVerifier: !wantNoReq }))
+          : checkRemotePrGate(root, { pr: prNum, repo: flagValue(rest, '--repo'), expectedHeadSha: localHeadSha, requireVerifier: !wantNoReq, onlyVerifier }))
       : {
           name: 'pr-remote-gate',
           ok: false,

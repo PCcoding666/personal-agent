@@ -5,8 +5,8 @@ import { dirname, join, normalize, relative, resolve } from 'node:path';
 import { DEFAULT_CONFIG } from '../core/config.ts';
 import { VALID_WRITE_ACTIONS } from '../mobile/runtime.ts';
 import {
-  checkFixRegressionTestGuard, checkNoHardcodedAppPlaybook, checkNoSilentCatch,
-  checkPrSizeGuard, evaluateVerifierComments, validatePrBodyContract,
+  checkFixRegressionTestGuard, checkNoHardcodedAppPlaybook, checkNoNewAnyEscape, checkNoSilentCatch,
+  checkPrSizeGuard, checkSilentCatchCeiling, evaluateVerifierComments, validatePrBodyContract,
   type VerifierCommentNode, type VerifierVerdict,
 } from './pr-guards.ts';
 export * from './pr-guards.ts';
@@ -573,6 +573,35 @@ export function checkFeatureMap(root: string): GuardCheckResult {
     }
   }
 
+  const contractsPath = join(root, 'docs', 'verification-contracts.json');
+  if (!existsSync(contractsPath)) {
+    details.push('缺少 docs/verification-contracts.json');
+  } else {
+    try {
+      const contracts = JSON.parse(readFileSync(contractsPath, 'utf8')) as unknown;
+      if (!Array.isArray(contracts) || !contracts.length) {
+        details.push('docs/verification-contracts.json 必须为非空数组');
+      } else {
+        const coveredPaths = new Set<string>();
+        for (const c of contracts) {
+          if (c && typeof c === 'object' && Array.isArray((c as { paths?: unknown }).paths)) {
+            for (const p of (c as { paths: unknown[] }).paths) {
+              if (typeof p === 'string' && p.trim()) coveredPaths.add(toPosix(p.trim()));
+            }
+          }
+        }
+        for (const f of parsed.features) {
+          const entries = (f.entryFiles ?? []).map(toPosix);
+          if (entries.some(p => /^src\/.*\.ts$/.test(p)) && !entries.some(p => coveredPaths.has(p))) {
+            details.push(`[${f.id}] 含 src/*.ts 入口但未在 docs/verification-contracts.json 登记任何视觉回归断言契约路径`);
+          }
+        }
+      }
+    } catch (e) {
+      details.push(`docs/verification-contracts.json 解析失败：${(e as Error).message}`);
+    }
+  }
+
   return {
     name: 'feature-map',
     ok: details.length === 0,
@@ -687,6 +716,7 @@ export interface RemotePrGateOptions {
   expectedHeadSha?: string;
   requireVerifier?: boolean;
   requireDistinctAuthor?: boolean;
+  onlyVerifier?: boolean;
   execGh?: (args: string[]) => string;
 }
 
@@ -762,7 +792,8 @@ export function resolveGitHubRepo(root: string, explicitRepo?: string): { owner:
 
 /** 远端 PR 门禁（fail-closed）：锁定单次提交 SHA，全量分页核验未解决审查线程为 0 且最新提交 CI verify 全通过。 */
 export function checkRemotePrGate(root: string, opts: RemotePrGateOptions): RemotePrGateResult {
-  const requireVerifier = opts.requireVerifier ?? true;
+  const onlyVerifier = opts.onlyVerifier === true;
+  const requireVerifier = onlyVerifier || (opts.requireVerifier ?? true);
   const fail = (msg: string, extra: Partial<RemotePrGateResult> = {}): RemotePrGateResult => ({
     name: 'pr-remote-gate',
     ok: false,
@@ -1023,33 +1054,33 @@ export function checkRemotePrGate(root: string, opts: RemotePrGateOptions): Remo
   if (opts.expectedHeadSha && lockedSha !== opts.expectedHeadSha) {
     problems.push(`本地校验提交（${opts.expectedHeadSha.slice(0, 7)}）与远端 PR #${opts.pr} HEAD（${shortSha}）不一致；请同步提交或使用 --remote-only 仅校验远端 PR`);
   }
-  if (unresolved > 0) {
-    problems.push(`PR #${opts.pr} 仍有 ${unresolved} 条未解决审查评论线程（要求为 0）`);
-  }
-
   const verifyEntries = allContexts.filter(isVerifyContext);
-
-  let verifyPassed = false;
-  if (verifyEntries.length === 0) {
-    problems.push(`PR #${opts.pr} 最新提交（${shortSha}）未找到 CI verify 检查`);
-  } else {
-    const failed = verifyEntries.filter(c => {
-      if (c.__typename === 'StatusContext' || ('context' in c && !('status' in c))) {
-        return c.state !== 'SUCCESS';
-      }
-      return !(c.status === 'COMPLETED' && c.conclusion === 'SUCCESS');
-    });
-    if (failed.length === 0) {
-      verifyPassed = true;
-    } else {
+  let verifyPassed = verifyEntries.length > 0 && verifyEntries.every(c => {
+    if (c.__typename === 'StatusContext' || ('context' in c && !('status' in c))) {
+      return c.state === 'SUCCESS';
+    }
+    return c.status === 'COMPLETED' && c.conclusion === 'SUCCESS';
+  });
+  if (!onlyVerifier) {
+    if (unresolved > 0) {
+      problems.push(`PR #${opts.pr} 仍有 ${unresolved} 条未解决审查评论线程（要求为 0）`);
+    }
+    if (verifyEntries.length === 0) {
+      problems.push(`PR #${opts.pr} 最新提交（${shortSha}）未找到 CI verify 检查`);
+    } else if (!verifyPassed) {
+      const failed = verifyEntries.filter(c => {
+        if (c.__typename === 'StatusContext' || ('context' in c && !('status' in c))) {
+          return c.state !== 'SUCCESS';
+        }
+        return !(c.status === 'COMPLETED' && c.conclusion === 'SUCCESS');
+      });
       const states = failed.map(c =>
         'state' in c ? `state=${String(c.state)}` : `status=${String(c.status)},conclusion=${String(c.conclusion ?? 'null')}`,
       ).join('；');
       problems.push(`PR #${opts.pr} 最新提交（${shortSha}）CI verify 未通过（${states}）`);
     }
+    problems.push(...validatePrBodyContract(prBody));
   }
-
-  problems.push(...validatePrBodyContract(prBody));
   const verifier = evaluateVerifierComments(allComments, lockedSha, {
     prAuthor,
     requireDistinctAuthor: opts.requireDistinctAuthor,
@@ -1065,7 +1096,9 @@ export function checkRemotePrGate(root: string, opts: RemotePrGateOptions): Remo
     ok: problems.length === 0,
     details: problems.length
       ? problems
-      : [`PR #${opts.pr} 远端门禁通过：未解决审查线程 0，最新提交（${shortSha}）CI verify 已通过${requireVerifier ? `，独立验收官（${verifier.agent}）签章 ${verifier.verdict}` : '（已显式跳过独立验收签章校验）'}`],
+      : [onlyVerifier
+          ? `PR #${opts.pr} 独立验收签章通过：HEAD（${shortSha}），独立验收官（${verifier.agent}）签章 ${verifier.verdict}`
+          : `PR #${opts.pr} 远端门禁通过：未解决审查线程 0，最新提交（${shortSha}）CI verify 已通过${requireVerifier ? `，独立验收官（${verifier.agent}）签章 ${verifier.verdict}` : '（已显式跳过独立验收签章校验）'}`],
     pr: opts.pr,
     unresolvedReviewThreads: unresolved,
     headSha: lockedSha,
@@ -1163,8 +1196,8 @@ export function scanRegexEnd(code: string, start: number): number {
   return -1;
 }
 
-/** 去除注释与字符串/模板字面量/正则字面量，仅保留代码骨架（避免护栏测试夹具里的字符串误伤自身）。 */
-function stripCode(code: string): string {
+/** 去除注释与字符串/模板字面量/正则字面量，仅保留代码骨架；preserveLines=true 时保留换行与列偏移。 */
+function stripCodeInternal(code: string, preserveLines: boolean): string {
   let out = '';
   let i = 0;
   const n = code.length;
@@ -1183,6 +1216,12 @@ function stripCode(code: string): string {
     if ((prevSig === '+' || prevSig === '-') && /(?:\+\+|--)\s*$/.test(out)) return false; // 后缀 ++/-- 之后是除号
     return true;
   };
+  const maskSpan = (from: number, to: number): string => {
+    if (!preserveLines) return ' ';
+    let s = '';
+    for (let k = from; k < to; k++) s += code[k] === '\n' ? '\n' : ' ';
+    return s;
+  };
   const pushCode = (ch: string): void => {
     out += ch;
     if (/\s/.test(ch)) return;
@@ -1197,31 +1236,41 @@ function stripCode(code: string): string {
     afterDot = ch === '.';
   };
   // 字符串/正则字面量本身是一个“值”，其后若出现 '/' 应视为除号。
-  const endValue = (): void => { out += ' '; prevSig = ')'; prevWord = ''; identIsProperty = false; afterDot = false; };
+  const endValue = (from: number, to: number): void => { out += maskSpan(from, to); prevSig = ')'; prevWord = ''; identIsProperty = false; afterDot = false; };
   while (i < n) {
     const c = code[i];
     const next = code[i + 1];
-    if (c === '/' && next === '/') { while (i < n && code[i] !== '\n') i++; out += ' '; continue; }
-    if (c === '/' && next === '*') { i += 2; while (i < n && !(code[i] === '*' && code[i + 1] === '/')) i++; i += 2; out += ' '; continue; }
+    if (c === '/' && next === '/') { const start = i; while (i < n && code[i] !== '\n') i++; out += maskSpan(start, i); continue; }
+    if (c === '/' && next === '*') { const start = i; i += 2; while (i < n && !(code[i] === '*' && code[i + 1] === '/')) i++; i = Math.min(n, i + 2); out += maskSpan(start, i); continue; }
     if (c === "'" || c === '"' || c === '`') {
+      const start = i;
       const quote = c; i++;
       while (i < n) {
         if (code[i] === '\\') { i += 2; continue; }
         if (code[i] === quote) { i++; break; }
         i++;
       }
-      endValue();
+      endValue(start, Math.min(n, i));
       continue;
     }
     if (c === '/' && regexAllowed()) {
       const end = scanRegexEnd(code, i);
-      if (end > i) { i = end; endValue(); continue; }
+      if (end > i) { const start = i; i = end; endValue(start, i); continue; }
       // 未找到合法收尾（如遇换行）→ 回落按除号处理，避免误吞后续代码。
     }
     pushCode(c);
     i++;
   }
   return out;
+}
+
+function stripCode(code: string): string {
+  return stripCodeInternal(code, false);
+}
+
+/** 去除注释、字符串、模板与正则字面量但严格保留原始换行与列号，供源码级静态扫描准确定位行号。 */
+export function stripCodePreserveLines(code: string): string {
+  return stripCodeInternal(code, true);
 }
 
 /** 通用配平括号提取：openIdx 指向 open，返回到配对 close 之间的内容（不含 close）。 */
@@ -1311,6 +1360,8 @@ export function runAllGuards(root: string): { ok: boolean; checks: GuardCheckRes
     checkFts5Launcher(root),
     checkTestsWeixinIsolation(root),
     checkNoSilentCatch(root),
+    checkSilentCatchCeiling(root),
+    checkNoNewAnyEscape(root),
     checkNoHardcodedAppPlaybook(root),
   ];
   return { ok: checks.every(c => c.ok), checks };
