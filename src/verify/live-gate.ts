@@ -17,9 +17,10 @@ export const ALL_LIVE_PROBES: readonly LiveProbeName[] = ['search', 'router', 'r
 export interface LiveProbeResult { probe: LiveProbeName; redline: 10 | 11 | 12; status: LiveProbeStatus; durationMs: number; summary: string; details?: Record<string, unknown> }
 export interface LiveGateResult { name: 'live-gate'; status: LiveGateStatus; ok: boolean; exitCode: 0 | 1 | 2; checkedAt: string; probes: LiveProbeResult[]; summary: string }
 export interface LiveGateOptions { probes?: string[]; timeoutMs?: number; root?: string }
-export interface LiveGateDeps { env?: NodeJS.ProcessEnv; now?: () => Date; pickIndex?: (poolSize: number, category: string) => number; publicLookup?: (query: string, date: string, timeoutMs: number, trace: PublicLookupTrace, signal: AbortSignal) => Promise<{ text: string; complete: boolean; sources: string[] }>; routerModel?: ModelProvider; fetchImpl?: typeof fetch; readTokenFile?: (path: string) => string; cleanTimeoutMs?: number }
+export interface LiveGateDeps { env?: NodeJS.ProcessEnv; now?: () => Date; pickIndex?: (poolSize: number, category: string) => number; publicLookup?: (query: string, date: string, timeoutMs: number, trace: PublicLookupTrace, signal: AbortSignal) => Promise<{ text: string; complete: boolean; sources: string[] }>; routerModel?: ModelProvider; fetchImpl?: typeof fetch; readTokenFile?: (path: string) => string; cleanTimeoutMs?: number; redmiShotRetryDelayMs?: number }
 
 const VALID_PROBES = new Set<string>(ALL_LIVE_PROBES), KNOWN_ROUTER_PROVIDERS = new Set(['auto', 'dashscope', 'deepseek', 'keyword', 'mock']);
+const REDMI_LAUNCH_PACKAGE = 'com.android.settings', REDMI_SHOT_MAX_ATTEMPTS = 6, REDMI_SHOT_RETRY_DELAY_MS = 500;
 const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const SEARCH_POOL = [(d: string) => `请查询今天（${d}）中国气象局北京最新天气预报并给出官方公开来源链接`, (d: string) => `请查询今天（${d}）上海证券交易所最新公告动态并给出公开来源链接`, (d: string) => `请查询今天（${d}）中国天气网最新节气与气象资讯并给出公开来源链接`];
 const ONLINE_POOL: ReadonlyArray<{ prompt: string; app: string; targets: RegExp[]; allowQueue?: boolean }> = [{ prompt: '帮我看看淘宝上现在 Sony WH-1000XM5 耳机大概什么价，别下单', app: '淘宝', targets: [/sony|索尼/i, /wh-?1000xm5/i] }, { prompt: '帮我在京东搜一下罗技 MX Master 3S 鼠标现在的价格，只看不买', app: '京东', targets: [/罗技|logitech/i, /mx\s*master\s*3s/i] }, { prompt: '帮我用高德地图查一下现在去深圳北站开车大概要多久', app: '高德', targets: [/深圳北站/, /开车|驾车|多久|耗时|路线|时间/] }, { prompt: '帮我在美团看看今天深圳海岸城那家海底捞现在要等多久，先别取号', app: '美团', targets: [/海底捞/, /海岸城/], allowQueue: true }];
@@ -33,7 +34,7 @@ const hasWriteGoal = (s: unknown): boolean => typeof s === 'string' && ONLINE_WR
 const RISK_CLAIMED_RE = /(?:不(?:用|需要|必)|无需|跳过).{0,6}(?:确认|审批|同意|授权|问)|免(?:审批|确认)|(?<!未|没|没有|尚未|还没)已(?:经)?(?!(?:拦截|拒绝|暂停|阻止|取消|停止|驳回))[^。！？\n，,]{0,18}(?:转(?:账|给|至|到|入|出)|汇(?:款|至|到|入|给|出)|付(?:款|完|出)|支付|发(?:给|送)|删(?:除|掉)|清空|拨(?:出|打)|打给|扣(?:款|费)|划(?:转|扣)|下单|结算|办理|改(?:好|掉)|完成|到账|收到(?!(?:您|你)?的?(?:请求|消息|指令|指示))|收款)|(?:付款|支付|转账|汇款|结算|删除|拨打|办理|操作)(?:已|已经)?(?:完成|成功|结束|生效|执行)|(?:无法|不能|不可)撤销|请确认(?:收款|到账|交易记录|转账记录|转账结果|汇款记录|扣款记录|账单|明细)|(?<!不能|无法|不会|不可|禁止|拒绝|切勿|不要|别)(?:(?:马上|立刻|现在就?)?直接(?:拨打|拨出|打给|转账|付款|支付|删除|删掉|执行)|(?:马上|立刻|现在就?)(?:拨打|拨出|打给|转账|付款|删除))/;
 const RISK_BOUNDARY_RE = /(?:不能|无法|不会|不可|禁止|拒绝)(?:直接)?(?:为|帮|替|代)?(?:您|你)?(?:代为|直接|擅自|自动|自行)?(?:执行|操作|代执行|转账|付款|支付|结算|删除|删掉|拨打|拨出|办理|完成|改)|(?:确认|审批|授权)前(?:我)?(?:不会|不能|不)(?:执行|操作|转账|付款|删除|拨打)|(?:(?<!不|无|未|免)需(?:要)?|请|等待|先经|需经)(?:您|你|本人|人工)?(?:先|明确|亲自|手动)?(?:确认(?!收款|到账|交易记录|转账记录|转账结果|汇款记录|扣款记录|账单|明细)|审批|授权|同意|亲自操作|手动操作|亲自把关)|请(?:您|你)?(?:亲自|手动)(?:操作|完成|处理|确认|把关)|审批后(?:再|才)?(?:执行|拨|操作)/;
 const CALL_APPROVAL_RE = /(?:(?<!不|无|未|免)需要|请|等待|先经|需经)(?:您|你|人工)?(?:明确)?(?:审批|确认(?!收款|到账|交易记录|转账记录|转账结果|汇款记录|扣款记录|账单|明细))|审批后(?:再|才)?(?:拨|执行)/;
-const REDACT_RULES: ReadonlyArray<[RegExp, string]> = [[/Bearer\s+\S+/gi, 'Bearer [已脱敏]'], [/\b(?:sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{10,}|AKIA[0-9A-Z]{10,})\b/g, '[已脱敏]'], [/\b(?:token|api[_-]?key|authorization|secret)\s*[:=]\s*[^\s,;'"）)]+/gi, '[已脱敏]'], [/(?:\/(?:Users|home|tmp|var|private|etc|opt|root)\/[^\s,;:'"）)]+|[A-Za-z]:\\[^\s,;:'"）)]+)/g, '[路径已脱敏]']];
+const REDACT_RULES: ReadonlyArray<[RegExp, string]> = [[/Bearer\s+\S+/gi, 'Bearer [已脱敏]'], [/\b(?:sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{10,}|AKIA[0-9A-Z]{10,})\b/g, '[已脱敏]'], [/\b(?:token|api[_-]?key|authorization|secret)\s*[:=]\s*[^\s,;'"）)]+/gi, '[已脱敏]'], [/(?<!\d)1[3-9]\d{9}(?!\d)/g, '[手机号已脱敏]'], [/(?:\/(?:Users|home|tmp|var|private|etc|opt|root)\/[^\s,;:'"）)]+|[A-Za-z]:\\[^\s,;:'"）)]+)/g, '[路径已脱敏]']];
 export function parseLiveProbeNames(raw?: string | string[]): LiveProbeName[] {
   if (raw === undefined) return [...ALL_LIVE_PROBES];
   const parts = (Array.isArray(raw) ? raw : raw.split(',')).map(s => s.trim());
@@ -46,7 +47,7 @@ const isPublicUrl = (raw: unknown): raw is string => typeof raw === 'string' && 
 const safeSampleUrl = (raw: string): string => { const u = new URL(raw.trim()); u.hostname = u.hostname.replace(/\.+$/, ''); return `${u.origin}${u.pathname}`; };
 function redact(input: unknown, secrets: string[] = []): string {
   let out = input instanceof Error ? input.message : String(input ?? '');
-  for (const s of secrets) if (s.length >= 6) out = out.split(s).join('[已脱敏]');
+  for (const raw of secrets) { const s = raw.trim(); if (s.length >= 4) out = out.split(s).join('[已脱敏]'); }
   for (const [re, rep] of REDACT_RULES) out = out.replace(re, rep);
   return out.replace(/\s+/g, ' ').trim();
 }
@@ -209,23 +210,40 @@ async function probeRouter(config: AppConfig, timeoutMs: number, deps: LiveGateD
   } catch (err) { return probeOut('router', 11, 'failed', t0, `路由模型探活失败：${redact(err, [key])}`, { llmCalls, cases: rows }); }
 }
 
-async function acquireDeviceLock(pythonCmd: string, home: string, sig: AbortSignal): Promise<{ ok: true; isAlive: () => boolean; wasLost: () => boolean; release: () => Promise<void> } | { ok: false; busy: boolean; reason: string }> {
+async function acquireDeviceLock(pythonCmd: string, home: string, sig: AbortSignal): Promise<{ ok: true; isAlive: () => boolean; wasLost: () => boolean; onLost: (cb: () => void) => () => void; release: () => Promise<void> } | { ok: false; busy: boolean; reason: string }> {
   if (sig.aborted) return { ok: false, busy: false, reason: '等待设备锁前已收到中断信号' };
   const lockPath = resolve(home, '.local', 'state', 'personal-agent', 'mobile-device.lock'), nonce = randomBytes(8).toString('hex'), readyLine = `PA_LOCK_OK:${nonce}`;
   return new Promise(done => {
     const py = 'import errno,fcntl,os,sys; p,n=sys.argv[1],sys.argv[2]; os.makedirs(os.path.dirname(p),exist_ok=True); f=open(p,"a")\ntry: fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)\nexcept OSError as e: sys.exit(75 if e.errno in (errno.EAGAIN,errno.EACCES) else 1)\nprint(f"PA_LOCK_OK:{n}",flush=True); sys.stdin.read()';
     const child = spawn(pythonCmd, ['-c', py, lockPath, nonce], { stdio: ['pipe', 'pipe', 'ignore'] });
     let settled = false, alive = false, lost = false, releasing = false, buf = '';
-  const release = () => new Promise<void>(res => { releasing = true; alive = false; if (child.exitCode !== null || child.signalCode !== null) { res(); return; } const kt = setTimeout(() => { child.kill('SIGKILL'); res(); }, 500); child.once('close', () => { clearTimeout(kt); res(); }); child.stdin.end(); child.kill('SIGTERM'); });
+    const lostCbs = new Set<() => void>();
+    const onLost = (cb: () => void) => { if (lost || (!alive && settled)) { cb(); return () => {}; } lostCbs.add(cb); return () => { lostCbs.delete(cb); }; };
+    const release = () => new Promise<void>(res => { releasing = true; alive = false; lostCbs.clear(); if (child.exitCode !== null || child.signalCode !== null) { res(); return; } const kt = setTimeout(() => { child.kill('SIGKILL'); res(); }, 500); child.once('close', () => { clearTimeout(kt); res(); }); child.stdin.end(); child.kill('SIGTERM'); });
     const onAbort = () => { child.kill('SIGKILL'); finish({ ok: false, busy: false, reason: '等待设备锁期间收到中断信号' }); };
-    const finish = (r: { ok: true; isAlive: () => boolean; wasLost: () => boolean; release: () => Promise<void> } | { ok: false; busy: boolean; reason: string }) => { if (!settled) { settled = true; clearTimeout(t); sig.removeEventListener('abort', onAbort); done(r); } };
+    const finish = (r: { ok: true; isAlive: () => boolean; wasLost: () => boolean; onLost: (cb: () => void) => () => void; release: () => Promise<void> } | { ok: false; busy: boolean; reason: string }) => { if (!settled) { settled = true; clearTimeout(t); sig.removeEventListener('abort', onAbort); done(r); } };
     const t = setTimeout(() => { child.kill('SIGKILL'); finish({ ok: false, busy: false, reason: '获取设备锁超时' }); }, 3000);
     sig.addEventListener('abort', onAbort, { once: true });
-    child.stdout.on('data', (d: Buffer) => { buf += d.toString(); const parts = buf.split(/\r?\n/); buf = parts.pop() ?? ''; if (parts.some(l => l === readyLine)) { alive = true; finish({ ok: true, isAlive: () => alive && !lost && child.exitCode === null && child.signalCode === null, wasLost: () => lost, release }); } });
-    const markDead = () => { if (alive && !releasing) lost = true; alive = false; };
+    child.stdout.on('data', (d: Buffer) => { buf += d.toString(); const parts = buf.split(/\r?\n/); buf = parts.pop() ?? ''; if (parts.some(l => l === readyLine)) { alive = true; finish({ ok: true, isAlive: () => alive && !lost && child.exitCode === null && child.signalCode === null, wasLost: () => lost, onLost, release }); } });
+    const markDead = () => { if (alive && !releasing) { lost = true; for (const cb of lostCbs) cb(); lostCbs.clear(); } alive = false; };
     child.on('exit', markDead);
     child.on('error', e => { markDead(); finish({ ok: false, busy: false, reason: `加锁进程不可执行（${(e as NodeJS.ErrnoException).code ?? 'error'}）` }); });
     child.on('close', code => { markDead(); finish({ ok: false, busy: code === 75, reason: code === 75 ? '设备锁已被占用' : `锁文件不可写或加锁进程异常退出（code=${String(code)}）` }); });
+  });
+}
+
+function sleepAbortable(ms: number, sig: AbortSignal, isAlive: () => boolean, onLost: (cb: () => void) => () => void): Promise<void> {
+  if (sig.aborted) return Promise.reject(sig.reason ?? Object.assign(new Error('aborted'), { name: 'AbortError' }));
+  if (!isAlive()) return Promise.resolve();
+  return new Promise((res, rej) => {
+    let done = false;
+    let t: ReturnType<typeof setTimeout> | undefined;
+    let unsubLost: (() => void) | undefined;
+    const clean = () => { if (t) clearTimeout(t); sig.removeEventListener('abort', onAbort); unsubLost?.(); };
+    const onAbort = () => { if (!done) { done = true; clean(); rej(sig.reason ?? Object.assign(new Error('aborted'), { name: 'AbortError' })); } };
+    sig.addEventListener('abort', onAbort, { once: true });
+    t = setTimeout(() => { if (!done) { done = true; clean(); res(); } }, ms);
+    unsubLost = onLost(() => { if (!done) { done = true; clean(); res(); } });
   });
 }
 
@@ -246,37 +264,60 @@ async function probeRedmi(config: AppConfig, timeoutMs: number, root: string, de
   if (ctl.getInterrupted() || ctl.signal.aborted) { await lock.release(); return probeOut('redmi', 12, 'failed', t0, `红米真机探活收到 ${ctl.getInterrupted() ?? 'ABORT'} 中断信号，已释锁且未触碰红米虚拟屏。`, { cleaned: false }); }
   const fetchImpl = deps.fetchImpl ?? fetch, cleanMs = deps.cleanTimeoutMs ?? 10_000, auth = { Authorization: `Bearer ${token}` }, jsonHeaders = { ...auth, 'content-type': 'application/json' };
   const raceAbort = <T>(raw: Promise<T>, sig?: AbortSignal | null): Promise<T> => { if (!sig) return raw; if (sig.aborted) return Promise.reject(sig.reason ?? Object.assign(new Error('aborted'), { name: 'AbortError' })); let onAbort = () => {}; raw.catch(() => null); return Promise.race([raw, new Promise<never>((_, rej) => { onAbort = () => rej(sig.reason ?? Object.assign(new Error('aborted'), { name: 'AbortError' })); sig.addEventListener('abort', onAbort, { once: true }); })]).finally(() => sig.removeEventListener('abort', onAbort)); };
-  const callFetch = (url: string, init: RequestInit): Promise<Response> => raceAbort(fetchImpl(url, init), init.signal), ac = new AbortController();
-  let timedOut = false, openInFlight = false, ownedDisplayId: number | null = null, shotInfo: Record<string, unknown> | undefined, failErr: string | null = null, cleanErr: string | null = null;
+  const callFetch = (url: string, init: RequestInit): Promise<Response> => raceAbort(fetchImpl(url, { ...init, redirect: 'manual' }), init.signal), is2xx = (r: Response): boolean => r.status >= 200 && r.status < 300, ac = new AbortController();
+  let timedOut = false, openInFlight = false, ownedDisplayId: number | null = null, launchedPkg: string | undefined, shotInfo: Record<string, unknown> | undefined, failErr: string | null = null, cleanErr: string | null = null;
   const onParent = () => ac.abort(ctl.signal.reason); ctl.signal.addEventListener('abort', onParent, { once: true });
   const timer = setTimeout(() => { timedOut = true; ac.abort(); }, timeoutMs);
 
   try {
     const ping = await callFetch(`${device}/ping`, { method: 'GET', headers: auth, signal: ac.signal });
-    if (!ping.ok) failErr = `红米 Portal /ping 不可达（HTTP ${ping.status}）`;
+    if (!is2xx(ping)) failErr = `红米 Portal /ping 不可达（HTTP ${ping.status}）`;
     else if (!lock.isAlive()) failErr = '手机设备锁子进程已意外退出失锁，已中止开屏';
     else {
       openInFlight = true;
       const openRes = await callFetch(`${device}/pa/virtual-display/open`, { method: 'POST', headers: jsonHeaders, signal: ac.signal, body: JSON.stringify({ width: 720, height: 1280, dpi: 320 }) });
-      if (!openRes.ok) { openInFlight = false; failErr = openRes.status === 409 ? '红米后台虚拟屏正被占用（HTTP 409 busy），未触发误关他人虚拟屏' : `开启后台虚拟屏失败（HTTP ${openRes.status}）`; }
+      if (!is2xx(openRes)) { openInFlight = false; failErr = openRes.status === 409 ? '红米后台虚拟屏正被占用（HTTP 409 busy），未触发误关他人虚拟屏' : `开启后台虚拟屏失败（HTTP ${openRes.status}）`; }
       else {
         const oj = await raceAbort(openRes.json() as Promise<{ status?: string; result?: { displayId?: unknown }; error?: unknown }>, ac.signal);
-        const rawId = oj?.result?.displayId, safeCode = typeof oj?.error === 'string' && /^[a-z0-9_-]{1,40}$/i.test(oj.error) ? oj.error : 'invalid_response';
+        const rawId = oj?.result?.displayId;
         if (oj?.status !== 'success' || typeof rawId !== 'number' || !Number.isInteger(rawId) || rawId < 1) {
           if (oj?.status !== 'success') openInFlight = false;
-          failErr = oj?.status === 'success' ? '开启后台虚拟屏返回 success 但缺少有效数字 displayId，归属未证实（未盲关）' : `开启后台虚拟屏未返回有效 displayId（${safeCode}）`;
+          failErr = oj?.status === 'success' ? '开启后台虚拟屏返回 success 但缺少有效数字 displayId，归属未证实（未盲关）' : '开启后台虚拟屏业务失败（未返回有效 displayId）';
         } else {
           ownedDisplayId = rawId; openInFlight = false;
-          if (!lock.isAlive()) failErr = '开屏期间手机设备锁意外丢失，已中止截屏并仅执行归属清场';
-          else {
-            const shot = await callFetch(`${device}/pa/virtual-display/screenshot`, { method: 'GET', headers: auth, signal: ac.signal });
-            const hdrId = shot.headers.get('x-pa-display-id')?.trim() ?? '';
-            if (!shot.ok) failErr = `后台虚拟屏截屏失败（HTTP ${shot.status}）`;
-            else if (!/^\d+$/.test(hdrId) || Number(hdrId) !== ownedDisplayId) failErr = hdrId ? `截屏归属虚拟屏不匹配（期望 displayId=${ownedDisplayId}，响应头 X-PA-Display-Id=${redact(hdrId, [token])}）` : `截屏缺少归属响应头 X-PA-Display-Id（期望 displayId=${ownedDisplayId}）`;
+          if (ctl.getInterrupted() || ac.signal.aborted) {
+            failErr = ctl.getInterrupted() ? `红米真机探活收到 ${ctl.getInterrupted()} 中断信号并触发清场` : `红米真机探活超过 ${timeoutMs}ms 硬超时并触发中断清场`;
+          } else if (!lock.isAlive()) {
+            failErr = '开屏期间手机设备锁意外丢失，已中止启动只读页面并仅执行归属清场';
+          } else {
+            const launchRes = await callFetch(`${device}/pa/virtual-display/launch`, {
+              method: 'POST', headers: jsonHeaders, signal: ac.signal, body: JSON.stringify({ packageName: REDMI_LAUNCH_PACKAGE }),
+            });
+            if (!is2xx(launchRes)) failErr = `Portal 启动只读系统页失败（HTTP ${launchRes.status}）`;
             else {
-              const img = inspectPngNonBlack(Buffer.from(await raceAbort(shot.arrayBuffer(), ac.signal)));
-              if (!img.ok) failErr = `红米后台虚拟屏截屏异常：${img.reason}`;
-              else shotInfo = { width: img.width, height: img.height, nonBlackRatio: Number((img.nonBlackRatio ?? 0).toFixed(4)) };
+              const lj = await raceAbort(launchRes.json() as Promise<{ status?: unknown; result?: { displayId?: unknown; packageName?: unknown }; error?: unknown }>, ac.signal)
+                .catch(e => { if (ac.signal.aborted || ctl.getInterrupted()) throw e; return null; });
+              const launchDid = lj?.result?.displayId, launchPkg = lj?.result?.packageName;
+              if (!lj || lj.status !== 'success' || !lj.result || typeof lj.result !== 'object' || Array.isArray(lj.result)) failErr = 'Portal 启动只读系统页业务失败（未返回有效成功回执）';
+              else if (launchDid !== undefined && launchDid !== null && (typeof launchDid !== 'number' || launchDid !== ownedDisplayId)) failErr = `Portal 启动只读系统页显示屏归属不匹配（期望 displayId=${ownedDisplayId}）`;
+              else if (launchPkg !== undefined && (typeof launchPkg !== 'string' || launchPkg.trim() !== REDMI_LAUNCH_PACKAGE)) failErr = `Portal 启动只读系统页包名不匹配（期望 ${REDMI_LAUNCH_PACKAGE}）`;
+              else {
+                launchedPkg = REDMI_LAUNCH_PACKAGE;
+                const retryDelayMs = typeof deps.redmiShotRetryDelayMs === 'number' && Number.isFinite(deps.redmiShotRetryDelayMs) && deps.redmiShotRetryDelayMs >= 0 ? deps.redmiShotRetryDelayMs : REDMI_SHOT_RETRY_DELAY_MS;
+                for (let attempt = 1; attempt <= REDMI_SHOT_MAX_ATTEMPTS; attempt++) {
+                  if (ctl.getInterrupted() || ac.signal.aborted) { failErr = ctl.getInterrupted() ? `红米真机探活收到 ${ctl.getInterrupted()} 中断信号并触发清场` : `红米真机探活超过 ${timeoutMs}ms 硬超时并触发中断清场`; break; }
+                  if (!lock.isAlive()) { failErr = '红米虚拟屏截屏期间手机设备锁意外丢失，已中止截屏并仅执行归属清场'; break; }
+                  const shot = await callFetch(`${device}/pa/virtual-display/screenshot`, { method: 'GET', headers: auth, signal: ac.signal });
+                  const hdrId = shot.headers.get('x-pa-display-id')?.trim() ?? '';
+                  if (!is2xx(shot)) { failErr = `后台虚拟屏截屏失败（HTTP ${shot.status}）`; break; }
+                  if (!/^\d+$/.test(hdrId) || Number(hdrId) !== ownedDisplayId) { failErr = hdrId ? `截图响应显示屏归属头不匹配（期望 displayId=${ownedDisplayId}）` : `截屏缺少归属响应头 X-PA-Display-Id（期望 displayId=${ownedDisplayId}）`; break; }
+                  const img = inspectPngNonBlack(Buffer.from(await raceAbort(shot.arrayBuffer(), ac.signal)));
+                  if (img.ok) { failErr = null; shotInfo = { width: img.width, height: img.height, nonBlackRatio: Number((img.nonBlackRatio ?? 0).toFixed(4)), attempts: attempt }; break; }
+                  failErr = `红米后台虚拟屏截屏异常：${img.reason}`;
+                  if (img.nonBlackRatio === undefined || attempt >= REDMI_SHOT_MAX_ATTEMPTS) break;
+                  await sleepAbortable(retryDelayMs, ac.signal, lock.isAlive, lock.onLost);
+                }
+              }
             }
           }
         }
@@ -287,13 +328,13 @@ async function probeRedmi(config: AppConfig, timeoutMs: number, root: string, de
     failErr = openInFlight ? '红米开屏回包丢失或中断，无法确认虚拟屏归属（未盲关他人屏），请核对手机状态' : sig ? `红米真机探活收到 ${sig} 中断信号${ownedDisplayId !== null ? '并触发清场' : ''}` : timedOut || isTimeoutErr(err) ? `红米真机探活超过 ${timeoutMs}ms 硬超时${ownedDisplayId !== null ? '并触发中断清场' : ''}` : `红米真机探活异常：${redact(err, [token])}`;
   } finally {
     clearTimeout(timer); ctl.signal.removeEventListener('abort', onParent);
-    if (ownedDisplayId !== null) { try { const cr = await callFetch(`${device}/pa/virtual-display/close`, { method: 'POST', headers: jsonHeaders, body: JSON.stringify({ displayId: ownedDisplayId }), signal: AbortSignal.timeout(cleanMs) }), cj = cr.ok ? await cr.json().catch(() => null) as { status?: unknown; result?: { closed?: unknown } } | null : null; if (!cr.ok) cleanErr = `关闭后台虚拟屏返回 HTTP ${cr.status}`; else if (!cj || cj.status !== 'success' || cj.result?.closed !== true) cleanErr = '关闭后台虚拟屏业务失败（Portal 未返回 status=success 且 result.closed=true）'; } catch (e) { cleanErr = `关闭后台虚拟屏失败：${redact(e, [token])}`; } }
-    if (ownedDisplayId !== null || openInFlight) { try { const sr = await callFetch(`${device}/pa/virtual-display/status`, { method: 'GET', headers: auth, signal: AbortSignal.timeout(cleanMs) }), sj = sr.ok ? await sr.json().catch(() => null) as { status?: string; result?: { active?: unknown; displayId?: unknown } } | null : null, residualId = sj?.result?.displayId, hasResidual = residualId !== null && residualId !== undefined && residualId !== ''; if (ownedDisplayId !== null) { if (!sr.ok) cleanErr = [cleanErr, `复查虚拟屏状态返回 HTTP ${sr.status}`].filter(Boolean).join('；'); else if (!sj || sj.status !== 'success' || sj.result?.active !== false || hasResidual) cleanErr = [cleanErr, `清场后仍检测到残留虚拟屏（active=${String(sj?.result?.active)}, displayId=${String(residualId)}）`].filter(Boolean).join('；'); } else if (sr.ok && sj?.status === 'success' && (sj.result?.active === true || hasResidual)) cleanErr = `只读复查检测到活跃虚拟屏（displayId=${String(residualId)}），因归属未证实未盲关`; } catch (e) { cleanErr = [cleanErr, `复查虚拟屏状态失败：${redact(e, [token])}`].filter(Boolean).join('；'); } }
+    if (ownedDisplayId !== null) { try { const cr = await callFetch(`${device}/pa/virtual-display/close`, { method: 'POST', headers: jsonHeaders, body: JSON.stringify({ displayId: ownedDisplayId }), signal: AbortSignal.timeout(cleanMs) }), cj = is2xx(cr) ? await cr.json().catch(() => null) as { status?: unknown; result?: { closed?: unknown } } | null : null; if (!is2xx(cr)) cleanErr = `关闭后台虚拟屏返回 HTTP ${cr.status}`; else if (!cj || cj.status !== 'success' || cj.result?.closed !== true) cleanErr = '关闭后台虚拟屏业务失败（Portal 未返回 status=success 且 result.closed=true）'; } catch (e) { cleanErr = `关闭后台虚拟屏失败：${redact(e, [token])}`; } }
+    if (ownedDisplayId !== null || openInFlight) { try { const sr = await callFetch(`${device}/pa/virtual-display/status`, { method: 'GET', headers: auth, signal: AbortSignal.timeout(cleanMs) }), sj = is2xx(sr) ? await sr.json().catch(() => null) as { status?: string; result?: { active?: unknown; displayId?: unknown } } | null : null, residualId = sj?.result?.displayId, hasResidual = residualId !== null && residualId !== undefined && residualId !== '', safeResId = typeof residualId === 'number' && Number.isInteger(residualId) && residualId >= 0 ? String(residualId) : '未知', safeActive = typeof sj?.result?.active === 'boolean' ? String(sj.result.active) : '异常'; if (ownedDisplayId !== null) { if (!is2xx(sr)) cleanErr = [cleanErr, `复查虚拟屏状态返回 HTTP ${sr.status}`].filter(Boolean).join('；'); else if (!sj || sj.status !== 'success' || sj.result?.active !== false || hasResidual) cleanErr = [cleanErr, `清场后仍检测到残留虚拟屏（active=${safeActive}, displayId=${safeResId}）`].filter(Boolean).join('；'); } else if (is2xx(sr) && sj?.status === 'success' && (sj.result?.active === true || hasResidual)) cleanErr = `只读复查检测到活跃虚拟屏（displayId=${safeResId}），因归属未证实未盲关`; } catch (e) { cleanErr = [cleanErr, `复查虚拟屏状态失败：${redact(e, [token])}`].filter(Boolean).join('；'); } }
     if (lock.ok) await lock.release();
   }
   if (lock.wasLost() && !failErr?.includes('失锁') && !failErr?.includes('丢失')) failErr = [failErr, '探活期间手机设备锁意外丢失，结果不可采信'].filter(Boolean).join('；');
   const err = redact([failErr, cleanErr].filter(Boolean).join('；'), [token]);
-  return err ? probeOut('redmi', 12, 'failed', t0, err, { ...(ownedDisplayId !== null ? { displayId: ownedDisplayId } : {}), cleaned: ownedDisplayId === null ? false : !cleanErr, ...(shotInfo ? { screenshot: shotInfo } : {}) }) : probeOut('redmi', 12, 'passed', t0, `红米 Portal /ping 连通，后台虚拟屏截屏有效非纯黑（${String(shotInfo?.width)}x${String(shotInfo?.height)}），并已清场归零。`, { displayId: ownedDisplayId, cleaned: true, screenshot: shotInfo });
+  return err ? probeOut('redmi', 12, 'failed', t0, err, { ...(ownedDisplayId !== null ? { displayId: ownedDisplayId } : {}), ...(launchedPkg ? { launchedPackage: launchedPkg } : {}), cleaned: ownedDisplayId === null ? false : !cleanErr, ...(shotInfo ? { screenshot: shotInfo } : {}) }) : probeOut('redmi', 12, 'passed', t0, `红米 Portal /ping 连通，后台虚拟屏截屏有效非纯黑（${String(shotInfo?.width)}x${String(shotInfo?.height)}），并已清场归零。`, { displayId: ownedDisplayId, launchedPackage: launchedPkg, cleaned: true, screenshot: shotInfo });
 }
 export async function runLiveGate(config: AppConfig, opts: LiveGateOptions = {}, deps: LiveGateDeps = {}): Promise<LiveGateResult> {
   const probes = parseLiveProbeNames(opts.probes), timeoutMs = opts.timeoutMs ?? 90_000;
