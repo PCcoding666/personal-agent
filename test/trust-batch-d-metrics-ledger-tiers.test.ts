@@ -48,7 +48,7 @@ interface FakePrOpts {
   filesHasNextPage?: boolean;
   filesEndCursor?: string | null;
   filesTotalCount?: number;
-  threads?: Array<{ isResolved: boolean }>;
+  threads?: Array<{ isResolved: boolean; createdAt?: string; comments?: { nodes: Array<{ createdAt?: string }> } }>;
   threadsHasNextPage?: boolean;
   threadsEndCursor?: string | null;
   threadsTotalCount?: number;
@@ -102,7 +102,10 @@ function mkPrNode(p: FakePrOpts) {
     reviewThreads: {
       totalCount: p.threadsTotalCount ?? threads.length,
       pageInfo: { hasNextPage: p.threadsHasNextPage ?? false, endCursor: p.threadsEndCursor ?? null },
-      nodes: threads,
+      nodes: threads.map(th => ({
+        isResolved: th.isResolved,
+        comments: th.comments ?? { nodes: [{ createdAt: th.createdAt ?? '2026-12-01T00:00:00Z' }] },
+      })),
     },
     comments: {
       totalCount: p.commentsTotalCount ?? comments.length,
@@ -141,6 +144,10 @@ test('classifyPrTier · 覆盖 8 类高危路径与超限阈值，强制归入 t
     ['scripts/mobile/private_input.py'],
     ['.github/workflows/ci.yml'],
     ['docs/ACCEPTANCE_CONSTITUTION.md'],
+    ['src/web/auth.ts'],
+    ['src/context/redact.ts'],
+    ['scripts/mobile/policy.py'],
+    ['scripts/mobile/wechat_read.py'],
   ];
   for (const files of highRiskSamples) {
     const res = classifyPrTier(files, 10, 1);
@@ -380,6 +387,51 @@ test('auditDecisionLedger · 检出未脱敏 Bearer/sk-/ghp_/本机用户路径�
       + '2026-12-30T01:05:00Z\tbatch-d\t脱敏路径\t脱敏引用\t/home/[REDACTED]/app/log.txt\tdone\n',
   );
   assert.equal(auditDecisionLedger(redactedPath).ok, true);
+
+  // P1-1 独立验收回归：缺失文件名含密钥/用户路径时 JSON 与 Markdown 零回显；无末尾斜杠、中文用户名、5 字符短 Bearer、token= 均必拦截且零回显
+  const synthKey = 'sk-' + 'FileNameLeak99';
+  const synthMissing = join(dir, `missing-${synthKey}-token=ab123.tsv`);
+  const missJson = runPa(['verify', 'audit-ledger', synthMissing, '--json']);
+  const missMd = runPa(['verify', 'audit-ledger', synthMissing, '--markdown']);
+  assert.equal(missJson.status, 1);
+  assert.equal(missMd.status, 1);
+  assert.equal(missJson.stdout.includes(synthKey), false);
+  assert.equal(missJson.stdout.includes('ab123'), false);
+  assert.equal(missMd.stdout.includes(synthKey), false);
+  assert.equal(missMd.stdout.includes('ab123'), false);
+
+  // 成功路径同样绝不回显路径中的合成密钥或个人主目录
+  const okSynthPath = join(dir, `valid-${synthKey}.tsv`);
+  writeFileSync(
+    okSynthPath,
+    'timestamp\tstage\tdecision\trationale\tevidence\toutcome\n'
+      + '2026-12-30T01:00:00Z\tbatch-d\t验证成功脱敏\t合法理由\tcommit:abc1234\tdone\n',
+  );
+  const okJson = runPa(['verify', 'audit-ledger', okSynthPath, '--json']);
+  assert.equal(okJson.status, 0);
+  assert.equal(okJson.stdout.includes(synthKey), false);
+
+  for (const leak of [
+    '/Users/alice',
+    '/Users/张伟/秘密.txt',
+    '/home/李明',
+    'Bearer ab123',
+    'sk-12345',
+    'token=xy789',
+  ]) {
+    const pLeak = join(dir, `p1-leak-${Math.random().toString(36).slice(2, 8)}.tsv`);
+    writeFileSync(
+      pLeak,
+      'timestamp\tstage\tdecision\trationale\tevidence\toutcome\n'
+        + `2026-12-30T01:00:00Z\tbatch-d\t记录失败\t校验脱敏\t${leak}\tfailed\n`,
+    );
+    const rJson = runPa(['verify', 'audit-ledger', pLeak, '--json']);
+    const rMd = runPa(['verify', 'audit-ledger', pLeak, '--markdown']);
+    assert.equal(rJson.status, 1, `expected fail-closed for leak: ${leak}`);
+    assert.equal(rMd.status, 1, `expected fail-closed markdown for leak: ${leak}`);
+    assert.equal(rJson.stdout.includes(leak), false, `JSON echoed leak: ${leak}`);
+    assert.equal(rMd.stdout.includes(leak), false, `Markdown echoed leak: ${leak}`);
+  }
 });
 
 // =====================================================================
@@ -480,24 +532,24 @@ test('runTrustMetrics · 精确计算 4 项信任指标、跨窗口 48h 返工�
   // 48h 返工：仅 #101（1/4 = 0.25）；整体 fix/清理：#101 + #102（2/4 = 0.5）
   assert.equal(res.rework48hCount, 1);
   assert.equal(res.rework48hRate, 0.25);
-  assert.deepEqual(res.rework48hPrs[0].priorPrs, [100]);
+  assert.deepEqual(res.rework48hPrs![0].priorPrs, [100]);
   assert.equal(res.fixOrCleanupCount, 2);
   assert.equal(res.fixOrCleanupRate, 0.5);
   // 未解决线程漏合：仅 #101 有 1 条
-  assert.equal(res.unresolvedThreadLeaks.leakedPrCount, 1);
-  assert.equal(res.unresolvedThreadLeaks.totalUnresolvedThreads, 1);
+  assert.equal(res.unresolvedThreadLeaks!.leakedPrCount, 1);
+  assert.equal(res.unresolvedThreadLeaks!.totalUnresolvedThreads, 1);
   // 生产代码体积：[12, 25, 100, 700] -> median=(25+100)/2=62.5, P90=700, oversized=1 (0.25)
-  assert.equal(res.prSizeStats.medianProdLines, 62.5);
-  assert.equal(res.prSizeStats.p90ProdLines, 700);
-  assert.equal(res.prSizeStats.oversizedCount, 1);
-  assert.equal(res.prSizeStats.oversizedRate, 0.25);
+  assert.equal(res.prSizeStats!.medianProdLines, 62.5);
+  assert.equal(res.prSizeStats!.p90ProdLines, 700);
+  assert.equal(res.prSizeStats!.oversizedCount, 1);
+  assert.equal(res.prSizeStats!.oversizedRate, 0.25);
   // 独立验收覆盖：#101 PASS、#103 PASS+NOTES（2/4 = 0.5）；#102 旧 SHA、#104 最新 FAIL
   assert.equal(res.verifierCoveredCount, 2);
   assert.equal(res.verifierCoverageRate, 0.5);
-  assert.equal(res.verifierUncoveredPrs.length, 2);
+  assert.equal(res.verifierUncoveredPrs!.length, 2);
   // 准入评估未达标（样本 < 5、有漏合、覆盖率 < 100%、返工率 > 10%）
-  assert.equal(res.tier1AutoMergeReadiness.ready, false);
-  assert.equal(res.tier1AutoMergeReadiness.gaps.length, 4);
+  assert.equal(res.tier1AutoMergeReadiness!.ready, false);
+  assert.equal(res.tier1AutoMergeReadiness!.gaps.length, 4);
 
   const md = formatTrustMetricsMarkdown(res);
   assert.match(md, /48 小时返工/);
@@ -520,13 +572,13 @@ test('runTrustMetrics · 两周零漏网准入评估：5 项全达标返回 read
   // 14 天、5 PR、0 漏合、100% 验收、0% 返工 -> ready: true
   const readyRes = runTrustMetrics(REPO_ROOT, { days: 14, repo: 'owner/repo', now: () => now, execGh });
   assert.equal(readyRes.ok, true);
-  assert.equal(readyRes.tier1AutoMergeReadiness.ready, true);
-  assert.deepEqual(readyRes.tier1AutoMergeReadiness.gaps, []);
+  assert.equal(readyRes.tier1AutoMergeReadiness!.ready, true);
+  assert.deepEqual(readyRes.tier1AutoMergeReadiness!.gaps, []);
 
   // 窗口仅 13 天 -> ready: false
   const shortWin = runTrustMetrics(REPO_ROOT, { days: 13, repo: 'owner/repo', now: () => now, execGh });
-  assert.equal(shortWin.tier1AutoMergeReadiness.ready, false);
-  assert.ok(shortWin.tier1AutoMergeReadiness.gaps.some(g => g.includes('14')));
+  assert.equal(shortWin.tier1AutoMergeReadiness!.ready, false);
+  assert.ok(shortWin.tier1AutoMergeReadiness!.gaps.some(g => g.includes('14')));
 
   // 6 个 PR 中有 1 个 48h 返工（1/6 = 16.7% > 10%） -> ready: false
   const withRework = [
@@ -534,23 +586,69 @@ test('runTrustMetrics · 两周零漏网准入评估：5 项全达标返回 read
     mkPrNode({ number: 206, title: 'fix(verify): E 返工', mergedAt: '2026-12-29T00:00:00Z', headRefOid: SHA_6, files: [{ path: 'src/verify/e.ts', additions: 5, deletions: 2 }], comments: [mkVerifierComment(SHA_6)] }),
   ];
   const reworkFail = runTrustMetrics(REPO_ROOT, { days: 14, repo: 'owner/repo', now: () => now, execGh: () => mkListResponse(withRework) });
-  assert.equal(reworkFail.tier1AutoMergeReadiness.ready, false);
-  assert.ok(reworkFail.tier1AutoMergeReadiness.gaps.some(g => g.includes('10%')));
+  assert.equal(reworkFail.tier1AutoMergeReadiness!.ready, false);
+  assert.ok(reworkFail.tier1AutoMergeReadiness!.gaps.some(g => g.includes('10%')));
 });
 
 test('runTrustMetrics · gh 失败、GraphQL 报错与非法 CLI 参数严格 fail-closed', () => {
   const enoent = Object.assign(new Error('spawn gh ENOENT'), { code: 'ENOENT' });
   const r1 = runTrustMetrics(REPO_ROOT, { repo: 'owner/repo', execGh: () => { throw enoent; } });
   assert.equal(r1.ok, false);
+  assert.equal(r1.mergedPrCount, null);
+  assert.equal(r1.unresolvedThreadLeaks, null);
+  assert.equal(r1.prSizeStats, null);
+  assert.equal(r1.tier1AutoMergeReadiness, null);
   assert.match(r1.error ?? '', /gh CLI/);
 
   const r2 = runTrustMetrics(REPO_ROOT, { repo: 'owner/repo', execGh: () => '{"errors":[{"message":"rate limit"}]}' });
   assert.equal(r2.ok, false);
+  assert.equal(r2.tier1AutoMergeReadiness, null);
   assert.match(r2.error ?? '', /rate limit/);
 
   const r3 = runTrustMetrics(REPO_ROOT, { repo: 'owner/repo', execGh: () => 'not-json' });
   assert.equal(r3.ok, false);
+  assert.equal(r3.prSizeStats, null);
   assert.match(r3.error ?? '', /JSON/);
+
+  // P1-1 回归：上游 gh stderr 含合成密钥或用户路径时必须脱敏零回显
+  const upSecret = 'ghp_' + 'UpstreamLeakSecret1234567890';
+  const upErr = Object.assign(new Error('gh failed'), { stderr: `auth failed for Bearer ab123 ${upSecret} at /Users/张伟/cfg` });
+  const rUp = runTrustMetrics(REPO_ROOT, { repo: 'owner/repo', execGh: () => { throw upErr; } });
+  assert.equal(rUp.ok, false);
+  assert.equal(JSON.stringify(rUp).includes(upSecret), false);
+  assert.equal(JSON.stringify(rUp).includes('ab123'), false);
+  assert.equal(JSON.stringify(rUp).includes('张伟'), false);
+
+  // P1-2 回归：files.totalCount 与实收条数不匹配、空节点、非法 mergedAt 必须 fail-closed（绝不出 READY 或假 0）
+  const truncatedFiles = runTrustMetrics(REPO_ROOT, {
+    days: 14,
+    repo: 'owner/repo',
+    now: () => new Date('2026-12-30T00:00:00Z'),
+    execGh: () => mkListResponse([
+      mkPrNode({ number: 311, title: 'fix(verify): missing files', mergedAt: '2026-12-29T00:00:00Z', files: [], filesTotalCount: 1, filesHasNextPage: false }),
+    ]),
+  });
+  assert.equal(truncatedFiles.ok, false);
+  assert.equal(truncatedFiles.tier1AutoMergeReadiness, null);
+  assert.match(truncatedFiles.error ?? '', /files 总数/);
+
+  const nullNodeRes = runTrustMetrics(REPO_ROOT, {
+    days: 14,
+    repo: 'owner/repo',
+    now: () => new Date('2026-12-30T00:00:00Z'),
+    execGh: () => mkListResponse([null]),
+  });
+  assert.equal(nullNodeRes.ok, false);
+  assert.equal(nullNodeRes.mergedPrCount, null);
+
+  const badMergedAtRes = runTrustMetrics(REPO_ROOT, {
+    days: 14,
+    repo: 'owner/repo',
+    now: () => new Date('2026-12-30T00:00:00Z'),
+    execGh: () => mkListResponse([mkPrNode({ number: 312, title: 'feat: bad ts', mergedAt: 'not-a-date' })]),
+  });
+  assert.equal(badMergedAtRes.ok, false);
+  assert.equal(badMergedAtRes.mergedPrCount, null);
 
   const badDays = runPa(['verify', 'trust-metrics', '--days', '0', '--json']);
   assert.equal(badDays.status, 1);
@@ -622,6 +720,27 @@ test('auditDecisionLedger · 边界用例：空账本合法、CRLF 与时区偏�
       + '2026-12-30T02:00:00Z\ts2\td2\tr2\te2\tdone\n',
   );
   assert.equal(auditDecisionLedger(blankMid).ok, false);
+
+  // 小边界 4 回归：纳秒级小数秒倒退（.123999Z -> .123001Z）必须报错，递增则通过
+  const nsRegress = join(dir, 'ns-regress.tsv');
+  writeFileSync(
+    nsRegress,
+    'timestamp\tstage\tdecision\trationale\tevidence\toutcome\n'
+      + '2026-12-30T01:00:00.123999Z\ts1\td1\tr1\te1\tdone\n'
+      + '2026-12-30T01:00:00.123001Z\ts2\td2\tr2\te2\tdone\n',
+  );
+  const nsRegRes = auditDecisionLedger(nsRegress);
+  assert.equal(nsRegRes.ok, false);
+  assert.ok(nsRegRes.errors.some(e => e.includes('倒退')));
+
+  const nsOk = join(dir, 'ns-ok.tsv');
+  writeFileSync(
+    nsOk,
+    'timestamp\tstage\tdecision\trationale\tevidence\toutcome\n'
+      + '2026-12-30T01:00:00.123001Z\ts1\td1\tr1\te1\tdone\n'
+      + '2026-12-30T01:00:00.123999Z\ts2\td2\tr2\te2\tdone\n',
+  );
+  assert.equal(auditDecisionLedger(nsOk).ok, true);
 });
 
 test('runTrustMetrics · 48h 精确边界：48h00m 计入、48h01m 不计入、纯测试重叠不计入、Revert 计入', () => {
@@ -638,7 +757,7 @@ test('runTrustMetrics · 48h 精确边界：48h00m 计入、48h01m 不计入、�
   const res = runTrustMetrics(REPO_ROOT, { days: 14, repo: 'owner/repo', now: () => now, execGh: () => mkListResponse(prs) });
   assert.equal(res.ok, true);
   assert.equal(res.rework48hCount, 1);
-  assert.deepEqual(res.rework48hPrs.map(p => p.number), [402]);
+  assert.deepEqual(res.rework48hPrs!.map(p => p.number), [402]);
 });
 
 test('runTrustMetrics · P1 回归：仅统计 mergedAt 之前有效且未被合后篡改的独立验收签章，事后补签或编辑不计入覆盖', () => {
@@ -655,8 +774,8 @@ test('runTrustMetrics · P1 回归：仅统计 mergedAt 之前有效且未被合
   assert.equal(postRes.ok, true);
   assert.equal(postRes.verifierCoveredCount, 0);
   assert.equal(postRes.verifierCoverageRate, 0);
-  assert.equal(postRes.tier1AutoMergeReadiness.ready, false);
-  assert.ok(postRes.verifierUncoveredPrs.every(p => p.reason.includes('合入后')));
+  assert.equal(postRes.tier1AutoMergeReadiness!.ready, false);
+  assert.ok(postRes.verifierUncoveredPrs!.every(p => p.reason.includes('合入后')));
 
   // 合入前签章 PASS 且合入后未篡改 -> 正常计入覆盖；合入前先 FAIL 后在合入前 PASS -> 计入覆盖
   const preMergePrs = [
@@ -676,4 +795,62 @@ test('runTrustMetrics · P1 回归：仅统计 mergedAt 之前有效且未被合
   assert.equal(preRes.ok, true);
   assert.equal(preRes.verifierCoveredCount, 1);
   assert.equal(preRes.verifierCoverageRate, 1);
+});
+
+test('runTrustMetrics · P1-3 回归：合后 51 秒发布的未解决审查线程（如 PR #115）不计入合前漏合，并诚实披露当前存量', () => {
+  const now = new Date('2026-12-30T00:00:00Z');
+  const prs = [
+    // PR #115 场景：合入于 17:33:22Z，两条未解决线程均发布于合后 51 秒（17:34:13Z）
+    mkPrNode({
+      number: 115,
+      title: 'feat(web): post-merge thread case',
+      mergedAt: '2026-12-24T17:33:22Z',
+      headRefOid: SHA_1,
+      files: [{ path: 'src/verify/a.ts', additions: 30, deletions: 0 }],
+      threads: [
+        { isResolved: false, createdAt: '2026-12-24T17:34:13Z' },
+        { isResolved: false, createdAt: '2026-12-24T17:34:13Z' },
+      ],
+      comments: [mkVerifierComment(SHA_1, 'PASS', 'codex', 1, { createdAt: '2026-12-24T17:30:00Z' })],
+    }),
+    // 另一 PR：1 条合前未解决线程 -> 必须计入合前漏合
+    mkPrNode({
+      number: 116,
+      title: 'feat(verify): pre-merge leak',
+      mergedAt: '2026-12-25T10:00:00Z',
+      headRefOid: SHA_2,
+      files: [{ path: 'src/verify/b.ts', additions: 20, deletions: 0 }],
+      threads: [{ isResolved: false, createdAt: '2026-12-25T09:50:00Z' }],
+      comments: [mkVerifierComment(SHA_2, 'PASS', 'codex', 2, { createdAt: '2026-12-25T09:55:00Z' })],
+    }),
+  ];
+  const res = runTrustMetrics(REPO_ROOT, { days: 14, repo: 'owner/repo', now: () => now, execGh: () => mkListResponse(prs) });
+  assert.equal(res.ok, true);
+  assert.ok(res.unresolvedThreadLeaks);
+  assert.equal(res.unresolvedThreadLeaks.preMergeLeakPrCount, 1);
+  assert.equal(res.unresolvedThreadLeaks.preMergeUnresolvedThreads, 1);
+  assert.equal(res.unresolvedThreadLeaks.leakedPrCount, 1);
+  assert.equal(res.unresolvedThreadLeaks.totalUnresolvedThreads, 1);
+  assert.equal(res.unresolvedThreadLeaks.currentUnresolvedPrCount, 2);
+  assert.equal(res.unresolvedThreadLeaks.currentUnresolvedThreads, 3);
+  assert.equal(res.unresolvedThreadLeaks.postMergeUnresolvedThreads, 2);
+  assert.deepEqual(res.unresolvedThreadLeaks.leakedPrs.map(p => p.number), [116]);
+
+  // 缺失首条评论 createdAt 的未解决线程必须 fail-closed
+  const missingThreadTs = runTrustMetrics(REPO_ROOT, {
+    days: 14,
+    repo: 'owner/repo',
+    now: () => now,
+    execGh: () => mkListResponse([
+      mkPrNode({
+        number: 117,
+        title: 'feat(verify): missing thread ts',
+        mergedAt: '2026-12-26T10:00:00Z',
+        headRefOid: SHA_3,
+        threads: [{ isResolved: false, comments: { nodes: [] } }],
+      }),
+    ]),
+  });
+  assert.equal(missingThreadTs.ok, false);
+  assert.equal(missingThreadTs.unresolvedThreadLeaks, null);
 });

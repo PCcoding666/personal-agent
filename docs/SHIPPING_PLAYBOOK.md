@@ -51,7 +51,7 @@ Verdict: PASS
 ## 五、三级 PR 合并分级、自动化信任指标与过夜决策账本
 
 - **三级 PR 合并分级（`pa verify pr-gate` 自动输出 `mergeTier` 与 `autoMergePolicy: disabled_until_14d_zero_leak`）**：
-  - `tier3_high_risk`（高危档，永不自动合，强制人工深审）：改动触及 `src/control/`、`src/plugins/workers/phone.ts`、`portal-realtime`、`portal-call`、`weixin`、`private`、`.github/workflows/`、`docs/ACCEPTANCE_CONSTITUTION.md`，或生产代码 `> 600` 行 / 顶层模块 `> 3` 个。
+  - `tier3_high_risk`（高危档，永不自动合，强制人工深审）：改动触及 `src/control/`、`src/plugins/workers/phone.ts`、`portal-realtime`、`portal-call`、`weixin`、`wechat`、`private`、`auth`、`redact`、`policy`、`.github/workflows/`、`docs/ACCEPTANCE_CONSTITUTION.md`，或生产代码 `> 600` 行 / 顶层模块 `> 3` 个。
   - `tier1_low_risk`（低危档，两周零漏网后自动合并候选）：纯文档/纯测试/纯报告，或未触及高危路径且生产代码 `< 200` 行且顶层模块 `<= 1` 个。
   - `tier2_standard`（中危档，独立验收 + 探活后由主人确认）：其余 `200–600` 行常规功能或性能优化 PR。
 - **自动化信任指标周报**：运行 `./bin/pa verify trust-metrics --days 30 --json`（支持 `--markdown`）只读统计 48 小时返工率、未解决审查线程漏合数、PR 生产代码体积分布与独立验收覆盖率，并按「窗口 `>= 14` 天、合入 `>= 5` PR、零未解决线程、100% 独立验收、48h 返工率 `<= 10%`」输出只读准入建议（绝不自动修改仓库 `allow_auto_merge` 设置）。
