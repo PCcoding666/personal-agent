@@ -77,6 +77,7 @@ function configWithMobile(overrides: Partial<AppConfig['mobile']> = {}): AppConf
 function makePortalFetch(handlers: {
   ping?: () => Response | Promise<Response>;
   open?: () => Response | Promise<Response>;
+  launch?: (body?: string) => Response | Promise<Response>;
   screenshot?: () => Response | Promise<Response>;
   close?: () => Response | Promise<Response>;
   status?: () => Response | Promise<Response>;
@@ -90,6 +91,11 @@ function makePortalFetch(handlers: {
       return handlers.open
         ? handlers.open()
         : new Response(JSON.stringify({ status: 'success', result: { displayId: 42 } }), { status: 200 });
+    }
+    if (path === '/pa/virtual-display/launch') {
+      return handlers.launch
+        ? handlers.launch(typeof init?.body === 'string' ? init.body : undefined)
+        : new Response(JSON.stringify({ status: 'success', result: { packageName: 'com.android.settings', displayId: 42 } }), { status: 200 });
     }
     if (path === '/pa/virtual-display/screenshot') {
       return handlers.screenshot
@@ -223,6 +229,7 @@ test('live-gate · 全 3 项探活均真实通过时返回 passed / ok=true / ex
   assert.deepEqual(portalCalls, [
     'GET /ping',
     'POST /pa/virtual-display/open',
+    'POST /pa/virtual-display/launch',
     'GET /pa/virtual-display/screenshot',
     'POST /pa/virtual-display/close',
     'GET /pa/virtual-display/status',
@@ -1501,6 +1508,7 @@ test('独立验收官第 5 轮 P1 回归 #1/#2/#3 · 文不对题与离线云电
     }, openLostCalls),
   });
   assert.equal(openLostRes.status, 'failed', 'open 期间失锁必须失败');
+  assert.equal(openLostCalls.some(c => c.includes('/launch')), false, 'open 期间失锁后绝不能再调用 /launch');
   assert.equal(openLostCalls.some(c => c.includes('/screenshot')), false, 'open 期间失锁后绝不能再调用 /screenshot');
   assert.equal(openLostCalls.some(c => c.includes('/close')), true, 'open 已拿到归属 displayId 后失锁仍须清场');
   assert.equal(openLostCalls.some(c => c.includes('/status')), true, '清场后须复查 /status');
@@ -1854,4 +1862,194 @@ test('独立验收官第 9 轮 P1 回归 · 离线仅含等位号/您的号凭�
     const r = await runOffline(good);
     assert.equal(r.status, 'passed', `正当离线说明不应误杀（${good}）：${JSON.stringify(r)}`);
   }
+});
+
+test('live-gate · redmi 开屏后先 launch 只读设置页并对首帧黑屏做有界短重试，异常/失锁/中断均严判失败并清场', async t => {
+  const isoHome = tempDir(t, 'pa-redmi-launch-');
+  const blackPng = makeTestPng(16, 16, [0, 0, 0, 255]);
+  const colorPng = makeTestPng(16, 16, [40, 120, 210, 255]);
+
+  // 1. launch 前截屏为黑、launch 后第 1 帧仍黑、第 2 帧非黑 -> 通过并校验调用顺序与清场
+  const okCalls: string[] = [];
+  let launched = false;
+  let launchBody = '';
+  let postLaunchShots = 0;
+  const okRes = await runLiveGate(
+    configWithMobile(),
+    { probes: ['redmi'], timeoutMs: 5_000 },
+    {
+      env: { HOME: isoHome, MOBILERUN_DEVICE_TOKEN: 'tok-launch-ok' },
+      redmiShotRetryDelayMs: 10,
+      fetchImpl: makePortalFetch({
+        launch: (body) => {
+          launched = true;
+          launchBody = body ?? '';
+          return new Response(JSON.stringify({ status: 'success', result: { packageName: 'com.android.settings', displayId: 42 } }), { status: 200 });
+        },
+        screenshot: () => {
+          if (!launched) {
+            return new Response(new Uint8Array(blackPng), { status: 200, headers: { 'content-type': 'image/png', 'x-pa-display-id': '42' } });
+          }
+          postLaunchShots++;
+          const buf = postLaunchShots === 1 ? blackPng : colorPng;
+          return new Response(new Uint8Array(buf), { status: 200, headers: { 'content-type': 'image/png', 'x-pa-display-id': '42' } });
+        },
+      }, okCalls),
+    },
+  );
+  assert.equal(okRes.status, 'passed', JSON.stringify(okRes, null, 2));
+  assert.equal(okRes.exitCode, 0);
+  assert.equal(JSON.parse(launchBody).packageName, 'com.android.settings');
+  assert.deepEqual(okCalls, [
+    'GET /ping',
+    'POST /pa/virtual-display/open',
+    'POST /pa/virtual-display/launch',
+    'GET /pa/virtual-display/screenshot',
+    'GET /pa/virtual-display/screenshot',
+    'POST /pa/virtual-display/close',
+    'GET /pa/virtual-display/status',
+  ]);
+  assert.equal(okRes.probes[0].details?.launchedPackage, 'com.android.settings');
+  assert.equal(okRes.probes[0].details?.cleaned, true);
+
+  // 2. launch HTTP 失败、业务失败、displayId 不匹配 -> 退出 1、零敏感回显、不调 screenshot、仍执行 close+status
+  const secretTok = 'secret-launch-token-9988';
+  for (const [label, launchResp] of [
+    ['HTTP 500 含密钥路径', () => new Response(`failed Bearer ${secretTok} /Users/alice/private.key`, { status: 500 })],
+    ['HTTP 200 业务失败含敏感词', () => new Response(JSON.stringify({ status: 'error', error: 'launch_failed', message: `bad ${secretTok}` }), { status: 200 })],
+    ['HTTP 200 displayId 不匹配', () => new Response(JSON.stringify({ status: 'success', result: { packageName: 'com.android.settings', displayId: 99 } }), { status: 200 })],
+  ] as const) {
+    const calls: string[] = [];
+    const r = await runLiveGate(
+      configWithMobile(),
+      { probes: ['redmi'], timeoutMs: 5_000 },
+      {
+        env: { HOME: isoHome, MOBILERUN_DEVICE_TOKEN: secretTok },
+        redmiShotRetryDelayMs: 5,
+        fetchImpl: makePortalFetch({ launch: launchResp }, calls),
+      },
+    );
+    assert.equal(r.status, 'failed', `launch 异常「${label}」必须判 failed`);
+    assert.equal(r.exitCode, 1);
+    assert.equal(JSON.stringify(r).includes(secretTok), false, `launch 异常「${label}」不得泄露密钥`);
+    assert.equal(JSON.stringify(r).includes('/Users/alice'), false, `launch 异常「${label}」不得泄露绝对路径`);
+    assert.equal(calls.some(c => c.includes('/screenshot')), false, `launch 失败「${label}」不应继续截屏`);
+    assert.equal(calls.some(c => c.includes('/close')), true, `launch 失败「${label}」必须清场关闭虚拟屏`);
+    assert.equal(calls.some(c => c.includes('/status')), true, `launch 失败「${label}」必须复查状态`);
+  }
+
+  // 3. launch 后连续 4 次纯黑 -> 到达重试上限判 failed，且确实只重试有界次数并清场
+  const exhaustCalls: string[] = [];
+  const exhaustRes = await runLiveGate(
+    configWithMobile(),
+    { probes: ['redmi'], timeoutMs: 5_000 },
+    {
+      env: { HOME: isoHome, MOBILERUN_DEVICE_TOKEN: 'tok-exhaust' },
+      redmiShotRetryDelayMs: 5,
+      fetchImpl: makePortalFetch({
+        screenshot: () => new Response(new Uint8Array(blackPng), { status: 200, headers: { 'content-type': 'image/png', 'x-pa-display-id': '42' } }),
+      }, exhaustCalls),
+    },
+  );
+  assert.equal(exhaustRes.status, 'failed');
+  assert.equal(exhaustRes.exitCode, 1);
+  assert.match(exhaustRes.probes[0].summary, /纯黑/);
+  assert.equal(exhaustCalls.filter(c => c === 'GET /pa/virtual-display/screenshot').length, 4);
+  assert.ok(exhaustCalls.includes('POST /pa/virtual-display/close'));
+  assert.ok(exhaustCalls.includes('GET /pa/virtual-display/status'));
+
+  // 4. launch 期间或重试等待期间设备锁失效 -> 立即停止后续非清场请求、退出 1，且仍执行清场
+  const shortLockPy = join(isoHome, 'short-lock-launch.sh');
+  writeFileSync(shortLockPy, '#!/bin/sh\npython3 -c \'import fcntl,os,sys,time; p=sys.argv[1]; n=sys.argv[2]; os.makedirs(os.path.dirname(p),exist_ok=True); f=open(p,"a"); fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB); print(f"PA_LOCK_OK:{n}",flush=True); time.sleep(0.06)\' "$3" "$4"\n');
+  chmodSync(shortLockPy, 0o755);
+
+  const launchLostCalls: string[] = [];
+  const launchLostRes = await runLiveGate(
+    configWithMobile({ python: shortLockPy }),
+    { probes: ['redmi'], timeoutMs: 5_000 },
+    {
+      env: { HOME: isoHome, MOBILERUN_DEVICE_TOKEN: 'tok' },
+      redmiShotRetryDelayMs: 10,
+      fetchImpl: makePortalFetch({
+        launch: async () => {
+          await new Promise(r => setTimeout(r, 150));
+          return new Response(JSON.stringify({ status: 'success', result: { packageName: 'com.android.settings', displayId: 42 } }), { status: 200 });
+        },
+      }, launchLostCalls),
+    },
+  );
+  assert.equal(launchLostRes.status, 'failed', 'launch 期间失锁必须失败');
+  assert.equal(launchLostRes.exitCode, 1);
+  assert.equal(launchLostCalls.some(c => c.includes('/screenshot')), false, 'launch 期间失锁绝不能继续截屏');
+  assert.equal(launchLostCalls.some(c => c.includes('/close')), true, 'launch 期间失锁仍必须清场');
+  assert.equal(launchLostCalls.some(c => c.includes('/status')), true);
+
+  const waitLostCalls: string[] = [];
+  const waitLostRes = await runLiveGate(
+    configWithMobile({ python: shortLockPy }),
+    { probes: ['redmi'], timeoutMs: 5_000 },
+    {
+      env: { HOME: isoHome, MOBILERUN_DEVICE_TOKEN: 'tok' },
+      redmiShotRetryDelayMs: 150,
+      fetchImpl: makePortalFetch({
+        screenshot: () => new Response(new Uint8Array(blackPng), { status: 200, headers: { 'content-type': 'image/png', 'x-pa-display-id': '42' } }),
+      }, waitLostCalls),
+    },
+  );
+  assert.equal(waitLostRes.status, 'failed', '重试等待期间失锁必须失败');
+  assert.equal(waitLostRes.exitCode, 1);
+  assert.equal(waitLostCalls.filter(c => c === 'GET /pa/virtual-display/screenshot').length, 1, '重试等待失锁后绝不能发起第 2 次截屏');
+  assert.equal(waitLostCalls.some(c => c.includes('/close')), true, '重试等待失锁仍必须清场');
+  assert.equal(waitLostCalls.some(c => c.includes('/status')), true);
+
+  // 5. launch 或重试等待期间触发 SIGTERM 中断 -> 立即停止非清场请求、退出 1，且仍按 displayId 清场
+  const sigLaunchCalls: Array<{ path: string; body?: string }> = [];
+  const sigLaunchRes = await runLiveGate(
+    configWithMobile(),
+    { probes: ['redmi'], timeoutMs: 5_000 },
+    {
+      env: { HOME: isoHome, MOBILERUN_DEVICE_TOKEN: 'tok' },
+      redmiShotRetryDelayMs: 10,
+      fetchImpl: ((input: string | URL | Request, init?: RequestInit) => {
+        const path = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url).pathname;
+        sigLaunchCalls.push({ path, body: typeof init?.body === 'string' ? init.body : undefined });
+        if (path === '/pa/virtual-display/launch') {
+          return new Promise<Response>((_, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })));
+            setTimeout(() => process.emit('SIGTERM'), 15);
+          });
+        }
+        return makePortalFetch({}, [])(input, init);
+      }) as typeof fetch,
+    },
+  );
+  assert.equal(sigLaunchRes.status, 'failed');
+  assert.equal(sigLaunchRes.exitCode, 1);
+  assert.equal(sigLaunchCalls.some(c => c.path === '/pa/virtual-display/screenshot'), false, 'launch 期间收到 SIGTERM 不应继续截屏');
+  assert.ok(sigLaunchCalls.some(c => c.path === '/pa/virtual-display/close' && c.body?.includes('42')));
+  assert.ok(sigLaunchCalls.some(c => c.path === '/pa/virtual-display/status'));
+
+  const sigWaitCalls: Array<{ path: string; body?: string }> = [];
+  const sigWaitRes = await runLiveGate(
+    configWithMobile(),
+    { probes: ['redmi'], timeoutMs: 5_000 },
+    {
+      env: { HOME: isoHome, MOBILERUN_DEVICE_TOKEN: 'tok' },
+      redmiShotRetryDelayMs: 200,
+      fetchImpl: ((input: string | URL | Request, init?: RequestInit) => {
+        const path = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url).pathname;
+        sigWaitCalls.push({ path, body: typeof init?.body === 'string' ? init.body : undefined });
+        if (path === '/pa/virtual-display/screenshot') {
+          setTimeout(() => process.emit('SIGTERM'), 15);
+          return Promise.resolve(new Response(new Uint8Array(blackPng), { status: 200, headers: { 'content-type': 'image/png', 'x-pa-display-id': '42' } }));
+        }
+        return makePortalFetch({}, [])(input, init);
+      }) as typeof fetch,
+    },
+  );
+  assert.equal(sigWaitRes.status, 'failed');
+  assert.equal(sigWaitRes.exitCode, 1);
+  assert.equal(sigWaitCalls.filter(c => c.path === '/pa/virtual-display/screenshot').length, 1, '重试等待期间收到 SIGTERM 不应发起第 2 次截屏');
+  assert.ok(sigWaitCalls.some(c => c.path === '/pa/virtual-display/close' && c.body?.includes('42')));
+  assert.ok(sigWaitCalls.some(c => c.path === '/pa/virtual-display/status'));
 });
