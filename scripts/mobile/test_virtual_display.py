@@ -486,4 +486,87 @@ RootTask id=21 bounds=[0,0][1220,2712] displayId=0 userId=0
         self.assertTrue(p_keep.prefer_tcp)
         self.assertFalse(await d._probe_portal(Portal('unknown')))
 
+    async def test_pa5_and_higher_versions_hit_fast_read_while_older_versions_use_generic_channel(self):
+        import httpx
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        for version in ('0.7.28-pa4', '0.7.28-pa5', '0.7.28-pa6', '0.7.28-pa12', '0.8.0-pa5-shell'):
+            self.assertTrue(vd.portal_supports_live_state(f'    versionName={version}\n'), version)
+            self.assertTrue(vd.portal_supports_live_state(version), version)
+        for version in ('0.7.28-pa3', '0.7.28-pa1', '0.7.28-pa', '0.7.28', ''):
+            self.assertFalse(vd.portal_supports_live_state(f'    versionName={version}\n'), version)
+        self.assertTrue(vd.portal_supports_live_state('0.7.28-pa3', capabilities=['core', 'live_state']))
+
+        tree = dict(phone_state=dict(packageName='com.example'), a11y_tree=dict(text='ok'),
+                    device_context=dict(screen_bounds=dict(width=540, height=1200)))
+        ok_resp = httpx.Response(200, json=dict(status='success', result=dict(tree, pa_display=3)))
+
+        for version in ('0.7.28-pa5', '0.7.28-pa6'):
+            d = vd.display_driver_class(Base)()
+            d.display_id = 3
+            d.device = Device(version)
+            d.activity = ''
+            await d.set_target_display(3)
+            self.assertTrue(d.supports_live_state, version)
+            d.compress_live_tree = True
+            request = AsyncMock(return_value=ok_resp)
+            d.portal = SimpleNamespace(tcp_available=True, local_tcp_port=8888, _tcp_request=request)
+            self.assertEqual(await d.get_ui_tree(filter=False), tree)
+            request.assert_awaited_once()
+
+        old = vd.display_driver_class(Base)()
+        old.display_id = 3
+        old.device = Device('0.7.28-pa3')
+        old.activity = ''
+        await old.set_target_display(3)
+        self.assertFalse(old.supports_live_state)
+        request = AsyncMock(return_value=ok_resp)
+        old.portal = SimpleNamespace(tcp_available=True, local_tcp_port=8888, _tcp_request=request)
+        got = await old.get_ui_tree(filter=False)
+        self.assertEqual(got['phone_state']['packageName'], 'com.sankuai.meituan')
+        request.assert_not_awaited()
+
+    async def test_fast_read_corrupted_payload_records_reason_and_falls_back_once_to_generic_channel(self):
+        import httpx
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from portal_availability import PortalReadFailure
+
+        generic_tree = dict(phone_state=dict(packageName='com.example'), a11y_tree=dict(text='fallback'),
+                            device_context=dict(screen_bounds=dict(width=540, height=1200)))
+        calls = []
+
+        async def ok_generic(self_drv, filter=True):
+            calls.append(filter)
+            return generic_tree
+
+        d = vd.display_driver_class(Base)()
+        d.display_id = 3
+        d.device = Device('0.7.28-pa5')
+        d.activity = ''
+        await d.set_target_display(3)
+        d.compress_live_tree = True
+        bad_json = httpx.Response(200, content=b'{not-json', headers={'Content-Type': 'application/json'})
+        request = AsyncMock(return_value=bad_json)
+        d.portal = SimpleNamespace(tcp_available=True, local_tcp_port=8888, _tcp_request=request)
+        with patch.object(Base, 'get_ui_tree', new=ok_generic):
+            got = await d.get_ui_tree(filter=False)
+        self.assertEqual(got, generic_tree)
+        self.assertEqual(calls, [False])
+        self.assertEqual(d.live_fallback_reason, 'fast_read_invalid')
+        self.assertEqual(d.live_timing.get('fallback'), 'fast_read_invalid')
+
+        # If the single generic fallback also fails or returns unusable tree, raise honestly (no silent swallow).
+        calls.clear()
+
+        async def broken_generic(self_drv, filter=True):
+            calls.append(filter)
+            return {'a11y_tree': None, 'phone_state': {}}
+
+        with patch.object(Base, 'get_ui_tree', new=broken_generic):
+            with self.assertRaises(PortalReadFailure):
+                await d.get_ui_tree(filter=False)
+        self.assertEqual(calls, [False])
+
 if __name__=='__main__': unittest.main()

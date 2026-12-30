@@ -279,6 +279,37 @@ test('Live read timings survive trace sanitization without image or tree payload
   } finally { rmSync(dir, {recursive:true, force:true}); }
 });
 
+test('trace sanitization preserves /pa/live-state, safe source tags and fallbackReason without leaking payloads', async () => {
+  const { summarizeMobileTrace } = await import('../src/mobile/runtime.ts');
+  const dir = mkdtempSync(join(tmpdir(), 'pa-fast-read-trace-'));
+  try {
+    const id = '10dc6f81-83a5-4904-9e25-1d64895c74a9';
+    const rows = [
+      {
+        runId: id, phase: 'observe', name: 'ui_tree', timestamp: '2026-12-30T00:00:00Z',
+        monotonicMs: 10, stepId: '1', event: 'end', durationMs: 35, status: 'success', reasonCode: 'ok',
+        portalPath: '/pa/live-state', source: 'portal_live', fallbackReason: 'fast_read_invalid', tree: 'secret_tree',
+      },
+      {
+        runId: id, phase: 'observe', name: 'privacy_before', timestamp: '2026-12-30T00:00:01Z',
+        monotonicMs: 20, stepId: '2', event: 'end', durationMs: 1, status: 'success', reasonCode: 'ok',
+        source: 'fresh_tool_read', fallbackReason: 'bad space secret!',
+      },
+    ];
+    writeFileSync(join(dir, 'trajectory.jsonl'), rows.map(r => JSON.stringify(r)).join('\n'));
+    const result = summarizeMobileTrace(dir, 'completed');
+    assert.equal(result.invalidRows, 0);
+    const uiRow = result.slowest.find(r => r.name === 'ui_tree');
+    const privRow = result.slowest.find(r => r.name === 'privacy_before');
+    assert.equal(uiRow?.portalPath, '/pa/live-state');
+    assert.equal(uiRow?.source, 'portal_live');
+    assert.equal(uiRow?.fallbackReason, 'fast_read_invalid');
+    assert.equal(privRow?.source, 'fresh_tool_read');
+    assert.equal(privRow?.fallbackReason, undefined);
+    assert.doesNotMatch(JSON.stringify(result), /secret/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('只有核对过的“现在不用排队”页面才算查完', () => {
   const target={restaurant:'黑山牛肉汤火锅（维家思西门店）',partySize:4};
   const closed={ready:false,status:'closed',reasonCode:'shop_closed',businessStatus:'休息中',hours:'11:30-23:30',restaurant:target.restaurant,partySize:4,submitted:false};

@@ -51,8 +51,9 @@ class LiveIO:
             self._last_read = None
             data = await self._observe('ui_tree', self.TREE_SECONDS, fresh_tree)
             display = getattr(driver, 'display_id', None)
+            allowed_pkgs = getattr(self.private, 'expected_packages', None) or {self.private.package}
             if (display and not self.in_capture.get() and kwargs.get('filter') is False and
-                    not self.private.protected and (data.get('phone_state') or {}).get('packageName') == self.private.package):
+                    not self.private.protected and (data.get('phone_state') or {}).get('packageName') in allowed_pkgs):
                 # Independent copy before the UI formatter touches the SDK tree.
                 self._last_read = (asyncio.current_task(), time.monotonic(), display, data, deepcopy(data))
             return data
@@ -112,7 +113,10 @@ class LiveIO:
                         finally:
                             if name == 'ui_tree' and getattr(self.private.driver, 'compress_live_tree', False):
                                 timing = getattr(self.private.driver, 'live_timing', None)
-                                span.row['source'] = 'portal_live' if timing is not None else 'adb_gzip'
+                                fallback = getattr(self.private.driver, 'live_fallback_reason', None)
+                                span.row['source'] = 'generic_fallback' if fallback else ('portal_live' if timing is not None else 'adb_gzip')
+                                if fallback:
+                                    span.row['fallbackReason'] = str(fallback)
                                 if timing is not None:
                                     span.row['portalTiming'] = dict(timing)
                     if deadline.expired():
@@ -124,9 +128,12 @@ class LiveIO:
                 # pixels already obtained before a failed post-capture read.
                 if nested:
                     raise
+                self.invalidate()
+                self.private.last_clean_tree = None
                 if invalidate:
                     invalidate()
-                    self.private.last_clean_tree = None
+                elif self.private.on_state_change:
+                    self.private.on_state_change()
                 self.latch.ensure()
                 if isinstance(exc, PortalReadFailure) and not exc.retryable:
                     self.latch.fail(exc)

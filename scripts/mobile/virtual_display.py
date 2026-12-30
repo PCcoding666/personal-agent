@@ -20,6 +20,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -28,6 +29,7 @@ from mobile_trace import DeviceConnectionError, DeviceLinkLost
 # A network adb link can die half-open: the phone has dropped it but the Mac keeps waiting, and
 # calls neither answer nor fail (2026-11-23: one read waited ~7 min). Bound every call on it.
 READ_DEADLINE = 60
+FALLBACK_READ_DEADLINE = 12
 SCREENSHOT_DEADLINE = 90
 INPUT_DEADLINE = 30
 
@@ -35,7 +37,9 @@ NEW_DISPLAY = re.compile(r'New display: \S+ \(id=(\d+)\)')
 DEVICE_DIR = '/data/local/tmp'
 
 
-PATCHED_PORTAL = re.compile(r'versionName=\S+-pa\d*\s')
+PATCHED_PORTAL = re.compile(r'versionName=\S+-pa\d*(?:[-.+_]\S*)?\s')
+LIVE_STATE_PORTAL_VERSION = re.compile(r'(?:^|versionName=)(?:\S+-)?pa(\d+)(?:[-.+_]\S*)?$', re.I)
+LIVE_STATE_CAPABILITIES = frozenset({'live_state', 'live-state', 'fast_read', 'fast-read'})
 PORTAL_A11Y_MESSAGE = (
     '手机在线，但 Mobilerun Portal 的无障碍服务未启用或已停止。'
     '请到手机「设置 → 更多设置 → 无障碍 → 已下载的应用 → Mobilerun Portal」重新打开后重试。手机未执行任何操作。'
@@ -44,6 +48,18 @@ PORTAL_A11Y_MESSAGE = (
 
 def portal_supports_target_display(dumpsys_package):
     return bool(PATCHED_PORTAL.search((dumpsys_package or '') + '\n'))
+
+
+def portal_supports_live_state(version_or_dumpsys, capabilities=None):
+    """True when Portal version carries -pa<N> with N >= 4 or explicitly declares live_state capability."""
+    if capabilities is not None:
+        if any(str(cap).strip().lower() in LIVE_STATE_CAPABILITIES for cap in capabilities):
+            return True
+    for token in str(version_or_dumpsys or '').split():
+        match = LIVE_STATE_PORTAL_VERSION.match(token)
+        if match and int(match.group(1)) >= 4:
+            return True
+    return False
 
 
 A11Y_MARK = '@@PA_A11Y@@'
@@ -488,7 +504,15 @@ async def read_live_display(portal, display, timing):
     except (httpx.TimeoutException, httpx.TransportError):
         raise TimeoutError('Portal transport') from None
     if response.status_code != 200:
-        raise PortalReadFailure('/state_full', 'auth' if response.status_code in (401,403) else 'display')
+        if response.status_code in (401, 403):
+            phase = 'auth'
+        elif response.status_code == 404:
+            phase = 'unsupported'
+        elif response.status_code >= 500:
+            phase = 'fast_read_error'
+        else:
+            phase = 'display'
+        raise PortalReadFailure('/state_full', phase)
     for key in ('read','json','gzip'):
         value = response.headers.get('x-pa-' + key + '-ms','')
         if value.isdigit() and len(value) <= 6:
@@ -501,6 +525,8 @@ async def read_live_display(portal, display, timing):
             raise ValueError()
         if envelope.get('status') != 'success':
             error = envelope.get('error')
+            if str(error or '').lower().startswith('unknown endpoint'):
+                raise PortalReadFailure('/state_full', 'unsupported')
             if error in ('live_timeout','live_busy','live_unavailable'):
                 timing['failure'] = error
                 raise LiveDisplayNotReady(error)
@@ -530,6 +556,8 @@ def display_driver_class(base):
         compress_live_tree = False
         supports_live_state = False
         live_timing = None
+        live_fallback_reason = None
+        on_retry = None
         _launch_at = None
         _launch_package = None
         _live_io_bounded = False
@@ -618,7 +646,7 @@ def display_driver_class(base):
                 info = await self.device.shell('dumpsys package com.mobilerun.portal | grep versionName')
                 if not portal_supports_target_display(info):
                     raise DeviceConnectionError('virtual_display_unavailable', '手机上的 Portal 不是支持后台虚拟屏的改版（版本名需以 -pa 结尾），不能在后台运行。手机未执行任何操作。')
-                self.supports_live_state = 'versionName=0.7.28-pa4' in info.split()
+                self.supports_live_state = portal_supports_live_state(info)
             else:
                 self.supports_live_state = False
             value = int(display_id) if display_id is not None else 0
@@ -739,12 +767,30 @@ def display_driver_class(base):
         async def get_ui_tree(self, filter=True):
             return await self._bounded(self._get_ui_tree(filter), READ_DEADLINE)
 
+        async def _fallback_generic_ui_tree(self, filter, reason):
+            from portal_availability import PortalReadFailure, StaleSnapshot, _require_fresh, validate_tree
+            try:
+                async with asyncio.timeout(min(FALLBACK_READ_DEADLINE, READ_DEADLINE)):
+                    tree = await super().get_ui_tree(filter=filter)
+            except (StaleSnapshot, DeviceConnectionError, TimeoutError):
+                raise
+            except Exception:
+                raise PortalReadFailure('/state_full', reason) from None
+            _require_fresh(tree)
+            try:
+                validate_tree(tree)
+            except (ValueError, TypeError):
+                raise PortalReadFailure('/state_full', reason) from None
+            return tree
+
         async def _get_ui_tree(self, filter):
             # Patched Portal reads only the target display; the package check upstream still applies.
             await self.ensure_connected()
             self.live_timing = None
+            self.live_fallback_reason = None
             if (self.compress_live_tree and self.supports_live_state and not filter and self.display_id
                     and getattr(getattr(self, 'portal', None), 'tcp_available', False)):
+                from portal_availability import PortalReadFailure
                 attempt = 0
                 delays = None
                 while True:
@@ -762,8 +808,20 @@ def display_driver_class(base):
                             if attempt:
                                 self.live_timing['retries'] = attempt
                             raise
+                        if callable(self.on_retry):
+                            self.on_retry()
                         await asyncio.sleep(delays[attempt])
                         attempt += 1
+                    except PortalReadFailure as exc:
+                        if exc.phase not in ('invalid', 'unsupported', 'fast_read_error'):
+                            raise
+                        reason = exc.phase if exc.phase.startswith('fast_read_') else f'fast_read_{exc.phase}'
+                        self.live_fallback_reason = reason
+                        self.live_timing['fallback'] = reason
+                        print(f'PA_PROGRESS 极速读屏不可用（{reason}），已回退通用读屏通道一次', file=sys.stderr, flush=True)
+                        if exc.phase == 'unsupported':
+                            self.supports_live_state = False
+                        return await self._fallback_generic_ui_tree(filter, reason)
             # Between activities (or right after launch) the hidden display briefly has no app window.
             for attempt in range(8):
                 # Keep the original target display, Portal and filter. Only change
@@ -776,8 +834,10 @@ def display_driver_class(base):
                         return decode_portal_tree(packet)
                     except StaleSnapshot:
                         raise
-                    except (ValueError, zlib.error, TypeError):
+                    except (ValueError, zlib.error, TypeError) as exc:
                         self.compress_live_tree = False  # SDK fallback remains within this read's budget.
+                        self.live_fallback_reason = f'gzip_decode_{type(exc).__name__.lower()}'
+                        print(f'PA_PROGRESS 压缩读屏载荷异常（{self.live_fallback_reason}），已回退通用读屏通道', file=sys.stderr, flush=True)
                 tree = await super().get_ui_tree(filter=filter)
                 if isinstance(tree, dict) and isinstance(tree.get('a11y_tree'), dict) and (tree.get('phone_state') or {}).get('packageName'): break
                 await asyncio.sleep(0.6)

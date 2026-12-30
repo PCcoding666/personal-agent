@@ -12,6 +12,18 @@ import type { MobileOptions } from './runtime.ts';
 
 export const PORTAL_PACKAGE = 'com.mobilerun.portal';
 const PORTAL_A11Y_CLASS = 'MobilerunAccessibilityService';
+const FAST_READ_VERSION_RE = /(?:^|versionName=)(?:\S+-)?pa(\d+)(?:[-.+_]\S*)?$/i;
+const FAST_READ_CAPABILITIES = new Set(['live_state', 'live-state', 'fast_read', 'fast-read']);
+
+/** 识别支持极速读屏（/pa/live-state）的 Portal 版本（pa<N> 且 N>=4）或显式能力声明。 */
+export function portalSupportsFastRead(versionOrDumpsys: string | null | undefined, capabilities?: readonly string[]): boolean {
+  if (capabilities?.some(cap => FAST_READ_CAPABILITIES.has(String(cap).trim().toLowerCase()))) return true;
+  for (const token of String(versionOrDumpsys ?? '').split(/\s+/)) {
+    const m = FAST_READ_VERSION_RE.exec(token);
+    if (m && Number(m[1]) >= 4) return true;
+  }
+  return false;
+}
 
 /** Apps phone tasks open on the hidden display. Check Android deviceidle whitelist membership only. */
 export const TASK_APPS: Record<string, string> = {

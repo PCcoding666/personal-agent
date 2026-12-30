@@ -263,3 +263,15 @@ test('免电脑 pa5 Portal 虚拟屏模式不调 adb，直接通过 Portal 巡�
   assert.equal(cache.phoneOfflineReason(), undefined);
   assert.equal(cache.snapshotForRouter({ mobileEnabled: true, computerEnabled: false }).phoneHealth?.portalVirtualDisplay, 'ok');
 });
+
+test('portalSupportsFastRead 兼容 pa4/pa5/pa6 及显式能力声明，低版本安全走通用通道', async () => {
+  const { portalSupportsFastRead } = await import('../src/mobile/phone-health.ts');
+  for (const v of ['0.7.28-pa4', '0.7.28-pa5', '0.7.28-pa6', '0.7.28-pa10', 'versionName=0.8.0-pa5-shell']) {
+    assert.equal(portalSupportsFastRead(v), true, v);
+  }
+  for (const v of ['0.7.28-pa3', '0.7.28-pa1', '0.7.28-pa', '0.7.28', '']) {
+    assert.equal(portalSupportsFastRead(v), false, v);
+  }
+  assert.equal(portalSupportsFastRead('0.7.28-pa3', ['core', 'live_state']), true);
+  assert.equal(portalSupportsFastRead('0.7.28', ['fast_read']), true);
+});

@@ -63,7 +63,7 @@ class _MockPortalServer:
                     return
                 state['requests'].append(('GET', self.path, None))
                 if self.path == '/version':
-                    self._send_json(200, {'status': 'success', 'result': '0.7.28-pa5'})
+                    self._send_json(200, {'status': 'success', 'result': state.get('versionResult', '0.7.28-pa5')})
                     return
                 if self.path == '/state':
                     self._send_json(200, {'status': 'success', 'result': '{}'})
@@ -614,6 +614,84 @@ class PortalManagedVirtualDisplayTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(fallback_tree['phone_state']['packageName'], 'com.autonavi.minimap')
             self.assertEqual(sleeps, [1.0, 1.5])
             self.assertEqual(calls['n'], 3)
+        finally:
+            await vd_client.close()
+            await vd_client.aclose()
+            await drv.aclose()
+
+    async def test_version_capability_routing_and_corrupted_fast_read_single_fallback(self):
+        from portal_availability import PortalReadFailure
+        from portal_virtual_display import portal_virtual_display_driver
+
+        async def no_sleep(_delay: float) -> None:
+            return None
+
+        # 1. pa6 and explicit live_state capability enable fast read; pa3 safely disables it.
+        for ver_result, expected in (
+            ('0.7.28-pa5', True),
+            ('0.7.28-pa6', True),
+            ({'version': '0.7.28-pa3', 'capabilities': ['live_state']}, True),
+            ('0.7.28-pa3', False),
+            ('0.7.28', False),
+        ):
+            self.server.state['versionResult'] = ver_result
+            vd_client = PortalManagedVirtualDisplay(self.server.base_url, token=self.server.token)
+            drv = portal_virtual_display_driver(
+                self.server.base_url, vd_client, token=self.server.token, sleep=no_sleep,
+            )
+            try:
+                await drv.connect()
+                self.assertEqual(drv.supports_live_state, expected, repr(ver_result))
+            finally:
+                await drv.aclose()
+                await vd_client.aclose()
+
+        # 2. Corrupted fast-read payload on pa5 explicitly records degradation reason and falls back ONCE.
+        self.server.state['versionResult'] = '0.7.28-pa5'
+        vd_client = PortalManagedVirtualDisplay(self.server.base_url, token=self.server.token)
+        drv = portal_virtual_display_driver(
+            self.server.base_url, vd_client, token=self.server.token, sleep=no_sleep,
+        )
+        try:
+            await drv.connect()
+            drv.display_id = await vd_client.open()
+            drv.compress_live_tree = True
+            generic_tree = {
+                'a11y_tree': {'className': 'android.widget.FrameLayout', 'children': []},
+                'phone_state': {'packageName': 'com.autonavi.minimap'},
+                'device_context': {'screen_bounds': {'width': 1220, 'height': 2712}},
+            }
+            fallback_calls = []
+
+            async def one_generic(self_drv, filter=True):
+                fallback_calls.append(filter)
+                return generic_tree
+
+            self.server.state['liveStateQueue'] = [
+                (200, {'status': 'success', 'result': {'broken': True}}),
+            ]
+            with patch('mobilerun_core_local.driver.android.http.AndroidPortalHttpDriver.get_ui_tree', new=one_generic):
+                got = await drv.get_ui_tree(filter=False)
+            self.assertEqual(got, generic_tree)
+            self.assertEqual(fallback_calls, [False])
+            self.assertEqual(drv.live_fallback_reason, 'fast_read_invalid')
+            self.assertEqual(drv.live_timing.get('fallback'), 'fast_read_invalid')
+
+            # 3. If single generic fallback also fails, raise honestly without retry loop or silent catch.
+            fallback_calls.clear()
+
+            async def failing_generic(self_drv, filter=True):
+                fallback_calls.append(filter)
+                raise RuntimeError('generic_down')
+
+            self.server.state['liveStateQueue'] = [
+                (500, {'status': 'error', 'error': 'internal_error'}),
+            ]
+            with patch('mobilerun_core_local.driver.android.http.AndroidPortalHttpDriver.get_ui_tree', new=failing_generic):
+                with self.assertRaises(PortalReadFailure):
+                    await drv.get_ui_tree(filter=False)
+            self.assertEqual(fallback_calls, [False])
+            self.assertEqual(drv.live_fallback_reason, 'fast_read_error')
         finally:
             await vd_client.close()
             await vd_client.aclose()
