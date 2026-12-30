@@ -6,6 +6,9 @@ import { runMobile } from '../mobile/runtime.ts';
 import { verifyRun } from './verify.ts';
 import { importLegacy } from './legacy.ts';
 import { buildCombinedReport, buildReport, loadRunView } from './report.ts';
+import { diffRuns, renderDiffReport } from './judge.ts';
+import { formatL2Report, runL2FastCheck } from './l2.ts';
+import { buildTroubleshootTrace, formatTroubleshootTrace } from './trace.ts';
 import { adbExec, gitHarness, pendingAttempts, runBench } from './runner.ts';
 import {
   BENCH_PROFILES, BLOCKERS, GRADER_KINDS, SCHEMA, appendGrades, attemptPath, effectiveGrades, locateRun, readAttempts, readManifest, scoredAttempts,
@@ -33,6 +36,9 @@ export const BENCH_HELP = `用法：
   pa bench grade <运行> <题号> --operation passed --answer failed --reason 理由 --evidence final-ui.json,result.json
                [--attempt 尝试] [--blocker ${BLOCKERS.join('|')}] [--grader manual:名字]
   pa bench report <运行>... [--combined] [--out 文件.md]   对照一个或多个运行（--combined 支持跨题集联合汇总）
+  pa bench trace <运行> [题号] [--json]       输出 30s 排障轨迹（单调 turn、真实工具名、脱敏指纹、ttftMs）
+  pa bench diff <基线> <候选> [--sla 90] [--json] [--out 文件.md]  三段式混合裁判与基线 diff 对比（仅聚焦退步/进步/争议）
+  pa bench l2 [--dry-run] [--json] [--model 模型] [--device 地址]  10 分钟 L2 快检（14 条路由契约 + 6 题 prod 90s 配置）
   pa bench import <旧目录> [--name 运行名]     导入 data/mobile 下 2026-11 的手工评测目录
   pa bench list                              列出已有运行
 <运行> 可以是 data/bench 下的运行名，或运行目录路径。等级：passed / partial / failed / unassessed。`;
@@ -195,6 +201,34 @@ export async function benchCommand(args: string[], config: AppConfig): Promise<v
     const suites = new Set(views.map(v => v.manifest.suite.id));
     const markdown = on.has('--combined') || suites.size > 1 ? buildCombinedReport(views) : buildReport(views);
     if (o['--out']) { writeFileSync(o['--out'], markdown); console.log(`已写入 ${o['--out']}`); } else process.stdout.write(markdown);
+    return;
+  }
+  if (action === 'trace') {
+    const { on, rest } = takeOptions(words, [], ['--json']);
+    if (rest.length < 1 || rest.length > 2) throw Error(BENCH_HELP);
+    const dir = locateRun(root, rest[0]);
+    const traces = [...scoredAttempts(readAttempts(dir)).values()].flat().filter(a => !rest[1] || a.caseId === rest[1])
+      .map(a => buildTroubleshootTrace(attemptPath(dir, a), { caseId: a.caseId, attempt: a.attempt, hygiene: a.hygiene ?? 'unrecorded' }));
+    if (on.has('--json')) console.log(JSON.stringify(traces, null, 2));
+    else process.stdout.write(traces.length ? traces.map(formatTroubleshootTrace).join('\n') : '没有可展示的计分尝试轨迹。\n');
+    return;
+  }
+  if (action === 'diff') {
+    const { values: o, on, rest } = takeOptions(words, ['--sla', '--out'], ['--json']);
+    if (rest.length !== 2) throw Error(BENCH_HELP);
+    const diff = diffRuns(loadRunView(locateRun(root, rest[0])), loadRunView(locateRun(root, rest[1])), { slaSec: o['--sla'] !== undefined ? int(o['--sla'], 90, '--sla') : undefined });
+    if (on.has('--json')) console.log(JSON.stringify(diff, null, 2));
+    else { const md = renderDiffReport(diff); if (o['--out']) { writeFileSync(o['--out'], md); console.log(`已写入 ${o['--out']}`); } else process.stdout.write(md); }
+    return;
+  }
+  if (action === 'l2') {
+    const { values: o, on } = takeOptions(words, ['--model', '--device'], ['--dry-run', '--json']);
+    const dryRun = on.has('--dry-run');
+    const res = await runL2FastCheck({ dryRun, config, model: o['--model'], device: o['--device'], benchRoot: root }, dryRun ? {} : {
+      benchDeps: { mobile: { ...config.mobile, maxSteps: 35 }, runMobile: req => runMobile(req, l => console.log(`  ${l}`)), harness: gitHarness, adb: adbExec, log: l => console.log(l), sleep: ms => new Promise(r => setTimeout(r, ms)), now: () => new Date(), controlFile: resolve(config.mobile.controlFile ?? join(config.mobile.artifactsDir, '..', 'control.json')) },
+    });
+    if (on.has('--json')) console.log(JSON.stringify(res, null, 2)); else process.stdout.write(formatL2Report(res));
+    if (!res.ok) process.exitCode = 1;
     return;
   }
   if (action === 'import') {

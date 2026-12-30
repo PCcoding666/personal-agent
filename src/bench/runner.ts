@@ -2,13 +2,14 @@
 // A run is resumable: rerunning the same command skips (case, repeat) slots that already have a gradable attempt.
 import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { usesPortalVirtualDisplay } from '../mobile/transport.ts';
 import { LIVE_LOOKUP_SECONDS } from '../mobile/live-budget.ts';
 import { prewarmMobileWorker, shutdownMobileWarmPool } from '../mobile/warm-worker.ts';
 import type { MobileOptions, MobileRequest, MobileResult } from '../mobile/runtime.ts';
 import { gradeAxes, runApiSimCase, upstreamCaseNo, vendorPin } from './apisim.ts';
 import { attemptRow, rawFromRun } from './classify.ts';
+import { buildTroubleshootTrace, writeTroubleshootTrace } from './trace.ts';
 import { caseGoal, loadSuite, selectCases, sha256, type BenchCase, type Suite } from './suite.ts';
 import {
   BENCH_PROFILES, SCHEMA, appendAttempt, appendGrades, attemptKey, effectiveGrades, readAttempts, readManifest, runPath, scoredAttempts, writeManifest,
@@ -501,6 +502,10 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
         if (deps.signal?.aborted) return finish('cancelled');
         throw 'error' in outcome ? outcome.error : Error(apiSim ? '仿真执行端没有返回证据目录' : '手机执行端没有返回证据目录');
       }
+      // Flush monotonic troubleshooting trace BEFORE post-case hygiene probe so 90s timeouts never lose turns.
+      const attemptName = basename(artifactDir);
+      const preHygieneTrace = !apiSim ? buildTroubleshootTrace(artifactDir, { caseId: c.id, attempt: attemptName, hygiene: 'unrecorded' }) : null;
+      if (preHygieneTrace) writeTroubleshootTrace(artifactDir, preHygieneTrace);
       const hygieneCheck = apiSim
         ? ({ status: 'unrecorded', reason: 'api_sim_no_device' } as HygieneCheckResult)
         : await (deps.checkHygiene ?? ((hCtx: HygieneCheckContext) => defaultCheckHygiene(hCtx, deps.adb)))({
@@ -512,6 +517,7 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
           virtualDisplayBackend: virtualDisplayBackend ?? undefined,
           tokenFile: deps.mobile.tokenFile,
         }).catch(() => ({ status: 'failed' as const, reason: 'hygiene_probe_exception' }));
+      if (preHygieneTrace) writeTroubleshootTrace(artifactDir, { ...preHygieneTrace, hygiene: hygieneCheck.status });
       const row = attemptRow(dir, c.id, r, artifactDir, raw, startedAt, deps.now().toISOString(), {
         coldStartResetMs,
         hygiene: hygieneCheck.status,
