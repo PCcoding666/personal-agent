@@ -24,10 +24,12 @@ const HOME_PATH_SRC = '(?<![A-Za-z0-9._-])\\/(?:Us' + 'ers|ho' + 'me)\\/' + PLAC
 const WIN_PATH_SRC = '[A-Za-z]:\\\\Us' + 'ers\\\\' + PLACEHOLDER_LOOKAHEAD + USER_SEG + '(?:\\\\[^\\s\'"`)\\]}，。；：]*)?';
 const TILDE_PATH_SRC = '~\\/My' + 'Project(?:\\/[^\\s\'"`)\\]}，。；：]*)?';
 
+const AUTH_HDR_RE = new RegExp('(?<![A-Za-z0-9])(?:\\\\?["\'])?(?:proxy[-_])?author' + 'ization(?:\\\\?["\'])?\\s*[=:]\\s*(?:\\\\?["\'])?(?:Bea' + 'rer|Bas' + 'ic|to' + 'ken|Digest|Negotiate|NTLM|AWS4-HMAC-SHA256)\\s+(?!\\[REDACTED\\](?=$|[\\s"\',;)}\\]])|<[^>\\s]+>(?=$|[\\s"\',;)}\\]])|\\*{3,}(?=$|[\\s"\',;)}\\]]) )[^\\s\'"`,;)}\\]，。；：]+(?:\\\\?["\'])?'.replace(') )', '))'), 'iu');
 const KV_KEY = '(?<![A-Za-z0-9])(?:\\\\?["\'])?[A-Za-z0-9_-]*(?:to' + 'ken|api[_-]?key|apikey|sec' + 'ret|pass' + 'word|cre' + 'dential|author' + 'ization)(?:\\\\?["\'])?\\s*[=:]\\s*';
 const KV_VAL = '(?:\\\\?"(?!\\[REDACTED\\]|<[^>\\s]+>|\\*{3,})[^"\\r\\n]+"|\\\\?\'(?!\\[REDACTED\\]|<[^>\\s]+>|\\*{3,})[^\'\\r\\n]+\'|(?!\\[REDACTED\\](?=$|[\\s,;)}\\]&])|<[^>\\s]+>(?=$|[\\s,;)}\\]&])|\\*{3,}(?=$|[\\s,;)}\\]&])|(?:null|true|false)(?=$|[\\s,;)}\\]&]))[^\\s\'"`,;)}\\]&，。；：]+)';
 
 const LEAK_RULES: Array<[string, RegExp, string]> = [
+  ['未脱敏两段式授权头', AUTH_HDR_RE, '[REDACTED_AUTH_HEADER]'],
   ['未脱敏授权令牌（Bearer）', new RegExp('(?<![A-Za-z0-9])Bea' + 'rer(?:\\s+|[=:]\\s*)(?:["\'])?(?!\\[REDACTED\\](?=$|[\\s"\'])|<[^>\\s]+>(?=$|[\\s"\']))[^\\s\'"`)\\]}，。；：]+(?:["\'])?', 'iu'), '[REDACTED_BEARER]'],
   ['未脱敏 sk- 密钥', new RegExp('(?<![A-Za-z0-9])sk' + '-(?!\\[REDACTED\\]|<[^>\\s]+>)[^\\s\'"`)\\]}，。；：]+', 'u'), '[REDACTED_SECRET]'],
   ['未脱敏 GitHub/Slack 凭据', new RegExp('(?<![A-Za-z0-9])(?:(?:gh' + 'p|gh' + 'o|gh' + 'u|gh' + 's|gh' + 'r|github_p' + 'at)_|xox[baprs]-)(?!\\[REDACTED\\]|<[^>\\s]+>)[^\\s\'"`)\\]}，。；：]+', 'u'), '[REDACTED_TOKEN]'],

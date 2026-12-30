@@ -1,7 +1,7 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -448,6 +448,9 @@ test('auditDecisionLedger · 检出未脱敏 Bearer/sk-/ghp_/本机用户路径�
     `nightly_Bearer abcde`,
     `foo_sk-${randV}`,
     `foo_ghp_${randV}`,
+    `Authorization: token ${randV}`,
+    `Authorization: Basic dXNlcjo${randV}`,
+    `Proxy-Authorization: Basic YWRtaW46${randV}`,
   ]) {
     const pCase = join(dir, `r2-tsv-${Math.random().toString(36).slice(2, 8)}.tsv`);
     writeFileSync(
@@ -465,10 +468,11 @@ test('auditDecisionLedger · 检出未脱敏 Bearer/sk-/ghp_/本机用户路径�
     }
   }
 
-  // 下划线前缀凭据文件名：缺失与合法两种路径均绝不回显原值
+  // 下划线前缀与两段式授权头凭据文件名：缺失与合法两种路径均绝不回显原值
   const missingNightly = join(dir, `nightly_token=${randV}.tsv`);
   const missingBearerFile = join(dir, `nightly_Bearer abcde.tsv`);
-  for (const p of [missingNightly, missingBearerFile]) {
+  const missingAuthHdrFile = join(dir, `Authorization: Basic dXNlcjo${randV}.tsv`);
+  for (const p of [missingNightly, missingBearerFile, missingAuthHdrFile]) {
     for (const fmtFlag of ['--json', '--markdown', '']) {
       const out = runPa(fmtFlag ? ['verify', 'audit-ledger', p, fmtFlag] : ['verify', 'audit-ledger', p]);
       assert.equal(out.status, 1);
@@ -663,29 +667,41 @@ test('runTrustMetrics · gh 失败、GraphQL 报错与非法 CLI 参数严格 fa
   assert.equal(r1.tier1AutoMergeReadiness, null);
   assert.match(r1.error ?? '', /gh CLI/);
 
-  const r2 = runTrustMetrics(REPO_ROOT, { repo: 'owner/repo', execGh: () => '{"errors":[{"message":"rate limit"}]}' });
+  const r2 = runTrustMetrics(REPO_ROOT, { repo: 'owner/repo', execGh: () => '{"errors":[{"message":"rate limit CUSTOM_GQL_PROBE_7788"}]}' });
   assert.equal(r2.ok, false);
   assert.equal(r2.tier1AutoMergeReadiness, null);
-  assert.match(r2.error ?? '', /rate limit/);
+  assert.match(r2.error ?? '', /gh_rate_limited/);
+  assert.equal(JSON.stringify(r2).includes('CUSTOM_GQL_PROBE_7788'), false);
 
   const r3 = runTrustMetrics(REPO_ROOT, { repo: 'owner/repo', execGh: () => 'not-json' });
   assert.equal(r3.ok, false);
   assert.equal(r3.prSizeStats, null);
   assert.match(r3.error ?? '', /JSON/);
 
-  // P1-1 回归：上游 gh stderr 含合成密钥、带引号/JSON 凭据、URL 查询参数或用户路径时必须脱敏零回显
+  // 第 3 轮 P1 回归：上游 gh stderr 无论含授权头、Cookie 或任意自定义探针串，0 字节上游原文进入 error/summary/text/markdown/json
   const upSecret = 'ghp_' + 'UpstreamLeakSecret1234567890';
   const randGh = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';
-  for (const rawStderr of [
-    `auth failed for Bearer ab123 ${upSecret} at /Users/张伟/cfg`,
-    `request failed: token="${randGh}" {"access_token":"${randGh}"} https://api.example.invalid/?access_token=${randGh} nightly_Bearer zx987`,
-  ]) {
-    const upErr = Object.assign(new Error('gh failed'), { stderr: rawStderr });
+  const randBasic = 'dXNlcjpwYXNz' + randGh;
+  const probe = 'UPSTREAM_RAW_PROBE_NEVER_ECHO_4242';
+  for (const [rawStderr, expectedCode] of [
+    [`auth failed for Bearer ab123 ${upSecret} at /Users/张伟/cfg ${probe}`, /gh_auth_required/],
+    [`request failed: token="${randGh}" {"access_token":"${randGh}"} https://api.example.invalid/?access_token=${randGh} nightly_Bearer zx987 ${probe}`, /gh_command_failed/],
+    [`Authorization: token ${randGh} ${probe}`, /gh_command_failed/],
+    [`Authorization: Basic ${randBasic} ${probe}`, /gh_command_failed/],
+    [`Proxy-Authorization: Basic ${randBasic} ${probe}`, /gh_command_failed/],
+    [`Cookie: session=${randGh} ${probe}`, /gh_command_failed/],
+  ] as const) {
+    const upErr = Object.assign(new Error(`Command failed: ${rawStderr}`), { status: 1, stderr: rawStderr });
     const rUp = runTrustMetrics(REPO_ROOT, { repo: 'owner/repo', execGh: () => { throw upErr; } });
     assert.equal(rUp.ok, false);
+    assert.equal(rUp.mergedPrCount, null);
+    assert.equal(rUp.tier1AutoMergeReadiness, null);
+    assert.match(rUp.error ?? '', expectedCode);
     const serialized = JSON.stringify(rUp) + '\n' + formatTrustMetricsMarkdown(rUp);
     assert.equal(serialized.includes(upSecret), false);
     assert.equal(serialized.includes(randGh), false);
+    assert.equal(serialized.includes(randBasic), false);
+    assert.equal(serialized.includes(probe), false);
     assert.equal(serialized.includes('ab123'), false);
     assert.equal(serialized.includes('zx987'), false);
     assert.equal(serialized.includes('张伟'), false);
@@ -925,4 +941,40 @@ test('runTrustMetrics · P1-3 回归：合后 51 秒发布的未解决审查线�
   });
   assert.equal(missingThreadTs.ok, false);
   assert.equal(missingThreadTs.unresolvedThreadLeaks, null);
+});
+
+test('pa verify trust-metrics · CLI 级临时 gh 替身回归：两段式 Authorization 与 Cookie 经 stderr 报错时 0 字节上游原文回显且 13 字段全为 null', t => {
+  const dir = tempDir(t, 'pa-gh-shim-');
+  const ghShim = join(dir, 'gh');
+  const v = 'c7a1e9b4032f8d65a9c1e3b7054f2d81';
+  const b = 'c3ludGg6' + v;
+  const probe = 'SHIM_PROBE_ZERO_ECHO_7319';
+  const payloads = [
+    `Authorization: token ${v} ${probe}`,
+    `Authorization: Basic ${b} ${probe}`,
+    `Proxy-Authorization: Basic ${b} ${probe}`,
+    `Cookie: session=${v} ${probe}`,
+  ];
+  for (const line of payloads) {
+    writeFileSync(ghShim, `#!/bin/sh\necho '${line}' >&2\nexit 1\n`);
+    chmodSync(ghShim, 0o755);
+    const env = { ...process.env, PATH: `${dir}:${process.env.PATH ?? ''}` };
+    for (const fmt of ['', '--markdown', '--json']) {
+      const args = fmt ? ['verify', 'trust-metrics', '--days', '30', fmt] : ['verify', 'trust-metrics', '--days', '30'];
+      const out = spawnSync(BIN_PA, args, { cwd: REPO_ROOT, encoding: 'utf8', env });
+      assert.equal(out.status, 1, `expected exit 1 for ${line} (${fmt || 'text'})`);
+      const combined = out.stdout + '\n' + out.stderr;
+      assert.equal(combined.includes(v), false, `echoed v for ${line}`);
+      assert.equal(combined.includes(b), false, `echoed b for ${line}`);
+      assert.equal(combined.includes(probe), false, `echoed probe for ${line}`);
+      assert.match(combined, /gh_command_failed|gh_auth_required/);
+      if (fmt === '--json') {
+        const j = JSON.parse(out.stdout);
+        assert.equal(j.ok, false);
+        for (const k of ['mergedPrCount', 'rework48hRate', 'rework48hCount', 'rework48hPrs', 'fixOrCleanupCount', 'fixOrCleanupRate', 'unresolvedThreadLeaks', 'prSizeStats', 'verifierCoverageRate', 'verifierCoveredCount', 'verifierUncoveredPrs', 'tierDistribution', 'tier1AutoMergeReadiness']) {
+          assert.equal(j[k], null, `expected ${k} to be null`);
+        }
+      }
+    }
+  }
 });

@@ -1,5 +1,4 @@
 import { execFileSync } from 'node:child_process';
-import { sanitizeSensitiveText } from './audit-ledger.ts';
 import { resolveGitHubRepo } from './guards.ts';
 import {
   evaluateVerifierComments, isProductionCodeFile, MAX_PR_PROD_LINES, MAX_PR_PROD_MODULES, topLevelProdModule,
@@ -74,21 +73,34 @@ export function classifyPrTier(changedFiles: string[], prodLinesChanged: number,
   return { tier: 'tier2_standard', autoMergePolicy: AUTO_MERGE_POLICY, reasons: [`常规改动（${prodLinesChanged} 行生产代码，${modCount} 个顶层模块），需独立验收与探活后由主人确认合并`], highRiskPaths: [], prodLinesChanged, touchedModules: modCount };
 }
 
+function classifyUpstreamError(diag: string): 'gh_auth_required' | 'gh_rate_limited' | 'gh_network_error' | 'gh_command_failed' {
+  if (/(?:rate[\s_-]?limit|secondary rate|429|abuse)/i.test(diag)) return 'gh_rate_limited';
+  if (/(?:not logged|auth(?:entication|orization)?\s*(?:fail|requir|error)|login|unauth|401|403|bad credentials)/i.test(diag)) return 'gh_auth_required';
+  if (/(?:enotfound|econnrefused|econnreset|etimedout|network|dns|tls|certificate|dial tcp)/i.test(diag)) return 'gh_network_error';
+  return 'gh_command_failed';
+}
+
 function invokeGhGraphql(root: string, args: string[], execGh?: (a: string[]) => string): any {
   const run = execGh ?? ((a: string[]) => execFileSync('gh', a, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 25_000 }));
+  const hint = '请在本机运行 "gh auth status" 排查详情（已屏蔽上游原文以防凭据回显）';
   let raw: string;
   try { raw = run(args); }
   catch (err) {
-    const e = err as NodeJS.ErrnoException & { stderr?: string | Buffer };
-    if (e?.code === 'ENOENT') throw new Error('未找到 gh CLI，无法采集 GitHub PR 信任指标（请先安装并登录 gh）');
+    const e = err as NodeJS.ErrnoException & { stderr?: string | Buffer; status?: number | null; killed?: boolean };
+    if (e?.code === 'ENOENT') throw new Error(`未找到 gh CLI [gh_not_installed]；${hint}`);
+    if (e?.code === 'ETIMEDOUT' || e?.killed) throw new Error(`调用 gh api graphql 超时 [gh_timeout]；${hint}`);
     const stderr = typeof e?.stderr === 'string' ? e.stderr : Buffer.isBuffer(e?.stderr) ? e.stderr.toString('utf8') : '';
-    const first = (stderr || e?.message || '未知错误').split('\n').map(s => s.trim()).filter(Boolean)[0] ?? '未知错误';
-    throw new Error(`调用 gh api graphql 采集信任指标失败：${sanitizeSensitiveText(first)}`);
+    const code = classifyUpstreamError(`${stderr}\n${e?.message ?? ''}`);
+    const exitPart = typeof e?.status === 'number' && Number.isInteger(e.status) ? ` (exit=${e.status})` : '';
+    throw new Error(`调用 gh api graphql 采集信任指标失败 [${code}${exitPart}]；${hint}`);
   }
   let parsed: any;
-  try { parsed = JSON.parse(raw); } catch { throw new Error('gh api graphql 返回非合法 JSON，拒绝输出不完整指标'); }
+  try { parsed = JSON.parse(raw); } catch { throw new Error(`gh api graphql 返回非合法 JSON [gh_graphql_error]，拒绝输出不完整指标；${hint}`); }
   if (Array.isArray(parsed?.errors) && parsed.errors.length > 0) {
-    throw new Error(`GitHub GraphQL 返回错误：${sanitizeSensitiveText(parsed.errors.map((x: any) => x?.message ?? String(x)).join('；'))}`);
+    const diag = parsed.errors.map((x: any) => `${x?.type ?? ''} ${x?.message ?? ''}`).join('\n');
+    const cls = classifyUpstreamError(diag);
+    const code = cls === 'gh_command_failed' ? 'gh_graphql_error' : cls;
+    throw new Error(`GitHub GraphQL 返回错误 [${code}]（共 ${parsed.errors.length} 条）；${hint}`);
   }
   return parsed?.data?.repository;
 }
@@ -190,20 +202,17 @@ function hydratePr(root: string, repo: { owner: string; name: string }, node: an
 export function runTrustMetrics(root: string, opts: TrustMetricsOptions = {}): TrustMetricsResult {
   const days = opts.days ?? 30, nowDate = (opts.now ?? (() => new Date()))(), nowMs = nowDate.getTime();
   const windowStartMs = nowMs - days * DAY_MS, lookbackMs = windowStartMs - REWORK_WINDOW_MS;
-  const repoObj = resolveGitHubRepo(root, opts.repo), repoLabel = sanitizeSensitiveText(repoObj ? `${repoObj.owner}/${repoObj.name}` : (opts.repo ?? 'unknown'));
-  const fail = (rawErr: string): TrustMetricsResult => {
-    const error = sanitizeSensitiveText(rawErr);
-    return {
-      name: 'trust-metrics', ok: false, repo: repoLabel, generatedAt: nowDate.toISOString(),
-      windowDays: days, windowStart: new Date(windowStartMs).toISOString(), windowEnd: nowDate.toISOString(),
-      mergedPrCount: null, rework48hRate: null, rework48hCount: null, rework48hPrs: null,
-      fixOrCleanupCount: null, fixOrCleanupRate: null, unresolvedThreadLeaks: null, prSizeStats: null,
-      verifierCoverageRate: null, verifierCoveredCount: null, verifierUncoveredPrs: null,
-      tierDistribution: null, tier1AutoMergeReadiness: null, summary: `信任指标采集失败：${error}`, error,
-    };
-  };
+  const repoObj = resolveGitHubRepo(root, opts.repo), repoLabel = repoObj ? `${repoObj.owner}/${repoObj.name}` : 'unknown';
+  const fail = (error: string): TrustMetricsResult => ({
+    name: 'trust-metrics', ok: false, repo: repoLabel, generatedAt: nowDate.toISOString(),
+    windowDays: days, windowStart: new Date(windowStartMs).toISOString(), windowEnd: nowDate.toISOString(),
+    mergedPrCount: null, rework48hRate: null, rework48hCount: null, rework48hPrs: null,
+    fixOrCleanupCount: null, fixOrCleanupRate: null, unresolvedThreadLeaks: null, prSizeStats: null,
+    verifierCoverageRate: null, verifierCoveredCount: null, verifierUncoveredPrs: null,
+    tierDistribution: null, tier1AutoMergeReadiness: null, summary: `信任指标采集失败：${error}`, error,
+  });
 
-  if (!Number.isInteger(days) || days < 1 || days > 365) return fail(`--days 必须为 1–365 之间的正整数，收到：${String(opts.days)}`);
+  if (!Number.isInteger(days) || days < 1 || days > 365) return fail('--days 必须为 1–365 之间的正整数');
   if (!repoObj) return fail('无法识别 GitHub 仓库（可用 --repo owner/name 显式指定）');
 
   const rawByNum = new Map<number, any>();
