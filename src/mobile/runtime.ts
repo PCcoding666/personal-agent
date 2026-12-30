@@ -661,6 +661,14 @@ export function computeStageBreakdown(rows: Array<Record<string, any>>): StageBr
   };
 }
 
+const ALLOWED_FALLBACK_REASONS = new Set([
+  'fast_read_unsupported',
+  'fast_read_error',
+  'fast_read_invalid',
+  'fast_read_timeout',
+  'gzip_decode_error',
+]);
+
 /** Reconstruct starts after process death; this never invents end times. */
 export function summarizeMobileTrace(artifactDir: string, processOutcome: 'completed' | 'timeout_killed' | 'exited_without_result' | 'spawn_error') {
   const phases=new Set(['init','run','model','retry','retry_wait','device_connect','observe','action','verification','orchestration','cleanup']);
@@ -694,7 +702,7 @@ export function summarizeMobileTrace(artifactDir: string, processOutcome: 'compl
       if (['portal_live', 'adb_gzip', 'screenshot_guard', 'fresh_tool_read', 'generic_fallback'].includes(r.source)) {
         row.source = r.source;
       }
-      if (typeof r.fallbackReason === 'string' && /^[a-z0-9_]{1,40}$/.test(r.fallbackReason)) {
+      if (typeof r.fallbackReason === 'string' && ALLOWED_FALLBACK_REASONS.has(r.fallbackReason)) {
         row.fallbackReason = r.fallbackReason;
       }
       row.trace_id=r.runId;

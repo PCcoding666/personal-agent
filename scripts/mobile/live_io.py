@@ -14,7 +14,7 @@ from copy import deepcopy
 from lookup_progress import LookupStop
 from mobile_trace import DeviceConnectionError, DeviceLinkLost, PolicyRejection
 from portal_availability import PortalReadFailure, StaleSnapshot, _require_fresh
-from virtual_display import LiveDisplayNotReady
+from virtual_display import LIVE_FALLBACK_BUDGET, LiveDisplayNotReady
 
 
 class LiveReadStop(LookupStop):
@@ -97,6 +97,15 @@ class LiveIO:
         return await self._observe('screenshot_io', self.SCREENSHOT_SECONDS, guarded, invalidate)
 
     async def _observe(self, name, seconds, read, invalidate=None):
+        budget = [1] if (not self.in_capture.get() and name == 'ui_tree') else None
+        token = LIVE_FALLBACK_BUDGET.set(budget) if budget is not None else None
+        try:
+            return await self._observe_loop(name, seconds, read, invalidate, budget)
+        finally:
+            if token is not None:
+                LIVE_FALLBACK_BUDGET.reset(token)
+
+    async def _observe_loop(self, name, seconds, read, invalidate=None, budget=None):
         nested = self.in_capture.get()
         max_attempts = max(2, self.STALE_ATTEMPTS, self.APP_LOAD_ATTEMPTS)
         for attempt in range(1, max_attempts + 1):
@@ -137,6 +146,10 @@ class LiveIO:
                 self.latch.ensure()
                 if isinstance(exc, PortalReadFailure) and not exc.retryable:
                     self.latch.fail(exc)
+                fallback_spent = bool(
+                    getattr(self.private.driver, 'live_fallback_used', False)
+                    or (budget is not None and budget[0] <= 0)
+                )
                 # HTTP already retries its GET once with lock rechecks.
                 # Dead/hung links cap at 2 attempts; StaleSnapshot means Portal answered
                 # while a heavy page is still hydrating; LiveDisplayNotReady (live_unavailable /
@@ -148,7 +161,7 @@ class LiveIO:
                     else self.APP_LOAD_ATTEMPTS if transient_live
                     else 2
                 )
-                if (attempt >= limit or isinstance(exc, PortalReadFailure) or self.private.protected
+                if (fallback_spent or attempt >= limit or isinstance(exc, PortalReadFailure) or self.private.protected
                         or (self.trace.root / 'private-evidence').exists()):
                     if isinstance(exc, StaleSnapshot):
                         if getattr(self.private.driver, 'display_id', None) is not None:

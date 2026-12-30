@@ -569,4 +569,103 @@ RootTask id=21 bounds=[0,0][1220,2712] displayId=0 userId=0
                 await d.get_ui_tree(filter=False)
         self.assertEqual(calls, [False])
 
+    async def test_p1_2_3_4_5_security_envelope_no_cp_fallback_and_ascii_version_parity(self):
+        import httpx
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from portal_availability import PortalReadFailure, StaleSnapshot
+
+        # P1-5: Strict ASCII digits, anchored versionName, reject null/empty/Unicode digits/xversionName,
+        # and require boolean True for dict capability flags.
+        for bad_ver in (
+            '', '   ', 'null', None, '0.7.28-pa3', '0.7.28-pa５', '0.7.28-pa٥',
+            'pa５', 'pa٥', 'xversionName=pa5', 'xversionName=0.7.28-pa5', 'notpa5',
+        ):
+            self.assertFalse(vd.portal_supports_live_state(bad_ver), repr(bad_ver))
+        self.assertTrue(vd.portal_supports_live_state(None, capabilities={'live_state': True}))
+        self.assertFalse(vd.portal_supports_live_state(None, capabilities={'live_state': False}))
+        self.assertFalse(vd.portal_supports_live_state(None, capabilities={'live_state': 'true'}))
+        self.assertFalse(vd.portal_supports_live_state(None, capabilities={'live_state': 1}))
+
+        # P1-2: Fast read 500 or corrupted payload carrying private/protected/wrong display MUST NEVER fall back.
+        d = vd.display_driver_class(Base)()
+        d.display_id = 38
+        d.device = Device('0.7.28-pa5')
+        d.activity = ''
+        await d.set_target_display(38)
+        d.compress_live_tree = True
+        generic_calls = []
+
+        async def track_generic(self_drv, filter=True):
+            generic_calls.append(filter)
+            return dict(phone_state=dict(packageName='com.example'), a11y_tree=dict(text='ok'),
+                        device_context=dict(screen_bounds=dict(width=540, height=1200)))
+
+        for resp, expected_exc in (
+            (httpx.Response(500, json={'status': 'error', 'private': True}), PortalReadFailure),
+            (httpx.Response(500, json={'status': 'error', 'protected': True}), PortalReadFailure),
+            (httpx.Response(500, json={'status': 'error', 'pa_display': 0}), PortalReadFailure),
+            (httpx.Response(200, content=b'{"status":"success","pa_display":0,"broken":'), PortalReadFailure),
+            (httpx.Response(200, content=b'{"status":"error","protected":true,"broken":'), PortalReadFailure),
+        ):
+            generic_calls.clear()
+            d.portal = SimpleNamespace(tcp_available=True, local_tcp_port=8888, _tcp_request=AsyncMock(return_value=resp))
+            with patch.object(Base, 'get_ui_tree', new=track_generic):
+                with self.assertRaises(expected_exc):
+                    await d.get_ui_tree(filter=False)
+            self.assertEqual(generic_calls, [], resp.text)
+
+        # P1-2 & P1-3: ADB fast 500 -> generic /state_full over TCP:
+        # 401/403/503 MUST NOT fall back to ContentProvider; outer degraded/snapshotAgeMs/protected
+        # and inner pa_display=0 MUST all be rejected.
+        from mobilerun_core_local.driver.android.adb import AndroidDriver
+        adb_drv = vd.display_driver_class(AndroidDriver)(serial='test-serial', use_tcp=True, portal_mode='required')
+        adb_drv.display_id = 38
+        adb_drv.device = Device('0.7.28-pa5')
+        adb_drv._connected = True
+        invalidation_hits = []
+        adb_drv.on_retry = lambda: invalidation_hits.append(1)
+        await adb_drv.set_target_display(38)
+        self.assertGreaterEqual(len(invalidation_hits), 1)
+        adb_drv.compress_live_tree = True
+
+        valid_inner = {
+            'phone_state': {'packageName': 'com.example'},
+            'a11y_tree': {'className': 'TextView', 'text': 'ok', 'children': []},
+            'device_context': {'screen_bounds': {'width': 540, 'height': 1200}},
+        }
+        for generic_resp, expected_exc in (
+            (httpx.Response(401, json={'status': 'error', 'error': 'unauthorized'}), PortalReadFailure),
+            (httpx.Response(403, json={'status': 'error', 'error': 'forbidden'}), PortalReadFailure),
+            (httpx.Response(503, json={'status': 'error', 'error': 'unavailable'}), PortalReadFailure),
+            (httpx.Response(200, json={'status': 'success', 'degraded': True, 'result': valid_inner}), StaleSnapshot),
+            (httpx.Response(200, json={'status': 'success', 'snapshotAgeMs': 501, 'result': valid_inner}), StaleSnapshot),
+            (httpx.Response(200, json={'status': 'success', 'protected': True, 'result': valid_inner}), PortalReadFailure),
+            (httpx.Response(200, json={'status': 'success', 'result': {**valid_inner, 'pa_display': 0}}), PortalReadFailure),
+        ):
+            tcp_urls = []
+            cp_calls = []
+
+            async def tcp_req(client, method, url, timeout=10):
+                tcp_urls.append(url)
+                if '/pa/live-state' in url:
+                    return httpx.Response(500, json={'status': 'error', 'error': 'internal_error'})
+                return generic_resp
+
+            async def cp_state(filter=True):
+                cp_calls.append(filter)
+                return valid_inner
+
+            adb_drv.portal = SimpleNamespace(
+                tcp_available=True,
+                local_tcp_port=8888,
+                tcp_base_url='http://127.0.0.1:8888',
+                _tcp_request=tcp_req,
+                _get_state_content_provider=cp_state,
+            )
+            with self.assertRaises(expected_exc):
+                await adb_drv.get_ui_tree(filter=False)
+            self.assertEqual(len(tcp_urls), 2, generic_resp.text)
+            self.assertEqual(cp_calls, [], 'must never fall back to ContentProvider')
+
 if __name__=='__main__': unittest.main()

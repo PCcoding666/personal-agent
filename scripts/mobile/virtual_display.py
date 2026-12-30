@@ -10,6 +10,7 @@ focus on the main screen. Without that Portal the mode refuses to start. The per
 never switched. When the person has to take over, the app's task moves to the main screen intact.
 """
 import asyncio
+from contextvars import ContextVar
 import hashlib
 import io
 import json
@@ -37,9 +38,13 @@ NEW_DISPLAY = re.compile(r'New display: \S+ \(id=(\d+)\)')
 DEVICE_DIR = '/data/local/tmp'
 
 
-PATCHED_PORTAL = re.compile(r'versionName=\S+-pa\d*(?:[-.+_]\S*)?\s')
-LIVE_STATE_PORTAL_VERSION = re.compile(r'(?:^|versionName=)(?:\S+-)?pa(\d+)(?:[-.+_]\S*)?$', re.I)
+PATCHED_PORTAL = re.compile(r'versionName=\S+-pa[0-9]*(?:[-.+_]\S*)?\s', re.ASCII)
+LIVE_STATE_PORTAL_VERSION = re.compile(r'^(?:versionName=)?(?:[A-Za-z0-9._+-]+-)?pa([0-9]+)(?:[-.+_][A-Za-z0-9._+-]*)?$', re.I | re.ASCII)
 LIVE_STATE_CAPABILITIES = frozenset({'live_state', 'live-state', 'fast_read', 'fast-read'})
+LIVE_FALLBACK_BUDGET: ContextVar = ContextVar('pa_live_fallback_budget', default=None)
+_RAW_PRIVATE_RE = re.compile(r'"(?:private|protected)"\s*:\s*true\b', re.I)
+_RAW_STALE_RE = re.compile(r'"degraded"\s*:\s*true\b|"snapshotAgeMs"\s*:', re.I)
+_RAW_DISPLAY_RE = re.compile(r'"(?:pa_display|displayId|display_id)"\s*:\s*(-?[0-9]+)')
 PORTAL_A11Y_MESSAGE = (
     '手机在线，但 Mobilerun Portal 的无障碍服务未启用或已停止。'
     '请到手机「设置 → 更多设置 → 无障碍 → 已下载的应用 → Mobilerun Portal」重新打开后重试。手机未执行任何操作。'
@@ -51,15 +56,89 @@ def portal_supports_target_display(dumpsys_package):
 
 
 def portal_supports_live_state(version_or_dumpsys, capabilities=None):
-    """True when Portal version carries -pa<N> with N >= 4 or explicitly declares live_state capability."""
-    if capabilities is not None:
-        if any(str(cap).strip().lower() in LIVE_STATE_CAPABILITIES for cap in capabilities):
+    """True when Portal version carries ASCII -pa<N> with N >= 4 or explicitly declares live_state capability."""
+    if isinstance(capabilities, dict):
+        if any(str(k).strip().lower() in LIVE_STATE_CAPABILITIES and v is True for k, v in capabilities.items()):
             return True
-    for token in str(version_or_dumpsys or '').split():
-        match = LIVE_STATE_PORTAL_VERSION.match(token)
-        if match and int(match.group(1)) >= 4:
+    elif capabilities is not None and not isinstance(capabilities, (str, bytes)):
+        if any(isinstance(cap, str) and cap.strip().lower() in LIVE_STATE_CAPABILITIES for cap in capabilities):
             return True
-    return False
+    if not isinstance(version_or_dumpsys, str):
+        return False
+    return any((m := LIVE_STATE_PORTAL_VERSION.match(tok)) and int(m.group(1)) >= 4 for tok in version_or_dumpsys.strip().split())
+
+
+def consume_live_fallback_budget():
+    budget = LIVE_FALLBACK_BUDGET.get()
+    if budget is None:
+        return True
+    if budget[0] <= 0:
+        return False
+    budget[0] -= 1
+    return True
+
+
+def _check_layer_security(layer, expected_display):
+    from portal_availability import PortalReadFailure, _require_fresh
+    if not isinstance(layer, dict):
+        return
+    _require_fresh(layer)
+    if layer.get('private') is True or layer.get('protected') is True:
+        raise PortalReadFailure('/state_full', 'display')
+    if expected_display is not None:
+        for key in ('pa_display', 'displayId', 'display_id'):
+            if key in layer and layer[key] is not None and (type(layer[key]) is not int or layer[key] != expected_display):
+                raise PortalReadFailure('/state_full', 'display')
+
+
+def inspect_fast_read_security(response, expected_display):
+    """Before any fast-read error falls back, reject private/protected/stale/wrong-display signals."""
+    from portal_availability import PortalReadFailure, StaleSnapshot
+    try:
+        parsed = response.json()
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, dict):
+        _check_layer_security(parsed, expected_display)
+        for key in ('result', 'data'):
+            inner = parsed.get(key)
+            if isinstance(inner, str):
+                try:
+                    inner = json.loads(inner)
+                except ValueError:
+                    inner = None
+            _check_layer_security(inner, expected_display)
+        return
+    snippet = str(getattr(response, 'text', '') or '')[:65536]
+    if _RAW_PRIVATE_RE.search(snippet):
+        raise PortalReadFailure('/state_full', 'display')
+    if _RAW_STALE_RE.search(snippet):
+        raise StaleSnapshot()
+    if expected_display is not None and any(int(m.group(1)) != expected_display for m in _RAW_DISPLAY_RE.finditer(snippet)):
+        raise PortalReadFailure('/state_full', 'display')
+
+
+def validate_generic_tree_envelope(raw, *, expected_display=None):
+    """Validate BOTH outer envelope and inner tree for freshness, privacy flags, display identity and schema."""
+    from portal_availability import PortalReadFailure, StaleSnapshot, validate_tree
+    if not isinstance(raw, dict):
+        raise ValueError('invalid generic response')
+    _check_layer_security(raw, expected_display)
+    if raw.get('status') == 'error':
+        err = str(raw.get('error') or '')
+        if re.fullmatch(r'accessibility read unavailable and no cached snapshot exists \(degraded; reason=a11y_(?:timeout|saturated)\)', err):
+            raise StaleSnapshot()
+        raise PortalReadFailure('/state_full', 'display')
+    inner = raw.get('result', raw.get('data')) if ('result' in raw or 'data' in raw) else raw
+    if isinstance(inner, str):
+        inner = json.loads(inner)
+    if not isinstance(inner, dict):
+        raise ValueError('invalid generic tree')
+    _check_layer_security(inner, expected_display)
+    inner.pop('pa_display', None)
+    inner.pop('pa_timing', None)
+    validate_tree(inner)
+    return inner
 
 
 A11Y_MARK = '@@PA_A11Y@@'
@@ -505,8 +584,9 @@ async def read_live_display(portal, display, timing):
         raise TimeoutError('Portal transport') from None
     if response.status_code != 200:
         if response.status_code in (401, 403):
-            phase = 'auth'
-        elif response.status_code == 404:
+            raise PortalReadFailure('/state_full', 'auth')
+        inspect_fast_read_security(response, display)
+        if response.status_code == 404:
             phase = 'unsupported'
         elif response.status_code >= 500:
             phase = 'fast_read_error'
@@ -523,6 +603,7 @@ async def read_live_display(portal, display, timing):
         _require_fresh(envelope)
         if not isinstance(envelope, dict):
             raise ValueError()
+        _check_layer_security(envelope, display)
         if envelope.get('status') != 'success':
             error = envelope.get('error')
             if str(error or '').lower().startswith('unknown endpoint'):
@@ -533,6 +614,7 @@ async def read_live_display(portal, display, timing):
             raise PortalReadFailure('/state_full', 'display')
         tree = envelope['result']
         _require_fresh(tree)
+        _check_layer_security(tree, display)
         validate_tree(tree)
         if type(tree.get('pa_display')) is not int or tree.pop('pa_display') != display:
             raise PortalReadFailure('/state_full', 'display')
@@ -542,14 +624,17 @@ async def read_live_display(portal, display, timing):
                 if type(stats.get(key)) is int and 0 <= stats[key] <= 60_000:
                     timing[key] = stats[key]
         return tree
-    except StaleSnapshot:
+    except (StaleSnapshot, LiveDisplayNotReady, PortalReadFailure):
         raise
     except (KeyError, TypeError, ValueError):
+        inspect_fast_read_security(response, display)
         raise PortalReadFailure('/state_full', 'invalid') from None
 
 
 def display_driver_class(base):
     """Subclass the Mobilerun Android driver so every gesture targets one display."""
+    _base_get_ui_tree = getattr(base, 'get_ui_tree', None)
+
     class DisplayDriver(base):
         display_id = None
         surface_id = None
@@ -557,6 +642,7 @@ def display_driver_class(base):
         supports_live_state = False
         live_timing = None
         live_fallback_reason = None
+        live_fallback_used = False
         on_retry = None
         _launch_at = None
         _launch_package = None
@@ -642,6 +728,8 @@ def display_driver_class(base):
             await self._bounded(self._set_target_display(display_id), INPUT_DEADLINE)
 
         async def _set_target_display(self, display_id):
+            if callable(self.on_retry):
+                self.on_retry()
             if display_id is not None:
                 info = await self.device.shell('dumpsys package com.mobilerun.portal | grep versionName')
                 if not portal_supports_target_display(info):
@@ -651,6 +739,8 @@ def display_driver_class(base):
                 self.supports_live_state = False
             value = int(display_id) if display_id is not None else 0
             await self.device.shell(f'content insert --uri content://com.mobilerun.portal/target_display --bind display_id:i:{value}')
+            if callable(self.on_retry):
+                self.on_retry()
 
         async def ensure_on_display(self):
             out = await self._bounded(self.device.shell('dumpsys window | grep mTopFocusedDisplayId'), INPUT_DEADLINE)
@@ -768,26 +858,43 @@ def display_driver_class(base):
             return await self._bounded(self._get_ui_tree(filter), READ_DEADLINE)
 
         async def _fallback_generic_ui_tree(self, filter, reason):
-            from portal_availability import PortalReadFailure, StaleSnapshot, _require_fresh, validate_tree
+            import httpx
+            from portal_availability import PortalReadFailure, StaleSnapshot
+            if not consume_live_fallback_budget():
+                raise PortalReadFailure('/state_full', reason)
+            self.live_fallback_used = True
+            portal = getattr(self, 'portal', None)
+            use_tcp = (getattr(portal, 'tcp_available', False) and isinstance(getattr(portal, 'tcp_base_url', None), str)
+                       and callable(getattr(portal, '_tcp_request', None)) and getattr(base, 'get_ui_tree', None) is _base_get_ui_tree)
             try:
                 async with asyncio.timeout(min(FALLBACK_READ_DEADLINE, READ_DEADLINE)):
-                    tree = await super().get_ui_tree(filter=filter)
+                    if use_tcp:
+                        async with httpx.AsyncClient(trust_env=False, follow_redirects=False) as client:
+                            resp = await portal._tcp_request(client, 'GET', f"{portal.tcp_base_url}/state_full{'' if filter else '?filter=false'}", timeout=10)
+                        if resp.status_code in (401, 403):
+                            raise PortalReadFailure('/state_full', 'auth')
+                        if resp.status_code != 200:
+                            inspect_fast_read_security(resp, self.display_id)
+                            raise PortalReadFailure('/state_full', 'display')
+                        try:
+                            raw = resp.json()
+                        except ValueError:
+                            inspect_fast_read_security(resp, self.display_id)
+                            raise PortalReadFailure('/state_full', reason) from None
+                    else:
+                        raw = await super().get_ui_tree(filter=filter)
+                return validate_generic_tree_envelope(raw, expected_display=self.display_id)
             except (StaleSnapshot, DeviceConnectionError, TimeoutError):
                 raise
             except Exception:
                 raise PortalReadFailure('/state_full', reason) from None
-            _require_fresh(tree)
-            try:
-                validate_tree(tree)
-            except (ValueError, TypeError):
-                raise PortalReadFailure('/state_full', reason) from None
-            return tree
 
         async def _get_ui_tree(self, filter):
             # Patched Portal reads only the target display; the package check upstream still applies.
             await self.ensure_connected()
             self.live_timing = None
             self.live_fallback_reason = None
+            self.live_fallback_used = False
             if (self.compress_live_tree and self.supports_live_state and not filter and self.display_id
                     and getattr(getattr(self, 'portal', None), 'tcp_available', False)):
                 from portal_availability import PortalReadFailure
@@ -834,9 +941,9 @@ def display_driver_class(base):
                         return decode_portal_tree(packet)
                     except StaleSnapshot:
                         raise
-                    except (ValueError, zlib.error, TypeError) as exc:
+                    except (ValueError, zlib.error, TypeError):
                         self.compress_live_tree = False  # SDK fallback remains within this read's budget.
-                        self.live_fallback_reason = f'gzip_decode_{type(exc).__name__.lower()}'
+                        self.live_fallback_reason = 'gzip_decode_error'
                         print(f'PA_PROGRESS 压缩读屏载荷异常（{self.live_fallback_reason}），已回退通用读屏通道', file=sys.stderr, flush=True)
                 tree = await super().get_ui_tree(filter=filter)
                 if isinstance(tree, dict) and isinstance(tree.get('a11y_tree'), dict) and (tree.get('phone_state') or {}).get('packageName'): break

@@ -12,13 +12,25 @@ import type { MobileOptions } from './runtime.ts';
 
 export const PORTAL_PACKAGE = 'com.mobilerun.portal';
 const PORTAL_A11Y_CLASS = 'MobilerunAccessibilityService';
-const FAST_READ_VERSION_RE = /(?:^|versionName=)(?:\S+-)?pa(\d+)(?:[-.+_]\S*)?$/i;
+const FAST_READ_VERSION_RE = /^(?:versionName=)?(?:[A-Za-z0-9._+-]+-)?pa([0-9]+)(?:[-.+_][A-Za-z0-9._+-]*)?$/i;
 const FAST_READ_CAPABILITIES = new Set(['live_state', 'live-state', 'fast_read', 'fast-read']);
 
-/** 识别支持极速读屏（/pa/live-state）的 Portal 版本（pa<N> 且 N>=4）或显式能力声明。 */
-export function portalSupportsFastRead(versionOrDumpsys: string | null | undefined, capabilities?: readonly string[]): boolean {
-  if (capabilities?.some(cap => FAST_READ_CAPABILITIES.has(String(cap).trim().toLowerCase()))) return true;
-  for (const token of String(versionOrDumpsys ?? '').split(/\s+/)) {
+/** 识别支持极速读屏（/pa/live-state）的 Portal 版本（ASCII pa<N> 且 N>=4）或显式能力声明。 */
+export function portalSupportsFastRead(
+  versionOrDumpsys: string | null | undefined,
+  capabilities?: readonly string[] | Record<string, unknown>,
+): boolean {
+  if (Array.isArray(capabilities)) {
+    if (capabilities.some(cap => typeof cap === 'string' && FAST_READ_CAPABILITIES.has(cap.trim().toLowerCase()))) return true;
+  } else if (capabilities && typeof capabilities === 'object') {
+    for (const [key, val] of Object.entries(capabilities)) {
+      if (FAST_READ_CAPABILITIES.has(key.trim().toLowerCase()) && val === true) return true;
+    }
+  }
+  if (typeof versionOrDumpsys !== 'string') return false;
+  const trimmed = versionOrDumpsys.trim();
+  if (!trimmed) return false;
+  for (const token of trimmed.split(/\s+/)) {
     const m = FAST_READ_VERSION_RE.exec(token);
     if (m && Number(m[1]) >= 4) return true;
   }

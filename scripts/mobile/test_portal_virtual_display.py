@@ -65,6 +65,11 @@ class _MockPortalServer:
                 if self.path == '/version':
                     self._send_json(200, {'status': 'success', 'result': state.get('versionResult', '0.7.28-pa5')})
                     return
+                if self.path.startswith('/state_full'):
+                    if state.get('stateFullQueue'):
+                        status_code, payload = state['stateFullQueue'].pop(0)
+                        self._send_json(status_code, payload)
+                        return
                 if self.path == '/state':
                     self._send_json(200, {'status': 'success', 'result': '{}'})
                     return
@@ -692,6 +697,64 @@ class PortalManagedVirtualDisplayTests(unittest.IsolatedAsyncioTestCase):
                     await drv.get_ui_tree(filter=False)
             self.assertEqual(fallback_calls, [False])
             self.assertEqual(drv.live_fallback_reason, 'fast_read_error')
+        finally:
+            await vd_client.close()
+            await vd_client.aclose()
+            await drv.aclose()
+
+    async def test_p1_2_http_dual_layer_envelope_and_no_fallback_on_private_or_wrong_display(self):
+        from portal_availability import PortalReadFailure, StaleSnapshot
+        from portal_virtual_display import portal_virtual_display_driver
+
+        async def no_sleep(_delay: float) -> None:
+            return None
+
+        self.server.state['versionResult'] = '0.7.28-pa5'
+        vd_client = PortalManagedVirtualDisplay(self.server.base_url, token=self.server.token)
+        drv = portal_virtual_display_driver(
+            self.server.base_url, vd_client, token=self.server.token, sleep=no_sleep,
+        )
+        try:
+            await drv.connect()
+            drv.display_id = await vd_client.open()
+            drv.compress_live_tree = True
+            valid_inner = {
+                'a11y_tree': {'className': 'android.widget.FrameLayout', 'children': []},
+                'phone_state': {'packageName': 'com.autonavi.minimap'},
+                'device_context': {'screen_bounds': {'width': 1220, 'height': 2712}},
+            }
+
+            # 1. Fast 500 with private=True / protected=True / mismatched pa_display=0 MUST NEVER hit /state_full.
+            for bad_payload in (
+                {'status': 'error', 'private': True},
+                {'status': 'error', 'protected': True},
+                {'status': 'error', 'pa_display': 0},
+            ):
+                self.server.state['requests'].clear()
+                self.server.state['liveStateQueue'] = [(500, bad_payload)]
+                self.server.state['stateFullQueue'] = [(200, {'status': 'success', 'result': valid_inner})]
+                with self.assertRaises(PortalReadFailure):
+                    await drv.get_ui_tree(filter=False)
+                sf_reqs = [p for _, p, _ in self.server.state['requests'] if p.startswith('/state_full')]
+                self.assertEqual(sf_reqs, [], bad_payload)
+
+            # 2. Generic /state_full outer degraded/snapshotAgeMs/protected & inner pa_display=0 MUST all be rejected.
+            for sf_status, sf_payload, expected_exc in (
+                (401, {'status': 'error', 'error': 'unauthorized'}, PortalReadFailure),
+                (403, {'status': 'error', 'error': 'forbidden'}, PortalReadFailure),
+                (200, {'status': 'success', 'degraded': True, 'result': valid_inner}, StaleSnapshot),
+                (200, {'status': 'success', 'snapshotAgeMs': 501, 'result': valid_inner}, StaleSnapshot),
+                (200, {'status': 'success', 'protected': True, 'result': valid_inner}, PortalReadFailure),
+                (200, {'status': 'success', 'private': True, 'result': valid_inner}, PortalReadFailure),
+                (200, {'status': 'success', 'result': {**valid_inner, 'pa_display': 0}}, PortalReadFailure),
+            ):
+                self.server.state['requests'].clear()
+                self.server.state['liveStateQueue'] = [(500, {'status': 'error', 'error': 'internal_error'})]
+                self.server.state['stateFullQueue'] = [(sf_status, sf_payload)]
+                with self.assertRaises(expected_exc):
+                    await drv.get_ui_tree(filter=False)
+                sf_reqs = [p for _, p, _ in self.server.state['requests'] if p.startswith('/state_full')]
+                self.assertEqual(len(sf_reqs), 1, sf_payload)
         finally:
             await vd_client.close()
             await vd_client.aclose()

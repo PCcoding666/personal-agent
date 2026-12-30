@@ -295,6 +295,21 @@ test('trace sanitization preserves /pa/live-state, safe source tags and fallback
         monotonicMs: 20, stepId: '2', event: 'end', durationMs: 1, status: 'success', reasonCode: 'ok',
         source: 'fresh_tool_read', fallbackReason: 'bad space secret!',
       },
+      {
+        runId: id, phase: 'observe', name: 'get_state', timestamp: '2026-12-30T00:00:02Z',
+        monotonicMs: 30, stepId: '3', event: 'end', durationMs: 2, status: 'success', reasonCode: 'ok',
+        fallbackReason: '13800138000',
+      },
+      {
+        runId: id, phase: 'observe', name: 'screenshot', timestamp: '2026-12-30T00:00:03Z',
+        monotonicMs: 40, stepId: '4', event: 'end', durationMs: 3, status: 'success', reasonCode: 'ok',
+        fallbackReason: 'tok_secret_12345',
+      },
+      {
+        runId: id, phase: 'observe', name: 'screenshot_io', timestamp: '2026-12-30T00:00:04Z',
+        monotonicMs: 50, stepId: '5', event: 'end', durationMs: 4, status: 'success', reasonCode: 'ok',
+        fallbackReason: 'abcdefghijklmnopqrstuvwxyzabcdef',
+      },
     ];
     writeFileSync(join(dir, 'trajectory.jsonl'), rows.map(r => JSON.stringify(r)).join('\n'));
     const result = summarizeMobileTrace(dir, 'completed');
@@ -306,7 +321,10 @@ test('trace sanitization preserves /pa/live-state, safe source tags and fallback
     assert.equal(uiRow?.fallbackReason, 'fast_read_invalid');
     assert.equal(privRow?.source, 'fresh_tool_read');
     assert.equal(privRow?.fallbackReason, undefined);
-    assert.doesNotMatch(JSON.stringify(result), /secret/);
+    for (const name of ['get_state', 'screenshot', 'screenshot_io']) {
+      assert.equal(result.slowest.find(r => r.name === name)?.fallbackReason, undefined, name);
+    }
+    assert.doesNotMatch(JSON.stringify(result), /secret|13800138000|tok_secret|abcdefghijklmnopqrstuvwxyzabcdef/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

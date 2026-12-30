@@ -1,7 +1,5 @@
 """Observation caching, image compression, and text-first navigation guards."""
 import asyncio
-from contextvars import ContextVar
-from copy import deepcopy
 import hashlib
 import io
 import json
@@ -137,7 +135,8 @@ class ScreenshotCache:
     MUTATING_METHODS = ('tap', 'click', 'swipe', 'drag', 'long_press', 'press_key_code', 'press_button',
                         'keyevent', 'input_text', 'type_text', 'type', 'start_app', 'stop_app', 'launch',
                         'reattach_app', 'open_deep_link', 'clear_app_data', 'back', 'home', 'key',
-                        'scroll', 'input', 'hand_over', 'handover', 'retire_tasks')
+                        'scroll', 'input', 'hand_over', 'handover', 'retire_tasks',
+                        'install_app', 'uninstall_app', 'grant_permission', 'set_clipboard', 'set_target_display')
 
     def __init__(self, driver, private_input, latch, trace=None, ttl_sec=SCREENSHOT_CACHE_TTL_SEC, clock=time.monotonic):
         self.driver = driver
@@ -155,9 +154,6 @@ class ScreenshotCache:
         self.skip_model_image = None
         self.on_raw_frame = None
         self._pending_tree = None
-        self._last_read = None
-        self._in_capture = ContextVar('shot_cache_in_capture', default=False)
-        self._capture_candidate = ContextVar('shot_cache_candidate', default=None)
 
     def invalidate(self):
         if getattr(self.private_input, 'live_io', None):
@@ -165,7 +161,6 @@ class ScreenshotCache:
         self.epoch += 1
         self._entry = None
         self._pending_tree = None
-        self._last_read = None
 
     def _has_model_pairing(self):
         return bool(self.model_packages) or bool(self.model_package)
@@ -183,21 +178,6 @@ class ScreenshotCache:
         # to that same model observation, never to a tool or final check.
         if self._has_model_pairing() and display and tree is not None:
             self._pending_tree = (asyncio.current_task(), self.epoch, display, self.clock(), tree)
-
-    def take_before_tree(self):
-        """One-use stationary handoff from an immediately preceding unfiltered get_ui_tree to privacy_before."""
-        row, self._last_read = self._last_read, None
-        private = self.private_input
-        if not row or private is None or private.protected or private.screenshot_changed:
-            return None
-        task, epoch, display, at, original, raw = row
-        if (task is asyncio.current_task() and epoch == self.epoch
-                and original is self._capture_candidate.get()
-                and display == getattr(self.driver, 'display_id', None)
-                and 0 <= self.clock() - at <= min(0.25, self.ttl_sec)
-                and raw.get('degraded') is not True and 'snapshotAgeMs' not in raw):
-            return raw
-        return None
 
     def take_model_tree(self, *, fresh=False):
         pending, self._pending_tree = self._pending_tree, None
@@ -256,30 +236,23 @@ class ScreenshotCache:
     async def capture(self, *args, **kwargs):
         inside_span = bool(kwargs.get('inside_span', False))
         live_io = getattr(self.private_input, 'live_io', None)
-        cap_token = self._in_capture.set(True)
-        cand_token = self._capture_candidate.set(kwargs.get('known_tree'))
-        try:
-            if not inside_span and self.trace is not None and not self._active_span:
-                self._active_span = True
-                try:
-                    with self.trace.span('observe', 'screenshot') as shot_span:
-                        inner_kwargs = {**kwargs, 'inside_span': True, 'span': kwargs.get('span') or shot_span}
-                        if live_io:
-                            return await live_io.capture(
-                                lambda: self._capture(*args, **inner_kwargs),
-                                self.invalidate,
-                                inner_kwargs.get('known_tree'),
-                            )
-                        return await self._capture(*args, **inner_kwargs)
-                finally:
-                    self._active_span = False
-            if live_io:
-                return await live_io.capture(lambda: self._capture(*args, **kwargs), self.invalidate, kwargs.get('known_tree'))
-            return await self._capture(*args, **kwargs)
-        finally:
-            self._last_read = None
-            self._capture_candidate.reset(cand_token)
-            self._in_capture.reset(cap_token)
+        if not inside_span and self.trace is not None and not self._active_span:
+            self._active_span = True
+            try:
+                with self.trace.span('observe', 'screenshot') as shot_span:
+                    inner_kwargs = {**kwargs, 'inside_span': True, 'span': kwargs.get('span') or shot_span}
+                    if live_io:
+                        return await live_io.capture(
+                            lambda: self._capture(*args, **inner_kwargs),
+                            self.invalidate,
+                            inner_kwargs.get('known_tree'),
+                        )
+                    return await self._capture(*args, **inner_kwargs)
+            finally:
+                self._active_span = False
+        if live_io:
+            return await live_io.capture(lambda: self._capture(*args, **kwargs), self.invalidate, kwargs.get('known_tree'))
+        return await self._capture(*args, **kwargs)
 
     async def _capture(self, *args, known_tree=None, fresh=False, inside_span=False, for_model=False, span=None, **kwargs):
         self._pending_tree = None
@@ -331,32 +304,6 @@ class ScreenshotCache:
         return image
 
     def install(self):
-        raw_get_ui_tree = getattr(self.driver, 'get_ui_tree', None)
-        if callable(raw_get_ui_tree):
-            async def wrapped_get_ui_tree(*args, **kwargs):
-                self._last_read = None
-                try:
-                    data = await raw_get_ui_tree(*args, **kwargs)
-                except Exception:
-                    self.invalidate()
-                    raise
-                if (not self._in_capture.get() and kwargs.get('filter') is False
-                        and isinstance(data, dict) and data.get('degraded') is not True
-                        and 'snapshotAgeMs' not in data
-                        and (self.private_input is None or not self.private_input.protected)
-                        and (data.get('phone_state') or {}).get('packageName')):
-                    self._last_read = (
-                        asyncio.current_task(),
-                        self.epoch,
-                        getattr(self.driver, 'display_id', None),
-                        self.clock(),
-                        data,
-                        deepcopy(data),
-                    )
-                return data
-            self.driver.get_ui_tree = wrapped_get_ui_tree
-        if self.private_input is not None:
-            self.private_input.before_tree_provider = self.take_before_tree
         if hasattr(self.driver, 'on_retry'):
             self.driver.on_retry = self.invalidate
 

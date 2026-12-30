@@ -225,21 +225,36 @@ class ObservationPairTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.device.reads, 3)
 
     async def test_stationary_observe_and_privacy_share_one_read_without_live_io_and_keep_privacy(self):
+        # 1. P1-1: Without LiveIO, a transient sensitive page or out-of-whitelist app appearing
+        # within 250ms after get_state(fresh=True) MUST still be caught by a fresh privacy_before
+        # read inside guard_screenshots(), returning PRIVATE_IMAGE with 0 raw screenshots.
         self.setup_device(paired=True)
-        # 1. Stationary step without LiveIO: get_state(fresh=True) + capture(known_tree=last_raw_tree, fresh=True)
-        # reuses the fresh observe read for privacy_before (2 reads -> 1 pre-capture read; total 2 including privacy_after).
+        self.private.view_only = True
         await self.provider.get_state(fresh=True)
-        self.assertEqual(self.device.reads, 1)
-        frame = await self.cache.capture(known_tree=self.provider.last_raw_tree, fresh=True)
-        self.assertEqual(frame, self.device.image)
+        self.assertIsNotNone(self.provider.last_raw_tree)
+        # Screen turns sensitive 10ms later before capture() runs:
+        self.now += 0.01
+        sensitive = page("13800138000")
+        sensitive["a11y_tree"].update(isEditable=True, hint="请输入手机号", inputType=3)
+        self.device.data = sensitive
+        blocked_shot = await self.cache.capture(known_tree=self.provider.last_raw_tree, fresh=True)
+        self.assertEqual(blocked_shot, PRIVATE_IMAGE)
+        self.assertEqual(self.device.shots, 0)
         self.assertEqual(self.device.reads, 2)
-        self.assertEqual(self.device.shots, 1)
 
-        # 2. One-use only: repeating capture with the same tree must NOT reuse again (performs both privacy checks).
-        await self.cache.capture(known_tree=self.provider.last_raw_tree, fresh=True)
-        self.assertEqual(self.device.reads, 4)
+        # Out-of-whitelist app popping up within 250ms with sensitive password field also blocked with 0 shots.
+        self.setup_device(paired=True)
+        await self.provider.get_state(fresh=True)
+        self.now += 0.01
+        foreign_priv = page("secret-pw", package="com.bank.secret")
+        foreign_priv["a11y_tree"].update(isEditable=True, isPassword=True, hint="请输入登录密码")
+        self.device.data = foreign_priv
+        with self.assertRaises(run.PrivateHandoff):
+            await self.cache.capture(known_tree=self.provider.last_raw_tree, fresh=True)
+        self.assertEqual(self.device.shots, 0)
 
-        # 3. Cross-app model_packages shares cache-hit verification tree with get_state (2 reads -> 1 read).
+        # 2. Bracket-safe post-capture reuse: cross-app model_packages shares privacy_after /
+        # cache-hit verification tree with get_state (2 reads -> 1 read on cache hit).
         self.setup_device(paired=False)
         self.cache.model_packages = {APP, "com.sankuai.meituan"}
         self.device.data = page("美团首页", package="com.sankuai.meituan")
@@ -255,21 +270,11 @@ class ObservationPairTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ui2.formatted_text, "美团首页")
         self.assertEqual(self.device.reads - reads_before, 1)
 
-        # 4. Sensitive page MUST still be intercepted with identical privacy protection and 0 raw screenshots.
-        self.setup_device(paired=True)
-        self.private.view_only = True
-        sensitive = page("13800138000")
-        sensitive["a11y_tree"].update(isEditable=True, hint="请输入手机号", inputType=3)
-        self.device.data = sensitive
-        observed = await self.provider.get_state(fresh=True)
-        self.assertIsNone(self.provider.last_raw_tree)
-        self.assertEqual(observed.formatted_text, "[私密资料已隐藏]")
-        blocked_shot = await self.cache.capture(known_tree=self.provider.last_raw_tree, fresh=True)
-        self.assertEqual(blocked_shot, PRIVATE_IMAGE)
-        self.assertEqual(self.device.shots, 0)
-
     async def test_every_mutating_action_and_retry_invalidates_stationary_cache_immediately(self):
-        mutators = ("tap", "click", "type", "swipe", "launch", "start_app", "back", "key", "scroll")
+        mutators = (
+            "tap", "click", "type", "swipe", "launch", "start_app", "back", "key", "scroll",
+            "install_app", "uninstall_app", "grant_permission", "set_clipboard", "set_target_display",
+        )
         for action in mutators:
             with self.subTest(action=action):
                 temp = TemporaryDirectory()
@@ -290,24 +295,21 @@ class ObservationPairTests(unittest.IsolatedAsyncioTestCase):
                 provider.private_input = priv
                 provider.screenshot_cache = cache
 
-                await provider.get_state(fresh=True)
-                raw = provider.last_raw_tree
-                reads_before = d.reads
+                await d.screenshot()
+                epoch_before = cache.epoch
                 await getattr(d, action)()
-                # After mutation, capture with the old raw tree MUST NOT reuse _last_read (2 fresh reads).
-                await cache.capture(known_tree=raw, fresh=True)
-                self.assertEqual(d.reads - reads_before, 2, action)
+                self.assertGreater(cache.epoch, epoch_before, action)
+                self.assertIsNone(cache.take_model_tree(), action)
+                self.assertIsNone(cache._entry, action)
 
-        # Retry / failed get_ui_tree invalidates immediately too.
+        # Retry / invalidate clears cached frame and pending model tree immediately too.
         self.setup_device(paired=True)
-        await self.provider.get_state(fresh=True)
-        raw = self.provider.last_raw_tree
-        orig_get = self.device.get_ui_tree
+        await self.device.screenshot()
+        epoch_before = self.cache.epoch
         self.cache.invalidate()
-        reads_before = self.device.reads
-        await self.cache.capture(known_tree=raw, fresh=True)
-        self.assertEqual(self.device.reads - reads_before, 2)
-        self.assertIsNotNone(orig_get)
+        self.assertGreater(self.cache.epoch, epoch_before)
+        self.assertIsNone(self.cache.take_model_tree())
+        self.assertIsNone(self.cache._entry)
 
     async def test_privacy_check_has_bounded_timeout_without_live_io(self):
         self.setup_device(paired=True)

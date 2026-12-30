@@ -335,7 +335,6 @@ class PrivateInput:
         self.screenshot_changed = False
         self.last_clean_tree = None
         self.live_io = None
-        self.before_tree_provider = None
         self.expected_packages = None
         self.privacy_check_timeout_sec = self.PRIVACY_CHECK_TIMEOUT_SEC
         self.last_frame_clean = True
@@ -658,15 +657,7 @@ class PrivateInput:
                 with self.live_io.trace.span('observe', check) if self.live_io else nullcontext() as privacy_span:
                     token = INTERNAL_TREE_CHECK.set(True)
                     try:
-                        if before:
-                            if self.live_io is not None:
-                                data = self.live_io.take_before()
-                            elif self.before_tree_provider is not None:
-                                data = self.before_tree_provider()
-                            else:
-                                data = None
-                        else:
-                            data = None
+                        data = self.live_io.take_before() if before and self.live_io is not None else None
                         if data is None:
                             if self.live_io is None and self.privacy_check_timeout_sec:
                                 try:

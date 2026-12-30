@@ -1210,7 +1210,7 @@ class RestrictedProvider:
                 if trace and self.retain_evidence:
                     save(trace.root/'final-ui.json',{'text':ui.formatted_text,'phone_state':ui.phone_state,'elements':ui.elements})
                     with trace.span('observe','screenshot') as shot:
-                        frame = await (self.screenshot_cache.capture(known_tree=raw_data, fresh=True, inside_span=True)
+                        frame = await (self.screenshot_cache.capture(fresh=True, inside_span=True)
                                        if self.screenshot_cache else self.driver.screenshot())
                         (trace.root/'final.png').write_bytes(frame)
                         shot.finish(artifacts=['final-ui.json','final.png'])
@@ -1236,7 +1236,7 @@ class RestrictedProvider:
                     if trace and self.retain_evidence and not (trace.root / 'private-evidence').exists():
                         save(trace.root / 'final-ui.json', {'text': ui.formatted_text, 'phone_state': ui.phone_state, 'elements': ui.elements})
                         with trace.span('observe', 'screenshot') as shot:
-                            frame = await (self.screenshot_cache.capture(known_tree=raw_data, fresh=True, inside_span=True)
+                            frame = await (self.screenshot_cache.capture(fresh=True, inside_span=True)
                                            if self.screenshot_cache else self.driver.screenshot())
                             (trace.root / 'final.png').write_bytes(frame)
                             shot.finish(artifacts=['final-ui.json', 'final.png'])
