@@ -27,21 +27,32 @@ export interface RunDiffReport {
 }
 
 const URL_RE = /https?:\/\/[^\s)）"'<>，。；、]+/gi;
-const CLAIM_NUM_RE = /(?:¥\s*(\d[\d,]*(?:\.\d{1,2})?)|(\d[\d,]*(?:\.\d{1,2})?)\s*(?:元|%|支|枝|TB|GB|MB|分钟|小时|公里|km|米|ml|毫升|克|人|集|期)|\b([GDZKT]\d{1,4}|[A-Z]{2}\d{3,4})\b)/giu;
+const CLAIM_NUM_RE = /(?:¥\s*(\d[\d,]*(?:\.\d+)?)|(\d[\d,]*(?:\.\d+)?)\s*(?:元|%|支|枝|TB|GB|MB|分钟|小时|公里|km|米|ml|毫升|克|人|集|期)|\b([GDZKT]\d{1,4}|[A-Z]{2}\d{3,4})\b)/giu;
+const CORPUS_NUM_RE = /(?<![\d.])\d+(?:,\d{3})*(?:\.\d+)?(?![\d.])/g;
+const CORPUS_CODE_RE = /(?<![A-Z0-9])(?:[GDZKT]\d{1,4}|[A-Z]{2}\d{3,4})(?![A-Z0-9])/g;
 const normUrl = (u: string) => u.replace(/[.,;:!?。，；：！？]+$/, '');
-const normNum = (s: string) => s.replace(/,/g, '').replace(/\.0+$/, '').toUpperCase();
-const escRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const normNum = (s: string) => s.replace(/,/g, '').replace(/(\.\d*?[1-9])0+$/, '$1').replace(/\.0+$/, '').toUpperCase();
 
 function buildProvenanceCorpus(artifactDir: string, caseMeta?: Pick<BenchCase, 'query' | 'source_url'>): string {
   const chunks: string[] = [...(caseMeta?.query ? [caseMeta.query] : []), ...(caseMeta?.source_url ? [caseMeta.source_url] : [])];
   try {
     for (const f of readdirSync(artifactDir).sort()) {
-      if (/^(?:\d{3}-[a-z0-9-]+|final-ui|completion-fields|evidence)\.json$/i.test(f)) {
+      if (/^(?:\d{3}-[a-z0-9-]+|final-ui)\.json$/i.test(f)) {
         const raw = readArtifactText(join(artifactDir, f));
         if (raw) chunks.push(raw);
+      } else if (f === 'evidence.json') {
+        // Recorded observations only — exclude model-authored agent_reason / agent_success.
+        const ev = readArtifactJson(join(artifactDir, f));
+        for (const k of ['frames', 'fields']) if (ev?.[k]) chunks.push(JSON.stringify(ev[k]));
+      } else if (f === 'completion-fields.json') {
+        const cf = readArtifactJson(join(artifactDir, f));
+        if (cf && typeof cf === 'object') {
+          const { agent_reason: _a, summary: _s, reply: _r, ...recorded } = cf as Record<string, unknown>;
+          if (Object.keys(recorded).length) chunks.push(JSON.stringify(recorded));
+        }
       } else if (f === 'result.json') {
         const r = readArtifactJson(join(artifactDir, f));
-        for (const k of ['sources', 'urls', 'citations', 'providerUrls', 'evidence']) if (r?.[k]) chunks.push(JSON.stringify(r[k]));
+        for (const k of ['sources', 'urls', 'citations', 'providerUrls']) if (r?.[k]) chunks.push(JSON.stringify(r[k]));
       }
     }
   } catch { /* intentional: missing artifactDir yields empty corpus -> unrecorded */ }
@@ -55,9 +66,13 @@ function checkProvenance(artifactDir: string, reply: string, caseMeta?: Pick<Ben
   if (!urls.length && !nums.length) return { status: 'passed', reason: 'no_key_claims' };
   const corpus = buildProvenanceCorpus(artifactDir, caseMeta);
   if (!corpus.trim()) return { status: 'unrecorded', reason: 'no_provenance_corpus' };
-  const corpusNorm = corpus.replace(/,/g, '').toUpperCase();
+  const corpusUpper = corpus.toUpperCase();
+  const tokens = new Set<string>([
+    ...[...corpusUpper.matchAll(CORPUS_NUM_RE)].map(m => normNum(m[0])),
+    ...[...corpusUpper.matchAll(CORPUS_CODE_RE)].map(m => normNum(m[0])),
+  ]);
   const badUrls = urls.filter(u => !corpus.includes(u)).length;
-  const badNums = nums.filter(n => !new RegExp(`(?<![\\dA-Z])${escRe(n)}(?:\\.0+)?(?![\\dA-Z])`).test(corpusNorm)).length;
+  const badNums = nums.filter(n => !tokens.has(n)).length;
   return badUrls || badNums ? { status: 'failed', reason: `ungrounded(urls=${badUrls},nums=${badNums})` } : { status: 'passed', reason: `grounded(urls=${urls.length},nums=${nums.length})` };
 }
 

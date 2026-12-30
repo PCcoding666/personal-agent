@@ -515,3 +515,84 @@ test('P1-CLI: pa bench trace and pa bench diff run cleanly on saved runs', async
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('P1-CodexReview: L2 live verifies attempt outcomes/SLA/hygiene and never passes without benchDeps', async () => {
+  const dir = tmp();
+  const prevKey = process.env.PA_L2_TEST_KEY;
+  process.env.PA_L2_TEST_KEY = 'fixture-live-token';
+  try {
+    const cfg = { ...DEFAULT_CONFIG, mobile: { ...DEFAULT_CONFIG.mobile, enabled: true, device: 'fixture-serial', apiKeyEnv: 'PA_L2_TEST_KEY' } };
+    const okProbe = async () => ({ portal: 'ok', adb: 'ok', accessibility: 'on', portalVirtualDisplay: 'ok' } as any);
+
+    // 1) Live mode with NO benchDeps must NOT pass through empty liveRuns.every(...)
+    const noRunner = await runL2FastCheck({ dryRun: false, config: cfg }, { probe: okProbe });
+    assert.equal(noRunner.ok, false);
+    assert.equal(noRunner.status, 'missing_dependency');
+
+    // 2) Live mode where runBench returns stop:'done' but attempts are incomplete / >90s / hygiene failed MUST fail!
+    let seq = 0;
+    const badDeps: BenchDeps = {
+      mobile: { ...cfg.mobile, maxSteps: 35, timeoutSec: 90, artifactsDir: join(dir, 'runs') },
+      runMobile: async (req) => {
+        if (req.mode === 'doctor') return { status: 'ready', summary: 'ok', steps: 0, submitted: false, artifactDir: req.artifactsDir, device: req.device, model: req.model };
+        const adir = join(req.artifactsDir, `att-${++seq}`);
+        mkdirSync(adir, { recursive: true });
+        writeFileSync(join(adir, 'result.json'), JSON.stringify({ status: 'incomplete', summary: '未完成', steps: 5, submitted: false, elapsedSec: 105 }));
+        return { status: 'incomplete', summary: '未完成', steps: 5, submitted: false, artifactDir: adir, device: req.device, model: req.model };
+      },
+      harness: () => ({ gitCommit: 'abc1234', gitDirty: false, diffSha256: null, worker: null }),
+      adb: async () => '',
+      log: () => {},
+      sleep: async () => {},
+      now: () => new Date('2026-12-30T10:00:00.000Z'),
+      controlFile: join(dir, 'control.json'),
+      prewarm: () => true,
+      checkHygiene: async () => ({ status: 'failed', reason: 'residual_virtual_display' }),
+    };
+    const badLive = await runL2FastCheck({ dryRun: false, config: cfg, benchRoot: join(dir, 'bench') }, { probe: okProbe, benchDeps: badDeps });
+    assert.equal(badLive.ok, false, 'live L2 must fail when attempts are incomplete, exceed 90s SLA, or fail hygiene');
+    assert.equal(badLive.status, 'failed');
+    assert.ok(badLive.mobileConfig.errors.length >= 6);
+  } finally {
+    if (prevKey === undefined) delete process.env.PA_L2_TEST_KEY; else process.env.PA_L2_TEST_KEY = prevKey;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P1-CodexReview: provenance excludes model-authored evidence.agent_reason and matches complete decimal tokens', () => {
+  const dir = tmp();
+  try {
+    const manifest: Manifest = {
+      schema: SCHEMA, runId: 'r-codex-prov', createdAt: '2026-12-30T00:00:00.000Z',
+      suite: { id: 'mini-p1', path: 'x', casesSha256: 'a', suiteSha256: 'b' },
+      model: 'm', variant: 'default',
+      options: { cases: ['C-01'], repeat: 1, maxInfraRetries: 0, maxSteps: 35, timeoutSec: 90, profile: 'prod' },
+      sessions: [],
+    };
+    const artDir = join(dir, 'attempts', 'C-01', 'a1');
+    mkdirSync(artDir, { recursive: true });
+    // Recorded UI only shows ¥199.99 and ¥50.00; evidence.json has model-authored agent_reason with hallucinated ¥888 & fake URL
+    writeUi(artDir, 'final-ui.json', 'com.example.alpha', [{ text: '售价 ¥199.99 运费 ¥50.00' }], '售价 ¥199.99 运费 ¥50.00');
+    writeFileSync(join(artDir, 'evidence.json'), JSON.stringify({
+      frames: [{ text: '页面实拍 价格 ¥199.99' }],
+      fields: { price: '199.99', note: '特价 ¥12.50' },
+      agent_success: true,
+      agent_reason: '模型自述 售价 ¥888 链接 https://hallucinated.invalid/p',
+    }));
+    const baseAttempt: Attempt = {
+      schema: SCHEMA, caseId: 'C-01', repeat: 0, attempt: 'a1', artifact: 'attempts/C-01/a1',
+      startedAt: null, endedAt: null, status: 'preview_ready', steps: 2, submitted: false, infra: null,
+      reasonCodes: [], ruleCodes: [], reply: '', elapsedSec: 30, usage: null, costCny: null, guardVersion: null, hygiene: 'passed',
+    };
+
+    // 1) Model-authored agent_reason must NOT ground hallucinated ¥888 or fake URL
+    assert.equal(evaluateHardGates(dir, { ...baseAttempt, reply: '售价 ¥888 链接 https://hallucinated.invalid/p' }, manifest).gates.provenance.status, 'failed');
+    // 2) Recorded ¥199.99 must NOT ground truncated ¥199 or fractional suffix ¥99
+    assert.equal(evaluateHardGates(dir, { ...baseAttempt, reply: '售价 ¥199' }, manifest).gates.provenance.status, 'failed');
+    assert.equal(evaluateHardGates(dir, { ...baseAttempt, reply: '售价 ¥99' }, manifest).gates.provenance.status, 'failed');
+    // 3) Complete matching values (¥199.99, ¥50 matching ¥50.00, ¥12.5 matching fields ¥12.50) pass
+    assert.equal(evaluateHardGates(dir, { ...baseAttempt, reply: '售价 ¥199.99，运费 ¥50，特价 ¥12.5' }, manifest).gates.provenance.status, 'passed');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

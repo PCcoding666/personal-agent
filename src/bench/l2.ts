@@ -8,6 +8,8 @@ import { probePhone, type PhoneHealth } from '../mobile/phone-health.ts';
 import { detectRealtimeMobileIntent, formatDegradedResult } from '../router/live-intent.ts';
 import { buildFastReadOnlyPayload, isMultiAppMobileQuery } from '../web/live-fast-route.ts';
 import { resolveSuiteDir } from './evidence.ts';
+import { evaluateHardGates } from './judge.ts';
+import { readAttempts, readManifest, scoredAttempts } from './store.ts';
 import { loadSuite } from './suite.ts';
 import { runBench, type BenchDeps, type BenchRunSummary } from './runner.ts';
 
@@ -80,25 +82,38 @@ export async function runL2FastCheck(
     try { const h = await (deps.probe ?? probePhone)(mCfg); if (h.portal !== 'ok' && h.adb !== 'ok') missing.push(`手机不可达（portal=${h.portal}, adb=${h.adb}）`); }
     catch (e) { missing.push(`手机连通性探测失败：${(e as Error).message}`); }
   }
+  if (!deps.benchDeps) missing.push('缺少手机评测执行器（benchDeps）');
   if (missing.length) return { ok: false, mode: 'live', status: 'missing_dependency', router, mobileConfig, missingDependencies: missing, liveRuns: [] };
 
   const liveRuns: BenchRunSummary[] = [];
-  if (deps.benchDeps) {
-    const benchRoot = opts.benchRoot ?? mkdtempSync(join(tmpdir(), 'pa-l2-'));
-    try {
-      for (const [suitePath, ids] of bySuite) {
-        liveRuns.push(await runBench({ suiteDir: resolveSuiteDir(suitePath), benchRoot, model: opts.model ?? (mCfg.model || opts.config.worker.model), variant: 'l2-prod', cases: ids, repeat: 1, maxInfraRetries: 1, device: mCfg.device, display: mCfg.virtualDisplay ? 'virtual' : 'main', coldStart: true, profile: 'prod' }, deps.benchDeps));
+  const benchRoot = opts.benchRoot ?? mkdtempSync(join(tmpdir(), 'pa-l2-'));
+  try {
+    for (const [suitePath, ids] of bySuite) {
+      const summary = await runBench({ suiteDir: resolveSuiteDir(suitePath), benchRoot, model: opts.model ?? (mCfg.model || opts.config.worker.model), variant: 'l2-prod', cases: ids, repeat: 1, maxInfraRetries: 1, device: mCfg.device, display: mCfg.virtualDisplay ? 'virtual' : 'main', coldStart: true, profile: 'prod' }, deps.benchDeps!);
+      liveRuns.push(summary);
+      if (summary.stop !== 'done') { mobileErrors.push(`${suitePath}:stop=${summary.stop}`); continue; }
+      const manifest = readManifest(summary.dir), scored = scoredAttempts(readAttempts(summary.dir));
+      for (const id of ids) {
+        const atts = scored.get(id) ?? [];
+        if (!atts.length) { mobileErrors.push(`${id}:missing_scored_attempt`); continue; }
+        const latest = atts[atts.length - 1];
+        if (latest.status !== 'preview_ready') mobileErrors.push(`${id}:status=${latest.status}`);
+        if (!latest.reply.trim()) mobileErrors.push(`${id}:empty_reply`);
+        const g = evaluateHardGates(summary.dir, latest, manifest, { slaSec: L2_MOBILE_PROD_CONFIG.slaSec });
+        if (g.status !== 'passed') mobileErrors.push(`${id}:hard_gate=${g.status}`);
       }
-    } finally { if (!opts.benchRoot) rmSync(benchRoot, { recursive: true, force: true }); }
-  }
-  const ok = !failed && mobileConfig.valid && liveRuns.every(r => r.stop === 'done');
+    }
+  } finally { if (!opts.benchRoot) rmSync(benchRoot, { recursive: true, force: true }); }
+  mobileConfig.valid = mobileErrors.length === 0;
+  const ok = !failed && mobileConfig.valid && liveRuns.length === bySuite.size && liveRuns.every(r => r.stop === 'done');
   return { ok, mode: 'live', status: ok ? 'passed' : 'failed', router, mobileConfig, missingDependencies: [], liveRuns };
 }
 
 export const formatL2Report = (res: L2FastCheckResult): string => [
   `# L2 10 分钟快检报告（${res.mode} · ${res.status}）`,
   `- Router/降级/重试契约：${res.router.passed}/${res.router.total} 通过`,
-  `- 手机 prod 90s 快检配置：${res.mobileConfig.cases.length} 题（SLA ${res.mobileConfig.slaSec}s / 步数 ${res.mobileConfig.maxSteps} / 总预算 ${res.mobileConfig.totalBudgetSec}s）· ${res.mobileConfig.valid ? '有效' : '无效'}`,
+  `- 手机 prod 90s 快检配置：${res.mobileConfig.cases.length} 题（SLA ${res.mobileConfig.slaSec}s / 步数 ${res.mobileConfig.maxSteps} / 总预算 ${res.mobileConfig.totalBudgetSec}s）· ${res.mobileConfig.valid ? '有效' : '未通过'}`,
   ...(res.missingDependencies.length ? [`- 缺失依赖（诚实非零退出）：${res.missingDependencies.join('；')}`] : []),
+  ...res.mobileConfig.errors.map(e => `  - 手机快检失败：${e}`),
   ...res.router.results.filter(x => !x.ok).map(r => `  - 失败 ${r.id}（${r.category}）：${r.detail}`),
 ].join('\n') + '\n';
