@@ -272,11 +272,14 @@ test('独立验收回归 4（anti-rot CI 必检 state-machines）：删掉 ci.ym
   const dir = tempDir(t, 'pa-antirot-sm-');
   mkdirSync(join(dir, 'docs'), { recursive: true });
   mkdirSync(join(dir, 'src', 'verify'), { recursive: true });
+  mkdirSync(join(dir, 'src', 'control'), { recursive: true });
+  mkdirSync(join(dir, 'src', 'plugins', 'workers'), { recursive: true });
   mkdirSync(join(dir, 'scripts', 'mobile'), { recursive: true });
   mkdirSync(join(dir, 'test'), { recursive: true });
   mkdirSync(join(dir, '.github', 'workflows'), { recursive: true });
   writeFileSync(join(dir, 'package.json'), readFileSync(join(REPO_ROOT, 'package.json'), 'utf8'));
   writeFileSync(join(dir, 'src', 'main.ts'), '// main\n');
+  writeFileSync(join(dir, 'src', 'plugins', 'workers', 'phone.ts'), '// phone\n');
   writeFileSync(join(dir, 'src', 'verify', 'cli.ts'), readFileSync(join(REPO_ROOT, 'src', 'verify', 'cli.ts'), 'utf8'));
   writeFileSync(join(dir, 'scripts', 'mobile', 'requirements.txt'), '\n');
   writeFileSync(join(dir, 'AGENTS.md'), '# ok\n');
@@ -285,7 +288,7 @@ test('独立验收回归 4（anti-rot CI 必检 state-machines）：删掉 ci.ym
   writeFileSync(join(dir, 'docs', 'verification.md'), readFileSync(join(REPO_ROOT, 'docs', 'verification.md'), 'utf8'));
   writeFileSync(join(dir, 'docs', 'verification-contracts.json'), '[]\n');
   writeFileSync(join(dir, 'docs', 'feature-map.json'), JSON.stringify({ version: 1, features: [] }));
-  writeFileSync(join(dir, 'test', 't.test.ts'), 'guards state-machines pr-gate smoke html-check visual live-gate anti-rot\n');
+  writeFileSync(join(dir, 'test', 't.test.ts'), 'guards state-machines pr-gate smoke html-check visual live-gate anti-rot trust-metrics audit-ledger\n');
   const fullCi = readFileSync(join(REPO_ROOT, '.github', 'workflows', 'ci.yml'), 'utf8');
   writeFileSync(join(dir, '.github', 'workflows', 'ci.yml'), fullCi);
   assert.equal(runAntiRot(dir).status, 'clean', '完整 ci.yml 应通过 anti-rot');

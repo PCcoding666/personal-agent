@@ -94,6 +94,8 @@
         "src/verify/live-gate.ts",
         "src/verify/anti-rot.ts",
         "src/verify/state-machines.ts",
+        "src/verify/trust-metrics.ts",
+        "src/verify/audit-ledger.ts",
         "src/verify/smoke.ts",
         "src/verify/visual-e2e.ts",
         "src/verify/cli.ts",
@@ -105,7 +107,7 @@
       ],
       "httpEndpoints": ["/lab", "/tasks"],
       "cliCommands": ["verify", "bench"],
-      "tests": ["test/verify-pipeline.test.ts", "test/verify-contracts.test.ts", "test/trust-batch-b-guards.test.ts", "test/trust-batch-c1-live-anti-rot.test.ts", "test/state-machine-models.test.ts", "test/bench-verifier.test.ts"],
+      "tests": ["test/verify-pipeline.test.ts", "test/verify-contracts.test.ts", "test/trust-batch-b-guards.test.ts", "test/trust-batch-c1-live-anti-rot.test.ts", "test/state-machine-models.test.ts", "test/trust-batch-d-metrics-ledger-tiers.test.ts", "test/bench-verifier.test.ts"],
       "visualScenario": "verify",
       "smokeCases": ["OL-01", "RM-02", "AD-08", "MF-08"],
       "acceptance": "强制静态分层与清洁检查、Feature Map 防漂移、PR 视觉 HTML 断言门禁、双侧 CDP 实拍、审批变异检出与四题只读冒烟。预检、实际执行、操作、答复与安全分别判定，证据不足不通过。"
