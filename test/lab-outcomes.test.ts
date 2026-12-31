@@ -205,7 +205,7 @@ test('首次编排提交尚未返回时，按任务键停止云端，迟到响�
     assert.equal(cp.activeTool,'computer_task');assert.equal(cp.subCheckpoint.args.goal,'查询');
     await app.control.command('me',{type:'cancel',taskId:id,cmdId:'cancel'});
     release.resolve();await app.control.idle();
-    assert.deepEqual(calls,['submit','task:'+id]);
+    assert.deepEqual(calls,['submit','task:'+id+':0:step_1']);
     assert.equal(app.store.pendingStops('me')[0]?.id,id);
   } finally {release.resolve();await app.close();}
 });

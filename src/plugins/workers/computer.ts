@@ -17,11 +17,12 @@ export interface ComputerWorkerOptions {
   giveUpMinutes?: number;
 }
 
-interface Checkpoint {
+export interface ComputerCheckpoint {
   args?: { goal?: string };
   approvalId?: string;
   actionId?: string;
   runId?: string;
+  stepKey?: string;
   cursor?: number;
   question?: string;
   questionStep?: number;
@@ -34,11 +35,19 @@ interface Checkpoint {
 
 const short = (s: string, n: number) => (s.length > n ? `${s.slice(0, n)}…` : s);
 
-/** 一个任务在云端只对应一个 run：用任务 ID 当幂等键，取消时不知道 run ID 也能按它找到。 */
-export const idempotencyKey = (task: Pick<Task, 'id'>) => `task:${task.id}`;
+/** 为多步编排生成稳定、有界（<=48 字符）的步骤幂等后缀，避免同任务多步或 fallback 碰撞。 */
+export function formatComputerStepKey(index: number, stepId: string): string {
+  const raw = `${index}:${stepId}`;
+  if (raw.length <= 48) return raw;
+  return `${raw.slice(0, 35)}_${createHash('sha1').update(raw).digest('hex').slice(0, 12)}`;
+}
+
+/** 一个任务（或编排里的一个步骤）在云端只对应一个 run：带 stepKey 时附步骤后缀，取消和回查复用同一键。 */
+export const idempotencyKey = (task: Pick<Task, 'id'>, cp?: { stepKey?: string }): string =>
+  cp?.stepKey ? `task:${task.id}:${cp.stepKey}` : `task:${task.id}`;
 
 /** Identical wording can recur in a later step. Refresh older unversioned waits before answering. */
-function sameQuestion(cp:Checkpoint, run:Run):boolean {
+function sameQuestion(cp: ComputerCheckpoint, run: Run): boolean {
   return run.id===cp.runId && run.status==='waiting_user' && !!cp.question && run.question===cp.question &&
     cp.questionStep!==undefined && run.steps===cp.questionStep && !!run.takeover===cp.questionTakeover;
 }
@@ -51,7 +60,7 @@ export function formatComputerResult(run: Run, name: string): string {
   return lines.join('\n');
 }
 
-export async function computerTask(task: Task, cp: Checkpoint, answers: string[], tools: WorkerTools, opts: ComputerWorkerOptions): Promise<WorkerOutcome> {
+export async function computerTask(task: Task, cp: ComputerCheckpoint, answers: string[], tools: WorkerTools, opts: ComputerWorkerOptions): Promise<WorkerOutcome> {
   const { computer } = opts;
   const name = computer.opts.name;
   if (!computer.opts.enabled) return { status: 'failed', error: '云电脑没有启用。在 config/config.json 里配置 computer.enabled 和 computer.ssh.target（部署见 deploy/computer/deploy.sh）。' };
@@ -86,7 +95,8 @@ export async function computerTask(task: Task, cp: Checkpoint, answers: string[]
         prompt: `请审批：在 **${name}** 上用浏览器和终端完成下面的任务。按约定它不登录账号、不付款、不提交表单，遇到这些会先问你。\n\n${short(goal, 1200)}`,
       };
     }
-    const key = createHash('sha1').update(JSON.stringify(plan)).digest('hex').slice(0, 16);
+    const actionInput = cp.stepKey ? { ...plan, stepKey: cp.stepKey } : plan;
+    const key = createHash('sha1').update(JSON.stringify(actionInput)).digest('hex').slice(0, 16);
     const action = tools.actions.prepare('computer_run', key, plan);
     if (action.state === 'committed') return { status: 'done', summary: action.result ?? '已执行，请查看先前的记录' };
     // 上次提交的结果不明也可以再提交：云端按幂等键去重，返回的是同一个 run。
@@ -94,7 +104,7 @@ export async function computerTask(task: Task, cp: Checkpoint, answers: string[]
     try {
       const client = await computer.client();
       tools.mobileSignal?.throwIfAborted();
-      const { run } = await client.submit({ goal, maxSteps: plan.maxSteps, timeoutSec: plan.timeoutSec, idempotencyKey: idempotencyKey(task) });
+      const { run } = await client.submit({ goal, maxSteps: plan.maxSteps, timeoutSec: plan.timeoutSec, idempotencyKey: idempotencyKey(task, cp) });
       tools.mobileSignal?.throwIfAborted();
       cp.runId = run.id;
       cp.actionId = action.id;
@@ -202,14 +212,15 @@ export async function computerTask(task: Task, cp: Checkpoint, answers: string[]
  * 取消可能发生在提交途中或提交的答复丢了之后，这时检查点里还没有 run ID，所以按任务的幂等键去停：
  * 云端已经有对应的 run 就停掉；还没有就记下这个键，之后到达的那次提交不会执行。
  */
-export async function cancelComputerTask(task: Pick<Task, 'id'>, cp: Checkpoint | undefined, opts: ComputerWorkerOptions): Promise<StopReceipt | undefined> {
+export async function cancelComputerTask(task: Pick<Task, 'id'>, cp: ComputerCheckpoint | undefined, opts: ComputerWorkerOptions): Promise<StopReceipt | undefined> {
   const name = opts.computer.opts.name;
   if (!opts.computer.opts.enabled) return undefined;
+  const expectedKey = idempotencyKey(task, cp);
   try {
     const client = await opts.computer.client();
-    const r = cp?.runId ? await client.stop(cp.runId) : await client.stopByKey(idempotencyKey(task));
+    const r = cp?.runId ? await client.stop(cp.runId) : await client.stopByKey(expectedKey);
     if (!r.run && r.confirmed && !cp?.runId) return {confirmed:true,note:`${name}上还没有开始执行，已确保不会再执行。`};
-    if (r.run && ((cp?.runId && cp.runId !== r.run.id) || (r.run.idempotencyKey && r.run.idempotencyKey !== idempotencyKey(task)))) {
+    if (r.run && ((cp?.runId && cp.runId !== r.run.id) || (r.run.idempotencyKey && r.run.idempotencyKey !== expectedKey))) {
       return {confirmed:false, runId:cp?.runId, note:'停止回执与当前任务不匹配，尚未确认停止。'};
     }
     if (r.run && r.confirmed) return stopReceipt(name, r.run);
@@ -238,10 +249,16 @@ function stopReceipt(name: string, run: Run): StopReceipt {
 
 /** A status check cannot submit or stop a run, including after a lost submission receipt. */
 export async function checkComputerStop(task: Task, opts: ComputerWorkerOptions): Promise<StopReceipt> {
-  const cp = task.checkpoint as {stopRunId?: string; runId?: string; subCheckpoint?: {runId?: string}} | undefined;
+  const cp = task.checkpoint as {
+    stopRunId?: string;
+    runId?: string;
+    stepKey?: string;
+    subCheckpoint?: { runId?: string; stepKey?: string };
+  } | undefined;
   const runId = cp?.stopRunId ?? (task.kind === 'orchestrate' ? cp?.subCheckpoint?.runId : cp?.runId);
   const client = await opts.computer.client();
-  const key = idempotencyKey(task);
+  const stepRef = task.kind === 'orchestrate' ? cp?.subCheckpoint : cp;
+  const key = idempotencyKey(task, stepRef);
   const run = runId ? await client.run(runId) : (await client.runs(100)).find(r => r.idempotencyKey === key);
   if (!run || (runId && run.id !== runId) || (run.idempotencyKey && run.idempotencyKey !== key)) {
     return {confirmed:false, note:'尚未找到这次任务的云端记录，无法确认是否停下。'};
@@ -255,13 +272,13 @@ export async function checkComputerStop(task: Task, opts: ComputerWorkerOptions)
  * 已经不在等同一个问题了，就把本机任务唤醒去回查。返回唤醒了几个。
  */
 export async function wakeAnsweredComputerTasks(tasks: Task[], opts: ComputerWorkerOptions, wake: (taskId: string) => void): Promise<number> {
-  const waiting = tasks.filter((t) => t.kind === 'computer_task' && t.state === 'waiting_user' && (t.checkpoint as Checkpoint | undefined)?.runId && (t.checkpoint as Checkpoint).question);
+  const waiting = tasks.filter((t) => t.kind === 'computer_task' && t.state === 'waiting_user' && (t.checkpoint as ComputerCheckpoint | undefined)?.runId && (t.checkpoint as ComputerCheckpoint).question);
   if (!waiting.length) return 0;
   let woken = 0;
   try {
     const client = await opts.computer.client();
     for (const t of waiting) {
-      const cp = t.checkpoint as Checkpoint;
+      const cp = t.checkpoint as ComputerCheckpoint;
       const run = await client.run(cp.runId!);
       if (sameQuestion(cp,run)) continue;
       wake(t.id);

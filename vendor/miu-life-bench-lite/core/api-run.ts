@@ -1,7 +1,10 @@
 // 直接调模型接口跑题（兼容 OpenAI chat completions 的接口）。和命令行跑法用同一份简报、同一个世界，只是把 pb 命令换成六个函数。
 // 用法：node core/api-run.ts --base <base_url> --key-env <环境变量名> --model <模型名> --label <结果目录名> [--suite lite] [--run r1] [--par 4] [--effort 档位] 题号...
 import { execFileSync } from "node:child_process";
+import fs from "node:fs";
 import path from "node:path";
+
+const RESULTS = process.env.PA_RESULTS || path.resolve(import.meta.dirname, "..", "results");
 
 const args = process.argv.slice(2);
 const opt = (k: string, d?: string) => { const i = args.indexOf(k); if (i < 0) return d; const v = args[i + 1]; args.splice(i, 2); return v; };
@@ -14,6 +17,16 @@ if (!base || !keyEnv || !model || !args.length) { console.error(USAGE); process.
 if (!key) { console.error(`环境变量 ${keyEnv} 没有设置（里面放被测模型的接口密钥）。\n${USAGE}`); process.exit(1); }
 const CLI = path.resolve(import.meta.dirname, "cli.ts");
 const pb = (...a: string[]) => { try { return execFileSync("node", [CLI, ...a], { encoding: "utf8", env: { ...process.env, PA_API: "1" }, maxBuffer: 1 << 24 }).trim(); } catch (e: any) { return `出错：${String(e.stderr || e.message).slice(0, 300)}`; } };
+
+function isRunClosed(run: string, out: string): boolean {
+  try {
+    const meta = JSON.parse(fs.readFileSync(path.join(RESULTS, run, "meta.json"), "utf8"));
+    if (typeof meta?.open === "boolean") return meta.open === false;
+  } catch {
+    /* intentional: 读取 meta.json 失败时回退依据 done 返回文案判断是否真正收工 */
+  }
+  return out === "好" || out === "这次运行已经结束。";
+}
 
 const fn = (name: string, description: string, properties: any, required: string[]) => ({ type: "function", function: { name, description, parameters: { type: "object", properties, required } } });
 const TOOLS = [
@@ -55,6 +68,7 @@ async function runCase(c: string) {
       messages.push({ role: "user", content: "请用函数继续。想对用户说的话用 say；全部做完调用 done。" });
       continue;
     }
+    nudges = 0;
     let finished = false;
     for (const tc of m.tool_calls) {
       let a: any = {};
@@ -66,7 +80,10 @@ async function runCase(c: string) {
         case "wait": out = pb("wait", run, String(a.minutes ?? 1)); break;
         case "mem_read": out = pb("mem-read", run, String(a.file ?? "")); break;
         case "mem_write": out = pb("mem-write", run, String(a.file ?? ""), String(a.mode ?? "append"), String(a.content ?? "")); break;
-        case "done": out = pb("done", run, String(a.summary ?? "")); finished = true; break;
+        case "done":
+          out = pb("done", run, String(a.summary ?? ""));
+          if (isRunClosed(run, out)) finished = true;
+          break;
         default: out = `没有这个函数：${tc.function.name}`;
       }
       messages.push({ role: "tool", tool_call_id: tc.id, content: out.slice(0, 12000) });
@@ -74,7 +91,7 @@ async function runCase(c: string) {
     if (finished) break;
   }
   // 留一份完整对话，出了怪分数能回头查
-  try { (await import("node:fs")).writeFileSync(path.join(process.env.PA_RESULTS || path.resolve(import.meta.dirname, "..", "results"), run, "transcript.json"), JSON.stringify(messages.slice(1))); } catch {}
+  try { fs.writeFileSync(path.join(RESULTS, run, "transcript.json"), JSON.stringify(messages.slice(1))); } catch {}
   const s = pb("score", run);
   console.log(`${s}   [tokens ${usage}]`);
 }
