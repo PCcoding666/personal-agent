@@ -2,13 +2,14 @@
 // A run is resumable: rerunning the same command skips (case, repeat) slots that already have a gradable attempt.
 import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { usesPortalVirtualDisplay } from '../mobile/transport.ts';
 import { LIVE_LOOKUP_SECONDS } from '../mobile/live-budget.ts';
 import { prewarmMobileWorker, shutdownMobileWarmPool } from '../mobile/warm-worker.ts';
 import type { MobileOptions, MobileRequest, MobileResult } from '../mobile/runtime.ts';
 import { gradeAxes, runApiSimCase, upstreamCaseNo, vendorPin } from './apisim.ts';
 import { attemptRow, rawFromRun } from './classify.ts';
+import { buildTroubleshootTrace, safeCode, writeTroubleshootTrace } from './trace.ts';
 import { caseGoal, loadSuite, selectCases, sha256, type BenchCase, type Suite } from './suite.ts';
 import {
   BENCH_PROFILES, SCHEMA, appendAttempt, appendGrades, attemptKey, effectiveGrades, readAttempts, readManifest, runPath, scoredAttempts, writeManifest,
@@ -240,7 +241,7 @@ export async function defaultCheckHygiene(
       }
       const env = payload as Record<string, unknown>;
       if (env.status !== 'success') {
-        const errCode = typeof env.error === 'string' && env.error.trim() ? env.error.trim() : 'invalid_status';
+        const errCode = safeCode(env.error, 'upstream_error');
         return { status: 'failed', reason: `hygiene_portal_error_${errCode}` };
       }
       if (!env.result || typeof env.result !== 'object' || Array.isArray(env.result)) {
@@ -501,6 +502,10 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
         if (deps.signal?.aborted) return finish('cancelled');
         throw 'error' in outcome ? outcome.error : Error(apiSim ? '仿真执行端没有返回证据目录' : '手机执行端没有返回证据目录');
       }
+      // Flush monotonic troubleshooting trace BEFORE post-case hygiene probe so 90s timeouts never lose turns.
+      const attemptName = basename(artifactDir);
+      const preHygieneTrace = !apiSim ? buildTroubleshootTrace(artifactDir, { caseId: c.id, attempt: attemptName, hygiene: 'unrecorded' }) : null;
+      if (preHygieneTrace) writeTroubleshootTrace(artifactDir, preHygieneTrace);
       const hygieneCheck = apiSim
         ? ({ status: 'unrecorded', reason: 'api_sim_no_device' } as HygieneCheckResult)
         : await (deps.checkHygiene ?? ((hCtx: HygieneCheckContext) => defaultCheckHygiene(hCtx, deps.adb)))({
@@ -512,14 +517,15 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
           virtualDisplayBackend: virtualDisplayBackend ?? undefined,
           tokenFile: deps.mobile.tokenFile,
         }).catch(() => ({ status: 'failed' as const, reason: 'hygiene_probe_exception' }));
+      if (preHygieneTrace) writeTroubleshootTrace(artifactDir, { ...preHygieneTrace, hygiene: hygieneCheck.status });
       const row = attemptRow(dir, c.id, r, artifactDir, raw, startedAt, deps.now().toISOString(), {
         coldStartResetMs,
         hygiene: hygieneCheck.status,
-        hygieneReason: hygieneCheck.reason ?? null,
+        hygieneReason: hygieneCheck.reason ? safeCode(hygieneCheck.reason, 'cleanup_error') : null,
       });
       appendAttempt(dir, row);
       attempts.push(row);
-      deps.log(`结束 ${c.id}#${r + 1}：${row.status}，${row.steps} 步${row.infra ? `，基础设施故障（${row.infra}），将重试` : ''}${row.hygiene === 'failed' ? `，清场核验失败（${row.hygieneReason ?? 'unknown'}）` : ''}`);
+      deps.log(`结束 ${c.id}#${r + 1}：${row.status}，${row.steps} 步${row.infra ? `，基础设施故障（${row.infra}），将重试` : ''}${row.hygiene === 'failed' ? `，清场核验失败（${safeCode(row.hygieneReason, 'cleanup_error')}）` : ''}`);
       if (apiSim && row.status === 'preview_ready') {
         // The upstream engine already scored this attempt; record both axes with the judge model in the grader id.
         const score = JSON.parse(readFileSync(join(artifactDir, 'result.json'), 'utf8')).score;
