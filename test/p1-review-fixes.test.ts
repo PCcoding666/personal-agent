@@ -20,7 +20,7 @@ import { Store } from '../src/control/store.ts';
 import { ConsoleChannel, consoleChannelPlugin } from '../src/plugins/channels/index.ts';
 import { builtinWorkerPlugin } from '../src/plugins/workers/builtin.ts';
 import { checkComputerStop } from '../src/plugins/workers/computer.ts';
-import { CliRunner, isRunnerProcessAlive, readProcessStart } from '../src/plugins/runners/index.ts';
+import { CliRunner, inspectRunnerProcess, isRunnerProcessAlive, readProcessStart, terminateRunnerProcess } from '../src/plugins/runners/index.ts';
 import { PortalCallWsClient } from '../src/plugins/workers/portal-call.ts';
 import { DEFAULT_COMPUTER_OPTIONS, type ComputerClientLike, type ComputerLike } from '../src/computer/remote.ts';
 import type { Run, SubmitRequest } from '../src/computer/types.ts';
@@ -316,6 +316,87 @@ test('#12 orchestrate 多步及 fallback computer_task 使用独立步骤幂等�
   const receipt = await checkComputerStop(app.store.getTask(stopCheckTask.id)!, { computer: cloud });
   assert.equal(receipt.confirmed, true);
   assert.equal(receipt.runId, 'run_check_s2');
+
+  // 4. 升级前遗留的无 stepKey 检查点恢复时保留旧键 task:<id>，绝不重复提交第二个云端 run；下一步自动用新键
+  submitted.length = 0;
+  const legacyTask = app.store.createTask('me', '旧检查点恢复', 'orchestrate', 'dm');
+  const legacyKey = `task:${legacyTask.id}`;
+  const legacyRun: Run = {
+    id: 'run_legacy_1',
+    goal: '旧步骤',
+    status: 'done',
+    result: '旧结果',
+    success: true,
+    idempotencyKey: legacyKey,
+    createdAt: '',
+    updatedAt: '',
+    model: 'fixture',
+    maxSteps: 20,
+    timeoutSec: 120,
+    steps: 1,
+    eventCount: 0,
+    usage: { modelCalls: 0, inputTokens: 0, outputTokens: 0 },
+  };
+  runsByKey.set(legacyKey, legacyRun);
+  runsById.set(legacyRun.id, legacyRun);
+  app.store.updateTask(legacyTask.id, {
+    checkpoint: {
+      args: {
+        goal: '旧编排恢复',
+        steps: [
+          { id: 'step_1', title: '旧第一步', tool: 'computer_task', args: { goal: '旧步骤' } },
+          { id: 'step_2', title: '新第二步', tool: 'computer_task', args: { goal: '新步骤' } },
+        ],
+      },
+      steps: [
+        { id: 'step_1', title: '旧第一步', tool: 'computer_task', args: { goal: '旧步骤' } },
+        { id: 'step_2', title: '新第二步', tool: 'computer_task', args: { goal: '新步骤' } },
+      ],
+      currentIndex: 0,
+      completed: [],
+      replans: 0,
+      activeTool: 'computer_task',
+      subCheckpoint: { args: { goal: '旧步骤' } },
+    },
+  });
+  app.control.dispatch(legacyTask.id);
+  await app.control.idle();
+  assert.equal(submitted.length, 2);
+  assert.equal(submitted[0].idempotencyKey, legacyKey, '旧检查点必须保留裸 task:<id> 幂等键');
+  assert.equal(submitted[1].idempotencyKey, `task:${legacyTask.id}:1:step_2`, '后续新步骤应分配独立步骤键');
+  assert.equal(app.store.getTask(legacyTask.id)!.state, 'done');
+
+  const legacyStopTask = app.store.createTask('me', '旧检查点停机核查', 'orchestrate', 'dm');
+  const legacyStopKey = `task:${legacyStopTask.id}`;
+  const legacyStopRun: Run = {
+    id: 'run_legacy_stop',
+    goal: '旧在途',
+    status: 'stopped',
+    idempotencyKey: legacyStopKey,
+    createdAt: '',
+    updatedAt: '',
+    model: 'fixture',
+    maxSteps: 20,
+    timeoutSec: 120,
+    steps: 1,
+    eventCount: 0,
+    usage: { modelCalls: 0, inputTokens: 0, outputTokens: 0 },
+  };
+  runsByKey.set(legacyStopKey, legacyStopRun);
+  runsById.set(legacyStopRun.id, legacyStopRun);
+  app.store.updateTask(legacyStopTask.id, {
+    state: 'cancelled',
+    outcome: 'stop_pending',
+    checkpoint: {
+      activeTool: 'computer_task',
+      currentIndex: 0,
+      steps: [{ id: 'step_1', tool: 'computer_task', args: {} }],
+      subCheckpoint: { runId: 'run_legacy_stop' },
+    },
+  });
+  const legacyReceipt = await checkComputerStop(app.store.getTask(legacyStopTask.id)!, { computer: cloud });
+  assert.equal(legacyReceipt.confirmed, true);
+  assert.equal(legacyReceipt.runId, 'run_legacy_stop');
 });
 
 // ---------- #25 (PR #70)：recover() 与 runHarness 确认孤儿 CliRunner 退出后再释放租约 ----------
@@ -432,6 +513,75 @@ test('#25 崩溃重启 recover() 终止忽略 SIGTERM 的孤儿 CliRunner，失�
   failClosedControl.dispatch(okTask.id);
   await failClosedControl.idle();
   assert.equal(app.store.getTask(okTask.id)!.state, 'done');
+
+  // 3. leader 响应 SIGTERM 先退、子进程忽略 SIGTERM 仍活着：必须升级 SIGKILL 清空整组后再释放租约
+  const grpDir = join(fx.root, 'grp-ws');
+  const childPidFile = join(fx.root, 'grp-child.pid');
+  const grpScript = join(fx.root, 'grp-leader.sh');
+  mkdirSync(grpDir, { recursive: true });
+  writeFileSync(
+    grpScript,
+    `#!/bin/sh\n/bin/sh -c 'trap "" TERM; echo $$ > "$1"; sleep 30' _ '${childPidFile}' &\ntrap 'exit 0' TERM\nwait\n`,
+    { mode: 0o700 },
+  );
+  let grpLeaderInfo: { pid: number; pgid?: number; lstart?: string; bin?: string } | undefined;
+  let grpChildPid = 0;
+  const grpRunner = new CliRunner('sh-grp', { command: '/bin/sh', args: ['{prompt}'] }, '/bin/sh');
+  const grpPromise = grpRunner.run({
+    cwd: grpDir,
+    prompt: grpScript,
+    timeoutMs: 15_000,
+    onSpawn: (info) => { grpLeaderInfo = info; },
+  });
+  t.after(() => {
+    if (grpLeaderInfo?.pgid) {
+      try {
+        process.kill(-grpLeaderInfo.pgid, 'SIGKILL');
+      } catch {
+        /* intentional: 测试收尾时进程组通常已被 recover 清空 */
+      }
+    }
+  });
+  await waitUntil(() => existsSync(childPidFile) && readFileSync(childPidFile, 'utf8').trim().length > 0, 5_000, '子进程 PID 落盘');
+  grpChildPid = Number(readFileSync(childPidFile, 'utf8').trim());
+  assert.ok(grpLeaderInfo?.pgid && grpChildPid > 0);
+  const grpDb = new Store(join(fx.root, 'grp.db'));
+  t.after(() => grpDb.close());
+  const grpResource = `workspace:${grpDir}`;
+  const grpToken = grpDb.acquireLease(grpResource, 'agent:t-grp')!;
+  grpDb.setLeaseRunner(grpResource, grpToken, grpLeaderInfo);
+  const grpControl = new ControlService(ctx, grpDb, config);
+  await grpControl.recover();
+  await grpPromise;
+  let childAlive = true;
+  try {
+    process.kill(grpChildPid, 0);
+  } catch (e) {
+    childAlive = (e as NodeJS.ErrnoException).code !== 'ESRCH';
+  }
+  assert.equal(childAlive, false, 'leader 先退出后仍须升级 SIGKILL 清理组内忽略 SIGTERM 的子进程');
+  assert.equal(grpDb.leaseHolder(grpResource), undefined, '整组确认退出后才释放工作区租约');
+
+  // 4. ps 不可用时不得把存活进程误判为 dead：inspect 返回 indeterminate，recover 不发信号并保留租约
+  const selfProc = { pid: process.pid, lstart: readProcessStart(process.pid) ?? 'Thu Jan 01 00:00:00 1970' };
+  assert.equal(inspectRunnerProcess(selfProc, { psCommand: '/nonexistent-pa-ps-binary' }), 'indeterminate');
+  assert.equal(await terminateRunnerProcess(selfProc, { psCommand: '/nonexistent-pa-ps-binary' }), false);
+  let termCalls = 0;
+  const indetDb = new Store(join(fx.root, 'indet.db'));
+  t.after(() => indetDb.close());
+  const indetRes = `workspace:${join(fx.root, 'indet-ws')}`;
+  const indetToken = indetDb.acquireLease(indetRes, 'agent:t-indet')!;
+  indetDb.setLeaseRunner(indetRes, indetToken, selfProc);
+  const indetControl = new ControlService(ctx, indetDb, config, () => new Date(), {
+    inspectRunner: () => 'indeterminate',
+    terminateRunner: async () => {
+      termCalls++;
+      return true;
+    },
+  });
+  await indetControl.recover();
+  assert.equal(termCalls, 0, 'indeterminate 状态下禁止盲杀进程');
+  assert.equal(indetDb.leaseHolder(indetRes), 'agent:t-indet', 'indeterminate 状态下必须保留工作区租约');
 });
 
 // ---------- #39 (PR #104)：api-run.ts 遇到 done 回调通知必须继续对话 ----------

@@ -133,39 +133,100 @@ export function expandGlob(pattern: string): string[] {
   });
 }
 
-/** 读取 POSIX 进程启动时间字符串，用于防 PID 复用误判或误杀无关进程。 */
-export function readProcessStart(pid: number): string | undefined {
-  if (process.platform === 'win32' || !Number.isInteger(pid) || pid <= 0) return undefined;
-  const r = spawnSync('ps', ['-p', String(pid), '-o', 'lstart='], { encoding: 'utf8', timeout: 2000 });
-  if (r.status !== 0) return undefined;
-  const out = r.stdout.trim();
-  return out || undefined;
+export type RunnerProcessState = 'alive' | 'dead' | 'indeterminate';
+export interface RunnerProbeOptions {
+  psCommand?: string;
 }
 
-/** 校验记录的 harness 子进程是否仍然存活（带 lstart 时同时校验未发生 PID 复用）。 */
-export function isRunnerProcessAlive(proc: HarnessProcessInfo): boolean {
-  if (!Number.isInteger(proc.pid) || proc.pid <= 0) return false;
+function isPidPresent(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
-    process.kill(proc.pid, 0);
+    process.kill(pid, 0);
+    return true;
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === 'ESRCH') return false;
+    return (e as NodeJS.ErrnoException).code !== 'ESRCH';
   }
-  if (proc.lstart) {
-    const current = readProcessStart(proc.pid);
-    if (!current || current !== proc.lstart) return false;
-  }
-  return true;
 }
 
-function signalRunner(proc: HarnessProcessInfo, signal: NodeJS.Signals): void {
-  if (process.platform !== 'win32' && proc.pgid && proc.pgid > 0) {
+function isProcessGroupPresent(pgid: number): boolean {
+  if (process.platform === 'win32' || !Number.isInteger(pgid) || pgid <= 0) return false;
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code !== 'ESRCH';
+  }
+}
+
+function probeProcessStart(
+  pid: number,
+  psCmd = 'ps',
+): { status: 'ok'; lstart: string } | { status: 'exited' } | { status: 'unavailable' } {
+  if (process.platform === 'win32' || !Number.isInteger(pid) || pid <= 0) return { status: 'unavailable' };
+  const r = spawnSync(psCmd, ['-p', String(pid), '-o', 'lstart='], { encoding: 'utf8', timeout: 2000 });
+  if (r.error || r.signal) return { status: 'unavailable' };
+  const out = r.status === 0 ? (r.stdout ?? '').trim() : '';
+  if (out) return { status: 'ok', lstart: out };
+  return isPidPresent(pid) ? { status: 'unavailable' } : { status: 'exited' };
+}
+
+function probeProcessGroupStart(
+  pgid: number,
+  psCmd = 'ps',
+): { status: 'ok'; lstarts: string[] } | { status: 'exited' } | { status: 'unavailable' } {
+  if (process.platform === 'win32' || !Number.isInteger(pgid) || pgid <= 0) return { status: 'unavailable' };
+  const r = spawnSync(psCmd, ['-o', 'lstart=', '-g', String(pgid)], { encoding: 'utf8', timeout: 2000 });
+  if (r.error || r.signal) return { status: 'unavailable' };
+  const lstarts = r.status === 0 ? (r.stdout ?? '').split('\n').map((s) => s.trim()).filter(Boolean) : [];
+  if (lstarts.length) return { status: 'ok', lstarts };
+  return isProcessGroupPresent(pgid) ? { status: 'unavailable' } : { status: 'exited' };
+}
+
+/** 读取 POSIX 进程启动时间字符串，用于防 PID 复用误判或误杀无关进程。 */
+export function readProcessStart(pid: number, opts: RunnerProbeOptions = {}): string | undefined {
+  const probed = probeProcessStart(pid, opts.psCommand);
+  return probed.status === 'ok' ? probed.lstart : undefined;
+}
+
+/** 核验 runner 及其进程组状态，区分 alive / dead / indeterminate（ps 不可用绝不误判为 dead）。 */
+export function inspectRunnerProcess(proc: HarnessProcessInfo, opts: RunnerProbeOptions = {}): RunnerProcessState {
+  if (!Number.isInteger(proc.pid) || proc.pid <= 0) return 'dead';
+  if (isPidPresent(proc.pid)) {
+    if (!proc.lstart) return 'alive';
+    const probed = probeProcessStart(proc.pid, opts.psCommand);
+    if (probed.status === 'unavailable') return 'indeterminate';
+    if (probed.status === 'ok') return probed.lstart === proc.lstart ? 'alive' : 'dead';
+  }
+  if (process.platform === 'win32' || !proc.pgid || proc.pgid <= 0 || !isProcessGroupPresent(proc.pgid)) {
+    return 'dead';
+  }
+  if (!proc.lstart) return 'alive';
+  const group = probeProcessGroupStart(proc.pgid, opts.psCommand);
+  if (group.status === 'exited') return 'dead';
+  if (group.status === 'unavailable') return 'indeterminate';
+  const origMs = Date.parse(proc.lstart);
+  if (Number.isNaN(origMs)) return 'alive';
+  return group.lstarts.some((ls) => {
+    const ms = Date.parse(ls);
+    return Number.isNaN(ms) || ms >= origMs - 2000;
+  }) ? 'alive' : 'dead';
+}
+
+/** 校验记录的 harness 子进程（或进程组）是否仍可能存活（indeterminate 按存活处理，fail-closed）。 */
+export function isRunnerProcessAlive(proc: HarnessProcessInfo, opts: RunnerProbeOptions = {}): boolean {
+  return inspectRunnerProcess(proc, opts) !== 'dead';
+}
+
+function signalRunner(proc: HarnessProcessInfo, verifiedPgid: number | undefined, signal: NodeJS.Signals): void {
+  if (verifiedPgid) {
     try {
-      process.kill(-proc.pgid, signal);
+      process.kill(-verifiedPgid, signal);
       return;
     } catch {
       /* intentional: 进程组可能已退出或权限受限，回退到单进程发信号 */
     }
   }
+  if (!isPidPresent(proc.pid)) return;
   try {
     process.kill(proc.pid, signal);
   } catch {
@@ -173,27 +234,40 @@ function signalRunner(proc: HarnessProcessInfo, signal: NodeJS.Signals): void {
   }
 }
 
-async function waitRunnerExit(proc: HarnessProcessInfo, timeoutMs: number): Promise<boolean> {
+async function waitRunnerExit(check: () => RunnerProcessState, timeoutMs: number): Promise<RunnerProcessState> {
   const deadline = Date.now() + Math.max(0, timeoutMs);
-  while (isRunnerProcessAlive(proc)) {
-    if (Date.now() >= deadline) return false;
+  let state = check();
+  while (state === 'alive') {
+    if (Date.now() >= deadline) return state;
     await new Promise<void>((resolve) => setTimeout(resolve, 25));
+    state = check();
   }
-  return true;
+  return state;
 }
 
-/** 尝试终止崩溃遗留的 harness 子进程（先 TERM 再升级 KILL），返回是否已确认退出。 */
+/** 尝试终止遗留的 harness 进程组（先 TERM 再升级 KILL），仅确认整组彻底退出后返回 true。 */
 export async function terminateRunnerProcess(
   proc: HarnessProcessInfo,
-  opts: { graceMs?: number; killWaitMs?: number } = {},
+  opts: { graceMs?: number; killWaitMs?: number; psCommand?: string } = {},
 ): Promise<boolean> {
-  if (!isRunnerProcessAlive(proc)) return true;
-  signalRunner(proc, 'SIGTERM');
-  if (await waitRunnerExit(proc, opts.graceMs ?? 500)) return true;
-  // 升级 SIGKILL 前二次校验启动时间，避免竞态发生 PID 复用误杀。
-  if (!isRunnerProcessAlive(proc)) return true;
-  signalRunner(proc, 'SIGKILL');
-  return waitRunnerExit(proc, opts.killWaitMs ?? 500);
+  const initial = inspectRunnerProcess(proc, opts);
+  if (initial === 'dead') return true;
+  if (initial === 'indeterminate') return false;
+  const verifiedPgid = process.platform !== 'win32' && proc.pgid && proc.pgid > 0 ? proc.pgid : undefined;
+  const isStillRunning = (): RunnerProcessState => {
+    const state = inspectRunnerProcess(proc, opts);
+    if (state !== 'dead') return state;
+    return verifiedPgid && isProcessGroupPresent(verifiedPgid) ? 'alive' : 'dead';
+  };
+  signalRunner(proc, verifiedPgid, 'SIGTERM');
+  const afterTerm = await waitRunnerExit(isStillRunning, opts.graceMs ?? 500);
+  if (afterTerm === 'dead') return true;
+  if (afterTerm === 'indeterminate') return false;
+  const beforeKill = isStillRunning();
+  if (beforeKill === 'dead') return true;
+  if (beforeKill === 'indeterminate') return false;
+  signalRunner(proc, verifiedPgid, 'SIGKILL');
+  return (await waitRunnerExit(isStillRunning, opts.killWaitMs ?? 500)) === 'dead';
 }
 
 export class CliRunner implements HarnessRunner {

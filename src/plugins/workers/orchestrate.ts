@@ -230,7 +230,6 @@ export async function orchestrateTask(
       stepKey,
       ...(task.requestId ?? cp.requestId ? { requestId: task.requestId ?? cp.requestId } : {}),
     };
-    if (typeof subCp.stepKey !== 'string') subCp.stepKey = stepKey;
     if (resuming && cp.humanVerification === false && typeof (cp as any).humanResumeAttempt === 'number') {
       subCp.humanVerification = false;
       subCp.humanResumeAttempt = (cp as any).humanResumeAttempt;
@@ -385,14 +384,7 @@ export async function cancelOrchestrateTask(
     return cancelPhoneCall(task, cp.subCheckpoint as any, deps.phone);
   }
   if (cp?.activeTool === 'computer_task' && deps.computer) {
-    const rawSub = cp.subCheckpoint as ComputerCheckpoint | undefined;
-    let subCp = rawSub;
-    if (!subCp?.stepKey && typeof cp.currentIndex === 'number' && Array.isArray(cp.steps)) {
-      const step = cp.steps[cp.currentIndex];
-      const stepId = step?.id || `step_${cp.currentIndex + 1}`;
-      subCp = { ...(rawSub ?? {}), stepKey: formatComputerStepKey(cp.currentIndex, stepId) };
-    }
-    return cancelComputerTask(task, subCp, deps.computer);
+    return cancelComputerTask(task, cp.subCheckpoint as ComputerCheckpoint | undefined, deps.computer);
   }
   return undefined;
 }

@@ -253,18 +253,11 @@ export async function checkComputerStop(task: Task, opts: ComputerWorkerOptions)
     stopRunId?: string;
     runId?: string;
     stepKey?: string;
-    currentIndex?: number;
-    steps?: Array<{ id?: string }>;
     subCheckpoint?: { runId?: string; stepKey?: string };
   } | undefined;
   const runId = cp?.stopRunId ?? (task.kind === 'orchestrate' ? cp?.subCheckpoint?.runId : cp?.runId);
   const client = await opts.computer.client();
-  let stepRef: { stepKey?: string } | undefined = task.kind === 'orchestrate' ? cp?.subCheckpoint : cp;
-  if (task.kind === 'orchestrate' && !stepRef?.stepKey && typeof cp?.currentIndex === 'number' && Array.isArray(cp.steps)) {
-    const step = cp.steps[cp.currentIndex];
-    const stepId = step?.id || `step_${cp.currentIndex + 1}`;
-    stepRef = { stepKey: formatComputerStepKey(cp.currentIndex, stepId) };
-  }
+  const stepRef = task.kind === 'orchestrate' ? cp?.subCheckpoint : cp;
   const key = idempotencyKey(task, stepRef);
   const run = runId ? await client.run(runId) : (await client.runs(100)).find(r => r.idempotencyKey === key);
   if (!run || (runId && run.id !== runId) || (run.idempotencyKey && run.idempotencyKey !== key)) {

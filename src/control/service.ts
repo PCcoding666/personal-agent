@@ -26,9 +26,10 @@ import { PreferencesStore, defaultPreferencesPath } from '../core/preferences.ts
 import { RuntimeHealthCache } from './runtime-health.ts';
 import { answerPausedQuestion, isValidWriteAction, normalizeBookingTarget, type MobileRequest } from '../mobile/runtime.ts';
 import { normalizeCallId } from '../plugins/workers/portal-call.ts';
-import { isRunnerProcessAlive, terminateRunnerProcess } from '../plugins/runners/index.ts';
+import { inspectRunnerProcess, terminateRunnerProcess, type RunnerProcessState } from '../plugins/runners/index.ts';
 
 export interface ControlServiceOptions {
+  inspectRunner?: (proc: HarnessProcessInfo) => RunnerProcessState;
   isRunnerAlive?: (proc: HarnessProcessInfo) => boolean;
   terminateRunner?: (proc: HarnessProcessInfo) => Promise<boolean>;
 }
@@ -157,7 +158,7 @@ export class ControlService {
   readonly config: AppConfig;
   readonly context: ContextStore;
   private now: Clock;
-  private isRunnerAlive: (proc: HarnessProcessInfo) => boolean;
+  private inspectRunner: (proc: HarnessProcessInfo) => RunnerProcessState;
   private terminateRunner: (proc: HarnessProcessInfo) => Promise<boolean>;
   private listeners = new Set<(ownerId: string, msg: OutboundMessage) => void>();
   private waitReminderListeners = new Set<(taskId: string, deliveredAt: Date) => void>();
@@ -173,7 +174,9 @@ export class ControlService {
     this.store = store;
     this.config = config;
     this.now = now;
-    this.isRunnerAlive = opts.isRunnerAlive ?? isRunnerProcessAlive;
+    this.inspectRunner =
+      opts.inspectRunner ??
+      (opts.isRunnerAlive ? (proc) => (opts.isRunnerAlive!(proc) ? 'alive' : 'dead') : inspectRunnerProcess);
     this.terminateRunner = opts.terminateRunner ?? terminateRunnerProcess;
     this.context = new ContextStore(store.db);
     this.trace = new ExecutionTrace(store.db, now);
@@ -551,16 +554,21 @@ export class ControlService {
         if (onlyResource) this.store.releaseLease(lease.resource, lease.token);
         continue;
       }
-      let alive = false;
+      let state: RunnerProcessState = 'indeterminate';
       try {
-        alive = this.isRunnerAlive(proc);
+        state = this.inspectRunner(proc);
       } catch (e) {
         this.log(`检查孤儿执行器进程 ${proc.pid} 存活状态失败，保留租约 ${lease.resource}：${(e as Error).message}`);
         kept.add(lease.resource);
         continue;
       }
-      if (!alive) {
+      if (state === 'dead') {
         if (onlyResource) this.store.releaseLease(lease.resource, lease.token);
+        continue;
+      }
+      if (state === 'indeterminate') {
+        this.log(`无法核验孤儿执行器进程 ${proc.pid} 身份，保守保留工作目录租约 ${lease.resource}`);
+        kept.add(lease.resource);
         continue;
       }
       this.log(`发现孤儿执行器进程 ${proc.pid} 仍在占用 ${lease.resource}，尝试终止并等待退出`);
