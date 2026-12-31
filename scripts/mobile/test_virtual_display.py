@@ -1049,4 +1049,131 @@ RootTask id=21 bounds=[0,0][1220,2712] displayId=0 userId=0
                     self.assertEqual(png, b'\x89PNGdata')
                     self.assertEqual(ev_shot, ['fast404', 'full-init', 'next', 'cp-utf8', 'full-clean', 'raw', 'full-clean'])
 
+    async def test_p1_2_round6_diagnostic_prefix_huffman_and_raw_gzip_corruptions(self):
+        import gzip
+        import json
+        import subprocess
+        import tempfile
+        import httpx
+        from types import SimpleNamespace
+        from mobilerun_core_local.driver.android.adb import AndroidDriver, PortalClient
+        import run
+        from live_io import LiveIO, LiveReadStop
+        from portal_availability import PortalReadFailure, install_guarded_http_reader
+        from private_input import PrivateInput
+        from test_observation_pair import format_ui
+
+        base_page = {
+            'phone_state': {'packageName': 'com.autonavi.minimap', 'currentApp': 'Maps', 'activityName': ''},
+            'a11y_tree': {'className': 'android.widget.TextView', 'text': 'R6_CLEAN', 'children': []},
+            'device_context': {'screen_bounds': {'width': 1220, 'height': 2712}},
+        }
+        clean_env = {'status': 'success', 'result': base_page}
+        # Large Huffman-compressed payload where '"protected":true' is NOT present in plaintext in compressed bytes.
+        huff_children = [{'className': 'android.widget.TextView', 'text': f'row-{i}-地图数据', 'children': []} for i in range(40)]
+        huff_page = {**base_page, 'a11y_tree': {'className': 'android.widget.FrameLayout', 'text': '地图', 'children': huff_children}}
+
+        async def run_pkt(packet, *, action, use_live):
+            events = []
+            state = {'initial': True}
+
+            async def shell(cmd, encoding='utf-8'):
+                if 'dumpsys package' in cmd:
+                    return '    versionName=0.7.28-pa5\n'
+                if 'content insert' in cmd:
+                    return 'ok'
+                if 'screencap' in cmd:
+                    events.append('raw')
+                    return b'\x89PNGdata'
+                if 'state_full' in cmd and 'gzip' in cmd:
+                    events.append('cp-r6')
+                    return packet
+                return 'ok'
+
+            async def tcp_req(client, method, url, timeout=10):
+                if '/pa/live-state' in url:
+                    events.append('fast404')
+                    return httpx.Response(404, json={})
+                if state['initial']:
+                    state['initial'] = False
+                    events.append('full-init')
+                else:
+                    events.append('full-clean')
+                return httpx.Response(200, json=clean_env)
+
+            with tempfile.TemporaryDirectory() as tmp:
+                drv = vd.display_driver_class(AndroidDriver)(serial='offline-test', use_tcp=True, portal_mode='required')
+                drv.device = SimpleNamespace(shell=shell)
+                drv._connected = True
+                drv.display_id, drv.surface_id = 21, 53
+                drv.portal = PortalClient(drv.device, prefer_tcp=True)
+                drv.portal.tcp_available = True
+                drv.portal._connected = True
+                drv.portal.local_tcp_port = 8888
+                drv.portal.tcp_base_url = 'http://127.0.0.1:8888'
+                drv.portal._tcp_request = tcp_req
+                await drv.set_target_display(21)
+                drv.compress_live_tree = True
+                trace = run.Trajectory(Path(tmp))
+                latch = run.SafetyLatch(trace)
+                install_guarded_http_reader(drv, trace)
+                priv = PrivateInput({'device': 'offline-test', 'privateViewOnly': True}, drv, 'com.autonavi.minimap', latch)
+                if use_live:
+                    LiveIO(priv).install()
+                priv.guard_screenshots()
+                cache = run.ScreenshotCache(drv, priv, latch, trace).install()
+                cache.model_package = 'com.autonavi.minimap'
+                provider = run.RestrictedProvider(drv, SimpleNamespace(_state_from_data=format_ui), latch, 'com.autonavi.minimap')
+                provider.private_input = priv
+                provider.screenshot_cache = cache
+
+                init_ui = await provider.get_state(fresh=True)
+                self.assertEqual(init_ui.formatted_text, 'R6_CLEAN')
+                self.assertFalse(drv.supports_live_state)
+                events.append('next')
+                if action == 'read':
+                    return await provider.get_state(fresh=True), events
+                return await drv.screenshot(), events
+
+        diag = b'Warning: synthetic shell diagnostic\n'
+        for label, flag in (('protected', {'protected': True}), ('private', {'private': True}), ('display0', {'pa_display': 0})):
+            # 1) Stored DEFLATE block (real gzip -1 on short error row) + diagnostic, newline, missing \x1f, NLEN corruption, raw plaintext.
+            stored_raw = ('Row: 0 result=' + json.dumps({'status': 'error', **flag, 'error': '当前界面为隐私保护页面'}, ensure_ascii=False, separators=(',', ':')) + '\n').encode('utf-8')
+            stored_gz = subprocess.run(['/usr/bin/gzip', '-1'], input=stored_raw, check=True, capture_output=True).stdout
+            # 2) Huffman DEFLATE block (large JSON where marker is compressed, NOT visible in raw bytes).
+            huff_raw = ('Row: 0 result=' + json.dumps({'status': 'success', **flag, 'result': huff_page}, ensure_ascii=False, separators=(',', ':'))).encode('utf-8')
+            huff_gz = gzip.compress(huff_raw, compresslevel=9, mtime=0)
+            self.assertNotIn(b'"protected":true', huff_gz)
+            self.assertNotIn(b'"private":true', huff_gz)
+            self.assertNotIn(b'"pa_display":0', huff_gz)
+
+            bad_packets = [
+                ('stored_diag', diag + stored_gz),
+                ('stored_newline', b'\n' + stored_gz),
+                ('stored_no1f', stored_gz[1:]),
+                ('stored_nlen', stored_gz[:13] + bytes([stored_gz[13] ^ 1]) + stored_gz[14:]),
+                ('raw_plain', stored_raw),
+                ('huff_diag', diag + huff_gz),
+                ('huff_newline', b'\n' + huff_gz),
+                ('huff_no1f', huff_gz[1:]),
+            ]
+            for kind, pkt in bad_packets:
+                with self.assertRaises(PortalReadFailure, msg=f'{label}:{kind}'):
+                    vd.decode_portal_tree(pkt, expected_display=21)
+                for use_live in (False, True):
+                    for action in ('read', 'shot'):
+                        with self.assertRaises((PortalReadFailure, LiveReadStop), msg=f'{label}:{kind}:{use_live}:{action}'):
+                            await run_pkt(pkt, action=action, use_live=use_live)
+
+        # Positive control: unflagged truncated UTF-8 with diagnostic prefix / newline / missing \x1f still falls back cleanly once.
+        clean_raw = ('Row: 0 result=' + json.dumps({'status': 'error', 'error': '当前界面加载中。'}, ensure_ascii=False, separators=(',', ':'))).encode('utf-8')[:-2]
+        clean_gz = gzip.compress(clean_raw, compresslevel=1, mtime=0)
+        for pkt in (diag + clean_gz, b'\n' + clean_gz, clean_gz[1:]):
+            ui, ev = await run_pkt(pkt, action='read', use_live=True)
+            self.assertEqual(ui.formatted_text, 'R6_CLEAN')
+            self.assertEqual(ev, ['fast404', 'full-init', 'next', 'cp-r6', 'full-clean'])
+            png, ev_shot = await run_pkt(pkt, action='shot', use_live=False)
+            self.assertEqual(png, b'\x89PNGdata')
+            self.assertEqual(ev_shot, ['fast404', 'full-init', 'next', 'cp-r6', 'full-clean', 'raw', 'full-clean'])
+
 if __name__=='__main__': unittest.main()

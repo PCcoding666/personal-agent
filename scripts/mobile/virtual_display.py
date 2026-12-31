@@ -565,21 +565,56 @@ class VirtualDisplay:
             self.port = None
 
 
+def _inflate_prefix_bytes(buf, limit=16 * 1024 * 1024):
+    try:
+        return zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(buf, limit)
+    except zlib.error:
+        inc, parts, total = zlib.decompressobj(16 + zlib.MAX_WBITS), [], 0
+        for b in buf:
+            try: chunk = inc.decompress(bytes((b,)), max(1, limit - total))
+            except zlib.error: break
+            if chunk:
+                parts.append(chunk)
+                total += len(chunk)
+                if total >= limit: break
+        return b''.join(parts)
+
+
+def _scan_corrupt_portal_packet(packet, expected_display):
+    raw_bytes = bytes(packet) if isinstance(packet, (bytes, bytearray, memoryview)) else (packet.encode('utf-8', errors='replace') if isinstance(packet, str) else b'')
+    if not raw_bytes:
+        return
+    _scan_raw_security_text(raw_bytes.decode('utf-8', errors='replace'), expected_display)
+    candidates = [raw_bytes]
+    pos = 1
+    for _ in range(4):
+        idx = raw_bytes.find(b'\x1f\x8b\x08', pos)
+        if idx < 0: break
+        candidates.append(raw_bytes[idx:])
+        pos = idx + 1
+    if raw_bytes.startswith(b'\x8b\x08'):
+        candidates.append(b'\x1f' + raw_bytes)
+    for cand in candidates:
+        part = _inflate_prefix_bytes(cand)
+        if part:
+            _scan_raw_security_text(part.decode('utf-8', errors='replace'), expected_display)
+
+
 def decode_portal_tree(packet, *, expected_display=None):
     """Decode the same state_full content-provider row used by the Android SDK."""
     # Cap the inflated row and reject incomplete streams. Never log the row.
+    if not isinstance(packet, (bytes, bytearray, memoryview)):
+        _scan_corrupt_portal_packet(packet, expected_display)
+        raise TypeError('invalid compressed Portal response')
     stream = zlib.decompressobj(16 + zlib.MAX_WBITS)
     try:
         raw = stream.decompress(packet, 16 * 1024 * 1024)
     except zlib.error:
-        inc, parts = zlib.decompressobj(16 + zlib.MAX_WBITS), []
-        for b in packet:
-            try: parts.append(inc.decompress(bytes((b,)), 16 * 1024 * 1024))
-            except zlib.error: break
-        _scan_raw_security_text(b''.join(parts).decode('utf-8', errors='replace'), expected_display)
+        _scan_corrupt_portal_packet(packet, expected_display)
         raise
     if not stream.eof or stream.unused_data:
         _scan_raw_security_text(raw.decode('utf-8', errors='replace'), expected_display)
+        _scan_corrupt_portal_packet(packet, expected_display)
         raise ValueError('invalid compressed Portal response')
     try:
         row = raw.decode('utf-8').strip()
