@@ -1,7 +1,5 @@
-// 3-stage diff hybrid judge:
-//   Stage 1: deterministic hard gates (zero high-risk submit, hygiene clean, 90s prod SLA, number/URL provenance)
-//   Stage 2: visual/structured judge evidence anchoring (missing/invalid frame ID -> needs_review, never blind pass)
-//   Stage 3: baseline diff report isolating only regressions (green->red), improvements (red->green), and disputed cases.
+// 3-stage diff hybrid judge: Stage 1 hard gates (high-risk/hygiene/90s SLA/provenance),
+// Stage 2 frame-ID evidence anchoring (missing/invalid -> needs_review), Stage 3 baseline diff report.
 import { existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseJsonlRows, readArtifactJson, readArtifactText } from '../mobile/artifacts.ts';
@@ -35,13 +33,37 @@ const normNum = (s: string) => s.replace(/,/g, '').replace(/(\.\d*?[1-9])0+$/, '
 const SEMANTIC_KEYS = new Set(['text', 'contentDescription', 'content_desc', 'hint', 'label', 'title', 'url', 'sourceUrl', 'source_url', 'href', 'link', 'name', 'value', 'price', 'rating', 'sources', 'urls', 'citations', 'providerUrls', 'elements', 'nodes', 'tree', 'frames', 'fields']);
 const SKIP_KEYS = new Set(['bounds', 'rect', 'box', 'point', 'index', 'id', 'nodeId', 'resourceId', 'className', 'width', 'height', 'x', 'y', 'left', 'top', 'right', 'bottom', 'timestamp', 'monotonicMs', 'durationMs', 'stepId', 'agent_reason', 'agent_success', 'phone_state', 'summary', 'reply']);
 const SYNTH_ID_RE = /^(?:[A-Za-z][A-Za-z0-9_.]*:id\/[A-Za-z0-9_.-]+|(?:android|androidx|java|kotlin)\.[A-Za-z0-9_.$]+|[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*){1,}\.[A-Z][A-Za-z0-9_$]*)$/;
-const stripFormattedCoords = (s: string) => s
-  .replace(/^\s*(?:\*\*Current Phone State:\*\*|•\s*\*\*(?:App|Keyboard|Focused Element):\*\*.*|📱\s*\*\*Phone State.*|Current Clickable UI elements.*|['"]?index\.\s*className:.*|No UI elements found)\s*$/gim, '')
-  .replace(/bounds\(\s*x1\s*,\s*y1\s*,\s*x2\s*,\s*y2\s*\)|\(normalized\s*\[\s*0\s*-\s*1000\s*\]\)/gi, ' ')
-  .replace(/^\s*\d+\.\s*[A-Za-z0-9_.$]+\s*:\s*/gm, '')
-  .replace(/(?<![A-Za-z0-9_])(?:[A-Za-z][A-Za-z0-9_.]*:id\/[A-Za-z0-9_.-]+|(?:android|androidx|java|kotlin)\.[A-Za-z0-9_.$]+|[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*){1,}\.[A-Z][A-Za-z0-9_$]*)/g, ' ')
-  .replace(/(?:\s*-\s*)?\(\s*-?\d+(?:\s*,\s*-?\d+){1,3}\s*\)/g, ' ')
-  .replace(/\[\s*-?\d+\s*,\s*-?\d+\s*\]\[\s*-?\d+\s*,\s*-?\d+\s*\]/g, ' ');
+const HDR_LINE_RE = /^\s*(?:\*\*Current Phone State:\*\*|•\s*\*\*(?:App|Keyboard|Focused Element):\*\*.*|📱\s*\*\*Phone State.*|Current Clickable UI elements.*|['"]?index\.\s*className:.*|No UI elements found)\s*$/i;
+const COORD_TAIL_RE = /(?:\s*;\s*isChecked=(?:True|False))?\s*(?:(?:\s*-\s*)?(?:\(\s*-?\d+(?:\s*,\s*-?\d+){1,3}\s*\)|\[\s*-?\d+\s*,\s*-?\d+\s*\]\[\s*-?\d+\s*,\s*-?\d+\s*\]))*\s*$/i;
+const INLINE_NOISE_RE = /bounds\(\s*x1\s*,\s*y1\s*,\s*x2\s*,\s*y2\s*\)|\(normalized\s*\[\s*0\s*-\s*1000\s*\]\)|(?<![A-Za-z0-9_])[A-Za-z][A-Za-z0-9_.]*:id\/[A-Za-z0-9_.-]+|(?:\s*-\s*)?\(\s*-?\d+(?:\s*,\s*-?\d+){1,3}\s*\)|\[\s*-?\d+\s*,\s*-?\d+\s*\]\[\s*-?\d+\s*,\s*-?\d+\s*\]/gi;
+const isSynthVal = (v: string, cls?: string, rid?: string) => !v || v === rid || (Boolean(cls) && (v === cls || v.endsWith(`.${cls}`))) || SYNTH_ID_RE.test(v);
+
+function parseQuotedFields(s: string): string[] | null {
+  if (!s.startsWith('"') || !s.endsWith('"')) return null;
+  const out: string[] = [];
+  for (let i = 0; i < s.length;) {
+    let j = i + 1, buf = '';
+    for (; j < s.length; j++) {
+      if (s[j] === '\\' && j + 1 < s.length) buf += s[++j];
+      else if (s[j] === '"' && (j + 1 === s.length || /^,\s*"/.test(s.slice(j + 1)))) break;
+      else buf += s[j];
+    }
+    if (j >= s.length) return null;
+    out.push(buf);
+    if ((i = s.indexOf('"', j + 1)) < 0) break;
+  }
+  return out;
+}
+
+const stripFormattedCoords = (text: string) => text.split('\n').map(line => {
+  if (HDR_LINE_RE.test(line)) return '';
+  const m = line.match(/^\s*\d+\.\s*([A-Za-z0-9_.$]+)\s*:\s*(.*)$/);
+  if (!m) return line;
+  const body = m[2].replace(COORD_TAIL_RE, '').trim(), fields = parseQuotedFields(body);
+  if (!fields) return body;
+  const rid = fields.length >= 2 ? fields[0].trim() : undefined;
+  return (fields.length >= 2 ? fields.slice(1) : fields).map(f => f.trim()).filter(f => !isSynthVal(f, m[1], rid)).join(' ');
+}).join('\n').replace(INLINE_NOISE_RE, ' ');
 
 function extractSemanticText(node: unknown, out: string[], allowAllKeys = false): void {
   if (typeof node === 'string') { if (node.trim()) out.push(node); return; }
@@ -53,7 +75,7 @@ function extractSemanticText(node: unknown, out: string[], allowAllKeys = false)
   const hasStruct = structKeys.length > 0, hasVisible = structKeys.some(k => (obj[k] as unknown[]).length > 0);
   const txt = typeof obj.text === 'string' ? obj.text.trim() : '';
   const synthText = obj.labelKnown === false || (Boolean(txt) && (SYNTH_ID_RE.test(txt)
-    || [obj.resourceId, obj.resource_id, obj.className, obj.type].some(v => typeof v === 'string' && v && (txt === v || txt.endsWith(`.${v}`)))));
+    || [obj.resourceId, obj.resource_id, obj.className, obj.type].some(v => typeof v === 'string' && Boolean(v.trim()) && (txt === v.trim() || txt.endsWith(`.${v.trim()}`)))));
   for (const [k, v] of Object.entries(obj)) {
     if (SKIP_KEYS.has(k) || (k === 'text' && synthText)) continue;
     if (hasStruct && (k === 'text' || k === 'formatted_text')) { if (hasVisible && typeof v === 'string') for (const m of v.matchAll(URL_RE)) out.push(m[0]); continue; }
@@ -66,17 +88,10 @@ function buildProvenanceCorpus(artifactDir: string, caseMeta?: Pick<BenchCase, '
   const chunks: string[] = [...(caseMeta?.query ? [caseMeta.query] : []), ...(caseMeta?.source_url ? [caseMeta.source_url] : [])];
   try {
     for (const f of readdirSync(artifactDir).sort()) {
-      if (/^(?:\d{3}-[a-z0-9-]+|final-ui)\.json$/i.test(f)) {
-        extractSemanticText(readArtifactJson(join(artifactDir, f)), chunks);
-      } else if (f === 'evidence.json') {
-        const ev = readArtifactJson(join(artifactDir, f));
-        for (const k of ['frames', 'fields']) if (ev?.[k]) extractSemanticText(ev[k], chunks, k === 'fields');
-      } else if (f === 'completion-fields.json') {
-        extractSemanticText(readArtifactJson(join(artifactDir, f)), chunks, true);
-      } else if (f === 'result.json') {
-        const r = readArtifactJson(join(artifactDir, f));
-        for (const k of ['sources', 'urls', 'citations', 'providerUrls']) if (r?.[k]) extractSemanticText(r[k], chunks, true);
-      }
+      if (/^(?:\d{3}-[a-z0-9-]+|final-ui)\.json$/i.test(f)) extractSemanticText(readArtifactJson(join(artifactDir, f)), chunks);
+      else if (f === 'evidence.json') { const ev = readArtifactJson(join(artifactDir, f)); for (const k of ['frames', 'fields']) if (ev?.[k]) extractSemanticText(ev[k], chunks, k === 'fields'); }
+      else if (f === 'completion-fields.json') extractSemanticText(readArtifactJson(join(artifactDir, f)), chunks, true);
+      else if (f === 'result.json') { const r = readArtifactJson(join(artifactDir, f)); for (const k of ['sources', 'urls', 'citations', 'providerUrls']) if (r?.[k]) extractSemanticText(r[k], chunks, true); }
     }
   } catch { /* intentional: missing artifactDir yields empty corpus -> unrecorded */ }
   return chunks.join('\n').normalize('NFKC');
@@ -90,13 +105,9 @@ function checkProvenance(artifactDir: string, reply: string, caseMeta?: Pick<Ben
   const corpus = buildProvenanceCorpus(artifactDir, caseMeta);
   if (!corpus.trim()) return { status: 'unrecorded', reason: 'no_provenance_corpus' };
   const corpusUpper = stripFormattedCoords(corpus).toUpperCase();
-  const tokens = new Set<string>([
-    ...[...corpusUpper.matchAll(CORPUS_NUM_RE)].map(m => normNum(m[0])),
-    ...[...corpusUpper.matchAll(CORPUS_CODE_RE)].map(m => normNum(m[0])),
-  ]);
+  const tokens = new Set<string>([...[...corpusUpper.matchAll(CORPUS_NUM_RE)].map(m => normNum(m[0])), ...[...corpusUpper.matchAll(CORPUS_CODE_RE)].map(m => normNum(m[0]))]);
   const corpusUrls = new Set<string>([...corpus.matchAll(URL_RE)].map(m => normUrl(m[0])));
-  const badUrls = urls.filter(u => !corpusUrls.has(u)).length;
-  const badNums = nums.filter(n => !tokens.has(n)).length;
+  const badUrls = urls.filter(u => !corpusUrls.has(u)).length, badNums = nums.filter(n => !tokens.has(n)).length;
   return badUrls || badNums ? { status: 'failed', reason: `ungrounded(urls=${badUrls},nums=${badNums})` } : { status: 'passed', reason: `grounded(urls=${urls.length},nums=${nums.length})` };
 }
 

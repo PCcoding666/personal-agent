@@ -1070,6 +1070,34 @@ test('P1-Round4-ResourceId: excludes synthetic resourceId/className copies while
         expectY1: 'failed',
         expectY2: 'failed',
       },
+      {
+        name: 'empty-lower-class-a2',
+        secondEl: { index: 3, className: 'a2', resourceId: '', text: 'com.example.widget.a2', labelKnown: false, bounds: '55,60,90,99' },
+        secondLine: '3. a2: "com.example.widget.a2" - (55,60,90,99)',
+        expectY1: 'failed',
+        expectY2: 'failed',
+      },
+      {
+        name: 'empty-short-rid-item2',
+        secondEl: { index: 3, className: 'TextView', resourceId: 'item_2', text: 'item_2', labelKnown: false, bounds: '55,60,90,99' },
+        secondLine: '3. TextView: "item_2", "item_2" - (55,60,90,99)',
+        expectY1: 'failed',
+        expectY2: 'failed',
+      },
+      {
+        name: 'short-rid-item2-with-coupon',
+        secondEl: { index: 3, className: 'TextView', resourceId: 'item_2', text: '优惠', labelKnown: true, bounds: '55,60,90,99' },
+        secondLine: '3. TextView: "item_2", "优惠" - (55,60,90,99)',
+        expectY1: 'failed',
+        expectY2: 'failed',
+      },
+      {
+        name: 'short-rid-item2-with-real-y2',
+        secondEl: { index: 3, className: 'TextView', resourceId: 'item_2', text: '¥2', labelKnown: true, bounds: '55,60,90,99' },
+        secondLine: '3. TextView: "item_2", "¥2" - (55,60,90,99)',
+        expectY1: 'failed',
+        expectY2: 'passed',
+      },
     ];
 
     for (const sc of scenarios) {
@@ -1079,14 +1107,17 @@ test('P1-Round4-ResourceId: excludes synthetic resourceId/className copies while
         { index: 2, className: 'TextView', resourceId: '', text: '¥123', labelKnown: true, bounds: '12,22,35,99' },
         sc.secondEl,
       ];
-      for (const mode of ['structured', 'pure-text'] as const) {
+      for (const mode of ['structured', 'pure-text', 'mixed-first-text'] as const) {
         const aid = `${sc.name}-${mode}`;
         const ad = join(dir, 'attempts', 'C-01', aid);
         mkdirSync(ad, { recursive: true });
         if (mode === 'structured') {
           writeUi(ad, 'final-ui.json', 'com.example.alpha', elements, fullText);
-        } else {
+        } else if (mode === 'pure-text') {
           writeFileSync(join(ad, 'final-ui.json'), JSON.stringify({ phone_state: { packageName: 'com.example.alpha' }, text: fullText }));
+        } else {
+          writeFileSync(join(ad, '001-before-read-text.json'), JSON.stringify({ phone_state: { packageName: 'com.example.alpha' }, text: fullText }));
+          writeUi(ad, 'final-ui.json', 'com.example.alpha', [{ index: 1, className: 'TextView', resourceId: '', text: '¥123', labelKnown: true, bounds: '12,22,35,99' }], `${header}\n1. TextView: "¥123" - (12,22,35,99)`);
         }
         const att = { ...base, attempt: aid, artifact: `attempts/C-01/${aid}` };
         assert.equal(evaluateHardGates(dir, { ...att, reply: '售价 ¥1' }, manifest).gates.provenance.status, sc.expectY1, `${aid} ¥1`);
