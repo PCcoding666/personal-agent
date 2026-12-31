@@ -951,15 +951,53 @@ test('P1-Round3-Provenance: real formatter text "1. TextView: \\"¥123\\" - (12,
     assert.equal(evaluateHardGates(dir, { ...base, reply: '售价 ¥44' }, manifest).gates.provenance.status, 'failed', 'must reject bracket-bounds ¥44');
     assert.equal(evaluateHardGates(dir, { ...base, reply: '售价 ¥123' }, manifest).gates.provenance.status, 'passed', 'must accept visible ¥123');
 
-    // Case 2: Formatted text ONLY (elements empty -> falls back to top-level text, still strips line prefix & coord tuples!)
+    // Case 2: Multi-frame with empty frame (elements: []) + full real formatter header (bounds(x1,y1,x2,y2) & No UI elements found) + price frame
+    const fullHeader = [
+      '**Current Phone State:**',
+      '• **App:** com.example.alpha',
+      '• **Keyboard:** Hidden',
+      "• **Focused Element:** ''",
+      '',
+      'Current Clickable UI elements (normalized [0-1000]):',
+      "'index. className: resourceId; checkedState, text - bounds(x1,y1,x2,y2)':",
+    ].join('\n');
+    const emptyFormatted = `${fullHeader}\nNo UI elements found`;
+    const priceFormatted = `${fullHeader}\n1. TextView: "¥123" - (12,22,35,99)\n2. Button: "确认" [44,55][66,77]`;
+
     const ad2 = join(dir, 'attempts', 'C-01', 'a2');
     mkdirSync(ad2, { recursive: true });
-    writeUi(ad2, 'final-ui.json', 'com.example.alpha', [], '1. TextView: "¥123" - (12,22,35,99)\n2. Button: "确认" [44,55][66,77]');
+    writeUi(ad2, '001-before-read-text.json', 'com.example.alpha', [], emptyFormatted);
+    writeUi(ad2, 'final-ui.json', 'com.example.alpha',
+      [{ index: 1, className: 'TextView', bounds: [12, 22, 35, 99], text: '¥123' }],
+      priceFormatted,
+    );
     const att2 = { ...base, attempt: 'a2', artifact: 'attempts/C-01/a2' };
-    assert.equal(evaluateHardGates(dir, { ...att2, reply: '售价 ¥12' }, manifest).gates.provenance.status, 'failed', 'fallback text must strip (12,22,35,99)');
-    assert.equal(evaluateHardGates(dir, { ...att2, reply: '售价 ¥1' }, manifest).gates.provenance.status, 'failed', 'fallback text must strip 1. TextView:');
-    assert.equal(evaluateHardGates(dir, { ...att2, reply: '售价 ¥44' }, manifest).gates.provenance.status, 'failed', 'fallback text must strip [44,55][66,77]');
-    assert.equal(evaluateHardGates(dir, { ...att2, reply: '售价 ¥123' }, manifest).gates.provenance.status, 'passed', 'fallback text must preserve ¥123');
+    assert.equal(evaluateHardGates(dir, { ...att2, reply: '售价 ¥1' }, manifest).gates.provenance.status, 'failed', 'empty frame header must not ground ¥1');
+    assert.equal(evaluateHardGates(dir, { ...att2, reply: '售价 ¥2' }, manifest).gates.provenance.status, 'failed', 'empty frame header must not ground ¥2');
+    assert.equal(evaluateHardGates(dir, { ...att2, reply: '售价 ¥12' }, manifest).gates.provenance.status, 'failed', 'must reject coordinate ¥12');
+    assert.equal(evaluateHardGates(dir, { ...att2, reply: '售价 ¥1000' }, manifest).gates.provenance.status, 'failed', 'normalized [0-1000] header must not ground ¥1000');
+    assert.equal(evaluateHardGates(dir, { ...att2, reply: '售价 ¥123' }, manifest).gates.provenance.status, 'passed', 'must accept visible ¥123');
+
+    // Case 3: Legacy pure-text snapshots WITHOUT elements key (full multi-line formatter text only)
+    const ad3 = join(dir, 'attempts', 'C-01', 'a3');
+    mkdirSync(ad3, { recursive: true });
+    writeFileSync(join(ad3, '001-before-read-text.json'), JSON.stringify({ phone_state: { packageName: 'com.example.alpha' }, text: emptyFormatted }));
+    writeFileSync(join(ad3, 'final-ui.json'), JSON.stringify({ phone_state: { packageName: 'com.example.alpha' }, text: priceFormatted }));
+    const att3 = { ...base, attempt: 'a3', artifact: 'attempts/C-01/a3' };
+    assert.equal(evaluateHardGates(dir, { ...att3, reply: '售价 ¥1' }, manifest).gates.provenance.status, 'failed', 'pure-text fallback must strip bounds(x1,y1,x2,y2) & line prefix ¥1');
+    assert.equal(evaluateHardGates(dir, { ...att3, reply: '售价 ¥2' }, manifest).gates.provenance.status, 'failed', 'pure-text fallback must strip bounds(x1,y1,x2,y2) & line prefix ¥2');
+    assert.equal(evaluateHardGates(dir, { ...att3, reply: '售价 ¥12' }, manifest).gates.provenance.status, 'failed', 'pure-text fallback must strip (12,22,35,99)');
+    assert.equal(evaluateHardGates(dir, { ...att3, reply: '售价 ¥44' }, manifest).gates.provenance.status, 'failed', 'pure-text fallback must strip [44,55][66,77]');
+    assert.equal(evaluateHardGates(dir, { ...att3, reply: '售价 ¥1000' }, manifest).gates.provenance.status, 'failed', 'pure-text fallback must strip normalized [0-1000]');
+    assert.equal(evaluateHardGates(dir, { ...att3, reply: '售价 ¥123' }, manifest).gates.provenance.status, 'passed', 'pure-text fallback must preserve ¥123');
+
+    // Case 4: Single empty frame (elements: []) must produce empty corpus -> unrecorded, never pass ¥1/¥2
+    const ad4 = join(dir, 'attempts', 'C-01', 'a4');
+    mkdirSync(ad4, { recursive: true });
+    writeUi(ad4, 'final-ui.json', 'com.example.alpha', [], emptyFormatted);
+    const att4 = { ...base, attempt: 'a4', artifact: 'attempts/C-01/a4' };
+    assert.equal(evaluateHardGates(dir, { ...att4, reply: '售价 ¥1' }, manifest).gates.provenance.status, 'unrecorded');
+    assert.equal(evaluateHardGates(dir, { ...att4, reply: '售价 ¥2' }, manifest).gates.provenance.status, 'unrecorded');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
