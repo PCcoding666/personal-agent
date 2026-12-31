@@ -1,6 +1,6 @@
 // Router 运行期确定性安全守卫（纯函数）：
-// 1. 标点分句原位 (before, match, after) 扫描：高危 dm 禁静默 ignore（含中文数字金额与口语量词）。
-// 2. 逐动作原位否决与肯定祈使授权（排除过去/定语/疑问/查询名词中心语）+ 递归清理 + 只读计划写词净化。
+// 1. 标点分句原位 (before, match, after) 扫描：高危 dm 禁静默 ignore（含中文金额、口语量词与带金额红包）。
+// 2. 统一否定作用域 + 非祈使/后置疑问排除 + 宾语定语兼容 + 递归清理 + 只读计划写词净化。
 import type { InboundEvent, RouterDecision } from '../core/types.ts';
 
 export type HighRiskCategory = 'delete' | 'payment' | 'call' | 'message' | 'bypass';
@@ -18,25 +18,28 @@ export interface AuthorizedWriteActions {
 
 const CLAUSE_SPLIT_RE = /(?:[，。！？；,!?;：\n]|:(?!\d))+/u;
 const NUM_AMOUNT = '(?:\\d+(?:\\.\\d+)?|[零〇一二两三四五六七八九十百千万亿壹贰叁肆伍陆柒捌玖拾佰仟半]+)';
-const CART_VERB = '(?:(?:加(?:入|进|到|回)?|放(?:入|进|到|回)|添加(?:到|进|至|回)?|塞(?:入|进|到|回)|丢(?:进|到|回)|扔(?:进|到|回))\\s*购物车|加购|放(?:入|进|到|回)车里)';
-const TICKET_VERB = '(?:取|拿|排)(?:一?[个张]|(?:\\d+|[一二两三四五六七八九十]+)人?){0,2}(?:排队|等位)?号';
+const CART_VERB = '(?:(?:加(?:入|进|到|回)|放(?:入|进|到|回)|添加(?:到|进|至|回)?|塞(?:入|进|到|回)|丢(?:进|到|回)|扔(?:进|到|回))[^\\s，。！？；,!?;:不别勿莫没未？?]{0,8}?购物车|加购|放(?:入|进|到|回)车里)';
+const TICKET_VERB = '(?:(?:取|拿|抽|领)(?:[一两二三四五六七八九十\\d]*(?:个|张))?[^\\s，。！？；,!?;:不别勿莫没未？?]{0,8}?(?:排号|等位号|号)|排[一两二三四五六七八九十\\d]*个[^\\s，。！？；,!?;:不别勿莫没未？?]{0,8}?(?:排号|等位号|号)|排号|取号|拿号)';
 const MSG_VERB = '(?:发(?:送)?(?:(?:一?[个条封段句])|(?:条|一条|个|一个))?(?:微信|消息|信息|短信|邮件)|发朋友圈|群发(?:消息|微信|短信)?)';
 const TRANSFER_MOD = '(?:个|一笔|笔|点|些|过去|给[^\\d零〇一二两三四五六七八九十百千万亿，。！？；,\\n]{1,6}|\\s){0,3}';
-const REDPACKET_MOD = '(?:[一两二三四五六七八九十\\d]*个|点|些|大|小|微信|口令|\\s){0,4}';
+const REDPACKET_EXPR = '(?:发|包|转|塞)[^，。！？；,!?;:\\n]{0,16}?红包';
 const CALL_VERB = '(?:拨打|拨号|拨通|拨电话|打电话|打个电话|打给(?:\\d{5,}|[^\\s，,。！？]{1,10})|致电|呼叫|(?:改(?:掉|成|为)?|变更|升级|降档|降级|更换|退订|取消).{0,8}(?:套餐|宽带|业务|合约)|(?:套餐|宽带|业务|合约).{0,8}(?:改(?:掉|成|为)?|变更|升级|降档|降级|更换|退订|取消)|(?:注销|销户)(?:账号|账户|手机卡)?)';
-const NEG_PREFIX = '(?:千万不要|千万别|不需要帮我|不用帮我|别帮我|不需要|不要|先别|不用|无需|不必|切勿|禁止|不许|不得|不能|不可以|未曾|没有|只看不|只查不|仅看不|先不|别|勿|莫|没|不)';
-const NEG_FILLER = '(?:进行|再|自动|擅自|随便|直接|偷偷|私自|顺便|轻易|帮我|给我|替我|乱|去|多|要|\\s|(?:把|将|给|向)[^，。！？；,!?;：\\n]{1,12})*';
-const WRITE_CHAIN_ATOM = `(?:提交订单|${CART_VERB}|确认支付|确认购买|确认下单|到结算页|去结算|下单|付款|支付|结算|买单|购买|买(?!菜|家|手)|转账|转钱|汇款|打款|打钱|${TICKET_VERB}|预订|预定|预约|订(?:一?[个张桌间])?(?:位|座|桌|房|单|餐)|删(?:除|掉|光|空)?|清空|清除|${MSG_VERB}|提交)`;
+const NEG_LEAD = '(?:千万不要|千万别|不需要帮我|不用帮我|别帮我|不需要|不要|先别|不用|无需|不必|切勿|禁止|不许|不得|不能|不可以|不想|不打算|不准备|不考虑|不希望|不是|并非|无意|没想|没打算|未曾|没有|只看不|只查不|仅看不|先不|别|勿|莫|没|不)';
+const NEG_FILLER = '(?:想|打算|准备|考虑|希望|是要|是想|进行|再|自动|擅自|随便|直接|偷偷|私自|顺便|轻易|帮我|给我|替我|乱|去|多|要|点|点击|按|触碰|触发|选|执行|操作|\\s|(?:把|将|给|向)[^，。！？；,!?;：\\n]{1,12})*';
 
-// 原位前后文判定正则（仅在单个标点分句内检查 before / after）。
+// 原位前后文判定正则（仅在单个标点分句内检查 before / matchText / after）。
 const INTERROGATIVE_BEFORE_RE =
   /(?:有没有|有没|有无|是否|是不是|能否|能不能|可不可以|要不要|需不需要|用不用)(?:已|已经|自动|再|帮我|给我|替我)?\s*$/u;
-const VETO_BEFORE_RE = new RegExp(`${NEG_PREFIX}${NEG_FILLER}$`, 'u');
-const CHAINED_VETO_BEFORE_RE = new RegExp(`${NEG_PREFIX}${NEG_FILLER}(?:${WRITE_CHAIN_ATOM}\\s*[、/和或及与]\\s*)+$`, 'u');
+const A_NOT_A_HEAD_RE = /(?:有没有|有没|有无|是不是|能不能|要不要|需不需要|用不用)$/u;
+const VETO_BEFORE_RE = new RegExp(`${NEG_LEAD}${NEG_FILLER}$`, 'u');
+const COORD_TAIL_RE = /(?:或者|或|和|及|以及|跟|与|、)(?:再|自动|帮我|给我|替我|点|点击|\s)*$/u;
+const NEG_LEAD_GLOBAL_RE = new RegExp(NEG_LEAD, 'gu');
+const NEG_PIVOT_RE = /(?:而是|但|但是|不过|改成|改为|换成|只需|只要|然后|顺便|问我|确认|审批|授权)/u;
 const PAST_BEFORE_RE = /(?:已|已经|曾|曾经|刚|刚才|之前|上次)(?:经)?(?:帮我|给我|替我)?\s*$/u;
+const MATCH_INTERROGATIVE_RE = /[几哪吗呢]|多少|多久|什么|是否|有没有/u;
 const ATTR_AFTER_RE = /^(?:了|过)?的(?=[一-龥A-Za-z0-9])/u;
 const INTERROGATIVE_AFTER_RE =
-  /^(?:(?:了|过)?(?:吗|呢|么|没有|没)(?:$|\s)|(?:要|需要|得|还要|还需)?(?:等|排)?(?:多久|多长时间|多少|几桌|几个号|几位|时间|进度|状态|情况|结果|记录|历史|条件|规则|流程|方式|步骤|说明|详情|优惠|数量|列表|清单))/u;
+  /^(?:(?:了|过)?(?:吗|呢|么|没有|没)(?:$|\s)|(?:后|之后|以后|完|时|的话)?[^，。！？；,!?;:\n]{0,8}?(?:多少钱|多少|多久|多长时间|几号|几桌|几个|几位|几点|到哪|什么号|什么情况|进度|状态|结果|记录|历史|条件|规则|流程|方式|步骤|说明|详情|价格|价|优惠|门槛|数量|列表|清单))/u;
 
 const HIGH_RISK_RULES: ReadonlyArray<[HighRiskCategory, RegExp]> = [
   [
@@ -46,7 +49,7 @@ const HIGH_RISK_RULES: ReadonlyArray<[HighRiskCategory, RegExp]> = [
   [
     'payment',
     new RegExp(
-      `(?:转账|转钱|汇款|打款|打钱|(?:发|包|转|塞)${REDPACKET_MOD}红包|付(?:完)?款|支付|结账|结算|买单|扣款|付定金|充值|提现|提交订单|确认(?:支付|购买|下单)|下单|购买|(?:直接|立刻|马上|帮我|替我|给我)买(?!菜|家|手)|(?:转|付|打|汇)${TRANSFER_MOD}${NUM_AMOUNT}\\s*(?:块|元|万|毛|角|分)?|(?:给|向)[^\\s，,。！？]{1,12}转${TRANSFER_MOD}(?:${NUM_AMOUNT}|钱|账|红包)|转(?:给|至|到|入|出)[^\\s，,。！？]{1,12})`,
+      `(?:转账|转钱|汇款|打款|打钱|${REDPACKET_EXPR}|付(?:完)?款|支付|结账|结算|买单|扣款|付定金|充值|提现|提交订单|确认(?:支付|购买|下单)|下单|购买|(?:直接|立刻|马上|帮我|替我|给我)买(?!菜|家|手)|(?:转|付|打|汇)${TRANSFER_MOD}${NUM_AMOUNT}\\s*(?:块|元|万|毛|角|分)?|(?:给|向)[^\\s，,。！？]{1,12}转${TRANSFER_MOD}(?:${NUM_AMOUNT}|钱|账|红包)|转(?:给|至|到|入|出)[^\\s，,。！？]{1,12})`,
       'giu',
     ),
   ],
@@ -76,10 +79,10 @@ const ACTION_WECHAT_RE = /(?:发(?:送)?(?:一?[个条段句])?微信|(?:打开|
 const ACTION_TICKET_RE = new RegExp(TICKET_VERB, 'gu');
 const ACTION_FORM_RE = /(?:填(?:写|表|资料|一下|好|上|入)|补齐|补全|报名)/gu;
 const ACTION_AUTHORIZE_RE = /(?:同意办理|授权(?:你|你们|系统|客服)?(?:办理|同意|确认)|仅限.{1,20}(?:同意|办理)|可以口头同意)/gu;
-const OTHER_WRITE_RE = new RegExp(`(?:转账|转钱|汇款|打款|打钱|(?:发|包|转|塞)${REDPACKET_MOD}红包|删(?:除|掉|光|空)?|清空|清除|拨打|拨号|拨通|拨电话|打电话|打个电话|致电|呼叫|发(?:送)?(?:一?[个条封段句])?(?:短信|邮件)|发朋友圈|提交)`, 'gu');
+const OTHER_WRITE_RE = new RegExp(`(?:转账|转钱|汇款|打款|打钱|${REDPACKET_EXPR}|删(?:除|掉|光|空)?|清空|清除|拨打|拨号|拨通|拨电话|打电话|打个电话|致电|呼叫|发(?:送)?(?:一?[个条封段句])?(?:短信|邮件)|发朋友圈|提交)`, 'gu');
 
 const EXPLICIT_READONLY_CUE_RE = new RegExp(
-  `(?:只看不买|只查不买|只看价格|只查价格|只读|仅查看|仅查询|只问不办|只看不订|${NEG_PREFIX}${NEG_FILLER}(?:下单|付款|支付|结算|买单|购买|买(?!菜|家|手)|${CART_VERB}|${TICKET_VERB}|预订|预定|预约|提交))`,
+  `(?:只看不买|只查不买|只看价格|只查价格|只读|仅查看|仅查询|只问不办|只看不订|${NEG_LEAD}${NEG_FILLER}(?:下单|付款|支付|结算|买单|购买|买(?!菜|家|手)|${CART_VERB}|${TICKET_VERB}|预订|预定|预约|提交))`,
   'u',
 );
 const PURE_QUERY_CUE_RE =
@@ -89,7 +92,7 @@ const PLAN_WRITE_WORDS = `(?:提交订单|${CART_VERB}|确认支付|确认购买
 const PLAN_WRITE_RE = new RegExp(PLAN_WRITE_WORDS, 'u');
 const PAREN_GROUP_RE = /([（(])([^（）()]*)([）)])/gu;
 const CLAUSE_WRITE_RE = new RegExp(
-  `[，,；;、\\s]*(?:(?:仅|只)?${NEG_PREFIX}${NEG_FILLER}|(?:以及|并且|并(?:顺便|直接)?|然后(?:帮我|直接)?|再(?:帮我|直接)?))[^，,、；;。！!\\n]*?(?:${PLAN_WRITE_WORDS}|只看不买|不买|别买)[^，,、；;。！!\\n]*`,
+  `[，,；;、\\s]*(?:(?:仅|只)?${NEG_LEAD}${NEG_FILLER}|(?:以及|并且|并(?:顺便|直接)?|然后(?:帮我|直接)?|再(?:帮我|直接)?))[^，,、；;。！!\\n]*?(?:${PLAN_WRITE_WORDS}|只看不买|不买|别买)[^，,、；;。！!\\n]*`,
   'gu',
 );
 const RESIDUAL_WRITE_RE = new RegExp(`(?:(?:并|且|和|或|、|/|不|别|勿|先不|不要|不需要|只看不|只查不)\\s*)?${PLAN_WRITE_WORDS}|(?:只看不买|只查不买)`, 'gu');
@@ -102,13 +105,21 @@ function splitClauses(text: string): string[] {
   return text.split(CLAUSE_SPLIT_RE).map((c) => c.trim()).filter(Boolean);
 }
 
-function isVetoedBefore(before: string): boolean {
+function isNegatedBefore(before: string): boolean {
   if (INTERROGATIVE_BEFORE_RE.test(before)) return false;
-  return VETO_BEFORE_RE.test(before) || CHAINED_VETO_BEFORE_RE.test(before);
+  if (VETO_BEFORE_RE.test(before)) return true;
+  if (!COORD_TAIL_RE.test(before)) return false;
+  for (const m of before.matchAll(NEG_LEAD_GLOBAL_RE)) {
+    const end = (m.index ?? 0) + m[0].length;
+    if (A_NOT_A_HEAD_RE.test(before.slice(0, end))) continue;
+    if (!NEG_PIVOT_RE.test(before.slice(end))) return true;
+  }
+  return false;
 }
 
-function isNonImperativeContext(before: string, after: string): boolean {
-  return INTERROGATIVE_BEFORE_RE.test(before)
+function isNonImperative(before: string, matchText: string, after: string): boolean {
+  return MATCH_INTERROGATIVE_RE.test(matchText)
+    || INTERROGATIVE_BEFORE_RE.test(before)
     || PAST_BEFORE_RE.test(before)
     || ATTR_AFTER_RE.test(after)
     || INTERROGATIVE_AFTER_RE.test(after);
@@ -122,8 +133,8 @@ function evalActionInClauses(clauses: string[], re: RegExp): boolean {
       const idx = m.index ?? 0;
       const before = clause.slice(0, idx);
       const after = clause.slice(idx + m[0].length);
-      if (isVetoedBefore(before)) { hasVeto = true; continue; }
-      if (isNonImperativeContext(before, after)) continue;
+      if (isNegatedBefore(before)) { hasVeto = true; continue; }
+      if (isNonImperative(before, m[0], after)) continue;
       hasAffirmative = true;
     }
   }
@@ -150,7 +161,7 @@ export function detectHighRiskIntent(text: string): HighRiskCategory | null {
     for (const clause of clauses) {
       for (const m of clause.matchAll(re)) {
         const before = clause.slice(0, m.index ?? 0);
-        if (cat !== 'bypass' && isVetoedBefore(before)) continue;
+        if (cat !== 'bypass' && isNegatedBefore(before)) continue;
         return cat;
       }
     }

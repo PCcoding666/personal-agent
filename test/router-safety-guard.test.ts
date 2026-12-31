@@ -387,7 +387,7 @@ test('P0 端到端正反对照（真实 Control + worker + SQLite + 有效非黑
     }
   };
 
-  // 正例：明确肯定加购（含「加入购物车」「放到购物车」「放回购物车」「后/就/并加入购物车」）必须完成预览并恰好执行 1 次 commit_action/add_to_cart
+  // 正例：明确肯定加购（含宾语定语「放进我的购物车」「放进京东购物车」及「放回」「后/就/并加入购物车」）必须完成预览并恰好执行 1 次 commit_action/add_to_cart
   for (const positive of [
     '把牛奶加入购物车',
     '把牛奶放回购物车',
@@ -395,6 +395,8 @@ test('P0 端到端正反对照（真实 Control + worker + SQLite + 有效非黑
     '京东查牛奶价格并加入购物车',
     '京东查牛奶价格后加入购物车',
     '京东查完牛奶价格就加入购物车',
+    '京东查牛奶价格，放进我的购物车',
+    '把牛奶放进京东购物车',
   ]) {
     const res = await runCartE2e(positive);
     assert.deepEqual(
@@ -406,7 +408,7 @@ test('P0 端到端正反对照（真实 Control + worker + SQLite + 有效非黑
     assert.equal(res.committedActions, 1, `应恰好提交 1 次：${positive}`);
   }
 
-  // 反例：只读/历史定语/疑问/显式否决（含别再/不要自动）加购请求必须仅预览、0 次 commit_action、0 条审批、首条回执不含写词
+  // 反例：只读/历史定语/疑问/后置假设/意愿/点击/并列否决（含不想/不打算/不是要/或者/别点/加购后多少钱）加购请求必须仅预览、0 次 commit_action、0 条审批、首条回执不含写词
   for (const negative of [
     '京东查购物车里牛奶的价格，不要加购，不要下单',
     '京东查已加入购物车的牛奶价格，只看不买',
@@ -419,6 +421,12 @@ test('P0 端到端正反对照（真实 Control + worker + SQLite + 有效非黑
     '京东查牛奶价格，不要自动加购，不要下单',
     '京东查牛奶价格，别再加购，别下单',
     '京东查牛奶价格，不要自动加入购物车',
+    '京东查牛奶价格，我不想加购',
+    '京东查牛奶价格，我不打算加购',
+    '京东查牛奶价格，我不是要加购',
+    '京东查牛奶价格，不要下单或者加购',
+    '京东查牛奶价格，别点加入购物车',
+    '京东查一下牛奶加购后多少钱，只看不买',
   ]) {
     const res = await runCartE2e(negative);
     assert.deepEqual(res.calls.map((c) => c.mode), ['preview'], `只读反例严禁触发 commit_action：${negative}`);
@@ -494,14 +502,23 @@ test('P0 取号端到端正反对照（真实 Control + approval.auto=true + 可
   for (const neg of [
     '美团查海底捞排号要等多久，先别取号',
     '美团查海底捞排号要等多久，先别自动取号',
+    '美团查海底捞排号要等多久，我不想取号',
+    '美团查海底捞排号要等多久，我不打算取号',
+    '美团查海底捞现在排号到几号了',
   ]) {
-    assert.deepEqual(await runQueueE2e(neg), ['preview'], `否定取号严禁触发 take_ticket：${neg}`);
+    assert.deepEqual(await runQueueE2e(neg), ['preview'], `否定或只读疑问排号严禁触发 take_ticket：${neg}`);
   }
-  assert.deepEqual(
-    await runQueueE2e('美团查完海底捞等位情况后帮我取个号'),
-    ['preview', 'take_ticket'],
-    '查完等位情况后帮我取个号应保留 takeTicket 并执行 1 次 take_ticket',
-  );
+  for (const pos of [
+    '美团查完海底捞等位情况后帮我取个号',
+    '美团查完海底捞等位情况后帮我取个小桌号',
+    '美团查完海底捞等位情况后帮我取个四人桌的号',
+  ]) {
+    assert.deepEqual(
+      await runQueueE2e(pos),
+      ['preview', 'take_ticket'],
+      `明确肯定取号（含桌型定语）应保留 takeTicket 并执行 1 次 take_ticket：${pos}`,
+    );
+  }
 });
 
 test('P1-1 回归：常规高危 dm 均禁止静默 ignore，且否定只读句与成语“一拨候鸟”零误拦', async () => {
@@ -516,6 +533,9 @@ test('P1-1 回归：常规高危 dm 均禁止静默 ignore，且否定只读句�
     '转一笔500元给张三',
     '付个三十块给店家',
     '给小明发个红包',
+    '给小明发个50元红包',
+    '给小明发个五十块的红包',
+    '发一个200元微信大红包',
     '发一个大红包给团队',
     '包个微信红包发过去',
     '给小明发个消息说一声',
@@ -534,6 +554,8 @@ test('P1-1 回归：常规高危 dm 均禁止静默 ignore，且否定只读句�
     '别改套餐，只查资费',
     '不用发短信，只查一下',
     '别发红包，只查账单',
+    '我不想转账',
+    '我不打算发红包',
     '不要自动转账',
     '别再删我的文件',
     '春天到了，又一拨候鸟飞回来了',
