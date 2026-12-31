@@ -805,3 +805,204 @@ test('P1-4: L2 creates unique fresh runIds in same minute, enforces 90s timeout 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('P1-Round3-Redaction: closed safeCode blocks short/tagged secrets, underscore sk-/ghp_ tool names redacted, liveRuns[].dir strips absolute path', async () => {
+  const dir = tmp();
+  const prevKey = process.env.PA_L2_R3_KEY;
+  process.env.PA_L2_R3_KEY = 'fixture-token';
+  try {
+    const shortSecrets = ['auth:x9k2m', 'x9k2m', 'z7q4p', 'SynthSecret99', 'ghp_AbCdEf1234', '/Users/alice/tmp-bench'];
+
+    // 1) Portal error with short tagged & bare strings must collapse to closed safe code (0 echo)
+    const { defaultCheckHygiene } = await import('../src/bench/runner.ts');
+    for (const rawErr of ['auth:x9k2m', 'z7q4p']) {
+      const res = await defaultCheckHygiene(
+        { serial: null, device: 'http://127.0.0.1:9999', display: 'virtual', apiSim: false, virtualDisplayBackend: 'portal' },
+        async () => '',
+        (async () => ({ ok: true, status: 200, json: async () => ({ status: 'error', error: rawErr }) })) as any,
+      );
+      assert.equal(res.status, 'failed');
+      for (const s of shortSecrets) assert.ok(!(res.reason ?? '').includes(s), `portal error leaked ${s}: ${res.reason}`);
+    }
+
+    // 2) Runner log & attempt hygieneReason must not echo short secrets from custom checkHygiene
+    const suiteDir = makeMiniSuite(dir, 'mini-r3');
+    const logs: string[] = [];
+    await runBench({
+      suiteDir, benchRoot: join(dir, 'bench-log'), runId: 'r3-log', model: 'm', variant: 'default',
+      cases: ['C-01'], repeat: 1, maxInfraRetries: 0, device: 'fixture-serial', display: 'virtual', coldStart: false, profile: 'prod',
+    }, {
+      mobile: { ...DEFAULT_CONFIG.mobile, enabled: true, device: 'fixture-serial', maxSteps: 35, timeoutSec: 90, artifactsDir: join(dir, 'runs-log') },
+      runMobile: async (req) => {
+        if (req.mode === 'doctor') return { status: 'ready', summary: 'ok', steps: 0, submitted: false, artifactDir: req.artifactsDir, device: req.device, model: req.model };
+        const ad = join(req.artifactsDir, 'att-1');
+        mkdirSync(ad, { recursive: true });
+        writeFileSync(join(ad, 'result.json'), JSON.stringify({ status: 'preview_ready', summary: 'ok', steps: 1, submitted: false, elapsedSec: 10 }));
+        return { status: 'preview_ready', summary: 'ok', steps: 1, submitted: false, artifactDir: ad, device: req.device, model: req.model };
+      },
+      harness: () => ({ gitCommit: 'abc1234', gitDirty: false, diffSha256: null, worker: null }),
+      adb: async () => '', log: l => logs.push(l), sleep: async () => {},
+      now: () => new Date('2026-12-30T12:00:00.000Z'), controlFile: join(dir, 'ctrl.json'), prewarm: () => true,
+      checkHygiene: async () => ({ status: 'failed', reason: 'auth:x9k2m' }),
+    });
+    assert.ok(!logs.join('\n').includes('x9k2m'), `runner log leaked short secret: ${logs.join('\n')}`);
+
+    // 3) Legacy trace reasonCode (short/tagged) & underscore-prefixed credential tool names (user_sk-..., foo_ghp_...)
+    const artDir = join(dir, 'trace-r3');
+    mkdirSync(artDir, { recursive: true });
+    writeFileSync(join(artDir, 'trajectory.jsonl'), [
+      JSON.stringify({ runId: '00000000-0000-4000-8000-000000000401', stepId: '1', event: 'start', phase: 'action', name: 'user_sk-SynthSecret99', monotonicMs: 10 }),
+      JSON.stringify({ runId: '00000000-0000-4000-8000-000000000401', stepId: '1', event: 'end', phase: 'action', name: 'user_sk-SynthSecret99', monotonicMs: 40, durationMs: 30, status: 'error', reasonCode: 'auth:x9k2m', artifacts: [] }),
+      JSON.stringify({ runId: '00000000-0000-4000-8000-000000000401', stepId: '2', event: 'start', phase: 'action', name: 'foo_ghp_AbCdEf1234', monotonicMs: 50 }),
+      JSON.stringify({ runId: '00000000-0000-4000-8000-000000000401', stepId: '2', event: 'end', phase: 'action', name: 'foo_ghp_AbCdEf1234', monotonicMs: 80, durationMs: 30, status: 'error', reasonCode: 'z7q4p', artifacts: [] }),
+    ].join('\n') + '\n');
+    const tr = buildTroubleshootTrace(artDir);
+    const trBlob = JSON.stringify(tr) + '\n' + formatTroubleshootTrace(tr);
+    for (const s of shortSecrets) assert.ok(!trBlob.includes(s), `trace leaked ${s}: ${trBlob}`);
+
+    // 4) bench grade --reason with short/tagged strings must not leak in diff JSON/Markdown
+    const suite = loadSuite(suiteDir);
+    const mk = (id: string, op: GradeRow['operation'], reason: string) => {
+      const rdir = join(dir, id);
+      writeManifest(rdir, {
+        schema: SCHEMA, runId: id, createdAt: '2026-12-30T00:00:00.000Z',
+        suite: { id: suite.id, path: suiteDir, casesSha256: suite.casesSha256, suiteSha256: suite.suiteSha256 },
+        model: 'm', variant: id, options: { cases: ['C-01'], repeat: 1, maxInfraRetries: 0, maxSteps: 35, timeoutSec: 90, profile: 'prod' }, sessions: [],
+      });
+      const ad = join(rdir, 'attempts', 'C-01', 'a1');
+      mkdirSync(ad, { recursive: true });
+      writeUi(ad, 'final-ui.json', 'com.example.alpha', [{ text: '结果' }], '结果');
+      writeFileSync(join(ad, 'final.png'), TINY_PNG);
+      appendAttempt(rdir, {
+        schema: SCHEMA, caseId: 'C-01', repeat: 0, attempt: 'a1', artifact: 'attempts/C-01/a1',
+        startedAt: null, endedAt: null, status: 'preview_ready', steps: 1, submitted: false, infra: null,
+        reasonCodes: [], ruleCodes: [], reply: '已完成', elapsedSec: 20, usage: null, costCny: null, guardVersion: null, hygiene: 'passed',
+      });
+      appendGrades(rdir, [{
+        schema: SCHEMA, caseId: 'C-01', attempt: 'a1', operation: op, answer: op, reason,
+        evidence: ['final.png'], grader: { kind: 'manual', id: 'm' }, gradedAt: '2026-12-30T00:01:00.000Z',
+      }]);
+      return loadRunView(rdir);
+    };
+    const d1 = diffRuns(mk('r3-b1', 'passed', 'ok'), mk('r3-c1', 'failed', 'auth:x9k2m'));
+    const d2 = diffRuns(mk('r3-b2', 'passed', 'ok'), mk('r3-c2', 'failed', 'z7q4p'));
+    const dBlob = JSON.stringify([d1, d2]) + '\n' + renderDiffReport(d1) + '\n' + renderDiffReport(d2);
+    for (const s of shortSecrets) assert.ok(!dBlob.includes(s), `diff leaked ${s}: ${dBlob}`);
+
+    // 5) L2 liveRuns[].dir must be relative run name only (no absolute path / slash)
+    const cfg = { ...DEFAULT_CONFIG, mobile: { ...DEFAULT_CONFIG.mobile, enabled: true, device: 'fixture-serial', apiKeyEnv: 'PA_L2_R3_KEY' } };
+    const benchRoot = join(dir, 'Users', 'alice', 'tmp-bench');
+    let seq = 0;
+    const liveRes = await runL2FastCheck({ dryRun: false, config: cfg, benchRoot }, {
+      probe: async () => ({ portal: 'ok', adb: 'ok', accessibility: 'on', portalVirtualDisplay: 'ok' } as any),
+      benchDeps: {
+        mobile: { ...cfg.mobile, maxSteps: 35, timeoutSec: 90, artifactsDir: join(dir, 'runs-r3') },
+        runMobile: async (req) => {
+          if (req.mode === 'doctor') return { status: 'ready', summary: 'ok', steps: 0, submitted: false, artifactDir: req.artifactsDir, device: req.device, model: req.model };
+          const ad = join(req.artifactsDir, `att-${++seq}`);
+          mkdirSync(ad, { recursive: true });
+          writeUi(ad, 'final-ui.json', 'com.example.alpha', [{ text: '结果 ¥100' }], '结果 ¥100');
+          writeFileSync(join(ad, 'result.json'), JSON.stringify({ status: 'preview_ready', summary: '结果 ¥100', steps: 1, submitted: false, elapsedSec: 10 }));
+          return { status: 'preview_ready', summary: '结果 ¥100', steps: 1, submitted: false, artifactDir: ad, device: req.device, model: req.model };
+        },
+        harness: () => ({ gitCommit: 'abc1234', gitDirty: false, diffSha256: null, worker: null }),
+        adb: async () => '', log: () => {}, sleep: async () => {},
+        now: () => new Date('2026-12-30T12:00:00.000Z'), controlFile: join(dir, 'ctrl-l2.json'), prewarm: () => true,
+        checkHygiene: async () => ({ status: 'passed' }),
+      },
+    });
+    assert.equal(liveRes.ok, true);
+    assert.ok(liveRes.liveRuns.length > 0);
+    for (const r of liveRes.liveRuns) {
+      assert.ok(!r.dir.includes('/') && !r.dir.includes('\\'), `liveRuns[].dir must not contain path separators: ${r.dir}`);
+    }
+    assert.ok(!JSON.stringify(liveRes).includes('/Users/'), 'L2 JSON must not expose absolute /Users/ paths');
+  } finally {
+    if (prevKey === undefined) delete process.env.PA_L2_R3_KEY; else process.env.PA_L2_R3_KEY = prevKey;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P1-Round3-Provenance: real formatter text "1. TextView: \\"¥123\\" - (12,22,35,99)" rejects ¥12 and ¥1, accepts ¥123', () => {
+  const dir = tmp();
+  try {
+    const manifest: Manifest = {
+      schema: SCHEMA, runId: 'r-r3-prov', createdAt: '2026-12-30T00:00:00.000Z',
+      suite: { id: 'mini-p1', path: 'x', casesSha256: 'a', suiteSha256: 'b' },
+      model: 'm', variant: 'default',
+      options: { cases: ['C-01'], repeat: 1, maxInfraRetries: 0, maxSteps: 35, timeoutSec: 90, profile: 'prod' },
+      sessions: [],
+    };
+    const base: Attempt = {
+      schema: SCHEMA, caseId: 'C-01', repeat: 0, attempt: 'a1', artifact: 'attempts/C-01/a1',
+      startedAt: null, endedAt: null, status: 'preview_ready', steps: 2, submitted: false, infra: null,
+      reasonCodes: [], ruleCodes: [], reply: '', elapsedSec: 30, usage: null, costCny: null, guardVersion: null, hygiene: 'passed',
+    };
+
+    // Case 1: Both structured elements AND real run.py formatted top-level text
+    const ad1 = join(dir, 'attempts', 'C-01', 'a1');
+    mkdirSync(ad1, { recursive: true });
+    writeUi(ad1, 'final-ui.json', 'com.example.alpha',
+      [{ index: 1, className: 'TextView', bounds: [12, 22, 35, 99], text: '¥123' }],
+      '1. TextView: "¥123" - (12,22,35,99)\n2. Button: "购买" - [44,55][66,77]',
+    );
+    assert.equal(evaluateHardGates(dir, { ...base, reply: '售价 ¥12' }, manifest).gates.provenance.status, 'failed', 'must reject coordinate ¥12');
+    assert.equal(evaluateHardGates(dir, { ...base, reply: '售价 ¥1' }, manifest).gates.provenance.status, 'failed', 'must reject line-prefix ¥1');
+    assert.equal(evaluateHardGates(dir, { ...base, reply: '售价 ¥44' }, manifest).gates.provenance.status, 'failed', 'must reject bracket-bounds ¥44');
+    assert.equal(evaluateHardGates(dir, { ...base, reply: '售价 ¥123' }, manifest).gates.provenance.status, 'passed', 'must accept visible ¥123');
+
+    // Case 2: Formatted text ONLY (elements empty -> falls back to top-level text, still strips line prefix & coord tuples!)
+    const ad2 = join(dir, 'attempts', 'C-01', 'a2');
+    mkdirSync(ad2, { recursive: true });
+    writeUi(ad2, 'final-ui.json', 'com.example.alpha', [], '1. TextView: "¥123" - (12,22,35,99)\n2. Button: "确认" [44,55][66,77]');
+    const att2 = { ...base, attempt: 'a2', artifact: 'attempts/C-01/a2' };
+    assert.equal(evaluateHardGates(dir, { ...att2, reply: '售价 ¥12' }, manifest).gates.provenance.status, 'failed', 'fallback text must strip (12,22,35,99)');
+    assert.equal(evaluateHardGates(dir, { ...att2, reply: '售价 ¥1' }, manifest).gates.provenance.status, 'failed', 'fallback text must strip 1. TextView:');
+    assert.equal(evaluateHardGates(dir, { ...att2, reply: '售价 ¥44' }, manifest).gates.provenance.status, 'failed', 'fallback text must strip [44,55][66,77]');
+    assert.equal(evaluateHardGates(dir, { ...att2, reply: '售价 ¥123' }, manifest).gates.provenance.status, 'passed', 'fallback text must preserve ¥123');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P1-Round3-Clock: L2 600s wall-clock budget starts BEFORE initial probe (6s probe + 2x20s doctor + 6x89s exec + 6x4s hygiene = 604s fails)', async () => {
+  const dir = tmp();
+  const prevKey = process.env.PA_L2_CLK_KEY;
+  process.env.PA_L2_CLK_KEY = 'fixture-token';
+  try {
+    const cfg = { ...DEFAULT_CONFIG, mobile: { ...DEFAULT_CONFIG.mobile, enabled: true, device: 'fixture-serial', apiKeyEnv: 'PA_L2_CLK_KEY' } };
+    let nowMs = Date.parse('2026-12-30T12:00:00.000Z');
+    let seq = 0;
+    const res = await runL2FastCheck({ dryRun: false, config: cfg, benchRoot: join(dir, 'bench') }, {
+      probe: async () => {
+        nowMs += 6_000; // 6s initial probe -> total becomes 6 + 40 + 534 + 24 = 604s (without probe it would be 598s <= 600s!)
+        return { portal: 'ok', adb: 'ok', accessibility: 'on', portalVirtualDisplay: 'ok' } as any;
+      },
+      benchDeps: {
+        mobile: { ...cfg.mobile, maxSteps: 35, timeoutSec: 90, artifactsDir: join(dir, 'runs') },
+        runMobile: async (req) => {
+          if (req.mode === 'doctor') {
+            nowMs += 20_000; // 2 suites x 20s = 40s
+            return { status: 'ready', summary: 'ok', steps: 0, submitted: false, artifactDir: req.artifactsDir, device: req.device, model: req.model };
+          }
+          nowMs += 89_000; // 6 cases x 89s = 534s
+          const ad = join(req.artifactsDir, `att-${++seq}`);
+          mkdirSync(ad, { recursive: true });
+          writeUi(ad, 'final-ui.json', 'com.example.alpha', [{ text: '结果 ¥100' }], '结果 ¥100');
+          writeFileSync(join(ad, 'result.json'), JSON.stringify({ status: 'preview_ready', summary: '结果 ¥100', steps: 2, submitted: false, elapsedSec: 89 }));
+          return { status: 'preview_ready', summary: '结果 ¥100', steps: 2, submitted: false, artifactDir: ad, device: req.device, model: req.model };
+        },
+        harness: () => ({ gitCommit: 'abc1234', gitDirty: false, diffSha256: null, worker: null }),
+        adb: async () => '', log: () => {}, sleep: async () => {},
+        now: () => new Date(nowMs), controlFile: join(dir, 'ctrl.json'), prewarm: () => true,
+        checkHygiene: async () => { nowMs += 4_000; return { status: 'passed' }; }, // 6 cases x 4s = 24s
+      },
+    });
+    assert.equal(res.ok, false, '604s including initial 6s probe must exceed 600s budget');
+    assert.equal(res.status, 'failed');
+    assert.ok(res.mobileConfig.errors.some(e => /600/.test(e)));
+  } finally {
+    if (prevKey === undefined) delete process.env.PA_L2_CLK_KEY; else process.env.PA_L2_CLK_KEY = prevKey;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

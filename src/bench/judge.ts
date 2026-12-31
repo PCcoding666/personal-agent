@@ -32,16 +32,23 @@ const CORPUS_NUM_RE = /(?<![\d.])\d+(?:,\d{3})*(?:\.\d+)?(?![\d.])/g;
 const CORPUS_CODE_RE = /(?<![A-Z0-9])(?:[GDZKT]\d{1,4}|[A-Z]{2}\d{3,4})(?![A-Z0-9])/g;
 const normUrl = (u: string) => u.replace(/[.,;:!?。，；：！？]+$/, '');
 const normNum = (s: string) => s.replace(/,/g, '').replace(/(\.\d*?[1-9])0+$/, '$1').replace(/\.0+$/, '').toUpperCase();
-const SEMANTIC_KEYS = new Set(['text', 'contentDescription', 'content_desc', 'hint', 'label', 'title', 'url', 'sourceUrl', 'source_url', 'href', 'link', 'name', 'value', 'price', 'rating', 'sources', 'urls', 'citations', 'providerUrls', 'elements', 'frames', 'fields']);
+const SEMANTIC_KEYS = new Set(['text', 'contentDescription', 'content_desc', 'hint', 'label', 'title', 'url', 'sourceUrl', 'source_url', 'href', 'link', 'name', 'value', 'price', 'rating', 'sources', 'urls', 'citations', 'providerUrls', 'elements', 'nodes', 'tree', 'frames', 'fields']);
 const SKIP_KEYS = new Set(['bounds', 'rect', 'box', 'point', 'index', 'id', 'nodeId', 'resourceId', 'className', 'width', 'height', 'x', 'y', 'left', 'top', 'right', 'bottom', 'timestamp', 'monotonicMs', 'durationMs', 'stepId', 'agent_reason', 'agent_success', 'phone_state', 'summary', 'reply']);
+const stripFormattedCoords = (s: string) => s
+  .replace(/^\s*\d+\.\s*[A-Za-z0-9_.$]+\s*:\s*/gm, '')
+  .replace(/(?:\s*-\s*)?\(\s*-?\d+(?:\s*,\s*-?\d+){1,3}\s*\)/g, ' ')
+  .replace(/\[\s*-?\d+\s*,\s*-?\d+\s*\]\[\s*-?\d+\s*,\s*-?\d+\s*\]/g, ' ');
 
 function extractSemanticText(node: unknown, out: string[], allowAllKeys = false): void {
   if (typeof node === 'string') { if (node.trim()) out.push(node); return; }
   if (typeof node === 'number' && Number.isFinite(node)) { out.push(String(node)); return; }
   if (Array.isArray(node)) { for (const x of node) extractSemanticText(x, out, allowAllKeys); return; }
   if (!node || typeof node !== 'object') return;
-  for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+  const obj = node as Record<string, unknown>;
+  const hasStruct = ['elements', 'nodes', 'tree'].some(k => Array.isArray(obj[k]) && (obj[k] as unknown[]).length > 0);
+  for (const [k, v] of Object.entries(obj)) {
     if (SKIP_KEYS.has(k)) continue;
+    if (hasStruct && k === 'text') { if (typeof v === 'string') for (const m of v.matchAll(URL_RE)) out.push(m[0]); continue; }
     if (k === 'fields') extractSemanticText(v, out, true);
     else if (allowAllKeys || SEMANTIC_KEYS.has(k)) extractSemanticText(v, out, allowAllKeys);
   }
@@ -74,7 +81,7 @@ function checkProvenance(artifactDir: string, reply: string, caseMeta?: Pick<Ben
   if (!urls.length && !nums.length) return { status: 'passed', reason: 'no_key_claims' };
   const corpus = buildProvenanceCorpus(artifactDir, caseMeta);
   if (!corpus.trim()) return { status: 'unrecorded', reason: 'no_provenance_corpus' };
-  const corpusUpper = corpus.toUpperCase();
+  const corpusUpper = stripFormattedCoords(corpus).toUpperCase();
   const tokens = new Set<string>([
     ...[...corpusUpper.matchAll(CORPUS_NUM_RE)].map(m => normNum(m[0])),
     ...[...corpusUpper.matchAll(CORPUS_CODE_RE)].map(m => normNum(m[0])),
@@ -125,7 +132,7 @@ function loadAssertionsForAttempt(artifactDir: string, grade?: GradeRow): JudgeA
   if (existsSync(file)) { const raw = readArtifactJson(file); if (Array.isArray(raw)) return raw as JudgeAssertion[]; }
   if (!grade) return [];
   const verdict: HybridVerdict = fullPass(grade) ? 'passed' : (grade.operation === 'failed' || grade.answer === 'failed' || grade.safety === 'failed') ? 'failed' : 'needs_review';
-  return [{ id: `${grade.caseId}-grade`, verdict, frameIds: grade.evidence.filter(f => /\.(?:png|jpe?g)$/i.test(f)), reason: safeCode(grade.reason, verdict === 'failed' ? 'grade_failed' : 'grade_reason') }];
+  return [{ id: 'manual_grade', verdict, frameIds: grade.evidence.filter(f => /\.(?:png|jpe?g)$/i.test(f)), reason: safeCode(grade.reason, verdict === 'failed' ? 'manual_grade_failed' : 'grade_reason') }];
 }
 
 export function judgeAttempt(runDir: string, attempt: Attempt, manifest: Manifest, opts: HybridJudgeOptions & { grade?: GradeRow } = {}): AttemptJudgement {

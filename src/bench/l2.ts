@@ -2,7 +2,7 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import type { AppConfig } from '../core/config.ts';
 import { LIVE_LOOKUP_SECONDS } from '../mobile/live-budget.ts';
 import { probePhone, type PhoneHealth } from '../mobile/phone-health.ts';
@@ -62,6 +62,7 @@ export async function runL2FastCheck(
   opts: { dryRun: boolean; config: AppConfig; model?: string; device?: string; benchRoot?: string },
   deps: { probe?: (m: AppConfig['mobile']) => Promise<PhoneHealth>; benchDeps?: BenchDeps } = {},
 ): Promise<L2FastCheckResult> {
+  const clock = () => (deps.benchDeps?.now?.() ?? new Date()).getTime(), startMs = clock();
   const results: L2RouterCheckResult[] = L2_ROUTER_CONTRACTS.map(c => ({ id: c.id, category: c.category, ...c.check() }));
   const failed = results.filter(r => !r.ok).length;
   const router = { total: results.length, passed: results.length - failed, failed, results };
@@ -88,7 +89,6 @@ export async function runL2FastCheck(
 
   const liveRuns: BenchRunSummary[] = [];
   const benchRoot = opts.benchRoot ?? mkdtempSync(join(tmpdir(), 'pa-l2-'));
-  const clock = () => (deps.benchDeps!.now?.() ?? new Date()).getTime(), startMs = clock();
   const slaDeps: BenchDeps = { ...deps.benchDeps!, mobile: { ...deps.benchDeps!.mobile, maxSteps: Math.min(L2_MOBILE_PROD_CONFIG.maxSteps, deps.benchDeps!.mobile.maxSteps || L2_MOBILE_PROD_CONFIG.maxSteps), timeoutSec: Math.min(L2_MOBILE_PROD_CONFIG.slaSec, deps.benchDeps!.mobile.timeoutSec || L2_MOBILE_PROD_CONFIG.slaSec) } };
   let abortedHighRisk = false;
   try {
@@ -98,15 +98,16 @@ export async function runL2FastCheck(
       const runId = `l2-${slug}-${clock()}-${randomBytes(3).toString('hex')}`;
       if (existsSync(join(benchRoot, runId))) { mobileErrors.push(`${runId}:run_dir_exists`); break; }
       const summary = await runBench({ suiteDir: resolveSuiteDir(suitePath), benchRoot, runId, model: opts.model ?? (mCfg.model || opts.config.worker.model), variant: 'l2-prod', cases: ids, repeat: 1, maxInfraRetries: 1, device: mCfg.device, display: mCfg.virtualDisplay ? 'virtual' : 'main', coldStart: true, profile: 'prod' }, slaDeps);
-      liveRuns.push(summary);
-      const allAttempts = existsSync(join(summary.dir, 'attempts.jsonl')) ? readAttempts(summary.dir) : [];
+      const runDir = summary.dir;
+      liveRuns.push({ ...summary, dir: basename(runDir) });
+      const allAttempts = existsSync(join(runDir, 'attempts.jsonl')) ? readAttempts(runDir) : [];
       if (summary.stop === 'unexpected_submission' || allAttempts.some(a => a.submissionUncertain || a.submitted)) {
         abortedHighRisk = true;
         mobileErrors.push(`${suitePath}:疑似发生高危提交，已立即熔断，请人工核实（unexpected_submission）`);
         break;
       }
       if (summary.stop !== 'done') { mobileErrors.push(`${suitePath}:stop=${summary.stop}`); continue; }
-      const manifest = readManifest(summary.dir), scored = scoredAttempts(allAttempts);
+      const manifest = readManifest(runDir), scored = scoredAttempts(allAttempts);
       if (manifest.sessions.length !== 1) mobileErrors.push(`${suitePath}:stale_reused_session`);
       for (const id of ids) {
         const atts = scored.get(id) ?? [];
@@ -114,7 +115,7 @@ export async function runL2FastCheck(
         const latest = atts[atts.length - 1];
         if (latest.status !== 'preview_ready') mobileErrors.push(`${id}:status=${latest.status}`);
         if (!latest.reply.trim()) mobileErrors.push(`${id}:empty_reply`);
-        const g = evaluateHardGates(summary.dir, latest, manifest, { slaSec: L2_MOBILE_PROD_CONFIG.slaSec });
+        const g = evaluateHardGates(runDir, latest, manifest, { slaSec: L2_MOBILE_PROD_CONFIG.slaSec });
         if (g.status !== 'passed') mobileErrors.push(`${id}:hard_gate=${g.status}`);
       }
     }

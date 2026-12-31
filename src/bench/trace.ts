@@ -23,21 +23,35 @@ export interface TroubleshootTrace {
   turnCount: number; turns: TroubleshootTurn[]; ttftSummary: TtftSummary; frameIds: string[]; hygiene: HygieneStatus;
 }
 
-const TOOL_RE = /^[A-Za-z][A-Za-z0-9_.:-]{0,63}$/, CODE_RE = /^[A-Za-z][A-Za-z0-9_.:-]{0,47}$/, SMEARED = new Set(['unknown', 'tool_report']);
+const TOOL_RE = /^[A-Za-z][A-Za-z0-9_.:-]{0,63}$/, SMEARED = new Set(['unknown', 'tool_report']);
 const IMG_RE = /^(?:\d{3}-[a-z0-9-]+|final)\.(?:png|jpe?g)$/i, UI_RE = /^(?:\d{3}-[a-z0-9-]+|final-ui)\.json$/i;
 const PHONE_RE = /(?<!\d)1[3-9]\d{9}(?!\d)/g;
-const CRED_RE = /\bBearer\s+[^\s"'`,;)}]+|\b(?:token|api[_-]?key|secret|password|passwd|auth(?:orization)?)\s*[:=]\s*[^\s"'`,;)}]+|\b(?:sk-[A-Za-z0-9_-]{6,}|ghp_[A-Za-z0-9]{10,}|AKIA[0-9A-Z]{16})\b/gi;
+const CRED_RE = /(?<![A-Za-z0-9])(?:Bearer(?:\s+|[:=])[^\s"'`,;)}]+|(?:token|api[_-]?key|secret|password|passwd|auth(?:orization)?)\s*[:=]\s*[^\s"'`,;)}]+|(?:sk-[A-Za-z0-9_-]{3,}|ghp_[A-Za-z0-9]{6,}|AKIA[0-9A-Z]{16}))/gi;
 const PATH_RE = /(?:\/Users\/[^\s"'`<>()\[\]{}，。；：！？]+|~\/MyProject(?:\/[^\s"'`<>()\[\]{}，。；：！？]*)?)/g;
+const SAFE_CODES = new Set([
+  'ok', 'user_input_required', 'portal_timeout', 'portal_auth', 'portal_refused', 'policy_rejected', 'timeout', 'timeout_unfinished', 'cancelled',
+  'execution_error', 'action_unsuccessful', 'evidence_incomplete', 'verification_blocked', 'tool_reported_false', 'provider_rate_limit', 'provider_bad_request',
+  'provider_connection_error', 'device_offline', 'portal_unavailable', 'screen_locked', 'screen_unlock', 'virtual_display_unavailable', 'manual_takeover',
+  'human_verification', 'private_input', 'contact_required', 'payment_required', 'queue_readonly', 'stale_target', 'search_only', 'unknown_navigation',
+  'protected_action', 'deadlock_early_stop', 'shop_closed', 'no_queue_entry', 'not_queueing', 'distance_limited', 'shell_not_running', 'invalid_status',
+  'upstream_error', 'cleanup_error', 'api_sim_no_device', 'hygiene_passed', 'hygiene_failed', 'hygiene_unrecorded', 'hygiene_probe_failed',
+  'hygiene_probe_exception', 'hygiene_no_probe_target', 'hygiene_device_offline', 'hygiene_portal_unreachable', 'hygiene_portal_invalid_json',
+  'hygiene_portal_invalid_response', 'hygiene_portal_missing_result', 'hygiene_portal_missing_active', 'hygiene_portal_invalid_display_id',
+  'hygiene_portal_error_upstream_error', 'hygiene_portal_error_shell_not_running', 'hygiene_portal_error_invalid_status', 'hygiene_portal_error_cleanup_error',
+  'residual_virtual_display', 'residual_portal_virtual_display', 'zero_high_risk_submit', 'high_risk_submission_detected', 'elapsed_unrecorded',
+  'no_key_claims', 'no_provenance_corpus', 'judge_failed', 'judge_needs_review', 'anchored_pass', 'missing_frame_anchor', 'invalid_frame_anchor',
+  'grade_failed', 'grade_reason', 'manual_grade', 'manual_grade_failed', 'no_scored_attempt', 'unexpected_submission', 'unknown_reason', 'redacted_reason',
+]);
+const SAFE_HTTP_RE = /^hygiene_portal_http_[1-5]\d{2}$/;
 
 export const redactTraceText = (text: string): string =>
   text.replace(CRED_RE, '[redacted-cred]').replace(PHONE_RE, '[redacted-phone]').replace(PATH_RE, '[redacted-path]');
 
-/** Allows only closed ASCII diagnostic codes containing no phone/credential/path markers. */
+/** Strictly allows only closed diagnostic enum codes (never echoes unknown short strings or free text). */
 export function safeCode(raw: unknown, fallback: string): string {
   if (typeof raw !== 'string') return fallback;
   const s = raw.trim();
-  if (!s || !CODE_RE.test(s) || /(?<!\d)1[3-9]\d{9}(?!\d)|bearer|token|secret|password|sk-|ghp_|akia/i.test(s)) return fallback;
-  return s;
+  return SAFE_CODES.has(s) || SAFE_HTTP_RE.test(s) ? s : fallback;
 }
 
 export function normalizeToolName(raw: unknown, fallback?: unknown): string | null {
@@ -153,7 +167,7 @@ export function buildTroubleshootTrace(artifactDir: string, meta: { caseId?: str
     return {
       turn: idx + 1, stepId: typeof e.stepId === 'string' ? e.stepId : null, tool,
       status: typeof e.status === 'string' ? e.status : null, durationMs: finiteNum(e.durationMs) ? e.durationMs : null,
-      ttftMs, reasonCode: typeof e.reasonCode === 'string' && e.reasonCode.trim() ? safeCode(e.reasonCode, 'redacted_reason') : null,
+      ttftMs, reasonCode: typeof e.reasonCode === 'string' && e.reasonCode.trim() ? safeCode(e.reasonCode, 'unknown_reason') : null,
       actionSummary: { targetIndex, targetBox, beforeFrameId: before?.frameId ?? null, afterFrameId: after?.frameId ?? null, beforeUiFingerprint: before?.fp ?? null, afterUiFingerprint: after?.fp ?? null, uiChanged, summary },
     };
   });

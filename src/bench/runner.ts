@@ -521,11 +521,11 @@ export async function runBench(opts: BenchRunOptions, deps: BenchDeps): Promise<
       const row = attemptRow(dir, c.id, r, artifactDir, raw, startedAt, deps.now().toISOString(), {
         coldStartResetMs,
         hygiene: hygieneCheck.status,
-        hygieneReason: hygieneCheck.reason ?? null,
+        hygieneReason: hygieneCheck.reason ? safeCode(hygieneCheck.reason, 'cleanup_error') : null,
       });
       appendAttempt(dir, row);
       attempts.push(row);
-      deps.log(`结束 ${c.id}#${r + 1}：${row.status}，${row.steps} 步${row.infra ? `，基础设施故障（${row.infra}），将重试` : ''}${row.hygiene === 'failed' ? `，清场核验失败（${row.hygieneReason ?? 'unknown'}）` : ''}`);
+      deps.log(`结束 ${c.id}#${r + 1}：${row.status}，${row.steps} 步${row.infra ? `，基础设施故障（${row.infra}），将重试` : ''}${row.hygiene === 'failed' ? `，清场核验失败（${safeCode(row.hygieneReason, 'cleanup_error')}）` : ''}`);
       if (apiSim && row.status === 'preview_ready') {
         // The upstream engine already scored this attempt; record both axes with the judge model in the grader id.
         const score = JSON.parse(readFileSync(join(artifactDir, 'result.json'), 'utf8')).score;
