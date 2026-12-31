@@ -108,11 +108,20 @@ export interface HarnessRunner {
   /** 可选说明（例如用了哪家模型），显示在状态行里 */
   readonly note?: string;
 }
+export interface HarnessProcessInfo {
+  pid: number;
+  pgid?: number;
+  lstart?: string;
+  bin?: string;
+}
+
 export interface HarnessRunRequest {
   prompt: string;
   cwd: string;
   resumeSessionId?: string; // 在原会话上继续（harness 支持时）
   timeoutMs?: number;
+  /** 子进程成功启动后回传身份，供崩溃重启回收孤儿进程前核验归属与存活状态。 */
+  onSpawn?: (info: HarnessProcessInfo) => void;
 }
 export interface HarnessRunResult {
   ok: boolean;

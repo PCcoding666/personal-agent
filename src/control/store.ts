@@ -2,7 +2,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import type { InboundEvent, StoredEvent, EventStatus, Task, TaskState } from '../core/types.ts';
-import type { OutboundMessage } from '../core/plugin.ts';
+import type { HarnessProcessInfo, OutboundMessage } from '../core/plugin.ts';
 import { ACTIVE_STATES } from '../core/types.ts';
 import { isRequestId, newRequestId } from './trace.ts';
 
@@ -19,6 +19,15 @@ export interface PendingMessage {
   lastError?: string;
   nextAttemptAt?: string;
   createdAt: string;
+}
+
+export interface StoredLease {
+  resource: string;
+  holder: string;
+  token: string;
+  acquiredAt: string;
+  runnerPid?: number;
+  runnerMeta?: HarnessProcessInfo;
 }
 
 const SCHEMA = `
@@ -159,6 +168,8 @@ export class Store {
       // 发件箱：最近一次失败原因，以及退避后的下次重试时间
       'ALTER TABLE messages ADD COLUMN last_error TEXT',
       'ALTER TABLE messages ADD COLUMN next_attempt_at TEXT',
+      'ALTER TABLE leases ADD COLUMN runner_pid INTEGER',
+      'ALTER TABLE leases ADD COLUMN runner_meta TEXT',
       'CREATE UNIQUE INDEX IF NOT EXISTS events_request_id ON events(request_id) WHERE request_id IS NOT NULL',
       'CREATE INDEX IF NOT EXISTS tasks_request_id ON tasks(request_id) WHERE request_id IS NOT NULL',
       "CREATE INDEX IF NOT EXISTS tasks_pending_stops ON tasks(owner_id, wake_at) WHERE state='cancelled' AND outcome='stop_pending'",
@@ -478,9 +489,70 @@ export class Store {
     return (this.db.prepare('SELECT holder FROM leases WHERE resource = ?').get(resource) as Row | undefined)?.holder;
   }
 
-  /** 进程重启后没有任何 Agent 执行者还活着：清掉崩溃遗留的 agent:* 操作权；人工接管（human:*）保留。 */
-  clearAgentLeases(): number {
-    return Number(this.db.prepare("DELETE FROM leases WHERE holder LIKE 'agent:%'").run().changes);
+  private toStoredLease(row: Row): StoredLease {
+    const runnerPid = typeof row.runner_pid === 'number' && Number.isInteger(row.runner_pid) && row.runner_pid > 0
+      ? row.runner_pid
+      : undefined;
+    let runnerMeta: HarnessProcessInfo | undefined;
+    if (typeof row.runner_meta === 'string' && row.runner_meta.trim()) {
+      try {
+        const parsed = JSON.parse(row.runner_meta) as Record<string, unknown>;
+        if (typeof parsed.pid === 'number' && Number.isInteger(parsed.pid) && parsed.pid > 0) {
+          runnerMeta = {
+            pid: parsed.pid,
+            ...(typeof parsed.pgid === 'number' && Number.isInteger(parsed.pgid) && parsed.pgid > 0 ? { pgid: parsed.pgid } : {}),
+            ...(typeof parsed.lstart === 'string' && parsed.lstart.trim() ? { lstart: parsed.lstart } : {}),
+            ...(typeof parsed.bin === 'string' && parsed.bin.trim() ? { bin: parsed.bin } : {}),
+          };
+        }
+      } catch {
+        /* intentional: 元数据损坏时回退使用 runner_pid 单独核验进程存活 */
+      }
+    }
+    if (!runnerMeta && runnerPid) runnerMeta = { pid: runnerPid };
+    return {
+      resource: String(row.resource),
+      holder: String(row.holder),
+      token: String(row.token),
+      acquiredAt: String(row.acquired_at),
+      ...(runnerPid ? { runnerPid } : {}),
+      ...(runnerMeta ? { runnerMeta } : {}),
+    };
+  }
+
+  getLease(resource: string): StoredLease | undefined {
+    const row = this.db
+      .prepare('SELECT resource, holder, token, acquired_at, runner_pid, runner_meta FROM leases WHERE resource = ?')
+      .get(resource) as Row | undefined;
+    return row ? this.toStoredLease(row) : undefined;
+  }
+
+  agentLeases(): StoredLease[] {
+    return (
+      this.db
+        .prepare("SELECT resource, holder, token, acquired_at, runner_pid, runner_meta FROM leases WHERE holder LIKE 'agent:%'")
+        .all() as Row[]
+    ).map((r) => this.toStoredLease(r));
+  }
+
+  setLeaseRunner(resource: string, token: string, meta: HarnessProcessInfo): boolean {
+    return (
+      this.db
+        .prepare('UPDATE leases SET runner_pid = ?, runner_meta = ? WHERE resource = ? AND token = ?')
+        .run(meta.pid, JSON.stringify(meta), resource, token).changes > 0
+    );
+  }
+
+  /** 清理崩溃遗留的 agent:* 操作权；人工接管（human:*）及传入的仍存活资源集合保留。 */
+  clearAgentLeases(keepResources?: ReadonlySet<string>): number {
+    if (!keepResources || keepResources.size === 0) {
+      return Number(this.db.prepare("DELETE FROM leases WHERE holder LIKE 'agent:%'").run().changes);
+    }
+    const kept = [...keepResources];
+    const placeholders = kept.map(() => '?').join(',');
+    return Number(
+      this.db.prepare(`DELETE FROM leases WHERE holder LIKE 'agent:%' AND resource NOT IN (${placeholders})`).run(...kept).changes,
+    );
   }
 
   // ---------- 待发消息（落库后再发，失败可重试） ----------

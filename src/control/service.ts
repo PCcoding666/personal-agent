@@ -5,7 +5,7 @@ import { detectRealtimeMobileIntent, formatDegradedFailure, formatDegradedResult
 import { existsSync, readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
-import type { PluginContext, OutboundMessage, WorkerTools, RouterContext, StopReceipt } from '../core/plugin.ts';
+import type { PluginContext, OutboundMessage, WorkerTools, RouterContext, StopReceipt, HarnessProcessInfo } from '../core/plugin.ts';
 import { availableFrame, validWritePreview, type Preview, type WriteCheckpoint } from './mobile-preview.ts';
 import type { AppConfig } from '../core/config.ts';
 import { MESSAGE_DISCARDED, Store, type Clock, type PendingMessage } from './store.ts';
@@ -26,6 +26,12 @@ import { PreferencesStore, defaultPreferencesPath } from '../core/preferences.ts
 import { RuntimeHealthCache } from './runtime-health.ts';
 import { answerPausedQuestion, isValidWriteAction, normalizeBookingTarget, type MobileRequest } from '../mobile/runtime.ts';
 import { normalizeCallId } from '../plugins/workers/portal-call.ts';
+import { isRunnerProcessAlive, terminateRunnerProcess } from '../plugins/runners/index.ts';
+
+export interface ControlServiceOptions {
+  isRunnerAlive?: (proc: HarnessProcessInfo) => boolean;
+  terminateRunner?: (proc: HarnessProcessInfo) => Promise<boolean>;
+}
 
 export type IngestResult =
   | { outcome: 'duplicate'; requestId?: string }
@@ -151,14 +157,24 @@ export class ControlService {
   readonly config: AppConfig;
   readonly context: ContextStore;
   private now: Clock;
+  private isRunnerAlive: (proc: HarnessProcessInfo) => boolean;
+  private terminateRunner: (proc: HarnessProcessInfo) => Promise<boolean>;
   private listeners = new Set<(ownerId: string, msg: OutboundMessage) => void>();
   private waitReminderListeners = new Set<(taskId: string, deliveredAt: Date) => void>();
 
-  constructor(ctx: PluginContext, store: Store, config: AppConfig, now: Clock = () => new Date()) {
+  constructor(
+    ctx: PluginContext,
+    store: Store,
+    config: AppConfig,
+    now: Clock = () => new Date(),
+    opts: ControlServiceOptions = {},
+  ) {
     this.ctx = ctx;
     this.store = store;
     this.config = config;
     this.now = now;
+    this.isRunnerAlive = opts.isRunnerAlive ?? isRunnerProcessAlive;
+    this.terminateRunner = opts.terminateRunner ?? terminateRunnerProcess;
     this.context = new ContextStore(store.db);
     this.trace = new ExecutionTrace(store.db, now);
     this.access = new Access(store.db, now);
@@ -514,10 +530,61 @@ export class ControlService {
     return closed;
   }
 
+  /** 回收非活跃 agent:* 租约前核验关联子进程是否已退出；无法确认退出时保留租约以防并发写工作目录。 */
+  private async reapOrphanAgentLeases(onlyResource?: string): Promise<Set<string>> {
+    const kept = new Set<string>();
+    const leases = onlyResource
+      ? (() => {
+          const single = this.store.getLease(onlyResource);
+          return single ? [single] : [];
+        })()
+      : this.store.agentLeases();
+    for (const lease of leases) {
+      if (!lease.holder.startsWith('agent:')) continue;
+      const holderTaskId = lease.holder.slice('agent:'.length);
+      if (this.running.has(holderTaskId)) {
+        kept.add(lease.resource);
+        continue;
+      }
+      const proc = lease.runnerMeta ?? (lease.runnerPid ? { pid: lease.runnerPid } : undefined);
+      if (!proc) {
+        if (onlyResource) this.store.releaseLease(lease.resource, lease.token);
+        continue;
+      }
+      let alive = false;
+      try {
+        alive = this.isRunnerAlive(proc);
+      } catch (e) {
+        this.log(`检查孤儿执行器进程 ${proc.pid} 存活状态失败，保留租约 ${lease.resource}：${(e as Error).message}`);
+        kept.add(lease.resource);
+        continue;
+      }
+      if (!alive) {
+        if (onlyResource) this.store.releaseLease(lease.resource, lease.token);
+        continue;
+      }
+      this.log(`发现孤儿执行器进程 ${proc.pid} 仍在占用 ${lease.resource}，尝试终止并等待退出`);
+      let stopped = false;
+      try {
+        stopped = await this.terminateRunner(proc);
+      } catch (e) {
+        this.log(`终止孤儿执行器进程 ${proc.pid} 异常，保留租约 ${lease.resource}：${(e as Error).message}`);
+      }
+      if (stopped) {
+        if (onlyResource) this.store.releaseLease(lease.resource, lease.token);
+      } else {
+        this.log(`无法确认孤儿执行器进程 ${proc.pid} 已退出，保留工作目录租约 ${lease.resource}`);
+        kept.add(lease.resource);
+      }
+    }
+    return kept;
+  }
+
   /** 重启后补处理状态为 new 的事件。 */
   async recover(): Promise<void> {
-    // 重启后没有 agent worker 还活着：崩溃时持有的 workspace 操作权不能永久锁死目录。
-    this.store.clearAgentLeases();
+    // 重启前先核验并终止遗留的孤儿 runner 子进程；无法确认退出的租约保持锁定，防并发写同一目录。
+    const keptLeases = await this.reapOrphanAgentLeases();
+    this.store.clearAgentLeases(keptLeases);
     await this.profiles.reconcile();
     const events = this.store.pendingEvents();
     const recoverEvents = async () => {
@@ -1503,13 +1570,26 @@ export class ControlService {
         if (!runner) return { ok: false, output: '', error: `harness 执行器「${name}」未注册或未安装` };
         // 同一工作目录同时只允许一个执行者
         const resource = `workspace:${req.cwd}`;
-        const token = this.store.acquireLease(resource, holder);
+        let token = this.store.acquireLease(resource, holder);
+        if (!token) {
+          const existing = this.store.getLease(resource);
+          if (existing?.holder.startsWith('agent:') && !this.running.has(existing.holder.slice('agent:'.length))) {
+            await this.reapOrphanAgentLeases(resource);
+            token = this.store.acquireLease(resource, holder);
+          }
+        }
         if (!token) return { ok: false, output: '', error: `工作目录正被其他任务使用：${req.cwd}` };
+        const leaseToken = token;
         try {
           this.log(`[${task.id}] 运行 ${name}（${req.cwd}）`);
-          return await runner.run(req);
+          return await runner.run({
+            ...req,
+            onSpawn: (proc) => {
+              this.store.setLeaseRunner(resource, leaseToken, proc);
+            },
+          });
         } finally {
-          this.store.releaseLease(resource, token);
+          this.store.releaseLease(resource, leaseToken);
         }
       },
       availableRunners: () => this.runnerOrder(),
@@ -1537,10 +1617,18 @@ export class ControlService {
           return true;
         }
         if (kind === 'mobile_task' && (content as { mode?: string } | undefined)?.mode === 'commit_action') return false;
+        // meituan_waima 虽在请求层标 mode='preview'，但执行时会点击加购修改购物车且不走 commitPhase；
+        // 绝不能走纯只读 previewAuto 免审批通道：访客与 writeAuto=false 均须拒绝自动放行，主人默认须经人工审批。
+        const isWaimaWritePreview = kind === 'mobile_task' && (
+          (content as { scenario?: string } | undefined)?.scenario === 'meituan_waima'
+          || (task.checkpoint as { args?: { scenario?: string } } | undefined)?.args?.scenario === 'meituan_waima'
+        );
+        if (isWaimaWritePreview && (guest || this.config.approval?.writeAuto === false)) return false;
         // 只读预览：主人发起的纯只读任务请求本身即对只读执行的授权；写入另有 commitPhase 审批闸把守（永不自动批）。
         // 取号（takeTicket）会在主人账号留真实排队记录，属写入副作用，保留预览审批卡作为取号授权，不在此放行。
         // 访客驱动主人设备仍需主人点头，落入下方 approval.auto 逻辑。approval.previewAuto=false 可恢复全审批。
         if (kind === 'mobile_task' && !guest && (content as { mode?: string } | undefined)?.mode === 'preview'
+            && !isWaimaWritePreview
             && (task.checkpoint as { args?: { takeTicket?: boolean } } | undefined)?.args?.takeTicket !== true
             && this.config.approval?.previewAuto !== false) {
           const previewTrace=this.trace.lookup(`task:${task.id}`);

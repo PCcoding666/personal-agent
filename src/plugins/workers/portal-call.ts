@@ -470,6 +470,8 @@ export class PortalCallWsClient {
   private readonly modelSampleRate: number;
 
   private socket: net.Socket | tls.TLSSocket | null = null;
+  private pendingSocket: net.Socket | tls.TLSSocket | null = null;
+  private abortPendingConnect: ((reason?: string) => void) | null = null;
   private rxBuf: Buffer = Buffer.alloc(0);
   private fragOpcode: number | null = null;
   private fragChunks: Buffer[] = [];
@@ -510,6 +512,7 @@ export class PortalCallWsClient {
     if (!this.token) {
       throw new PortalCallError('missing_token', 401, 'Portal WebSocket 缺少 Bearer Token');
     }
+    this.abortPendingConnect?.('被新的连接请求替代');
     this.cleanupSocketOnly();
 
     const parsed = new URL(this.baseUrl.replace(/^ws:/i, 'http:').replace(/^wss:/i, 'https:'));
@@ -522,25 +525,54 @@ export class PortalCallWsClient {
 
     return new Promise((resolve, reject) => {
       let settled = false;
-      const fail = (err: Error) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        this.cleanupSocketOnly();
-        reject(err);
-      };
-
       const sock: net.Socket | tls.TLSSocket = isTls
         ? tls.connect({ host, port, servername: host })
         : net.connect({ host, port });
       sock.setNoDelay(true);
+      this.pendingSocket = sock;
 
-      const timer = setTimeout(() => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const detachHandshake = () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        sock.removeListener(isTls ? 'secureConnect' : 'connect', onConnect);
+        sock.removeListener('data', onHandshakeData);
+        sock.removeListener('error', onHandshakeError);
+        sock.removeListener('close', onHandshakeClose);
+        if (this.pendingSocket === sock) this.pendingSocket = null;
+        if (this.abortPendingConnect === abortAttempt) this.abortPendingConnect = null;
+      };
+
+      const fail = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        detachHandshake();
+        sock.on('error', () => {
+          /* intentional: 握手失败销毁套接字期间忽略二次网络错误 */
+        });
+        try {
+          sock.destroy();
+        } catch {
+          /* intentional: 清理未完成握手的套接字时忽略重复销毁异常 */
+        }
+        this.cleanupSocketOnly();
+        reject(err);
+      };
+
+      const abortAttempt = (reason = '连接在 WebSocket 握手前关闭') => {
+        fail(new PortalCallError('ws_closed_before_upgrade', 0, reason));
+      };
+      this.abortPendingConnect = abortAttempt;
+
+      timer = setTimeout(() => {
         fail(new PortalCallError('ws_connect_timeout', 0, `连接 Portal /pa/call/ws 超时 (${this.connectTimeoutMs}ms)`));
       }, this.connectTimeoutMs);
 
       let handshakeBuf: Buffer = Buffer.alloc(0);
       const onConnect = () => {
+        if (settled || this.pendingSocket !== sock) return;
         const req = [
           `GET ${wsPath} HTTP/1.1`,
           `Host: ${host}:${port}`,
@@ -556,6 +588,7 @@ export class PortalCallWsClient {
       };
 
       const onHandshakeData = (chunk: Buffer) => {
+        if (settled || this.pendingSocket !== sock) return;
         handshakeBuf = Buffer.concat([handshakeBuf, Buffer.from(chunk)]);
         const sep = handshakeBuf.indexOf('\r\n\r\n');
         if (sep < 0) {
@@ -584,8 +617,8 @@ export class PortalCallWsClient {
           return;
         }
 
-        clearTimeout(timer);
-        sock.removeListener('data', onHandshakeData);
+        settled = true;
+        detachHandshake();
         this.socket = sock;
         this.closed = false;
         this.rxBuf = leftover.length ? Buffer.from(leftover) : Buffer.alloc(0);
@@ -599,17 +632,22 @@ export class PortalCallWsClient {
         sock.on('close', () => this.finishClose(1006, 'socket_closed'));
         sock.on('error', () => this.finishClose(1006, 'socket_error'));
 
-        settled = true;
         resolve();
         if (this.rxBuf.length) this.parseFrames();
       };
 
+      const onHandshakeError = (err: Error) => {
+        fail(new PortalCallError('ws_connect_failed', 0, err.message));
+      };
+
+      const onHandshakeClose = () => {
+        if (!settled) fail(new PortalCallError('ws_closed_before_upgrade', 0, '连接在 WebSocket 握手前关闭'));
+      };
+
       sock.once(isTls ? 'secureConnect' : 'connect', onConnect);
       sock.on('data', onHandshakeData);
-      sock.once('error', (err) => fail(new PortalCallError('ws_connect_failed', 0, err.message)));
-      sock.once('close', () => {
-        if (!settled) fail(new PortalCallError('ws_closed_before_upgrade', 0, '连接在 WebSocket 握手前关闭'));
-      });
+      sock.once('error', onHandshakeError);
+      sock.once('close', onHandshakeClose);
     });
   }
 
@@ -680,6 +718,7 @@ export class PortalCallWsClient {
   }
 
   close(code = 1000, reason = ''): void {
+    this.abortPendingConnect?.('连接在 WebSocket 握手前被主动关闭');
     if (this.closed) {
       this.cleanupSocketOnly();
       return;
@@ -805,10 +844,21 @@ export class PortalCallWsClient {
   }
 
   private cleanupSocketOnly(): void {
+    if (this.pendingSocket) {
+      const ps = this.pendingSocket;
+      this.pendingSocket = null;
+      ps.on('error', () => {
+        /* intentional: 清理未完成握手的套接字期间忽略二次网络错误 */
+      });
+      try { ps.destroy(); } catch { /* intentional: 清理底层套接字时忽略重复销毁异常 */ }
+    }
     if (this.socket) {
       const s = this.socket;
       this.socket = null;
-      try { s.destroy(); } catch { /* ignore */ }
+      s.on('error', () => {
+        /* intentional: 清理已建立套接字期间忽略二次网络错误 */
+      });
+      try { s.destroy(); } catch { /* intentional: 清理底层套接字时忽略重复销毁异常 */ }
     }
     this.rxBuf = Buffer.alloc(0);
     this.fragOpcode = null;

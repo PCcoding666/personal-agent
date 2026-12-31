@@ -4,7 +4,7 @@ import type { StopReceipt, WorkerTools } from '../../core/plugin.ts';
 import { PRIVATE_MOBILE_FILLED, PRIVATE_MOBILE_WAIT, type MobileOptions } from '../../mobile/runtime.ts';
 import { prewarmMobileWorker } from '../../mobile/warm-worker.ts';
 import { mobileTask } from './mobile.ts';
-import { cancelComputerTask, computerTask, type ComputerWorkerOptions } from './computer.ts';
+import { cancelComputerTask, computerTask, formatComputerStepKey, type ComputerCheckpoint, type ComputerWorkerOptions } from './computer.ts';
 import { publicLookupTask, type PublicLookup } from './public-lookup.ts';
 import { cancelPhoneCall, phoneCall, type PhoneOptions } from './phone.ts';
 
@@ -93,7 +93,8 @@ function isReadOnlyStep(step: OrchestrateStep): boolean {
     typeof args.writeAction !== 'string' &&
     args.privateFormOnly !== true &&
     args.currentApp !== true &&
-    args.scenario !== 'event_registration'
+    args.scenario !== 'event_registration' &&
+    args.scenario !== 'meituan_waima'
   );
 }
 
@@ -221,12 +222,15 @@ export async function orchestrateTask(
     const step = cp.steps[idx];
     const title = stepLabel(step, idx);
     const stepId = step.id || `step_${idx + 1}`;
+    const stepKey = formatComputerStepKey(idx, stepId);
     const resuming = Boolean(cp.subCheckpoint);
     const subCp: Record<string, unknown> = cp.subCheckpoint ?? {
       args: injectPriorContext(step, cp.completed ?? []),
       traceId: cp.traceId,
+      stepKey,
       ...(task.requestId ?? cp.requestId ? { requestId: task.requestId ?? cp.requestId } : {}),
     };
+    if (typeof subCp.stepKey !== 'string') subCp.stepKey = stepKey;
     if (resuming && cp.humanVerification === false && typeof (cp as any).humanResumeAttempt === 'number') {
       subCp.humanVerification = false;
       subCp.humanResumeAttempt = (cp as any).humanResumeAttempt;
@@ -381,7 +385,14 @@ export async function cancelOrchestrateTask(
     return cancelPhoneCall(task, cp.subCheckpoint as any, deps.phone);
   }
   if (cp?.activeTool === 'computer_task' && deps.computer) {
-    return cancelComputerTask(task, cp.subCheckpoint as any, deps.computer);
+    const rawSub = cp.subCheckpoint as ComputerCheckpoint | undefined;
+    let subCp = rawSub;
+    if (!subCp?.stepKey && typeof cp.currentIndex === 'number' && Array.isArray(cp.steps)) {
+      const step = cp.steps[cp.currentIndex];
+      const stepId = step?.id || `step_${cp.currentIndex + 1}`;
+      subCp = { ...(rawSub ?? {}), stepKey: formatComputerStepKey(cp.currentIndex, stepId) };
+    }
+    return cancelComputerTask(task, subCp, deps.computer);
   }
   return undefined;
 }

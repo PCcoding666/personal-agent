@@ -10,7 +10,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { HarnessRunner, HarnessRunRequest, HarnessRunResult, Plugin } from '../../core/plugin.ts';
+import type { HarnessProcessInfo, HarnessRunner, HarnessRunRequest, HarnessRunResult, Plugin } from '../../core/plugin.ts';
 import { homeDir } from '../../context/connector.ts';
 
 export interface RunnerConfig {
@@ -133,6 +133,69 @@ export function expandGlob(pattern: string): string[] {
   });
 }
 
+/** 读取 POSIX 进程启动时间字符串，用于防 PID 复用误判或误杀无关进程。 */
+export function readProcessStart(pid: number): string | undefined {
+  if (process.platform === 'win32' || !Number.isInteger(pid) || pid <= 0) return undefined;
+  const r = spawnSync('ps', ['-p', String(pid), '-o', 'lstart='], { encoding: 'utf8', timeout: 2000 });
+  if (r.status !== 0) return undefined;
+  const out = r.stdout.trim();
+  return out || undefined;
+}
+
+/** 校验记录的 harness 子进程是否仍然存活（带 lstart 时同时校验未发生 PID 复用）。 */
+export function isRunnerProcessAlive(proc: HarnessProcessInfo): boolean {
+  if (!Number.isInteger(proc.pid) || proc.pid <= 0) return false;
+  try {
+    process.kill(proc.pid, 0);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ESRCH') return false;
+  }
+  if (proc.lstart) {
+    const current = readProcessStart(proc.pid);
+    if (!current || current !== proc.lstart) return false;
+  }
+  return true;
+}
+
+function signalRunner(proc: HarnessProcessInfo, signal: NodeJS.Signals): void {
+  if (process.platform !== 'win32' && proc.pgid && proc.pgid > 0) {
+    try {
+      process.kill(-proc.pgid, signal);
+      return;
+    } catch {
+      /* intentional: 进程组可能已退出或权限受限，回退到单进程发信号 */
+    }
+  }
+  try {
+    process.kill(proc.pid, signal);
+  } catch {
+    /* intentional: 目标进程可能已在检查间隙退出，后续存活校验会确认结果 */
+  }
+}
+
+async function waitRunnerExit(proc: HarnessProcessInfo, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  while (isRunnerProcessAlive(proc)) {
+    if (Date.now() >= deadline) return false;
+    await new Promise<void>((resolve) => setTimeout(resolve, 25));
+  }
+  return true;
+}
+
+/** 尝试终止崩溃遗留的 harness 子进程（先 TERM 再升级 KILL），返回是否已确认退出。 */
+export async function terminateRunnerProcess(
+  proc: HarnessProcessInfo,
+  opts: { graceMs?: number; killWaitMs?: number } = {},
+): Promise<boolean> {
+  if (!isRunnerProcessAlive(proc)) return true;
+  signalRunner(proc, 'SIGTERM');
+  if (await waitRunnerExit(proc, opts.graceMs ?? 500)) return true;
+  // 升级 SIGKILL 前二次校验启动时间，避免竞态发生 PID 复用误杀。
+  if (!isRunnerProcessAlive(proc)) return true;
+  signalRunner(proc, 'SIGKILL');
+  return waitRunnerExit(proc, opts.killWaitMs ?? 500);
+}
+
 export class CliRunner implements HarnessRunner {
   name: string;
   private cfg: RunnerConfig;
@@ -153,20 +216,44 @@ export class CliRunner implements HarnessRunner {
     const fill = (a: string) => a.replace('{prompt}', req.prompt).replace('{cwd}', req.cwd).replace('{session}', req.resumeSessionId ?? '');
     const args = [...this.cfg.args.map(fill), ...(req.resumeSessionId && this.cfg.resumeArgs ? this.cfg.resumeArgs.map(fill) : [])];
     return new Promise((resolve) => {
+      const detached = process.platform !== 'win32';
       let child;
       try {
         // 工作目录不存在时 spawn 会报一条误导性的 "spawn <bin> ENOENT"；任务的目录由审批卡写明，这里直接建好
         mkdirSync(req.cwd, { recursive: true });
-        child = spawn(this.bin, args, { cwd: req.cwd, env: { ...process.env, ...this.cfg.env, PATH: `${process.env.PATH ?? ''}:/opt/homebrew/bin:/usr/local/bin:${join(HOME, '.npm-global', 'bin')}` }, stdio: ['ignore', 'pipe', 'pipe'] });
+        child = spawn(this.bin, args, {
+          cwd: req.cwd,
+          detached,
+          env: { ...process.env, ...this.cfg.env, PATH: `${process.env.PATH ?? ''}:/opt/homebrew/bin:/usr/local/bin:${join(HOME, '.npm-global', 'bin')}` },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
       } catch (e) {
         return resolve({ ok: false, output: '', error: (e as Error).message });
+      }
+      if (child.pid && req.onSpawn) {
+        const lstart = readProcessStart(child.pid);
+        try {
+          req.onSpawn({ pid: child.pid, pgid: detached ? child.pid : undefined, lstart, bin: this.bin });
+        } catch {
+          /* intentional: 进程信息登记失败不应阻断已拉起的子进程等待与结果回收 */
+        }
       }
       let out = '';
       let err = '';
       const cap = (s: string, add: string) => (s.length > 200_000 ? s : s + add);
       child.stdout.on('data', (d) => (out = cap(out, d.toString())));
       child.stderr.on('data', (d) => (err = cap(err, d.toString())));
-      const timer = setTimeout(() => child.kill('SIGTERM'), req.timeoutMs ?? this.cfg.timeoutMs ?? 15 * 60_000);
+      const timer = setTimeout(() => {
+        if (child.pid && detached) {
+          try {
+            process.kill(-child.pid, 'SIGTERM');
+            return;
+          } catch {
+            /* intentional: 进程组已退出或不可达时回退单进程终止 */
+          }
+        }
+        child.kill('SIGTERM');
+      }, req.timeoutMs ?? this.cfg.timeoutMs ?? 15 * 60_000);
       child.on('error', (e) => {
         clearTimeout(timer);
         const hint = (e as NodeJS.ErrnoException).code === 'ENOENT' ? (existsSync(this.bin) ? `（命令 ${this.bin} 存在，请检查工作目录 ${req.cwd}）` : `（命令 ${this.bin} 不存在）`) : '';
