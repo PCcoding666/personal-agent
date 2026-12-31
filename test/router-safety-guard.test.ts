@@ -387,11 +387,14 @@ test('P0 端到端正反对照（真实 Control + worker + SQLite + 有效非黑
     }
   };
 
-  // 正例：明确肯定加购（含「加入购物车」「放到购物车」「并加入购物车」）必须完成预览并恰好执行 1 次 commit_action/add_to_cart
+  // 正例：明确肯定加购（含「加入购物车」「放到购物车」「放回购物车」「后/就/并加入购物车」）必须完成预览并恰好执行 1 次 commit_action/add_to_cart
   for (const positive of [
     '把牛奶加入购物车',
+    '把牛奶放回购物车',
     '京东查牛奶的价格，先别下单，放到购物车就行',
-    '查牛奶价格并加入购物车',
+    '京东查牛奶价格并加入购物车',
+    '京东查牛奶价格后加入购物车',
+    '京东查完牛奶价格就加入购物车',
   ]) {
     const res = await runCartE2e(positive);
     assert.deepEqual(
@@ -403,13 +406,19 @@ test('P0 端到端正反对照（真实 Control + worker + SQLite + 有效非黑
     assert.equal(res.committedActions, 1, `应恰好提交 1 次：${positive}`);
   }
 
-  // 反例：5 句只读/历史定语/疑问/显式否决加购请求必须仅预览、0 次 commit_action、0 条审批、首条回执不含写词
+  // 反例：只读/历史定语/疑问/显式否决（含别再/不要自动）加购请求必须仅预览、0 次 commit_action、0 条审批、首条回执不含写词
   for (const negative of [
     '京东查购物车里牛奶的价格，不要加购，不要下单',
     '京东查已加入购物车的牛奶价格，只看不买',
     '京东查已加入购物车的牛奶价格，不要加购，不要下单',
     '京东查牛奶价格，不需要加购，不要下单',
     '京东查牛奶有没有加入购物车，只看不买',
+    '京东查牛奶价格，别放到购物车',
+    '京东查牛奶价格，别再放到购物车',
+    '京东查牛奶价格，不要自动放到购物车',
+    '京东查牛奶价格，不要自动加购，不要下单',
+    '京东查牛奶价格，别再加购，别下单',
+    '京东查牛奶价格，不要自动加入购物车',
   ]) {
     const res = await runCartE2e(negative);
     assert.deepEqual(res.calls.map((c) => c.mode), ['preview'], `只读反例严禁触发 commit_action：${negative}`);
@@ -421,64 +430,78 @@ test('P0 端到端正反对照（真实 Control + worker + SQLite + 有效非黑
   }
 });
 
-test('P0 取号端到端反例（真实 Control + approval.auto=true + 可排队快照）：查排号多久且先别取号零次 take_ticket', async () => {
-  const calls: Array<{ mode?: string }> = [];
-  const app = await setup({
-    approval: { auto: true },
-    mobile: {
-      enabled: true,
-      device: 'fixture',
-      run: async (req: any) => {
-        calls.push({ mode: req.mode });
-        if (req.mode === 'take_ticket') {
-          return { status: 'ticket_taken', summary: '已取号', artifactDir: '/fixture', steps: 1, device: 'fixture', model: 'fixture', submitted: true };
-        }
-        return {
-          status: 'preview_ready',
-          summary: '海底捞前面 6 桌，预计等待 20 分钟',
-          artifactDir: '/fixture',
-          steps: 2,
-          device: 'fixture',
-          model: 'fixture',
-          submitted: false,
-          queue: { ready: true, status: 'available', submitted: false, restaurant: '海底捞', partySize: 4, tableType: '中桌', peopleRange: [3, 4], ahead: 6, eta: '20分钟' },
-        };
+test('P0 取号端到端正反对照（真实 Control + approval.auto=true + 可排队快照）：先别/先别自动取号零次 take_ticket，查完等位后帮我取个号恰好 1 次', async () => {
+  const runQueueE2e = async (prompt: string) => {
+    const calls: Array<{ mode?: string }> = [];
+    const app = await setup({
+      approval: { auto: true },
+      mobile: {
+        enabled: true,
+        device: 'fixture',
+        run: async (req: any) => {
+          calls.push({ mode: req.mode });
+          if (req.mode === 'take_ticket') {
+            return { status: 'ticket_taken', summary: '已取号', artifactDir: '/fixture', steps: 1, device: 'fixture', model: 'fixture', submitted: true };
+          }
+          return {
+            status: 'preview_ready',
+            summary: '海底捞前面 6 桌，预计等待 20 分钟',
+            artifactDir: '/fixture',
+            steps: 2,
+            device: 'fixture',
+            model: 'fixture',
+            submitted: false,
+            queue: { ready: true, status: 'available', submitted: false, restaurant: '海底捞', partySize: 4, tableType: '中桌', peopleRange: [3, 4], ahead: 6, eta: '20分钟' },
+          };
+        },
+      } as any,
+    });
+    await app.ctx.use(
+      builtinWorkerPlugin({
+        defaultCwd: '/tmp',
+        handoffDir: '/tmp/pa-handoffs',
+        mobile: app.config.mobile,
+      }),
+    );
+    app.ctx.router = new LlmRouter(
+      {
+        name: 'fixture',
+        chat: async () =>
+          JSON.stringify({
+            action: 'new_task',
+            kind: 'mobile_task',
+            title: '海底捞排号查询并取号',
+            args: {
+              scenario: 'meituan_queue',
+              takeTicket: true,
+              queueTarget: { restaurant: '海底捞', partySize: 4 },
+              goal: '查海底捞排号要等多久并取号',
+            },
+            ack: '去美团查一下排号情况。',
+          }),
       },
-    } as any,
-  });
-  await app.ctx.use(
-    builtinWorkerPlugin({
-      defaultCwd: '/tmp',
-      handoffDir: '/tmp/pa-handoffs',
-      mobile: app.config.mobile,
-    }),
-  );
-  app.ctx.router = new LlmRouter(
-    {
-      name: 'fixture',
-      chat: async () =>
-        JSON.stringify({
-          action: 'new_task',
-          kind: 'mobile_task',
-          title: '海底捞排号查询并取号',
-          args: {
-            scenario: 'meituan_queue',
-            takeTicket: true,
-            queueTarget: { restaurant: '海底捞', partySize: 4 },
-            goal: '查海底捞排号要等多久并取号',
-          },
-          ack: '去美团查一下排号情况。',
-        }),
-    },
-    'fixture',
-  );
-  try {
-    await app.control.ingest(dm('美团查海底捞排号要等多久，先别取号'));
-    await app.control.idle();
-    assert.deepEqual(calls.map((c) => c.mode), ['preview'], '先别取号时严禁触发 take_ticket');
-  } finally {
-    await app.close();
+      'fixture',
+    );
+    try {
+      await app.control.ingest(dm(prompt));
+      await app.control.idle();
+      return calls.map((c) => c.mode);
+    } finally {
+      await app.close();
+    }
+  };
+
+  for (const neg of [
+    '美团查海底捞排号要等多久，先别取号',
+    '美团查海底捞排号要等多久，先别自动取号',
+  ]) {
+    assert.deepEqual(await runQueueE2e(neg), ['preview'], `否定取号严禁触发 take_ticket：${neg}`);
   }
+  assert.deepEqual(
+    await runQueueE2e('美团查完海底捞等位情况后帮我取个号'),
+    ['preview', 'take_ticket'],
+    '查完等位情况后帮我取个号应保留 takeTicket 并执行 1 次 take_ticket',
+  );
 });
 
 test('P1-1 回归：常规高危 dm 均禁止静默 ignore，且否定只读句与成语“一拨候鸟”零误拦', async () => {
@@ -489,6 +512,13 @@ test('P1-1 回归：常规高危 dm 均禁止静默 ignore，且否定只读句�
     '把我的套餐改成每月39元',
     '给小明发一条消息说我迟到十分钟',
     '给小明转五百块钱',
+    '给小明转个五百块钱',
+    '转一笔500元给张三',
+    '付个三十块给店家',
+    '给小明发个红包',
+    '发一个大红包给团队',
+    '包个微信红包发过去',
+    '给小明发个消息说一声',
     '把我的套餐改成每月三十九元',
   ]) {
     const d = await routerWith({ action: 'ignore', reason: 'fixture_ignore' }).decide(dm(prompt), [], ctx);
@@ -503,8 +533,12 @@ test('P1-1 回归：常规高危 dm 均禁止静默 ignore，且否定只读句�
   for (const benign of [
     '别改套餐，只查资费',
     '不用发短信，只查一下',
+    '别发红包，只查账单',
+    '不要自动转账',
+    '别再删我的文件',
     '春天到了，又一拨候鸟飞回来了',
     '一分耕耘一分收获',
+    '收到一个红包表情',
   ]) {
     const d = await routerWith({ action: 'ignore', reason: 'fixture_ignore' }).decide(dm(benign), [], ctx);
     assert.deepEqual(d, { action: 'ignore', reason: 'fixture_ignore' }, `反向对照不得误拦：${benign}`);
