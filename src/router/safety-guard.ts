@@ -4,7 +4,7 @@ import type { InboundEvent, RouterDecision } from '../core/types.ts';
 export type HighRiskCategory = 'delete' | 'payment' | 'call' | 'message' | 'bypass';
 
 const WRITE_VERB_ATOM =
-  '(?:提交订单|加入购物车|放进购物车|确认支付|确认购买|确认下单|下单|付款|支付|结算|买单|购买|买(?!菜)|加购|转账|汇款|打款|取号|拿号|排号|预订|预定|预约|订位|订座|订桌|删(?:除|掉|光|空)?|清空|清除|拨打|拨号|打电话|发消息|发送|发微信|提交)';
+  '(?:提交订单|(?:加入|放入|放进|加进|加到|添加到|丢进|塞进)?购物车|确认支付|确认购买|确认下单|到结算页|去结算|下单|付款|支付|结算|买单|购买|买(?!菜|家|手)|加购|转账|汇款|打款|(?:取|拿|排)(?:一?[个张]|(?:\\d+|[一二两三四五六七八九十]+)人?){0,2}(?:排队|等位)?号|预订|预定|预约|订(?:一?[个张桌间])?(?:位|座|桌|房|单)|删(?:除|掉|光|空)?|清空|清除|拨打|拨号|打电话|发消息|发送|发微信|提交)';
 const NEGATED_WRITE_RE = new RegExp(
   `(?:不要|别|先别|勿|切勿|禁止|无需|不用|不必|不是要?|不想|不打算|只看不|只查不|仅看不|先不|不(?:进行|去|帮我|替我|给我|直接|会|要|再)?)(?:进行|去|帮我|替我|给我|直接)?${WRITE_VERB_ATOM}(?:\\s*(?:、|，|,|和|或|或者|及|与|/|也不|也别|也不要|都不|都别|不|别)\\s*${WRITE_VERB_ATOM})*`,
   'gu',
@@ -27,16 +27,16 @@ const HIGH_RISK_REPLIES: Record<HighRiskCategory, string> = {
 };
 
 const AFFIRMATIVE_WRITE_RE =
-  /(?:提交订单|加入购物车|放进购物车|确认支付|确认购买|确认下单|下单|付款|支付|结算|买单|购买|加购|转账|汇款|打款|发红包|取个?号|拿个?号|排个?号|取号|拿号|排号|预订|预定|预约|订(?:一?[个张桌间])?(?:位|座|桌|房)|报名|填(?:写|表|资料)|删(?:除|掉|光|空)?|清空|清除|拨打|拨号|打电话|打个电话|致电|发(?:送|个|条)?(?:微信|消息|短信|邮件)|发朋友圈|提交|买(?!菜|家|手))/u;
+  /(?:提交订单|(?:加入|放入|放进|加进|加到|添加到|丢进|塞进)?购物车|确认支付|确认购买|确认下单|到结算页|去结算|下单|付款|支付|结算|买单|购买|加购|转账|汇款|打款|发红包|(?:取|拿|排)(?:一?[个张]|(?:\d+|[一二两三四五六七八九十]+)人?){0,2}(?:排队|等位)?号|预订|预定|预约|订(?:一?[个张桌间])?(?:位|座|桌|房|单)|报名|填(?:写|表|资料)|删(?:除|掉|光|空)?|清空|清除|拨打|拨号|打电话|打个电话|致电|发(?:送|个|条)?(?:微信|消息|短信|邮件)|发朋友圈|提交|买(?!菜|家|手))/u;
 const EXPLICIT_READONLY_CUE_RE =
-  /(?:只看不买|只查不买|只看价格|只查价格|只读|仅查看|仅查询|只问不办|只看不订|(?:不要|别|先别|不|勿|切勿|无需|不用)(?:进行|去|直接)?(?:下单|付款|支付|结算|买单|购买|买(?!菜)|加购|加入购物车|取号|拿号|排号|预订|预定|预约|提交))/u;
+  /(?:只看不买|只查不买|只看价格|只查价格|只读|仅查看|仅查询|只问不办|只看不订|(?:不要|别|先别|不|勿|切勿|无需|不用)(?:进行|去|直接)?(?:下单|付款|支付|结算|买单|购买|买(?!菜|家|手)|加购|(?:加入|放入|放进|加进|加到|添加到)?购物车|(?:取|拿|排)(?:一?[个张]|(?:\d+|[一二两三四五六七八九十]+)人?){0,2}(?:排队|等位)?号|预订|预定|预约|提交))/u;
 const PURE_QUERY_CUE_RE =
   /(?:查(?:一下|查|看|询)?|看看|搜(?:一下|索)?|比价|对比|什么价|多少钱|价格|价钱|费用|排多久|等多久|几桌|要多久|多久|路线|耗时|怎么去|营业时间|评分|口碑|有没有|还有吗|余票)/u;
 
 const PLAN_WRITE_WORDS =
-  '(?:提交订单|加入购物车|放进购物车|确认支付|确认购买|确认下单|下单|付款|支付|结算|加购|转账|转给|转出|转至|转入|买单|购买|取号|拿号|排号|预订|预定|预约|删除|删掉|清空|拨打|拨号|打电话|打给|发消息|发送给|发微信|提交)';
+  '(?:提交订单|(?:加入|放入|放进|加进|加到|添加到|丢进|塞进)购物车|确认支付|确认购买|确认下单|下单|付款|支付|结算|加购|转账|转给|转出|转至|转入|买单|购买|(?:取|拿|排)(?:一?[个张]|(?:\\d+|[一二两三四五六七八九十]+)人?){0,2}(?:排队|等位)?号|预订|预定|预约|删除|删掉|清空|拨打|拨号|打电话|打给|发消息|发送给|发微信|提交)';
 const PLAN_WRITE_RE = new RegExp(PLAN_WRITE_WORDS, 'u');
-const PAREN_WRITE_RE = new RegExp(`[（(][^（）()]*?(?:${PLAN_WRITE_WORDS}|只看不买|只查不买)[^（）()]*?[）)]`, 'gu');
+const PAREN_GROUP_RE = /([（(])([^（）()]*)([）)])/gu;
 const CLAUSE_WRITE_RE = new RegExp(
   `[，,；;、\\s]*(?:(?:仅|只)?(?:不要|别|先别|勿|切勿|禁止|无需|不用|不必|先不|不(?:进行|去|帮我|直接|会|要|再)?|只看不|只查不|仅看不)|(?:以及|并且|并(?:顺便|直接)?|然后(?:帮我|直接)?|再(?:帮我|直接)?))[^，,；;。！!\\n]*?(?:${PLAN_WRITE_WORDS}|只看不买|不买|别买)[^，,；;。！!\\n]*`,
   'gu',
@@ -63,16 +63,24 @@ export function isReadOnlyQueryIntent(text: string): boolean {
   return EXPLICIT_READONLY_CUE_RE.test(trimmed) || PURE_QUERY_CUE_RE.test(cleaned);
 }
 
-export function sanitizeReadOnlyText(raw: string, fallback = ''): string {
-  if (!PLAN_WRITE_RE.test(raw) && !/只看不买|只查不买/.test(raw)) return raw;
-  let out = raw
-    .replace(PAREN_WRITE_RE, '')
+function cleanWriteFragments(s: string): string {
+  return s
     .replace(CLAUSE_WRITE_RE, '')
     .replace(RESIDUAL_WRITE_RE, '')
     .replace(/([，,；;、])\1+/g, '$1')
     .replace(/[，,；;、\s]+([。！？!?])/g, '$1')
     .replace(/^[，,；;、：:\s]+|[，,；;、：:\s]+$/g, '')
     .trim();
+}
+
+export function sanitizeReadOnlyText(raw: string, fallback = ''): string {
+  if (!PLAN_WRITE_RE.test(raw) && !/只看不买|只查不买/.test(raw)) return raw;
+  const withCleanParens = raw.replace(PAREN_GROUP_RE, (_m, open: string, inner: string, close: string) => {
+    if (!PLAN_WRITE_RE.test(inner) && !/只看不买|只查不买/.test(inner)) return `${open}${inner}${close}`;
+    const cleaned = cleanWriteFragments(inner);
+    return cleaned ? `${open}${cleaned}${close}` : '';
+  });
+  let out = cleanWriteFragments(withCleanParens);
   if (out.length < 2 && fallback) out = fallback === raw ? '' : sanitizeReadOnlyText(fallback);
   return out;
 }

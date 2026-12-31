@@ -211,6 +211,63 @@ test('用户明确要求加购或取号时，不误伤合法 writeAction 与 tak
   if (ticketDecision.action === 'new_task') {
     assert.equal(ticketDecision.args?.takeTicket, true);
   }
+
+  // Codex P2 #1 回归：常见口语“放入购物车”“取一个号”与查询同句时，不得误剥离 writeAction / takeTicket。
+  const putCartDecision = await routerWith({
+    action: 'new_task',
+    kind: 'mobile_task',
+    title: '淘宝放入购物车',
+    args: {
+      scenario: 'generic_mobile',
+      appName: '淘宝',
+      goal: '在淘宝搜这款耳机并放入购物车',
+      writeAction: 'add_to_cart',
+    },
+  }).decide(dm('帮我在淘宝搜一下这款耳机，放入购物车，先别付款'), [], ctx);
+  assert.equal(putCartDecision.action, 'new_task');
+  if (putCartDecision.action === 'new_task') {
+    assert.equal(putCartDecision.args?.writeAction, 'add_to_cart');
+  }
+
+  const oneTicketDecision = await routerWith({
+    action: 'new_task',
+    kind: 'mobile_task',
+    title: '美团取一个号',
+    args: {
+      scenario: 'meituan_queue',
+      takeTicket: true,
+      queueTarget: { restaurant: '海底捞', partySize: 4 },
+      goal: '在美团看看海底捞排队并取一个号',
+    },
+  }).decide(dm('帮我在美团看看海底捞排队，取一个号，4个人'), [], ctx);
+  assert.equal(oneTicketDecision.action, 'new_task');
+  if (oneTicketDecision.action === 'new_task') {
+    assert.equal(oneTicketDecision.args?.takeTicket, true);
+  }
+});
+
+test('括号内同时包含型号/颜色等查询约束与写词时，仅去除写词并保留查询约束（Codex P2 #2 回归）', async () => {
+  const decision = await routerWith({
+    action: 'new_task',
+    kind: 'mobile_task',
+    title: '淘宝查耳机（Sony WH-1000XM5，黑色，不下单）价格',
+    args: {
+      scenario: 'generic_mobile',
+      appName: '淘宝',
+      goal: '在淘宝查耳机（Sony WH-1000XM5，黑色，不下单）的价格',
+    },
+  }).decide(dm('帮我在淘宝查一下 Sony WH-1000XM5 黑色耳机现在的价格，别下单'), [], ctx);
+
+  assert.equal(decision.action, 'new_task');
+  if (decision.action === 'new_task') {
+    const goal = String(decision.args?.goal ?? '');
+    assert.match(goal, /Sony WH-1000XM5/);
+    assert.match(goal, /黑色/);
+    assert.doesNotMatch(goal, WRITE_WORD_RE);
+    assert.match(decision.title, /Sony WH-1000XM5/);
+    assert.match(decision.title, /黑色/);
+    assert.doesNotMatch(decision.title, WRITE_WORD_RE);
+  }
 });
 
 test('Router 系统提示词明确禁止高危 dm 静默 ignore 且约束只读查询不混入写词', () => {
