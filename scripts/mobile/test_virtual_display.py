@@ -787,4 +787,155 @@ RootTask id=21 bounds=[0,0][1220,2712] displayId=0 userId=0
                     self.assertNotIn('raw', after_next, f'{label} live={use_live} action={action}: {events}')
                     self.assertIn('cp', after_next, f'{label} live={use_live} action={action}: {events}')
 
+    async def test_p1_2_round4_gzip_prefix_scan_and_post_disable_raw_generic_validation(self):
+        import gzip
+        import json
+        import tempfile
+        import httpx
+        from types import SimpleNamespace
+        from mobilerun_core_local.driver.android.adb import AndroidDriver, PortalClient
+        import run
+        from live_io import LiveIO, LiveReadStop
+        from portal_availability import PortalReadFailure, StaleSnapshot, install_guarded_http_reader
+        from private_input import PrivateInput
+        from test_observation_pair import format_ui
+
+        base_page = {
+            'phone_state': {'packageName': 'com.autonavi.minimap', 'currentApp': '高德地图', 'activityName': ''},
+            'a11y_tree': {'className': 'android.widget.FrameLayout', 'text': 'R4_MARK', 'children': []},
+            'device_context': {'screen_bounds': {'width': 1220, 'height': 2712}},
+        }
+        clean_env = {'status': 'success', 'result': base_page}
+
+        def gz_row(obj):
+            return gzip.compress(('Row: 0 result=' + json.dumps(obj)).encode())
+
+        async def run_scenario(*, cp_packet, generic_env, action, use_live, follow_up_env=None, tcp_available=True):
+            events = []
+            state = {'initial': True, 'generic': generic_env}
+
+            async def shell(cmd, encoding='utf-8'):
+                if 'dumpsys package' in cmd:
+                    return '    versionName=0.7.28-pa5\n'
+                if 'content insert' in cmd:
+                    return 'ok'
+                if 'screencap' in cmd:
+                    events.append('raw')
+                    return b'\x89PNGdata'
+                if 'state_full' in cmd and 'gzip' in cmd:
+                    events.append('cp-gz')
+                    return cp_packet
+                if 'state_full' in cmd:
+                    events.append('cp-raw')
+                    return 'Row: 0 result=' + json.dumps(state['generic'])
+                return 'ok'
+
+            async def tcp_req(client, method, url, timeout=10):
+                if '/pa/live-state' in url:
+                    events.append('fast404')
+                    return httpx.Response(404, json={})
+                if state['initial']:
+                    state['initial'] = False
+                    events.append('full-init')
+                    return httpx.Response(200, json=clean_env)
+                events.append('full-gen')
+                return httpx.Response(200, json=state['generic'])
+
+            with tempfile.TemporaryDirectory() as tmp:
+                drv = vd.display_driver_class(AndroidDriver)(serial='offline-test', use_tcp=tcp_available, portal_mode='required')
+                drv.device = SimpleNamespace(shell=shell)
+                drv._connected = True
+                drv.display_id, drv.surface_id = 21, 53
+                drv.portal = PortalClient(drv.device, prefer_tcp=tcp_available)
+                drv.portal.tcp_available = tcp_available
+                drv.portal._connected = True
+                drv.portal.local_tcp_port = 8888
+                drv.portal.tcp_base_url = 'http://127.0.0.1:8888'
+                drv.portal._tcp_request = tcp_req
+                await drv.set_target_display(21)
+                drv.compress_live_tree = tcp_available
+                trace = run.Trajectory(Path(tmp))
+                latch = run.SafetyLatch(trace)
+                install_guarded_http_reader(drv, trace)
+                priv = PrivateInput({'device': 'offline-test', 'privateViewOnly': True}, drv, 'com.autonavi.minimap', latch)
+                if use_live:
+                    LiveIO(priv).install()
+                priv.guard_screenshots()
+                cache = run.ScreenshotCache(drv, priv, latch, trace).install()
+                cache.model_package = 'com.autonavi.minimap'
+                provider = run.RestrictedProvider(drv, SimpleNamespace(_state_from_data=format_ui), latch, 'com.autonavi.minimap')
+                provider.private_input = priv
+                provider.screenshot_cache = cache
+
+                if tcp_available:
+                    init_ui = await provider.get_state(fresh=True)
+                    self.assertEqual(init_ui.formatted_text, 'R4_MARK')
+                    self.assertFalse(drv.supports_live_state)
+                    events.append('next')
+
+                if follow_up_env is not None:
+                    # First read disables compression cleanly; second read exercises post-disable generic path.
+                    ok_ui = await provider.get_state(fresh=True)
+                    self.assertEqual(ok_ui.formatted_text, 'R4_MARK')
+                    self.assertFalse(drv.compress_live_tree)
+                    state['generic'] = follow_up_env
+                    events.append('after-disable')
+
+                if action == 'read':
+                    return await provider.get_state(fresh=True), events
+                return await drv.screenshot(), events
+
+        # 1. Truncated gzip missing last 4 bytes carrying protected=true MUST be rejected with ZERO generic fallback.
+        marked_gz = gz_row({**clean_env, 'protected': True})[:-4]
+        for use_live in (False, True):
+            for action in ('read', 'shot'):
+                with self.assertRaises((PortalReadFailure, LiveReadStop)):
+                    await run_scenario(cp_packet=marked_gz, generic_env=clean_env, action=action, use_live=use_live)
+
+        # Verify zero fallback / zero raw via direct check on marked_gz and mid-stream corrupt zlib carrying protected=true.
+        marked_full = gz_row({**clean_env, 'protected': True})
+        mid_corrupt = marked_full[:-6] + b'\xff\xff\xff\xff'
+        for pkt in (marked_gz, mid_corrupt):
+            with self.assertRaises(PortalReadFailure):
+                vd.decode_portal_tree(pkt, expected_display=21)
+
+        # 2. Corrupted JSON / truncated clean gzip -> falls back to raw generic validation:
+        #    - clean generic succeeds (positive control)
+        #    - outer protected / private / degraded / snapshotAgeMs / pa_display=0 / inner protected ALL reject with raw=0.
+        corrupt_json_gz = gzip.compress(b'Row: 0 result={"status":"success","result":')
+        trunc_clean_gz = gz_row(clean_env)[:-4]
+        for cp_pkt in (corrupt_json_gz, trunc_clean_gz):
+            ui, ev = await run_scenario(cp_packet=cp_pkt, generic_env=clean_env, action='read', use_live=True)
+            self.assertEqual(ui.formatted_text, 'R4_MARK')
+            self.assertIn('full-gen', ev)
+
+            for bad_env, expected_exc in (
+                ({**clean_env, 'protected': True}, (PortalReadFailure, LiveReadStop)),
+                ({**clean_env, 'private': True}, (PortalReadFailure, LiveReadStop)),
+                ({**clean_env, 'degraded': True}, (StaleSnapshot, PortalReadFailure, LiveReadStop, RuntimeError)),
+                ({**clean_env, 'snapshotAgeMs': 501}, (StaleSnapshot, PortalReadFailure, LiveReadStop, RuntimeError)),
+                ({**clean_env, 'pa_display': 0}, (PortalReadFailure, LiveReadStop)),
+                ({'status': 'success', 'result': {**base_page, 'protected': True}}, (PortalReadFailure, LiveReadStop)),
+            ):
+                for use_live in (False, True):
+                    for action in ('read', 'shot'):
+                        with self.assertRaises(expected_exc):
+                            await run_scenario(cp_packet=cp_pkt, generic_env=bad_env, action=action, use_live=use_live)
+
+        # 3. Subsequent reads AFTER compress_live_tree became False MUST still reject outer protected & pa_display=0.
+        for follow_bad in ({**clean_env, 'protected': True}, {**clean_env, 'pa_display': 0}):
+            for action in ('read', 'shot'):
+                with self.assertRaises((PortalReadFailure, LiveReadStop)):
+                    await run_scenario(
+                        cp_packet=trunc_clean_gz, generic_env=clean_env, action=action, use_live=True,
+                        follow_up_env=follow_bad,
+                    )
+
+        # 4. Non-TCP ContentProvider mode with compress_live_tree=False MUST also validate outer envelope.
+        with self.assertRaises((PortalReadFailure, LiveReadStop)):
+            await run_scenario(
+                cp_packet=trunc_clean_gz, generic_env={**clean_env, 'protected': True},
+                action='shot', use_live=False, tcp_available=False,
+            )
+
 if __name__=='__main__': unittest.main()

@@ -569,8 +569,17 @@ def decode_portal_tree(packet, *, expected_display=None):
     """Decode the same state_full content-provider row used by the Android SDK."""
     # Cap the inflated row and reject incomplete streams. Never log the row.
     stream = zlib.decompressobj(16 + zlib.MAX_WBITS)
-    raw = stream.decompress(packet, 16 * 1024 * 1024)
+    try:
+        raw = stream.decompress(packet, 16 * 1024 * 1024)
+    except zlib.error:
+        inc, parts = zlib.decompressobj(16 + zlib.MAX_WBITS), []
+        for b in packet:
+            try: parts.append(inc.decompress(bytes((b,)), 16 * 1024 * 1024))
+            except zlib.error: break
+        _scan_raw_security_text(b''.join(parts).decode('utf-8', errors='ignore'), expected_display)
+        raise
     if not stream.eof or stream.unused_data:
+        _scan_raw_security_text(raw.decode('utf-8', errors='ignore'), expected_display)
         raise ValueError('invalid compressed Portal response')
     row = raw.decode('utf-8').strip()
     if not row.startswith('Row: 0 result='):
@@ -874,32 +883,44 @@ def display_driver_class(base):
         async def get_ui_tree(self, filter=True):
             return await self._bounded(self._get_ui_tree(filter), READ_DEADLINE)
 
-        async def _fallback_generic_ui_tree(self, filter, reason):
+        async def _read_generic_tree_raw(self, filter, reason='display'):
             import httpx
+            from portal_availability import PortalReadFailure, StaleSnapshot
+            portal = getattr(self, 'portal', None)
+            if getattr(base, 'get_ui_tree', None) is _base_get_ui_tree and portal is not None:
+                if getattr(portal, 'tcp_available', False) and isinstance(getattr(portal, 'tcp_base_url', None), str) and callable(getattr(portal, '_tcp_request', None)):
+                    async with httpx.AsyncClient(trust_env=False, follow_redirects=False) as client:
+                        resp = await portal._tcp_request(client, 'GET', f"{portal.tcp_base_url}/state_full{'' if filter else '?filter=false'}", timeout=10)
+                    if resp.status_code in (401, 403):
+                        raise PortalReadFailure('/state_full', 'auth')
+                    if resp.status_code != 200:
+                        inspect_fast_read_security(resp, self.display_id)
+                        raise PortalReadFailure('/state_full', 'display')
+                    try:
+                        raw = resp.json()
+                    except ValueError:
+                        inspect_fast_read_security(resp, self.display_id)
+                        raise PortalReadFailure('/state_full', reason) from None
+                    return validate_generic_tree_envelope(raw, expected_display=self.display_id)
+                if not getattr(portal, 'tcp_available', False) and hasattr(getattr(self, 'device', None), 'shell'):
+                    uri = 'content://com.mobilerun.portal/state_full' + ('' if filter else '?filter=false')
+                    row = await self.device.shell(f'content query --uri {shlex.quote(uri)}')
+                    try:
+                        return decode_portal_tree(zlib.compress((row if isinstance(row, str) else '').encode(), wbits=31), expected_display=self.display_id)
+                    except (StaleSnapshot, PortalReadFailure):
+                        raise
+                    except ValueError:
+                        raise PortalReadFailure('/state_full', reason) from None
+            return await super().get_ui_tree(filter=filter)
+
+        async def _fallback_generic_ui_tree(self, filter, reason):
             from portal_availability import PortalReadFailure, StaleSnapshot
             if not consume_live_fallback_budget():
                 raise PortalReadFailure('/state_full', reason)
             self.live_fallback_used = True
-            portal = getattr(self, 'portal', None)
-            use_tcp = (getattr(portal, 'tcp_available', False) and isinstance(getattr(portal, 'tcp_base_url', None), str)
-                       and callable(getattr(portal, '_tcp_request', None)) and getattr(base, 'get_ui_tree', None) is _base_get_ui_tree)
             try:
                 async with asyncio.timeout(min(FALLBACK_READ_DEADLINE, READ_DEADLINE)):
-                    if use_tcp:
-                        async with httpx.AsyncClient(trust_env=False, follow_redirects=False) as client:
-                            resp = await portal._tcp_request(client, 'GET', f"{portal.tcp_base_url}/state_full{'' if filter else '?filter=false'}", timeout=10)
-                        if resp.status_code in (401, 403):
-                            raise PortalReadFailure('/state_full', 'auth')
-                        if resp.status_code != 200:
-                            inspect_fast_read_security(resp, self.display_id)
-                            raise PortalReadFailure('/state_full', 'display')
-                        try:
-                            raw = resp.json()
-                        except ValueError:
-                            inspect_fast_read_security(resp, self.display_id)
-                            raise PortalReadFailure('/state_full', reason) from None
-                    else:
-                        raw = await super().get_ui_tree(filter=filter)
+                    raw = await self._read_generic_tree_raw(filter, reason)
                 return validate_generic_tree_envelope(raw, expected_display=self.display_id)
             except (StaleSnapshot, DeviceConnectionError, TimeoutError):
                 raise
@@ -962,7 +983,7 @@ def display_driver_class(base):
                         self.compress_live_tree = False  # SDK fallback remains within this read's budget.
                         self.live_fallback_reason = 'gzip_decode_error'
                         print(f'PA_PROGRESS 压缩读屏载荷异常（{self.live_fallback_reason}），已回退通用读屏通道', file=sys.stderr, flush=True)
-                tree = await super().get_ui_tree(filter=filter)
+                tree = await self._read_generic_tree_raw(filter)
                 _inspect_layer_security(tree, self.display_id)
                 if isinstance(tree, dict) and isinstance(tree.get('a11y_tree'), dict) and (tree.get('phone_state') or {}).get('packageName'): break
                 await asyncio.sleep(0.6)
