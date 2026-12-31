@@ -1119,6 +1119,34 @@ test('P1-Round4-ResourceId: excludes synthetic resourceId/className copies while
         expectY1: 'failed',
         expectY2: 'failed',
       },
+      {
+        name: 'truncated-unclosed-slot0-item2',
+        secondEl: { index: 3, className: 'TextView', resourceId: 'item_2', text: 'item_2', labelKnown: false, bounds: '55,60,90,99' },
+        secondLine: '3. TextView: "item_2',
+        expectY1: 'failed',
+        expectY2: 'failed',
+      },
+      {
+        name: 'truncated-closed-slot0-item2',
+        secondEl: { index: 3, className: 'TextView', resourceId: 'item_2', text: 'item_2', labelKnown: false, bounds: '55,60,90,99' },
+        secondLine: '3. TextView: "item_2"',
+        expectY1: 'failed',
+        expectY2: 'failed',
+      },
+      {
+        name: 'truncated-missing-rparen-a2',
+        secondEl: { index: 3, className: 'a2', resourceId: '', text: 'com.example.widget.a2', labelKnown: false, bounds: '55,60,90,99' },
+        secondLine: '3. a2: "com.example.widget.a2" - (55,60,90,99',
+        expectY1: 'failed',
+        expectY2: 'failed',
+      },
+      {
+        name: 'truncated-missing-rparen-item2',
+        secondEl: { index: 3, className: 'TextView', resourceId: 'item_2', text: 'item_2', labelKnown: false, bounds: '55,60,90,99' },
+        secondLine: '3. TextView: "item_2", "item_2" - (55,60,90,99',
+        expectY1: 'failed',
+        expectY2: 'failed',
+      },
     ];
 
     for (const sc of scenarios) {

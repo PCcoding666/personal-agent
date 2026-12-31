@@ -33,9 +33,10 @@ const normNum = (s: string) => s.replace(/,/g, '').replace(/(\.\d*?[1-9])0+$/, '
 const SEMANTIC_KEYS = new Set(['text', 'contentDescription', 'content_desc', 'hint', 'label', 'title', 'url', 'sourceUrl', 'source_url', 'href', 'link', 'name', 'value', 'price', 'rating', 'sources', 'urls', 'citations', 'providerUrls', 'elements', 'nodes', 'tree', 'frames', 'fields']);
 const SKIP_KEYS = new Set(['bounds', 'rect', 'box', 'point', 'index', 'id', 'nodeId', 'resourceId', 'className', 'width', 'height', 'x', 'y', 'left', 'top', 'right', 'bottom', 'timestamp', 'monotonicMs', 'durationMs', 'stepId', 'agent_reason', 'agent_success', 'phone_state', 'summary', 'reply']);
 const SYNTH_ID_RE = /^(?:[A-Za-z][A-Za-z0-9_.]*:id\/[A-Za-z0-9_.-]+|(?:android|androidx|java|kotlin)\.[A-Za-z0-9_.$]+|[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*){1,}\.[A-Z][A-Za-z0-9_$]*)$/;
+const ID_TOK_RE = /^[A-Za-z_$][A-Za-z0-9_$.:/-]*$/;
 const REC_START_RE = /^[ \t]*\d+\.\s*([A-Za-z0-9_.$]+)\s*:[ \t]*/;
-const REC_END_RE = /^(?:[ \t]*;[ \t]*isChecked=(?:True|False))?(?:[ \t]*(?:-[ \t]*)?(?:\(\s*-?\d+(?:\s*,\s*-?\d+){1,3}\s*\)|\[\s*-?\d+\s*,\s*-?\d+\s*\]\[\s*-?\d+\s*,\s*-?\d+\s*\]))*[ \t]*(?:\n|$)/i;
-const HDR_LINE_RE = /^\s*(?:\*\*Current Phone State:\*\*|•\s*\*\*(?:App|Keyboard|Focused Element):\*\*.*|📱\s*\*\*Phone State.*|Current Clickable UI elements.*|['"]?index\.\s*className:.*|No UI elements found)\s*$/i;
+const REC_END_RE = /^(?:[ \t]*;[ \t]*[A-Za-z=]*)?(?:[ \t]*(?:-[ \t]*(?:\([^)\n]*\)?)?|\[\s*-?\d*(?:\s*,\s*-?\d*)*\]?(?:\[\s*-?\d*(?:\s*,\s*-?\d*)*\]?)?))*[ \t]*(?:\n|$)/i;
+const HDR_LINE_RE = /^\s*(?:\*\*Current Phone State:\*\*|•\s*\*\*(?:App|Keyboard|Focused Element):\*\*.*|📱\s*\*\*Phone State.*|Current Clickable UI elements.*|['"]?index\.\s*className:.*|No UI elements found|\d+\.(?:\s*[A-Za-z_$][\w$.$-]*:?\s*)?)\s*$/i;
 const INLINE_NOISE_RE = /bounds\(\s*x1\s*,\s*y1\s*,\s*x2\s*,\s*y2\s*\)|\(normalized\s*\[\s*0\s*-\s*1000\s*\]\)|(?<![A-Za-z0-9_])[A-Za-z][A-Za-z0-9_.]*:id\/[A-Za-z0-9_.-]+|(?:\s*-\s*)?\(\s*-?\d+(?:\s*,\s*-?\d+){1,3}\s*\)|\[\s*-?\d+\s*,\s*-?\d+\s*\]\[\s*-?\d+\s*,\s*-?\d+\s*\]/gi;
 const isSynthVal = (v: string, cls?: string, rid?: string) => !v || v === rid || (Boolean(cls) && (v === cls || v.endsWith(`.${cls}`))) || SYNTH_ID_RE.test(v);
 
@@ -45,28 +46,29 @@ function stripFormattedCoords(raw: string): string {
     const rm = s.slice(i).match(REC_START_RE);
     if (!rm || s[i + rm[0].length] !== '"') {
       const nl = s.indexOf('\n', i), line = s.slice(i, nl < 0 ? s.length : nl);
-      if (!HDR_LINE_RE.test(line)) out.push(rm ? line.slice(rm[0].length).replace(REC_END_RE, '') : line);
+      if (!HDR_LINE_RE.test(line) && !(i > 0 && nl < 0 && /^[ \t]*\d+$/.test(line))) out.push(rm ? line.slice(rm[0].length).replace(REC_END_RE, '') : line);
       i = nl < 0 ? s.length : nl + 1; continue;
     }
     const cls = rm[1], fields: string[] = [];
-    let p = i + rm[0].length, closed = false, hasComma = false;
+    let p = i + rm[0].length, lastClosed = false, hasComma = false, hasBounds = false;
     while (p < s.length && s[p] === '"') {
-      let j = p + 1, buf = ''; closed = false;
+      let j = p + 1, buf = ''; lastClosed = false;
       for (; j < s.length; j++) {
         if (s[j] === '\\' && j + 1 < s.length) { buf += s[++j]; continue; }
-        if (s[j] === '"' && (/^,\s*(?:"|\n|$)/.test(s.slice(j + 1)) || REC_END_RE.test(s.slice(j + 1)))) { closed = true; break; }
+        if (s[j] === '"' && (/^,\s*(?:"|\n|$)/.test(s.slice(j + 1)) || REC_END_RE.test(s.slice(j + 1)))) { lastClosed = true; break; }
         if (s[j] === '\n' && REC_START_RE.test(s.slice(j + 1))) break;
         buf += s[j];
       }
       fields.push(buf);
-      if (!closed) { p = j < s.length ? j + 1 : s.length; break; }
+      if (!lastClosed) { p = j < s.length ? j + 1 : s.length; break; }
       const tail = s.slice(j + 1), sep = tail.match(/^,\s*(?=")/), cm = !sep ? tail.match(/^,\s*(?:\n|$)/) : null, endM = tail.match(REC_END_RE);
       if (sep) { hasComma = true; p = j + 1 + sep[0].length; continue; }
       if (cm) { hasComma = true; p = j + 1 + cm[0].length; break; }
-      p = j + 1 + (endM ? endM[0].length : 0); break;
+      hasBounds = Boolean(endM && /-[ \t]*\(|\[\s*-?\d/.test(endM[0])); p = j + 1 + (endM ? endM[0].length : 0); break;
     }
     const multi = fields.length >= 2 || hasComma, rid = multi ? fields[0].trim() : undefined;
-    const kept = (multi ? fields.slice(1) : fields).map(f => f.replace(REC_END_RE, '').trim()).filter(f => !isSynthVal(f, cls, rid) && (closed || multi || !/^[a-z_][a-z0-9_.-]*$/.test(f)));
+    const kept = (multi ? fields.slice(1) : fields).map(f => f.replace(REC_END_RE, '').trim()).filter((f, idx, arr) =>
+      !isSynthVal(f, cls, rid) && (hasBounds || (!multi ? !ID_TOK_RE.test(f) : idx < arr.length - 1 || lastClosed || !(rid?.startsWith(f) || ID_TOK_RE.test(f)))));
     if (kept.length) out.push(kept.join(' '));
     i = p;
   }
@@ -92,7 +94,7 @@ function extractSemanticText(node: unknown, out: string[], allowAllKeys = false)
   }
 }
 
-function buildProvenanceCorpus(artifactDir: string, caseMeta?: Pick<BenchCase, 'query' | 'source_url'>): string {
+function buildProvenanceChunks(artifactDir: string, caseMeta?: Pick<BenchCase, 'query' | 'source_url'>): string[] {
   const chunks: string[] = [...(caseMeta?.query ? [caseMeta.query] : []), ...(caseMeta?.source_url ? [caseMeta.source_url] : [])];
   try {
     for (const f of readdirSync(artifactDir).sort()) {
@@ -102,7 +104,7 @@ function buildProvenanceCorpus(artifactDir: string, caseMeta?: Pick<BenchCase, '
       else if (f === 'result.json') { const r = readArtifactJson(join(artifactDir, f)); for (const k of ['sources', 'urls', 'citations', 'providerUrls']) if (r?.[k]) extractSemanticText(r[k], chunks, true); }
     }
   } catch { /* intentional: missing artifactDir yields empty corpus -> unrecorded */ }
-  return chunks.join('\n').normalize('NFKC');
+  return chunks.map(c => c.normalize('NFKC'));
 }
 
 function checkProvenance(artifactDir: string, reply: string, caseMeta?: Pick<BenchCase, 'query' | 'source_url'>): GateOutcome {
@@ -110,11 +112,11 @@ function checkProvenance(artifactDir: string, reply: string, caseMeta?: Pick<Ben
   const urls = [...new Set([...text.matchAll(URL_RE)].map(m => normUrl(m[0])))];
   const nums = [...new Set([...text.matchAll(CLAIM_NUM_RE)].map(m => normNum(m[1] ?? m[2] ?? m[3] ?? '')).filter(Boolean))];
   if (!urls.length && !nums.length) return { status: 'passed', reason: 'no_key_claims' };
-  const corpus = buildProvenanceCorpus(artifactDir, caseMeta);
-  if (!corpus.trim()) return { status: 'unrecorded', reason: 'no_provenance_corpus' };
-  const corpusUpper = stripFormattedCoords(corpus).toUpperCase();
+  const chunks = buildProvenanceChunks(artifactDir, caseMeta), urlCorpus = chunks.join('\n');
+  if (!urlCorpus.trim()) return { status: 'unrecorded', reason: 'no_provenance_corpus' };
+  const corpusUpper = chunks.map(stripFormattedCoords).join('\n').toUpperCase();
   const tokens = new Set<string>([...[...corpusUpper.matchAll(CORPUS_NUM_RE)].map(m => normNum(m[0])), ...[...corpusUpper.matchAll(CORPUS_CODE_RE)].map(m => normNum(m[0]))]);
-  const corpusUrls = new Set<string>([...corpus.matchAll(URL_RE)].map(m => normUrl(m[0])));
+  const corpusUrls = new Set<string>([...urlCorpus.matchAll(URL_RE)].map(m => normUrl(m[0])));
   const badUrls = urls.filter(u => !corpusUrls.has(u)).length, badNums = nums.filter(n => !tokens.has(n)).length;
   return badUrls || badNums ? { status: 'failed', reason: `ungrounded(urls=${badUrls},nums=${badNums})` } : { status: 'passed', reason: `grounded(urls=${urls.length},nums=${nums.length})` };
 }
