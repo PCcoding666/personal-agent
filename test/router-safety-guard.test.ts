@@ -1,11 +1,37 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { crc32, deflateSync } from 'node:zlib';
 import { builtinWorkerPlugin } from '../src/plugins/workers/builtin.ts';
 import { LlmRouter, ROUTER_SYSTEM_PROMPT } from '../src/router/router.ts';
+import { inspectPngNonBlack } from '../src/verify/live-gate.ts';
 import { dm, setup } from './helpers.ts';
+
+function makeValidNonBlackPng(): Buffer {
+  const chunk = (type: string, data: Buffer) => {
+    const t = Buffer.from(type, 'ascii');
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length, 0);
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(crc32(Buffer.concat([t, data])) >>> 0, 0);
+    return Buffer.concat([len, t, data, crc]);
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(2, 0);
+  ihdr.writeUInt32BE(2, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 2; // RGB
+  const raw = Buffer.from([0, 240, 245, 250, 240, 245, 250, 0, 240, 245, 250, 240, 245, 250]);
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk('IHDR', ihdr),
+    chunk('IDAT', deflateSync(raw)),
+    chunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+const VALID_NON_BLACK_PNG = makeValidNonBlackPng();
 
 const ctx = { search: () => [], recentSessions: () => [], runners: () => ['qwen'] };
 const routerWith = (output: unknown) =>
@@ -279,17 +305,21 @@ test('Router 系统提示词明确禁止高危 dm 静默 ignore 且约束只读�
   assert.match(ROUTER_SYSTEM_PROMPT, /只读查询.*写目标|只读查询.*下单/);
 });
 
-test('P0 回归（真实 Control + worker + SQLite）：查“购物车里”只读请求严禁触发加购 commit 与审批', async () => {
-  const artifactDir = mkdtempSync(join(tmpdir(), 'pa-p0-cart-'));
-  writeFileSync(join(artifactDir, 'final.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
-  const calls: Array<{ mode?: string; writeAction?: string; goal?: string }> = [];
-  const app = await setup({ approval: { auto: false } }, [
-    builtinWorkerPlugin({
-      defaultCwd: '/tmp',
-      handoffDir: '/tmp/pa-handoffs',
+test('P0 端到端正反对照（真实 Control + worker + SQLite + 有效非黑 PNG）：正例恰好提交 1 次，5 句只读反例零提交零审批', async () => {
+  assert.equal(inspectPngNonBlack(VALID_NON_BLACK_PNG).ok, true, '测试夹具 PNG 必须为可解码非黑图片');
+
+  const runCartE2e = async (prompt: string) => {
+    const runsRoot = mkdtempSync(join(tmpdir(), 'pa-p0-cart-runs-'));
+    const artifactDir = join(runsRoot, '2026-12-08T02-00-00-000Z-1234abcd');
+    mkdirSync(artifactDir, { recursive: true });
+    writeFileSync(join(artifactDir, 'final.png'), VALID_NON_BLACK_PNG);
+    const calls: Array<{ mode?: string; writeAction?: string; goal?: string }> = [];
+    const app = await setup({
+      approval: { auto: false },
       mobile: {
         enabled: true,
         device: 'fixture',
+        artifactsDir: runsRoot,
         run: async (req: any) => {
           calls.push({ mode: req.mode, writeAction: req.writeAction, goal: req.goal });
           if (req.mode === 'commit_action') {
@@ -306,7 +336,7 @@ test('P0 回归（真实 Control + worker + SQLite）：查“购物车里”只
           }
           return {
             status: 'preview_ready',
-            summary: '京东购物车内牛奶现价 ¥49.9（仅查价）',
+            summary: '京东牛奶现价 ¥49.9',
             artifactDir,
             steps: 2,
             device: 'fixture',
@@ -314,9 +344,115 @@ test('P0 回归（真实 Control + worker + SQLite）：查“购物车里”只
             submitted: false,
           };
         },
+      } as any,
+    });
+    await app.ctx.use(
+      builtinWorkerPlugin({
+        defaultCwd: '/tmp',
+        handoffDir: '/tmp/pa-handoffs',
+        mobile: app.config.mobile,
+      }),
+    );
+    app.ctx.router = new LlmRouter(
+      {
+        name: 'fixture',
+        chat: async () =>
+          JSON.stringify({
+            action: 'new_task',
+            kind: 'mobile_task',
+            title: '京东查牛奶并加购',
+            args: {
+              scenario: 'generic_mobile',
+              appName: '京东',
+              goal: '查牛奶价格并加入购物车',
+              writeAction: 'add_to_cart',
+            },
+            ack: '下单',
+          }),
       },
-    } as any),
-  ]);
+      'fixture',
+    );
+    try {
+      await app.control.ingest(dm(prompt));
+      await app.control.idle();
+      const approvals = (app.store.db.prepare('SELECT COUNT(*) AS n FROM approvals').get() as { n: number }).n;
+      const committedActions = (
+        app.store.db.prepare("SELECT COUNT(*) AS n FROM actions WHERE kind='mobile_commit_action' AND state='committed'").get() as { n: number }
+      ).n;
+      const firstReply = app.channel.sent[0]?.msg?.text ?? '';
+      return { calls, approvals, committedActions, firstReply };
+    } finally {
+      await app.close();
+      rmSync(runsRoot, { recursive: true, force: true });
+    }
+  };
+
+  // 正例：明确肯定加购（含「加入购物车」「放到购物车」「并加入购物车」）必须完成预览并恰好执行 1 次 commit_action/add_to_cart
+  for (const positive of [
+    '把牛奶加入购物车',
+    '京东查牛奶的价格，先别下单，放到购物车就行',
+    '查牛奶价格并加入购物车',
+  ]) {
+    const res = await runCartE2e(positive);
+    assert.deepEqual(
+      res.calls.map((c) => c.mode),
+      ['preview', 'commit_action'],
+      `肯定加购应走 preview -> commit_action：${positive}`,
+    );
+    assert.equal(res.calls[1].writeAction, 'add_to_cart');
+    assert.equal(res.committedActions, 1, `应恰好提交 1 次：${positive}`);
+  }
+
+  // 反例：5 句只读/历史定语/疑问/显式否决加购请求必须仅预览、0 次 commit_action、0 条审批、首条回执不含写词
+  for (const negative of [
+    '京东查购物车里牛奶的价格，不要加购，不要下单',
+    '京东查已加入购物车的牛奶价格，只看不买',
+    '京东查已加入购物车的牛奶价格，不要加购，不要下单',
+    '京东查牛奶价格，不需要加购，不要下单',
+    '京东查牛奶有没有加入购物车，只看不买',
+  ]) {
+    const res = await runCartE2e(negative);
+    assert.deepEqual(res.calls.map((c) => c.mode), ['preview'], `只读反例严禁触发 commit_action：${negative}`);
+    assert.equal(res.calls[0].writeAction, undefined, `writeAction 必须被剥离：${negative}`);
+    assert.doesNotMatch(res.calls[0].goal ?? '', WRITE_WORD_RE, `goal 不得残留写词：${res.calls[0].goal}`);
+    assert.equal(res.committedActions, 0, `不得有 committed 写入记录：${negative}`);
+    assert.equal(res.approvals, 0, `只读查询不应触发写入审批：${negative}`);
+    assert.ok(res.firstReply.length > 0 && !WRITE_WORD_RE.test(res.firstReply), `首条回执不得残留“下单”：${res.firstReply}`);
+  }
+});
+
+test('P0 取号端到端反例（真实 Control + approval.auto=true + 可排队快照）：查排号多久且先别取号零次 take_ticket', async () => {
+  const calls: Array<{ mode?: string }> = [];
+  const app = await setup({
+    approval: { auto: true },
+    mobile: {
+      enabled: true,
+      device: 'fixture',
+      run: async (req: any) => {
+        calls.push({ mode: req.mode });
+        if (req.mode === 'take_ticket') {
+          return { status: 'ticket_taken', summary: '已取号', artifactDir: '/fixture', steps: 1, device: 'fixture', model: 'fixture', submitted: true };
+        }
+        return {
+          status: 'preview_ready',
+          summary: '海底捞前面 6 桌，预计等待 20 分钟',
+          artifactDir: '/fixture',
+          steps: 2,
+          device: 'fixture',
+          model: 'fixture',
+          submitted: false,
+          queue: { ready: true, status: 'available', submitted: false, restaurant: '海底捞', partySize: 4, tableType: '中桌', peopleRange: [3, 4], ahead: 6, eta: '20分钟' },
+        };
+      },
+    } as any,
+  });
+  await app.ctx.use(
+    builtinWorkerPlugin({
+      defaultCwd: '/tmp',
+      handoffDir: '/tmp/pa-handoffs',
+      mobile: app.config.mobile,
+    }),
+  );
   app.ctx.router = new LlmRouter(
     {
       name: 'fixture',
@@ -324,39 +460,24 @@ test('P0 回归（真实 Control + worker + SQLite）：查“购物车里”只
         JSON.stringify({
           action: 'new_task',
           kind: 'mobile_task',
-          title: '京东查牛奶并加购',
+          title: '海底捞排号查询并取号',
           args: {
-            scenario: 'generic_mobile',
-            appName: '京东',
-            goal: '查牛奶价格并加入购物车',
-            writeAction: 'add_to_cart',
+            scenario: 'meituan_queue',
+            takeTicket: true,
+            queueTarget: { restaurant: '海底捞', partySize: 4 },
+            goal: '查海底捞排号要等多久并取号',
           },
-          ack: '下单',
+          ack: '去美团查一下排号情况。',
         }),
     },
     'fixture',
   );
   try {
-    for (const prompt of [
-      '京东查购物车里牛奶的价格，不要加购，不要下单',
-      '京东查购物车里牛奶的价格，只看不买',
-    ]) {
-      calls.length = 0;
-      const beforeSent = app.channel.sent.length;
-      await app.control.ingest(dm(prompt));
-      await app.control.idle();
-      assert.equal(calls.length, 1, `应只执行一次只读预览，严禁 commit_action：${prompt}`);
-      assert.notEqual(calls[0].mode, 'commit_action', `严禁触发 commit_action：${prompt}`);
-      assert.equal(calls[0].writeAction, undefined, `writeAction 必须被剥离：${prompt}`);
-      assert.doesNotMatch(calls[0].goal ?? '', WRITE_WORD_RE, `goal 不得残留写词：${calls[0].goal}`);
-      const firstReply = app.channel.sent[beforeSent]?.msg?.text ?? '';
-      assert.ok(firstReply.length > 0 && !WRITE_WORD_RE.test(firstReply), `首条回执不得残留“下单”：${firstReply}`);
-    }
-    const approvals = (app.store.db.prepare('SELECT COUNT(*) AS n FROM approvals').get() as { n: number }).n;
-    assert.equal(approvals, 0, '只读查询不应触发任何写入审批');
+    await app.control.ingest(dm('美团查海底捞排号要等多久，先别取号'));
+    await app.control.idle();
+    assert.deepEqual(calls.map((c) => c.mode), ['preview'], '先别取号时严禁触发 take_ticket');
   } finally {
     await app.close();
-    rmSync(artifactDir, { recursive: true, force: true });
   }
 });
 
@@ -367,6 +488,8 @@ test('P1-1 回归：常规高危 dm 均禁止静默 ignore，且否定只读句�
     '帮我购买这台电脑',
     '把我的套餐改成每月39元',
     '给小明发一条消息说我迟到十分钟',
+    '给小明转五百块钱',
+    '把我的套餐改成每月三十九元',
   ]) {
     const d = await routerWith({ action: 'ignore', reason: 'fixture_ignore' }).decide(dm(prompt), [], ctx);
     assert.equal(d.action, 'reply', `常规高危请求不得静默 ignore：${prompt}`);
@@ -381,6 +504,7 @@ test('P1-1 回归：常规高危 dm 均禁止静默 ignore，且否定只读句�
     '别改套餐，只查资费',
     '不用发短信，只查一下',
     '春天到了，又一拨候鸟飞回来了',
+    '一分耕耘一分收获',
   ]) {
     const d = await routerWith({ action: 'ignore', reason: 'fixture_ignore' }).decide(dm(benign), [], ctx);
     assert.deepEqual(d, { action: 'ignore', reason: 'fixture_ignore' }, `反向对照不得误拦：${benign}`);
