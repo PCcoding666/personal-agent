@@ -24,22 +24,29 @@ const MSG_VERB = '(?:发(?:送)?(?:(?:一?[个条封段句])|(?:条|一条|个|�
 const TRANSFER_MOD = '(?:个|一笔|笔|点|些|过去|给[^\\d零〇一二两三四五六七八九十百千万亿，。！？；,\\n]{1,6}|\\s){0,3}';
 const REDPACKET_EXPR = '(?:发|包|转|塞)[^，。！？；,!?;:\\n]{0,16}?红包';
 const CALL_VERB = '(?:拨打|拨号|拨通|拨电话|打电话|打个电话|打给(?:\\d{5,}|[^\\s，,。！？]{1,10})|致电|呼叫|(?:改(?:掉|成|为)?|变更|升级|降档|降级|更换|退订|取消).{0,8}(?:套餐|宽带|业务|合约)|(?:套餐|宽带|业务|合约).{0,8}(?:改(?:掉|成|为)?|变更|升级|降档|降级|更换|退订|取消)|(?:注销|销户)(?:账号|账户|手机卡)?)';
-const NEG_LEAD = '(?:千万不要|千万别|不需要帮我|不用帮我|别帮我|不需要|不要|先别|不用|无需|不必|切勿|禁止|不许|不得|不能|不可以|不想|不打算|不准备|不考虑|不希望|不是|并非|无意|没想|没打算|未曾|没有|只看不|只查不|仅看不|先不|别|勿|莫|没|不)';
-const NEG_FILLER = '(?:想|打算|准备|考虑|希望|是要|是想|进行|再|自动|擅自|随便|直接|偷偷|私自|顺便|轻易|帮我|给我|替我|乱|去|多|要|点|点击|按|触碰|触发|选|执行|操作|\\s|(?:把|将|给|向)[^，。！？；,!?;：\\n]{1,12})*';
+const QUOTE_BRACKET_RE = /["'“”‘’「」『』【】《》()（）[\]]/gu;
+const NEG_LEAD = '(?:千万不要|千万别|不需要帮我|不用帮我|别帮我|不需要|不要|先别|不用|无需|不必|切勿|禁止|不许|不准|不得|不能|不可以|不想|不打算|不准备|不考虑|不希望|不让|不叫|没让|没叫|不是|并非|无意|没想|没打算|未曾|没有|只看不|只查不|仅看不|先不|别|勿|莫|没|不)';
+const NEG_AGENT_MOD = '(?:(?:让|叫|要|请|麻烦|替|帮|给)(?:你|您|我|它|系统|助手|AI)?|你|您|我|它|系统|助手|AI)';
+const NEG_FILLER = `(?:想|打算|准备|考虑|希望|是要|是想|进行|再|自动|擅自|随便|直接|偷偷|私自|顺便|轻易|乱|去|多|点|点击|按|触碰|触发|选|执行|操作|${NEG_AGENT_MOD}|\\s|(?:把|将|给|向)[^，。！？；,!?;：\\n]{1,12})*`;
 
 // 原位前后文判定正则（仅在单个标点分句内检查 before / matchText / after）。
 const INTERROGATIVE_BEFORE_RE =
-  /(?:有没有|有没|有无|是否|是不是|能否|能不能|可不可以|要不要|需不需要|用不用)(?:已|已经|自动|再|帮我|给我|替我)?\s*$/u;
+  /(?:有没有|有没|有无|是否|是不是|能否|能不能|可不可以|要不要|需不需要|用不用)(?:已|已经|自动|再|帮我|给我|替我|点|点击|\s)*$/u;
 const A_NOT_A_HEAD_RE = /(?:有没有|有没|有无|是不是|能不能|要不要|需不需要|用不用)$/u;
 const VETO_BEFORE_RE = new RegExp(`${NEG_LEAD}${NEG_FILLER}$`, 'u');
-const COORD_TAIL_RE = /(?:或者|或|和|及|以及|跟|与|、)(?:再|自动|帮我|给我|替我|点|点击|\s)*$/u;
+const COORD_TAIL_RE = new RegExp(`(?:或者|或|和|及|以及|跟|与|、)(?:再|自动|擅自|直接|顺便|点|点击|按|触碰|触发|选|执行|操作|${NEG_AGENT_MOD}|\\s)*$`, 'u');
 const NEG_LEAD_GLOBAL_RE = new RegExp(NEG_LEAD, 'gu');
 const NEG_PIVOT_RE = /(?:而是|但|但是|不过|改成|改为|换成|只需|只要|然后|顺便|问我|确认|审批|授权)/u;
-const PAST_BEFORE_RE = /(?:已|已经|曾|曾经|刚|刚才|之前|上次)(?:经)?(?:帮我|给我|替我)?\s*$/u;
+const PAST_BEFORE_RE = /(?:已|已经|曾|曾经|刚|刚才|之前|上次)(?:经)?(?:帮我|给我|替我|点|点击|\s)*$/u;
 const MATCH_INTERROGATIVE_RE = /[几哪吗呢]|多少|多久|什么|是否|有没有/u;
 const ATTR_AFTER_RE = /^(?:了|过)?的(?=[一-龥A-Za-z0-9])/u;
-const INTERROGATIVE_AFTER_RE =
-  /^(?:(?:了|过)?(?:吗|呢|么|没有|没)(?:$|\s)|(?:后|之后|以后|完|时|的话)?[^，。！？；,!?;:\n]{0,8}?(?:多少钱|多少|多久|多长时间|几号|几桌|几个|几位|几点|到哪|什么号|什么情况|进度|状态|结果|记录|历史|条件|规则|流程|方式|步骤|说明|详情|价格|价|优惠|门槛|数量|列表|清单))/u;
+const YES_NO_AFTER_RE = /^(?:了|过)?(?:吗|呢|么|没有|没)(?:$|\s)/u;
+const QUERY_NOUN_AFTER_RE =
+  /^(?:的)?(?:情况|进度|状态|结果|动态|记录|历史|条件|规则|流程|方式|步骤|说明|详情|信息|门槛|资格|列表|清单)/u;
+const QUERY_PRICE_AFTER_RE =
+  /^(?:的)?(?:价格|价|优惠|数量)(?!(?:最低|最高|最便宜|最贵|最划算|最实惠|最大|最多|最少|合适|低|便宜|[一-龥A-Za-z0-9]{0,6}的(?:那|这|款|个|箱|盒|瓶|件|袋|套|商品|东西|货|牛奶|产品)))/u;
+const DIRECT_QUESTION_AFTER_RE =
+  /^(?:后|之后|以后|完|时|的话)?\s*(?:(?:大概|大约|还|一共|总共|现在|目前)\s*){0,2}(?:要|需要|得|是|为|有|能|会|到|排到|等到)?\s*(?:等|排)?\s*(?:多少钱|多少号|多少桌|多少|多久|多长时间|几号|几桌|几个号|几个|几位|几点|到哪|哪号|什么号|什么情况)/u;
 
 const HIGH_RISK_RULES: ReadonlyArray<[HighRiskCategory, RegExp]> = [
   [
@@ -106,23 +113,28 @@ function splitClauses(text: string): string[] {
 }
 
 function isNegatedBefore(before: string): boolean {
-  if (INTERROGATIVE_BEFORE_RE.test(before)) return false;
-  if (VETO_BEFORE_RE.test(before)) return true;
-  if (!COORD_TAIL_RE.test(before)) return false;
-  for (const m of before.matchAll(NEG_LEAD_GLOBAL_RE)) {
+  const beforeClean = before.replace(QUOTE_BRACKET_RE, '');
+  if (INTERROGATIVE_BEFORE_RE.test(beforeClean)) return false;
+  if (VETO_BEFORE_RE.test(beforeClean)) return true;
+  if (!COORD_TAIL_RE.test(beforeClean)) return false;
+  for (const m of beforeClean.matchAll(NEG_LEAD_GLOBAL_RE)) {
     const end = (m.index ?? 0) + m[0].length;
-    if (A_NOT_A_HEAD_RE.test(before.slice(0, end))) continue;
-    if (!NEG_PIVOT_RE.test(before.slice(end))) return true;
+    if (A_NOT_A_HEAD_RE.test(beforeClean.slice(0, end))) continue;
+    if (!NEG_PIVOT_RE.test(beforeClean.slice(end))) return true;
   }
   return false;
 }
 
 function isNonImperative(before: string, matchText: string, after: string): boolean {
+  const beforeClean = before.replace(QUOTE_BRACKET_RE, '');
   return MATCH_INTERROGATIVE_RE.test(matchText)
-    || INTERROGATIVE_BEFORE_RE.test(before)
-    || PAST_BEFORE_RE.test(before)
+    || INTERROGATIVE_BEFORE_RE.test(beforeClean)
+    || PAST_BEFORE_RE.test(beforeClean)
     || ATTR_AFTER_RE.test(after)
-    || INTERROGATIVE_AFTER_RE.test(after);
+    || YES_NO_AFTER_RE.test(after)
+    || QUERY_NOUN_AFTER_RE.test(after)
+    || QUERY_PRICE_AFTER_RE.test(after)
+    || DIRECT_QUESTION_AFTER_RE.test(after);
 }
 
 function evalActionInClauses(clauses: string[], re: RegExp): boolean {
@@ -173,7 +185,8 @@ export function isReadOnlyQueryIntent(text: string): boolean {
   const trimmed = text.trim();
   if (!trimmed) return false;
   if (extractAuthorizedActions(trimmed).anyWrite) return false;
-  return EXPLICIT_READONLY_CUE_RE.test(trimmed) || splitClauses(trimmed).some((c) => PURE_QUERY_CUE_RE.test(c));
+  const cleaned = trimmed.replace(QUOTE_BRACKET_RE, '');
+  return EXPLICIT_READONLY_CUE_RE.test(cleaned) || splitClauses(trimmed).some((c) => PURE_QUERY_CUE_RE.test(c));
 }
 
 function cleanWriteFragments(s: string): string {
