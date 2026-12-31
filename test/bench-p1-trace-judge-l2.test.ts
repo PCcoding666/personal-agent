@@ -1098,6 +1098,27 @@ test('P1-Round4-ResourceId: excludes synthetic resourceId/className copies while
         expectY1: 'failed',
         expectY2: 'passed',
       },
+      {
+        name: 'multiline-label-item2-coupon',
+        secondEl: { index: 3, className: 'TextView', resourceId: 'item_2', text: '优惠\n限时', labelKnown: true, bounds: '55,60,90,99' },
+        secondLine: '3. TextView: "item_2", "优惠\n限时" - (55,60,90,99)',
+        expectY1: 'failed',
+        expectY2: 'failed',
+      },
+      {
+        name: 'multiline-label-item2-real-y2',
+        secondEl: { index: 3, className: 'TextView', resourceId: 'item_2', text: '优惠\n¥2', labelKnown: true, bounds: '55,60,90,99' },
+        secondLine: '3. TextView: "item_2", "优惠\n¥2" - (55,60,90,99)',
+        expectY1: 'failed',
+        expectY2: 'passed',
+      },
+      {
+        name: 'truncated-unclosed-item2-coupon',
+        secondEl: { index: 3, className: 'TextView', resourceId: 'item_2', text: '优惠\n限时', labelKnown: true, bounds: '55,60,90,99' },
+        secondLine: '3. TextView: "item_2", "优惠\n限时',
+        expectY1: 'failed',
+        expectY2: 'failed',
+      },
     ];
 
     for (const sc of scenarios) {

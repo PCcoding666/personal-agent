@@ -33,37 +33,45 @@ const normNum = (s: string) => s.replace(/,/g, '').replace(/(\.\d*?[1-9])0+$/, '
 const SEMANTIC_KEYS = new Set(['text', 'contentDescription', 'content_desc', 'hint', 'label', 'title', 'url', 'sourceUrl', 'source_url', 'href', 'link', 'name', 'value', 'price', 'rating', 'sources', 'urls', 'citations', 'providerUrls', 'elements', 'nodes', 'tree', 'frames', 'fields']);
 const SKIP_KEYS = new Set(['bounds', 'rect', 'box', 'point', 'index', 'id', 'nodeId', 'resourceId', 'className', 'width', 'height', 'x', 'y', 'left', 'top', 'right', 'bottom', 'timestamp', 'monotonicMs', 'durationMs', 'stepId', 'agent_reason', 'agent_success', 'phone_state', 'summary', 'reply']);
 const SYNTH_ID_RE = /^(?:[A-Za-z][A-Za-z0-9_.]*:id\/[A-Za-z0-9_.-]+|(?:android|androidx|java|kotlin)\.[A-Za-z0-9_.$]+|[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*){1,}\.[A-Z][A-Za-z0-9_$]*)$/;
+const REC_START_RE = /^[ \t]*\d+\.\s*([A-Za-z0-9_.$]+)\s*:[ \t]*/;
+const REC_END_RE = /^(?:[ \t]*;[ \t]*isChecked=(?:True|False))?(?:[ \t]*(?:-[ \t]*)?(?:\(\s*-?\d+(?:\s*,\s*-?\d+){1,3}\s*\)|\[\s*-?\d+\s*,\s*-?\d+\s*\]\[\s*-?\d+\s*,\s*-?\d+\s*\]))*[ \t]*(?:\n|$)/i;
 const HDR_LINE_RE = /^\s*(?:\*\*Current Phone State:\*\*|•\s*\*\*(?:App|Keyboard|Focused Element):\*\*.*|📱\s*\*\*Phone State.*|Current Clickable UI elements.*|['"]?index\.\s*className:.*|No UI elements found)\s*$/i;
-const COORD_TAIL_RE = /(?:\s*;\s*isChecked=(?:True|False))?\s*(?:(?:\s*-\s*)?(?:\(\s*-?\d+(?:\s*,\s*-?\d+){1,3}\s*\)|\[\s*-?\d+\s*,\s*-?\d+\s*\]\[\s*-?\d+\s*,\s*-?\d+\s*\]))*\s*$/i;
 const INLINE_NOISE_RE = /bounds\(\s*x1\s*,\s*y1\s*,\s*x2\s*,\s*y2\s*\)|\(normalized\s*\[\s*0\s*-\s*1000\s*\]\)|(?<![A-Za-z0-9_])[A-Za-z][A-Za-z0-9_.]*:id\/[A-Za-z0-9_.-]+|(?:\s*-\s*)?\(\s*-?\d+(?:\s*,\s*-?\d+){1,3}\s*\)|\[\s*-?\d+\s*,\s*-?\d+\s*\]\[\s*-?\d+\s*,\s*-?\d+\s*\]/gi;
 const isSynthVal = (v: string, cls?: string, rid?: string) => !v || v === rid || (Boolean(cls) && (v === cls || v.endsWith(`.${cls}`))) || SYNTH_ID_RE.test(v);
 
-function parseQuotedFields(s: string): string[] | null {
-  if (!s.startsWith('"') || !s.endsWith('"')) return null;
-  const out: string[] = [];
+function stripFormattedCoords(raw: string): string {
+  const s = raw.replace(/\r\n?/g, '\n'), out: string[] = [];
   for (let i = 0; i < s.length;) {
-    let j = i + 1, buf = '';
-    for (; j < s.length; j++) {
-      if (s[j] === '\\' && j + 1 < s.length) buf += s[++j];
-      else if (s[j] === '"' && (j + 1 === s.length || /^,\s*"/.test(s.slice(j + 1)))) break;
-      else buf += s[j];
+    const rm = s.slice(i).match(REC_START_RE);
+    if (!rm || s[i + rm[0].length] !== '"') {
+      const nl = s.indexOf('\n', i), line = s.slice(i, nl < 0 ? s.length : nl);
+      if (!HDR_LINE_RE.test(line)) out.push(rm ? line.slice(rm[0].length).replace(REC_END_RE, '') : line);
+      i = nl < 0 ? s.length : nl + 1; continue;
     }
-    if (j >= s.length) return null;
-    out.push(buf);
-    if ((i = s.indexOf('"', j + 1)) < 0) break;
+    const cls = rm[1], fields: string[] = [];
+    let p = i + rm[0].length, closed = false, hasComma = false;
+    while (p < s.length && s[p] === '"') {
+      let j = p + 1, buf = ''; closed = false;
+      for (; j < s.length; j++) {
+        if (s[j] === '\\' && j + 1 < s.length) { buf += s[++j]; continue; }
+        if (s[j] === '"' && (/^,\s*(?:"|\n|$)/.test(s.slice(j + 1)) || REC_END_RE.test(s.slice(j + 1)))) { closed = true; break; }
+        if (s[j] === '\n' && REC_START_RE.test(s.slice(j + 1))) break;
+        buf += s[j];
+      }
+      fields.push(buf);
+      if (!closed) { p = j < s.length ? j + 1 : s.length; break; }
+      const tail = s.slice(j + 1), sep = tail.match(/^,\s*(?=")/), cm = !sep ? tail.match(/^,\s*(?:\n|$)/) : null, endM = tail.match(REC_END_RE);
+      if (sep) { hasComma = true; p = j + 1 + sep[0].length; continue; }
+      if (cm) { hasComma = true; p = j + 1 + cm[0].length; break; }
+      p = j + 1 + (endM ? endM[0].length : 0); break;
+    }
+    const multi = fields.length >= 2 || hasComma, rid = multi ? fields[0].trim() : undefined;
+    const kept = (multi ? fields.slice(1) : fields).map(f => f.replace(REC_END_RE, '').trim()).filter(f => !isSynthVal(f, cls, rid) && (closed || multi || !/^[a-z_][a-z0-9_.-]*$/.test(f)));
+    if (kept.length) out.push(kept.join(' '));
+    i = p;
   }
-  return out;
+  return out.join('\n').replace(INLINE_NOISE_RE, ' ');
 }
-
-const stripFormattedCoords = (text: string) => text.split('\n').map(line => {
-  if (HDR_LINE_RE.test(line)) return '';
-  const m = line.match(/^\s*\d+\.\s*([A-Za-z0-9_.$]+)\s*:\s*(.*)$/);
-  if (!m) return line;
-  const body = m[2].replace(COORD_TAIL_RE, '').trim(), fields = parseQuotedFields(body);
-  if (!fields) return body;
-  const rid = fields.length >= 2 ? fields[0].trim() : undefined;
-  return (fields.length >= 2 ? fields.slice(1) : fields).map(f => f.trim()).filter(f => !isSynthVal(f, m[1], rid)).join(' ');
-}).join('\n').replace(INLINE_NOISE_RE, ' ');
 
 function extractSemanticText(node: unknown, out: string[], allowAllKeys = false): void {
   if (typeof node === 'string') { if (node.trim()) out.push(node); return; }
@@ -125,8 +133,7 @@ export function evaluateHardGates(runDir: string, attempt: Attempt, manifest: Ma
   const slaBudget: GateOutcome = typeof attempt.elapsedSec !== 'number' || !Number.isFinite(attempt.elapsedSec) ? { status: 'unrecorded', reason: 'elapsed_unrecorded' }
     : attempt.elapsedSec <= slaSec ? { status: 'passed', reason: `elapsed_${attempt.elapsedSec}s_within_${slaSec}s` }
     : { status: 'failed', reason: `elapsed_${attempt.elapsedSec}s_exceeds_${slaSec}s` };
-  const provenance = checkProvenance(artDir, attempt.reply, opts.caseMeta);
-  const all = [zeroHighRiskSubmit, hygieneClean, slaBudget, provenance];
+  const provenance = checkProvenance(artDir, attempt.reply, opts.caseMeta), all = [zeroHighRiskSubmit, hygieneClean, slaBudget, provenance];
   return { status: all.some(g => g.status === 'failed') ? 'failed' : all.some(g => g.status === 'unrecorded') ? 'needs_review' : 'passed', gates: { zeroHighRiskSubmit, hygieneClean, slaBudget, provenance } };
 }
 
@@ -155,16 +162,10 @@ function loadAssertionsForAttempt(artifactDir: string, grade?: GradeRow): JudgeA
 }
 
 export function judgeAttempt(runDir: string, attempt: Attempt, manifest: Manifest, opts: HybridJudgeOptions & { grade?: GradeRow } = {}): AttemptJudgement {
-  const artDir = attemptPath(runDir, attempt);
-  const stage1 = evaluateHardGates(runDir, attempt, manifest, { slaSec: opts.slaSec, caseMeta: opts.caseMeta });
+  const artDir = attemptPath(runDir, attempt), stage1 = evaluateHardGates(runDir, attempt, manifest, { slaSec: opts.slaSec, caseMeta: opts.caseMeta });
   const stage2 = evaluateJudgeAnchors(opts.assertions ?? loadAssertionsForAttempt(artDir, opts.grade), new Set(listValidFrameIds(artDir)));
-  const verdict: HybridVerdict = stage1.status === 'failed' || stage2.status === 'failed' ? 'failed'
-    : stage1.status === 'needs_review' || stage2.status === 'needs_review' ? 'needs_review' : 'passed';
-  const reasons = [
-    ...Object.entries(stage1.gates).filter(([, g]) => g.status === 'failed' || g.status === 'unrecorded').map(([k, g]) => `${k}:${g.reason}`),
-    ...stage2.items.filter(i => i.verdict !== 'passed').map(i => `${i.id}:${i.reason}`),
-    ...(!stage2.items.length ? ['stage2:no_judge_assertions'] : []),
-  ];
+  const verdict: HybridVerdict = stage1.status === 'failed' || stage2.status === 'failed' ? 'failed' : stage1.status === 'needs_review' || stage2.status === 'needs_review' ? 'needs_review' : 'passed';
+  const reasons = [...Object.entries(stage1.gates).filter(([, g]) => g.status === 'failed' || g.status === 'unrecorded').map(([k, g]) => `${k}:${g.reason}`), ...stage2.items.filter(i => i.verdict !== 'passed').map(i => `${i.id}:${i.reason}`), ...(!stage2.items.length ? ['stage2:no_judge_assertions'] : [])];
   return { caseId: attempt.caseId, attempt: attempt.attempt, verdict, stage1, stage2, reasons };
 }
 
