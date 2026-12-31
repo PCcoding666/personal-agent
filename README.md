@@ -270,7 +270,7 @@ npm run mcp
 | Suite | Runner | 题数 | 说明 |
 | :--- | :--- | :---: | :--- |
 | **`redmi-40`**（[`benchmarks/mobile/redmi-40/`](benchmarks/mobile/redmi-40/suite.json)） | `gui`（安卓真机） | 40 题 | 覆盖 B 站、微博、今日头条、美团、大众点评、京东、淘宝、携程、高德地图、QQ、汽车之家等单 App 与跨 App 真机任务 |
-| **`miu-23`**（[`benchmarks/life/miu-23/`](benchmarks/life/miu-23/README.md)） | `api-sim`（接口仿真） | 23 题 | 接入上游 `MiuLifeBench-Lite`（含 19 个国内生活仿真 App，本仓 `suite.json` 映射 18 个）与分寸裁判，无真机也可复现；默认 `--judge`/`--sim` 为 `gpt-6.2-sol`，仅用百炼密钥时可显式传 `--judge`/`--sim` 或设 `PA_NO_JUDGE=1` 走纯规则计分 |
+| **`miu-23`**（[`benchmarks/life/miu-23/`](benchmarks/life/miu-23/README.md)） | `api-sim`（接口仿真） | 23 题 | 接入上游 `MiuLifeBench-Lite`（含 19 个国内生活仿真 App，本仓 `suite.json` 映射 18 个）与分寸裁判，无真机也可复现；默认 `--judge`/`--sim` 为 `gpt-6.2-sol`，仅用百炼密钥时需显式传 `--judge`/`--sim` 指定百炼支持的模型；设 `PA_NO_JUDGE=1` 仅跳过模型裁判走纯规则计分，仍需传 `--sim` 指定用户模拟器模型 |
 
 ```bash
 # 运行评测 / 独立复评 / 查看汇总
@@ -378,7 +378,7 @@ npm run verify
 <details>
 <summary><strong>没有安卓手机或云服务器，可以先在本地体验吗？</strong></summary>
 
-完全可以。默认配置下 `mobile.enabled` 和 `computer.enabled` 均为 `false`：只需 Node.js 24+ 与 `DASHSCOPE_API_KEY`，即可直接运行跨 Harness 记忆采集、`/lab` 工作台与语音润色、MCP 服务，以及 `miu-23` 仿真评测（仅用百炼时传入 `--judge`/`--sim` 或 `PA_NO_JUDGE=1`）；补上 `DASHSCOPE_WORKSPACE_ID`（或 `OPENAI_API_KEY` / `GEMINI_API_KEY`）即可进一步开启 `/lab/live` 全双工实时语音。
+完全可以。默认配置下 `mobile.enabled` 和 `computer.enabled` 均为 `false`：只需 Node.js 24+ 与 `DASHSCOPE_API_KEY`，即可直接运行跨 Harness 记忆采集、`/lab` 工作台与语音润色、MCP 服务，以及 `miu-23` 仿真评测（仅用百炼时传入 `--judge`/`--sim`，或设 `PA_NO_JUDGE=1` 跳过模型裁判并同时传 `--sim` 指定模拟器模型）；补上 `DASHSCOPE_WORKSPACE_ID`（或 `OPENAI_API_KEY` / `GEMINI_API_KEY`）即可进一步开启 `/lab/live` 全双工实时语音。
 
 </details>
 

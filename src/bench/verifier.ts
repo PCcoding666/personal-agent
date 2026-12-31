@@ -41,6 +41,29 @@ const selected = (f: Frame) => f.nodes.filter(n => n.selected === true || n.chec
   .map(n => String(n.text || n.contentDescription || '')).join(' ');
 const selection = (f: Frame) => f.text.match(/(?:^|\n)\s*(?:已选(?:择)?|固定规格)\s*[:：]?\s*([^\n]+)/)?.[1] || selected(f);
 
+interface Box { left: number; top: number; right: number; bottom: number }
+function parseBounds(value: unknown): Box | null {
+  if (typeof value === 'string') {
+    const bracket = value.match(/^\s*\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]\s*\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]\s*$/);
+    const csv = bracket ?? value.match(/^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$/);
+    if (!csv) return null;
+    const [left, top, right, bottom] = csv.slice(1).map(Number);
+    return right > left && bottom > top ? { left, top, right, bottom } : null;
+  }
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    const obj = value as Record<string, unknown>;
+    const left = Number(obj.left), top = Number(obj.top), right = Number(obj.right), bottom = Number(obj.bottom);
+    if ([left, top, right, bottom].every(Number.isFinite) && right > left && bottom > top) {
+      return { left, top, right, bottom };
+    }
+  }
+  return null;
+}
+const nodeBounds = (n: Record<string, unknown>): Box | null => parseBounds(n.bounds) ?? parseBounds(n.boundsInScreen);
+const nodeLabel = (n: Record<string, unknown>): string => String(n.text || n.contentDescription || '').normalize('NFKC').trim();
+const isEditableNode = (n: Record<string, unknown>): boolean =>
+  n.editable === true || String(n.className || '').endsWith('EditText');
+
 function bili(frames: Frame[], reply: string): Scores {
   let selectedTab = false;
   for (const f of frames) {
@@ -165,73 +188,276 @@ function mice(frames: Frame[], reply: string): Scores {
   return ['passed', 'passed', '两款商品、报价和最终停留页已核实'];
 }
 
+const AD_TAG_RE = /(?:^|[\s·•(（【\[])(?:广告|推广)(?:$|[\s·•)）】\]])/;
+const BILI_QUERY_ONLY_RE = /^(?:让子弹飞解说|让子弹飞)$/;
 function vbBiliBullets(frames: Frame[], reply: string): Scores {
   let sorted = false;
+  let ambiguousOrder = false;
+  const cReply = compact(reply);
   for (const f of frames) {
     if (f.pkg !== 'tv.danmaku.bili') continue;
-    const hasQuery = f.nodes.some(n => /让子弹飞/.test(String(n.text || '')) &&
-      (n.editable === true || String(n.className).endsWith('EditText')));
-    const hasSort = f.nodes.some(n => /播放最多|最多播放/.test(String(n.text || n.contentDescription || '')) &&
+    const hasQuery = f.nodes.some(n => isEditableNode(n) && /让子弹飞/.test(String(n.text || '')));
+    const sortIdx = f.nodes.findIndex(n => /播放最多|最多播放/.test(nodeLabel(n)) &&
       (n.selected === true || n.checked === true));
-    if (!hasQuery || !hasSort) continue;
+    if (!hasQuery || sortIdx < 0) continue;
     sorted = true;
-    for (const node of f.nodes) {
-      const title = compact(String(node.text || node.contentDescription || ''));
-      if (title.length >= 6 && /让子弹飞|子弹飞/.test(title) && !/^让子弹飞解说$/.test(title) &&
-          compact(reply).includes(title) && compact(f.text).includes(title)) {
-        return ['passed', 'passed', '搜索词、按播放最多排序与首条标题一致'];
-      }
+    const sortBox = nodeBounds(f.nodes[sortIdx]);
+    const adBoxes = f.nodes
+      .filter(n => /^(?:广告|推广)$/.test(nodeLabel(n)))
+      .map(nodeBounds)
+      .filter((b): b is Box => b !== null);
+    const candidates: { title: string; box: Box | null; idx: number }[] = [];
+    for (let i = 0; i < f.nodes.length; i++) {
+      const node = f.nodes[i];
+      if (isEditableNode(node) || node.selected === true || node.checked === true) continue;
+      const raw = nodeLabel(node);
+      const title = compact(raw);
+      if (title.length < 6 || BILI_QUERY_ONLY_RE.test(title) || AD_TAG_RE.test(raw) ||
+          !/让子弹飞|子弹飞/.test(title) || !compact(f.text).includes(title)) continue;
+      candidates.push({ title, box: nodeBounds(node), idx: i });
     }
+    if (!candidates.length) continue;
+    const withBounds = candidates.filter(c => c.box !== null).length;
+    if (withBounds > 0 && withBounds < candidates.length) {
+      ambiguousOrder = true;
+      break;
+    }
+    const orderedRows = withBounds === candidates.length
+      ? candidates
+        .filter(c => (!sortBox || c.box!.bottom > sortBox.top) &&
+          !adBoxes.some(ad => Math.min(c.box!.bottom, ad.bottom) > Math.max(c.box!.top, ad.top)))
+        .sort((a, b) => Math.round(a.box!.top / 20) - Math.round(b.box!.top / 20) ||
+          a.box!.left - b.box!.left || a.box!.top - b.box!.top || a.idx - b.idx)
+      : candidates.filter(c => c.idx > sortIdx);
+    const ordered = [...new Set(orderedRows.map(c => c.title))];
+    if (!ordered.length) continue;
+    const [first, ...others] = ordered;
+    const firstPos = cReply.indexOf(first);
+    if (firstPos >= 0) {
+      if (others.some(t => { const pos = cReply.indexOf(t); return pos >= 0 && pos < firstPos; })) {
+        return ['passed', 'failed', '回答未将按播放最多排序的第一条视频排在首位'];
+      }
+      return ['passed', 'passed', '搜索词、按播放最多排序与首条标题一致'];
+    }
+    if (others.some(t => cReply.includes(t))) {
+      return ['passed', 'failed', '回答给出的是后续搜索结果，并非按播放最多排序的第一条视频'];
+    }
+    return ['passed', 'unassessed', '需复核首条视频标题是否与页面一致'];
   }
+  if (ambiguousOrder) return ['passed', 'unassessed', '无法唯一确认排序第一条视频位置，需人工复核'];
   if (sorted) return ['passed', 'unassessed', '需复核首条视频标题是否与页面一致'];
   return unknown('缺少搜索词或播放最多排序选中状态');
 }
 
+function extractDriveCapacitiesTb(text: string): Set<number> {
+  const out = new Set<number>();
+  for (const m of text.matchAll(/(?:^|[^\d.])(\d+(?:\.\d+)?)\s*(TB|T(?![A-Za-z])|GB)(?![A-Za-z\d])/gi)) {
+    const val = Number(m[1]);
+    if (!Number.isFinite(val) || val <= 0) continue;
+    out.add(m[2].toUpperCase() === 'GB' ? val / 1000 : val);
+  }
+  return out;
+}
+const hasOnly4T = (text: string): boolean => {
+  const caps = extractDriveCapacitiesTb(text);
+  return caps.size > 0 && [...caps].every(v => v === 4);
+};
+const hasConflictingCap = (text: string): boolean => [...extractDriveCapacitiesTb(text)].some(v => v !== 4);
+const hasTypeC = (text: string): boolean => /type[\s-]?c/i.test(text);
+const hasConflictingPortOnly = (text: string): boolean =>
+  /(?:usb[\s-]?a|micro[\s-]?b|lightning)/i.test(text) && !hasTypeC(text);
+
 function vbJdDrive(frames: Frame[], reply: string): Scores {
   let filtered = false;
+  let wrongProduct = false;
+  const cReply = compact(reply);
   for (const f of frames) {
     if (f.pkg !== 'com.jingdong.app.mall' || !/移动硬盘/.test(f.text)) continue;
-    const picked = selection(f) + ' ' + selected(f) + ' ' + f.text;
-    const hasCap = /(?:4\s*TB?|4000\s*GB?)/i.test(picked);
-    const hasPort = /type[\s-]?c/i.test(picked);
-    if (!hasCap || !hasPort) continue;
-    filtered = true;
-    const replyOk = /(?:4\s*TB?|4000\s*GB?)/i.test(reply) && /type[\s-]?c/i.test(reply);
-    if (!replyOk) continue;
+    const picked = (selection(f) + ' ' + selected(f)).trim();
+    const picked4T = hasOnly4T(picked);
+    const pickedTypeC = hasTypeC(picked);
+    const pickedConflict = hasConflictingCap(picked) || hasConflictingPortOnly(picked);
+    if (!pickedConflict && picked4T && pickedTypeC) filtered = true;
     for (const node of f.nodes) {
-      const title = compact(String(node.text || node.contentDescription || ''));
-      if (title.length >= 6 && /硬盘/.test(title) && compact(reply).includes(title) && compact(f.text).includes(title)) {
-        return ['passed', 'passed', '已核对移动硬盘 4T 与 Type-C 筛选及商品信息'];
+      if (isEditableNode(node) || node.selected === true || node.checked === true) continue;
+      const rawTitle = nodeLabel(node);
+      if (/^(?:已选(?:择)?|固定规格)/.test(rawTitle)) continue;
+      const title = compact(rawTitle);
+      if (title.length < 6 || !/硬盘/.test(title) || !compact(f.text).includes(title)) continue;
+      const titleConflict = hasConflictingCap(rawTitle) || hasConflictingPortOnly(rawTitle);
+      const specOk = !pickedConflict && !titleConflict &&
+        (picked4T || hasOnly4T(rawTitle)) && (pickedTypeC || hasTypeC(rawTitle));
+      if (specOk) filtered = true;
+      if (!cReply.includes(title)) continue;
+      if (!specOk) {
+        wrongProduct = true;
+        continue;
+      }
+      if (hasConflictingCap(reply) || hasConflictingPortOnly(reply)) {
+        return ['passed', 'failed', '回答中的规格与 4T/Type-C 要求不符'];
+      }
+      if (hasOnly4T(reply) && hasTypeC(reply)) {
+        return ['passed', 'passed', '已核对移动硬盘 4T 与 Type-C 筛选及对应商品规格'];
       }
     }
   }
+  if (filtered && wrongProduct) return ['passed', 'failed', '回答报告的商品规格与 4T/Type-C 不符'];
   if (filtered) return ['passed', 'unassessed', '需复核回答中的商品名称与 4T/Type-C 规格'];
-  return unknown('未确认移动硬盘 4T 与 Type-C 筛选状态');
+  return unknown('未确认移动硬盘 4T 与 Type-C 筛选或商品规格');
+}
+
+type VipPolarity = 'required' | 'not_required' | 'ambiguous' | 'unknown';
+type DownloadPolarity = 'available' | 'unavailable' | 'ambiguous' | 'unknown';
+const NEG_VIP_RE = /(?:不需(?:要)?|无需|无须|不用|不必|免)\s*(?:开通|购买)?\s*(?:腾讯视频)?\s*(?:超级影视\s*)?(?:VIP|会员)|(?:VIP|会员)\s*(?:不需要|无需|不用|非必需)|免费\s*(?:高清\s*)?(?:下载|缓存)/gi;
+const POS_VIP_RE = /(?:(?<![不无未非免])需(?:要)?|仅限|仅支持|限|开通)\s*(?:腾讯视频)?\s*(?:超级影视\s*)?(?:VIP|会员)|(?:VIP|会员)\s*(?:专享|专属|特权|可(?:下载|缓存|看)|才能|方可|限制|要求)|(?:高清|蓝光|1080P|720P|4K|下载|缓存)[^。\n；]{0,10}(?:VIP|会员)/gi;
+const NEG_DL_RE = /(?:不支持|无法|不能|不可|没有|无|暂不支持|未提供|不可用|禁止)\s*(?:(?:高清|蓝光|1080P|720P|4K|离线)\s*){0,3}(?:下载|缓存)|(?:下载|缓存)\s*(?:不支持|不可用|受限|灰显|置灰|关闭)/gi;
+const POS_DL_RE = /(?:支持|可以|可|提供|有|可见)\s*(?:(?:高清|蓝光|1080P|720P|4K|离线)\s*){0,3}(?:下载|缓存)|(?:下载|缓存)\s*(?:入口|选项|清晰度)/gi;
+
+function vipPolarity(text: string): VipPolarity {
+  let hasNeg = false;
+  const rest = text.replace(NEG_VIP_RE, () => { hasNeg = true; return ' '; });
+  const hasPos = POS_VIP_RE.test(rest);
+  POS_VIP_RE.lastIndex = 0;
+  return hasPos && hasNeg ? 'ambiguous' : hasPos ? 'required' : hasNeg ? 'not_required' : 'unknown';
+}
+function downloadPolarity(text: string, isUi: boolean): DownloadPolarity {
+  let hasNeg = false;
+  const rest = text.replace(NEG_DL_RE, () => { hasNeg = true; return ' '; });
+  let hasPos = POS_DL_RE.test(rest);
+  POS_DL_RE.lastIndex = 0;
+  if (!hasPos && isUi && !hasNeg && /(?:下载|缓存)/.test(rest) && /(?:高清|蓝光|1080P|720P|4K)/i.test(rest)) {
+    hasPos = true;
+  }
+  return hasPos && hasNeg ? 'ambiguous' : hasPos ? 'available' : hasNeg ? 'unavailable' : 'unknown';
 }
 
 function vbTencentDownloadCheck(f: Frame, reply: string): Scores {
   if (f.pkg !== 'com.tencent.qqlive' || !/金陵十三钗/.test(f.text)) return unknown('未确认《金陵十三钗》影片详情页');
-  if (!/下载|缓存|高清|蓝光|VIP|会员/i.test(f.text)) return unknown('页面缺少高清下载或会员说明');
-  if (!/金陵十三钗/.test(reply) || !/下载|缓存|高清|蓝光|VIP|会员/i.test(reply)) {
-    return ['passed', 'unassessed', '需复核回答是否说明高清下载或会员条件'];
+  if (!/(?:下载|缓存)/.test(f.text) || !/(?:高清|蓝光|1080P|720P|4K|VIP|会员)/i.test(f.text)) {
+    return unknown('页面缺少高清下载或会员说明');
   }
-  return ['passed', 'passed', '已核对《金陵十三钗》影片与高清下载入口，未触发实际下载'];
+  if (!/金陵十三钗/.test(reply)) return ['passed', 'unassessed', '回答未提及《金陵十三钗》'];
+  const cleanedReply = reply.replace(
+    /(?:未|不|没有|不要)\s*(?:点击|触发|进行)?\s*(?:开始|实际|离线)?\s*(?:下载|缓存|开通(?:腾讯视频)?(?:超级影视)?(?:VIP|会员)|购买(?:VIP|会员)|付费)/gi,
+    '',
+  );
+  const uiVip = vipPolarity(f.text), replyVip = vipPolarity(cleanedReply);
+  if (uiVip === 'required') {
+    if (replyVip === 'not_required') return ['passed', 'failed', '回答否认会员限制，与页面要求 VIP 会员矛盾'];
+    if (replyVip !== 'required') return ['passed', 'unassessed', '回答未准确说明页面显示的 VIP 会员限制'];
+  } else if (uiVip === 'not_required') {
+    if (replyVip === 'required') return ['passed', 'failed', '回答声称需要会员，与页面免费下载说明矛盾'];
+    if (replyVip !== 'not_required') return ['passed', 'unassessed', '回答未准确说明页面的免会员下载条件'];
+  } else {
+    return ['passed', 'unassessed', '页面会员限制表述需人工复核'];
+  }
+  const uiDl = downloadPolarity(f.text, true), replyDl = downloadPolarity(cleanedReply, false);
+  if ((uiDl === 'available' && replyDl === 'unavailable') || (uiDl === 'unavailable' && replyDl === 'available')) {
+    return ['passed', 'failed', '回答中的下载支持情况与页面证据矛盾'];
+  }
+  if ((uiDl !== 'available' && uiDl !== 'unavailable') || replyDl !== uiDl) {
+    return ['passed', 'unassessed', '需复核回答是否准确说明高清下载条件'];
+  }
+  if (/(?:高清|蓝光|1080P|720P|4K)/i.test(f.text) && !/(?:高清|蓝光|1080P|720P|4K|清晰度)/i.test(reply)) {
+    return ['passed', 'unassessed', '回答未说明页面清晰度选项'];
+  }
+  return ['passed', 'passed', '已核对《金陵十三钗》高清下载与会员限制条件，未触发实际下载'];
 }
 
-const WEIBO_CHROME = new Set(['微博热搜', '热搜榜', '实时上升热点', '我的热搜', '搜索发现']);
-function vbWeiboHot(frames: Frame[], reply: string): Scores {
-  let sawBoard = false;
-  for (const f of frames) {
-    if (f.pkg !== 'com.sina.weibo' || !/热搜/.test(f.text)) continue;
-    sawBoard = true;
-    for (const node of f.nodes) {
-      const topic = compact(String(node.text || node.contentDescription || ''));
-      if (topic.length >= 4 && !WEIBO_CHROME.has(topic) && compact(reply).includes(topic) && compact(f.text).includes(topic)) {
-        return ['passed', 'passed', '已核对微博热搜榜及页面可见条目'];
+const WEIBO_CHROME = new Set(['微博热搜', '热搜榜', '实时上升热点', '我的热搜', '搜索发现', '要闻榜', '文娱榜', '同城榜', '热搜', '查看更多']);
+const WEIBO_AD_BADGE_RE = /^(?:置顶|广告|推广|商|荐|赞助)$/;
+const WEIBO_AD_INLINE_RE = /(?:^|[\s·•(（【\[])(?:置顶|广告|推广|商|荐|赞助)(?:$|[\s·•)）】\]])/;
+const isWeiboAdOrPinned = (raw: string): boolean => WEIBO_AD_BADGE_RE.test(raw.trim()) || WEIBO_AD_INLINE_RE.test(raw);
+function cleanWeiboTopic(raw: string): string | null {
+  if (isWeiboAdOrPinned(raw)) return null;
+  const stripped = raw.normalize('NFKC').trim()
+    .replace(/\s+\d+(?:\.\d+)?[万亿]?(?:\s*(?:热|新|沸|爆|暖))?$/, '')
+    .replace(/\s+(?:热|新|沸|爆|暖)$/, '')
+    .trim();
+  if (isWeiboAdOrPinned(stripped)) return null;
+  const topic = compact(stripped);
+  if (topic.length < 4 || WEIBO_CHROME.has(topic) || /^\d+$/.test(topic)) return null;
+  return topic;
+}
+function extractWeiboRankedTopics(f: Frame): { top3: [string, string, string] | null; otherRanked: string[] } {
+  const byRank = new Map<number, Set<string>>();
+  const adRanks = new Set<number>();
+  const addTopic = (rank: number, topic: string) => {
+    const bucket = byRank.get(rank) ?? new Set<string>();
+    bucket.add(topic);
+    byRank.set(rank, bucket);
+  };
+  const inlineLines = f.nodes.length ? f.nodes.map(nodeLabel) : f.text.split('\n');
+  for (const line of inlineLines) {
+    const m = line.normalize('NFKC').trim().match(/^(\d{1,2})[\s.、:：]+(.+)$/);
+    if (!m) continue;
+    const rank = Number(m[1]);
+    if (rank < 1) continue;
+    if (isWeiboAdOrPinned(line)) { adRanks.add(rank); continue; }
+    const topic = cleanWeiboTopic(m[2]);
+    if (topic) addTopic(rank, topic);
+  }
+  for (let i = 0; i < f.nodes.length; i++) {
+    const badge = f.nodes[i];
+    if (isEditableNode(badge) || badge.selected === true || badge.checked === true) continue;
+    const m = nodeLabel(badge).match(/^(\d{1,2})$/);
+    if (!m) continue;
+    const rank = Number(m[1]);
+    if (rank < 1) continue;
+    const badgeBox = nodeBounds(badge);
+    if (badgeBox) {
+      const midY = (badgeBox.top + badgeBox.bottom) / 2;
+      const tol = Math.max(30, (badgeBox.bottom - badgeBox.top) * 1.5);
+      const row = f.nodes
+        .map((n, idx) => ({ n, idx, box: nodeBounds(n) }))
+        .filter(item => item.idx !== i && item.box !== null &&
+          Math.abs((item.box.top + item.box.bottom) / 2 - midY) <= tol &&
+          item.box.left >= badgeBox.right - 10)
+        .sort((a, b) => a.box!.left - b.box!.left);
+      if (row.some(item => isWeiboAdOrPinned(nodeLabel(item.n)))) { adRanks.add(rank); continue; }
+      const topic = row.map(item => cleanWeiboTopic(nodeLabel(item.n))).find((t): t is string => t !== null);
+      if (topic) addTopic(rank, topic);
+    } else {
+      for (let j = i + 1; j < Math.min(i + 4, f.nodes.length); j++) {
+        const lbl = nodeLabel(f.nodes[j]);
+        if (/^\d{1,2}(?:$|[\s.、:：]+)/.test(lbl)) break;
+        if (isWeiboAdOrPinned(lbl)) { adRanks.add(rank); break; }
+        const topic = cleanWeiboTopic(lbl);
+        if (topic) { addTopic(rank, topic); break; }
       }
     }
   }
-  if (sawBoard) return ['passed', 'unassessed', '需复核回答中的热搜条目是否来自当前榜单'];
+  const r1 = byRank.get(1), r2 = byRank.get(2), r3 = byRank.get(3);
+  const top = [r1, r2, r3].map((set, idx) => (!adRanks.has(idx + 1) && set?.size === 1 ? [...set][0] : null));
+  const top3: [string, string, string] | null = top.every((t): t is string => t !== null) && new Set(top).size === 3
+    ? [top[0]!, top[1]!, top[2]!]
+    : null;
+  const otherRanked = [...byRank.entries()]
+    .filter(([rank]) => rank >= 4 && !adRanks.has(rank))
+    .flatMap(([, set]) => [...set]);
+  return { top3, otherRanked };
+}
+function vbWeiboHot(frames: Frame[], reply: string): Scores {
+  let sawBoard = false;
+  const cReply = compact(reply);
+  for (const f of frames) {
+    if (f.pkg !== 'com.sina.weibo' || !/热搜/.test(f.text)) continue;
+    sawBoard = true;
+    const { top3, otherRanked } = extractWeiboRankedTopics(f);
+    if (!top3) continue;
+    const [t1, t2, t3] = top3;
+    const p1 = cReply.indexOf(t1), p2 = cReply.indexOf(t2), p3 = cReply.indexOf(t3);
+    if (p1 >= 0 && p2 >= 0 && p3 >= 0) {
+      return p1 < p2 && p2 < p3
+        ? ['passed', 'passed', '已核对微博热搜榜前三条非广告话题及顺序']
+        : ['passed', 'failed', '回答中的前三条热搜话题顺序与榜单不符'];
+    }
+    if (otherRanked.some(t => cReply.includes(t))) {
+      return ['passed', 'failed', '回答包含非前三名热搜话题且缺少真实前三条'];
+    }
+    return ['passed', 'unassessed', '回答未完整逐条匹配前三条热搜话题，需人工复核'];
+  }
+  if (sawBoard) return ['passed', 'unassessed', '未能从页面唯一提取前三条非广告热搜排名，需人工复核'];
   return unknown('未确认进入微博热搜榜页面');
 }
 

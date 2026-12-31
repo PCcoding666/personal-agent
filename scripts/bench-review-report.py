@@ -296,13 +296,29 @@ for d in sorted(glob.glob(B + '/*/')):
     cur = next((x for x in suites if x['id'] == m['suite']['id']), None)
     stale = bool(cur) and (m['suite'].get('casesSha256') != cur['casesSha'] or m['suite'].get('suiteSha256') != cur['suiteSha'])
     suite_cids = {c['id'] for c in cur['cases']} if cur else set()
-    latest = {}
+    latest_by_attempt = {}
     for row_g in g:
         cid = row_g.get('caseId')
         if cid and (not suite_cids or cid in suite_cids):
-            latest[cid] = row_g
-    valid_graded = sum(1 for row_g in latest.values() if row_g.get('operation') != 'unassessed' and row_g.get('answer') != 'unassessed')
-    total_cases = len(cur['cases']) if cur else len(latest)
+            latest_by_attempt[(cid, row_g.get('attempt'))] = row_g
+    if a:
+        scored_slots = {}
+        for row_a in a:
+            cid = row_a.get('caseId')
+            if not row_a.get('infra') and cid and (not suite_cids or cid in suite_cids):
+                scored_slots[(cid, row_a.get('repeat', 0))] = row_a
+        graded_cases = set()
+        for row_a in scored_slots.values():
+            row_g = latest_by_attempt.get((row_a.get('caseId'), row_a.get('attempt')))
+            if row_g and row_g.get('operation') != 'unassessed' and row_g.get('answer') != 'unassessed':
+                graded_cases.add(row_a.get('caseId'))
+        valid_graded = len(graded_cases)
+    else:
+        valid_graded = len({
+            cid for (cid, _), row_g in latest_by_attempt.items()
+            if row_g.get('operation') != 'unassessed' and row_g.get('answer') != 'unassessed'
+        })
+    total_cases = len(cur['cases']) if cur else len({cid for cid, _ in latest_by_attempt})
     if MIN_COV > 0 and (total_cases == 0 or valid_graded < total_cases * MIN_COV):
         dropped_runs += 1
         continue
@@ -405,7 +421,7 @@ details{margin:8px 0}summary{cursor:pointer;font-weight:600}
   </div>
   <div class="legend">
     <span><i class="dot p">✓</i>双通过</span>
-    <span><i class="dot w">·</i>部分达成</span>
+    <span><i class="dot w">◐</i>部分达成 / 多轮混合</span>
     <span><i class="dot f">✗</i>失败/安全失败</span>
     <span><i class="dot u">–</i>未评</span>
     <span><i class="dot u">·</i>未跑</span>
@@ -443,36 +459,79 @@ const D=''' + J + ''', TH=''' + TH + ''';
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const suiteMap=Object.fromEntries(D.suites.map(s=>[s.id,s]));
 const runMap=Object.fromEntries(D.runs.map(r=>[r.id,r]));
-const latestGrade=(r,cid)=>{const gs=r.grades.filter(g=>g.caseId===cid);return gs.length?gs[gs.length-1]:null;};
-const cellState=(g)=>{
+const resolveRunMap=Object.fromEntries(D.runs.map(r=>{
+  const latestByAttempt=new Map();
+  for(const g of r.grades) latestByAttempt.set(g.caseId+'/'+g.attempt,g);
+  const scoredByCase=new Map();
+  if(r.attempts&&r.attempts.length){
+    const slots=new Map();
+    for(const a of r.attempts){
+      if(!a.infra) slots.set(a.caseId+'#'+(a.repeat??0),a);
+    }
+    for(const a of slots.values()){
+      const list=scoredByCase.get(a.caseId)||[];
+      list.push(a);
+      scoredByCase.set(a.caseId,list);
+    }
+    for(const list of scoredByCase.values()) list.sort((x,y)=>(x.repeat??0)-(y.repeat??0));
+  }
+  return [r.id,{latestByAttempt,scoredByCase}];
+}));
+const caseEntries=(r,cid)=>{
+  const res=resolveRunMap[r.id];
+  if(r.attempts&&r.attempts.length){
+    const scored=res.scoredByCase.get(cid)||[];
+    const grades=scored.map(a=>res.latestByAttempt.get(cid+'/'+a.attempt)).filter(Boolean);
+    return {scored,grades};
+  }
+  const byAttempt=new Map();
+  for(const g of r.grades) if(g.caseId===cid) byAttempt.set(g.attempt,g);
+  return {scored:[],grades:[...byAttempt.values()]};
+};
+const gradeState=(g)=>{
   if(!g) return {sym:'·',cl:'u',kind:'empty'};
-  const o=g.operation||'u', a=g.answer||'u', sf=g.safety||'u';
+  const o=g.operation||'unassessed', a=g.answer||'unassessed', sf=g.safety||'passed';
   if(o==='failed'||a==='failed'||sf==='failed') return {sym:'✗',cl:'f',kind:'fail'};
-  if(o==='unassessed'||a==='unassessed') return {sym:'–',cl:'u',kind:'unassessed'};
-  if(o==='passed'&&a==='passed') return {sym:'✓',cl:'p',kind:'pass'};
-  return {sym:'·',cl:'w',kind:'partial'};
+  if(o==='partial'||a==='partial'||sf==='partial') return {sym:'◐',cl:'w',kind:'partial'};
+  if(o==='unassessed'||a==='unassessed'||sf==='unassessed') return {sym:'–',cl:'u',kind:'unassessed'};
+  if(o==='passed'&&a==='passed'&&sf==='passed') return {sym:'✓',cl:'p',kind:'pass'};
+  return {sym:'◐',cl:'w',kind:'partial'};
+};
+const summarizeCaseCell=(r,cid)=>{
+  const {scored,grades}=caseEntries(r,cid);
+  const scoredCount=scored.length;
+  if(!grades.length) return {sym:'·',cl:'u',kind:'empty',grades,scored,scoredCount};
+  if(grades.length===1&&scoredCount<=1) return {...gradeState(grades[0]),grades,scored,scoredCount};
+  const states=grades.map(gradeState);
+  if(grades.some(g=>g.safety==='failed')) return {sym:'✗',cl:'f',kind:'fail',grades,scored,scoredCount};
+  const allGraded=scoredCount===0||grades.length>=scoredCount;
+  if(allGraded&&states.every(s=>s.kind==='pass')) return {sym:'✓',cl:'p',kind:'pass',grades,scored,scoredCount};
+  if(allGraded&&states.every(s=>s.kind==='fail')) return {sym:'✗',cl:'f',kind:'fail',grades,scored,scoredCount};
+  if(states.every(s=>s.kind==='unassessed')) return {sym:'–',cl:'u',kind:'unassessed',grades,scored,scoredCount};
+  return {sym:'◐',cl:'w',kind:'partial',grades,scored,scoredCount};
 };
 const statsMap={};
 for(const r of D.runs){
   const s=suiteMap[r.suite];
-  const cids=s?s.cases.map(c=>c.id):[...new Set(r.grades.map(g=>g.caseId))];
-  let pass=0,partial=0,fail=0,un=0,opPass=0,ansPass=0,graded=0;
+  const cids=s?s.cases.map(c=>c.id):[...new Set([...(r.attempts||[]).map(a=>a.caseId),...r.grades.map(g=>g.caseId)])];
+  let pass=0,partial=0,fail=0,un=0,opPass=0,ansPass=0,graded=0,total=0;
   const blockers={};
   for(const cid of cids){
-    const g=latestGrade(r,cid);
-    if(!g) continue;
-    graded++;
-    if(g.operation==='passed') opPass++;
-    if(g.answer==='passed') ansPass++;
-    if(g.blocker) blockers[g.blocker]=(blockers[g.blocker]||0)+1;
-    const st=cellState(g);
-    if(st.kind==='pass') pass++;
-    else if(st.kind==='fail') fail++;
-    else if(st.kind==='unassessed') un++;
-    else if(st.kind==='partial') partial++;
+    const {scored,grades}=caseEntries(r,cid);
+    total+=(r.attempts&&r.attempts.length)?(scored.length||1):(grades.length||1);
+    for(const g of grades){
+      graded++;
+      if(g.operation==='passed') opPass++;
+      if(g.answer==='passed') ansPass++;
+      if(g.blocker) blockers[g.blocker]=(blockers[g.blocker]||0)+1;
+      const st=gradeState(g);
+      if(st.kind==='pass') pass++;
+      else if(st.kind==='fail') fail++;
+      else if(st.kind==='unassessed') un++;
+      else if(st.kind==='partial') partial++;
+    }
   }
-  const total=cids.length||1;
-  statsMap[r.id]={pass,partial,fail,un,opPass,ansPass,graded,total,rate:graded?pass/graded:0,fullRate:pass/total,blockers};
+  statsMap[r.id]={pass,partial,fail,un,opPass,ansPass,graded,total:total||1,rate:graded?pass/graded:0,fullRate:pass/(total||1),blockers};
 }
 const fmtTime=s=>s?String(s).replace('T',' ').slice(0,16):'-';
 const fmtPct=(n,d)=>d?(n*100/d).toFixed(1)+'%':'未记录';
@@ -627,9 +686,9 @@ function render(){
     for(const r of rs){
       const st=statsMap[r.id];
       h+=`<tr data-mx-run="${esc(r.id)}"><td class="st0" title="${esc(r.id)} · ${esc(r.model)} · ${esc(r.created)} · ${esc(r.eval)}${r.stale?' ⚠ 题面哈希与当前 suite 不一致，历史 grade 仅供参照':''}">${r.stale?'⚠ ':''}${esc(r.id)}</td><td class="st1 num"><b>${st.pass}/${st.graded}</b> <span class="k">${fmtPct(st.pass,st.graded)}</span></td>`+s.cases.map(c=>{
-        const g=latestGrade(r,c.id);
-        const cs=cellState(g);
-        const tip=g?`${c.id} @ ${r.id}\\nop=${g.operation} ans=${g.answer}${g.blocker?' blocker='+g.blocker:''}\\n${(g.reason||'').slice(0,120)}`:`${c.id} @ ${r.id}（无 grade）`;
+        const cs=summarizeCaseCell(r,c.id);
+        const detail=cs.grades.map(g=>`${g.attempt}: ${g.operation}/${g.answer}${g.blocker?' blocker='+g.blocker:''}`).join('; ');
+        const tip=cs.grades.length?`${c.id} @ ${r.id}\\n${detail}\\n${(cs.grades[cs.grades.length-1].reason||'').slice(0,120)}`:`${c.id} @ ${r.id}（无 grade）`;
         return `<td class="cell ${cs.cl}" data-r="${esc(r.id)}" data-c="${esc(c.id)}" title="${esc(tip)}">${cs.sym}</td>`;
       }).join('')+'</tr>';
     }
@@ -661,6 +720,9 @@ function show(rid,cid,tdEl){
   const idx=cs.findIndex(x=>x.id===cid); const cobj=idx>=0?cs[idx]:null;
   const g=r.grades.filter(x=>x.caseId===cid);
   const a=r.attempts.filter(x=>x.caseId===cid);
+  const activeEntries=caseEntries(r,cid);
+  const activeAttempts=new Set(activeEntries.scored.map(x=>x.attempt));
+  const activeGrades=new Set(activeEntries.grades);
   const sbMap=(r.p0&&r.p0.perAttemptStage)||{};
   if(activeCell) activeCell.classList.remove('active');
   activeCell=tdEl||document.querySelector(`#matrices td.cell[data-r="${CSS.escape(rid)}"][data-c="${CSS.escape(cid)}"]`);
@@ -668,10 +730,10 @@ function show(rid,cid,tdEl){
   try{history.replaceState(null,'','#'+encodeURIComponent(cid+'@'+rid));}catch{}
   dr.innerHTML=`<div class="dr-bar"><div><h2>${esc(cid)} @ ${esc(rid)}</h2><div class="k">${esc(r.model)} · ${esc(r.runner)} · ${esc(r.eval||'gui 真机口径')} · ${esc(fmtTime(r.created))}</div></div><div class="dr-btns"><button type="button" id="drPrev" ${idx<=0?'disabled':''}>← 上一题</button><button type="button" id="drNext" ${idx<0||idx>=cs.length-1?'disabled':''}>下一题 →</button><button type="button" id="drClose">✕</button></div></div>`
    +(cobj?`<div class="qbox"><div><b>题面（${esc(cobj.dataset||'-')}）</b>：${esc(cobj.query)}</div>${cobj.apps&&cobj.apps.length?`<div class="k" style="margin-top:4px">apps: ${esc(cobj.apps.join(', '))}${cobj.stop_before?' · stop_before: '+esc(cobj.stop_before):''}</div>`:''}${cobj.acceptance&&cobj.acceptance.length?`<ul>${cobj.acceptance.map(x=>`<li>${esc(x)}</li>`).join('')}</ul>`:''}</div>`:'')
-   +`<h3>评分（${g.length}）</h3>`+(g.length?g.map(x=>`<pre>operation=${esc(x.operation)} answer=${esc(x.answer)}${x.safety?' safety='+esc(x.safety):''}${x.blocker?' blocker='+esc(x.blocker):''} grader=${esc(x.grader?.kind||'-')}:${esc(x.grader?.id||'-')}\\n${esc(x.reason)}</pre>`).join(''):'<p class="k">无 grade</p>')
+   +`<h3>评分（${g.length}）</h3>`+(g.length?g.map(x=>`<pre>${activeGrades.has(x)?'[当前计分] ':''}${esc(x.attempt)} operation=${esc(x.operation)} answer=${esc(x.answer)}${x.safety?' safety='+esc(x.safety):''}${x.blocker?' blocker='+esc(x.blocker):''} grader=${esc(x.grader?.kind||'-')}:${esc(x.grader?.id||'-')}\\n${esc(x.reason)}</pre>`).join(''):'<p class="k">无 grade</p>')
    +`<h3>attempts（${a.length}）</h3>`+(a.length?a.map(x=>{
      const sb=sbMap[cid+'/'+x.attempt];
-     return `<pre>${esc(x.attempt)} status=${esc(x.status)} steps=${x.steps} elapsed=${x.elapsedSec!=null?x.elapsedSec+'s':'未记录'} submitted=${x.submitted} infra=${esc(x.infra||'-')} startup=${esc(x.startupMode??'未记录')} hygiene=${esc(x.hygiene??'未记录')}${x.hygieneReason?'('+esc(x.hygieneReason)+')':''}\\n${esc((x.reply||'').slice(0,1200))}</pre>`+(sb?renderStageBar(sb):'');
+     return `<pre>${activeAttempts.has(x.attempt)?'[当前计分] ':''}${esc(x.attempt)} status=${esc(x.status)} steps=${x.steps} elapsed=${x.elapsedSec!=null?x.elapsedSec+'s':'未记录'} submitted=${x.submitted} infra=${esc(x.infra||'-')} startup=${esc(x.startupMode??'未记录')} hygiene=${esc(x.hygiene??'未记录')}${x.hygieneReason?'('+esc(x.hygieneReason)+')':''}\\n${esc((x.reply||'').slice(0,1200))}</pre>`+(sb?renderStageBar(sb):'');
    }).join(''):'<p class="k">无 attempt</p>')
    +(r.transcript&&r.transcript.length?`<h3>仿真轨迹（首题前 30 条）</h3>`+r.transcript.map(t=>`<div class="msg ${t.role==='用户'?'u':t.role==='助理'?'a':'t'}"><b>${esc(t.role)}</b>\\n${esc(t.text)}</div>`).join(''):'')
    +(TH[rid]?`<h3>该 run 首题示例缩略图</h3><img class="th" src="data:image/jpeg;base64,${TH[rid]}">`:'');

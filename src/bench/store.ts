@@ -2,7 +2,7 @@
 //   manifest.json   what was measured: suite hash, model, variant, device, code version per session
 //   attempts.jsonl  one row per phone run, append-only; artifacts live under attempts/<caseId>/<attempt>/
 //   grades.jsonl    one row per grading, append-only; the newest row for an attempt wins
-import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, truncateSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, normalize, resolve, sep } from 'node:path';
 import { checkRuleManifest, ruleIdForSuite, supported, verifyAttempt } from './verifier.ts';
 
@@ -194,8 +194,35 @@ export function readJsonl<T>(file: string): T[] {
   return rows;
 }
 
+/** Truncate an incomplete trailing JSONL fragment before appending; mid-file corruption still throws. */
+function repairJsonlTail(file: string): boolean {
+  if (!existsSync(file)) return false;
+  const raw = readFileSync(file, 'utf8');
+  if (!raw) return false;
+  const lines = raw.split('\n');
+  let last = lines.length - 1;
+  while (last >= 0 && !lines[last].trim()) last--;
+  if (last < 0) {
+    truncateSync(file, 0);
+    return false;
+  }
+  for (let i = 0; i < last; i++) {
+    if (!lines[i].trim()) continue;
+    try { JSON.parse(lines[i]); } catch { throw Error(`${file} 第 ${i + 1} 行损坏`); }
+  }
+  try {
+    JSON.parse(lines[last]);
+    return !raw.endsWith('\n');
+  } catch {
+    const keep = last > 0 ? lines.slice(0, last).join('\n') + '\n' : '';
+    truncateSync(file, Buffer.byteLength(keep, 'utf8'));
+    return false;
+  }
+}
+
 function appendJsonl(file: string, row: object) {
-  appendFileSync(file, JSON.stringify(row) + '\n', { mode: 0o600 });
+  const needNewline = repairJsonlTail(file);
+  appendFileSync(file, (needNewline ? '\n' : '') + JSON.stringify(row) + '\n', { mode: 0o600 });
 }
 
 export const readAttempts = (dir: string) => readJsonl<Attempt>(join(dir, 'attempts.jsonl'));
