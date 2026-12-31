@@ -668,4 +668,123 @@ RootTask id=21 bounds=[0,0][1220,2712] displayId=0 userId=0
             self.assertEqual(len(tcp_urls), 2, generic_resp.text)
             self.assertEqual(cp_calls, [], 'must never fall back to ContentProvider')
 
+    async def test_p1_2_round3_boundary_cases_adb_and_post404_cp(self):
+        import gzip
+        import json
+        import tempfile
+        import httpx
+        from types import SimpleNamespace
+        from mobilerun_core_local.driver.android.adb import AndroidDriver
+        import run
+        from live_io import LiveIO, LiveReadStop
+        from portal_availability import PortalReadFailure
+        from private_input import PrivateInput
+        from test_observation_pair import format_ui
+
+        base_page = {
+            'phone_state': {'packageName': 'com.autonavi.minimap', 'currentApp': '高德地图', 'activityName': ''},
+            'a11y_tree': {'className': 'android.widget.FrameLayout', 'text': '首页', 'children': []},
+            'device_context': {'screen_bounds': {'width': 1220, 'height': 2712}},
+        }
+        ok_env = {'status': 'success', 'result': base_page}
+        big_page = {
+            **base_page,
+            'a11y_tree': {
+                'className': 'android.widget.FrameLayout',
+                'children': [{'className': 'android.widget.TextView', 'text': f'item {i}', 'children': []} for i in range(960)],
+            },
+        }
+        large_truncated = json.dumps({'status': 'success', 'result': {**big_page, 'protected': True}}, separators=(',', ':'))[:-1].encode()
+        self.assertGreater(large_truncated.find(b'"protected":true'), 65536)
+
+        async def run_case(fast_resp, *, action, use_live, post404_cp=None):
+            events = []
+
+            async def shell(cmd, encoding='utf-8'):
+                if 'dumpsys package' in cmd:
+                    return '    versionName=0.7.28-pa5\n'
+                if 'content insert' in cmd:
+                    return 'ok'
+                if 'screencap' in cmd:
+                    events.append('raw')
+                    return b'\x89PNGdata'
+                if 'state_full' in cmd:
+                    events.append('cp')
+                    if isinstance(post404_cp, bytes):
+                        return post404_cp
+                    return gzip.compress(('Row: 0 result=' + json.dumps(post404_cp or ok_env)).encode())
+                return 'ok'
+
+            async def tcp_req(client, method, url, timeout=10):
+                if '/pa/live-state' in url:
+                    events.append('fast')
+                    return fast_resp
+                events.append('full')
+                return httpx.Response(200, json=ok_env)
+
+            with tempfile.TemporaryDirectory() as tmp:
+                drv = vd.display_driver_class(AndroidDriver)(serial='offline-test', use_tcp=True, portal_mode='required')
+                drv.device = SimpleNamespace(shell=shell)
+                drv._connected = True
+                drv.display_id, drv.surface_id = 21, 53
+                drv.portal = SimpleNamespace(
+                    tcp_available=True,
+                    local_tcp_port=8888,
+                    tcp_base_url='http://127.0.0.1:8888',
+                    _tcp_request=tcp_req,
+                )
+                await drv.set_target_display(21)
+                drv.compress_live_tree = True
+                trace = run.Trajectory(Path(tmp))
+                latch = run.SafetyLatch(trace)
+                priv = PrivateInput({'device': 'offline-test'}, drv, 'com.autonavi.minimap', latch)
+                if use_live:
+                    LiveIO(priv).install()
+                priv.guard_screenshots()
+                cache = run.ScreenshotCache(drv, priv, latch, trace).install()
+                cache.model_package = 'com.autonavi.minimap'
+                provider = run.RestrictedProvider(drv, SimpleNamespace(_state_from_data=format_ui), latch, 'com.autonavi.minimap')
+                provider.private_input = priv
+                provider.screenshot_cache = cache
+                if post404_cp is not None:
+                    first = await drv.get_ui_tree(filter=False)
+                    self.assertEqual(first['phone_state']['packageName'], 'com.autonavi.minimap')
+                    self.assertFalse(drv.supports_live_state)
+                    events.append('next')
+                if action == 'read':
+                    with self.assertRaises((PortalReadFailure, LiveReadStop)):
+                        await provider.get_state(fresh=True)
+                else:
+                    with self.assertRaises((PortalReadFailure, LiveReadStop)):
+                        await drv.screenshot()
+                return events, drv.supports_live_state
+
+        # Cases 1, 2, 3: inner corrupt private/wrong-display, >65KB truncated protected, unknown endpoint + inner protected.
+        for label, resp in (
+            ('inner500_private', httpx.Response(500, json={'status': 'error', 'result': '{"private":true,'})),
+            ('inner500_display', httpx.Response(500, json={'status': 'error', 'result': '{"pa_display":0,'})),
+            ('large_truncated', httpx.Response(200, content=large_truncated, headers={'Content-Type': 'application/json'})),
+            ('unknown_inner_protected', httpx.Response(200, json={'status': 'error', 'error': 'unknown endpoint', 'result': {'protected': True}})),
+        ):
+            for use_live in (False, True):
+                for action in ('read', 'shot'):
+                    events, still_fast = await run_case(resp, action=action, use_live=use_live)
+                    self.assertNotIn('full', events, f'{label} live={use_live} action={action}: {events}')
+                    self.assertNotIn('raw', events, f'{label} live={use_live} action={action}: {events}')
+                    self.assertTrue(still_fast, f'{label} must not disable supports_live_state')
+
+        # Case 4: After fast 404 disables fast read, subsequent gzip ContentProvider with outer protected or inner pa_display=0
+        # MUST be rejected on both UI read and screenshot with raw=0.
+        for label, cp_payload in (
+            ('cp_outer_protected', {**ok_env, 'protected': True}),
+            ('cp_inner_display0', {**ok_env, 'result': {**base_page, 'pa_display': 0}}),
+            ('cp_corrupt_protected', gzip.compress(b'Row: 0 result={"status":"success","protected":true,')),
+        ):
+            for use_live in (False, True):
+                for action in ('read', 'shot'):
+                    events, _ = await run_case(httpx.Response(404, json={}), action=action, use_live=use_live, post404_cp=cp_payload)
+                    after_next = events[events.index('next') + 1:]
+                    self.assertNotIn('raw', after_next, f'{label} live={use_live} action={action}: {events}')
+                    self.assertIn('cp', after_next, f'{label} live={use_live} action={action}: {events}')
+
 if __name__=='__main__': unittest.main()
