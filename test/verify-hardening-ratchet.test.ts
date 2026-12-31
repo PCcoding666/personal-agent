@@ -105,6 +105,40 @@ test('scanTsAnyEscapes 与 checkNoNewAnyEscape：拦截新增逃生舱、忽略�
   assert.match(untracked.details[0], /src\/verify\/new-file\.ts:1/);
 });
 
+test('scanTsAnyEscapes 精确识别复合类型与相邻泛型参数，且对值上下文零误报', (t) => {
+  assert.equal(scanTsAnyEscapes('src/t.ts', 'export type A = string | any;').length, 1);
+  assert.equal(scanTsAnyEscapes('src/t.ts', 'export type B = any | number;').length, 1);
+  assert.equal(scanTsAnyEscapes('src/t.ts', 'export function f(x: string | any): void {}').length, 1);
+  assert.equal(scanTsAnyEscapes('src/t.ts', 'export type C = { a: number } & any;').length, 1);
+  assert.equal(scanTsAnyEscapes('src/t.ts', 'export type D = [any];').length, 1);
+  assert.equal(scanTsAnyEscapes('src/t.ts', 'export type E = [string, any, ...any[]];').length, 2);
+  assert.equal(scanTsAnyEscapes('src/t.ts', 'export const m = new Map<any, any>();').length, 2);
+  assert.equal(scanTsAnyEscapes('src/t.ts', 'export type R = Record<string, Promise<any | null>>;').length, 1);
+  assert.equal(scanTsAnyEscapes('src/t.ts', 'export type Cond<T> = T extends string ? any : never;').length, 1);
+  assert.equal(scanTsAnyEscapes('src/t.ts', 'export type Fn = (x: string) => [any, any];').length, 2);
+  assert.equal(scanTsAnyEscapes('src/t.ts', 'export interface Box { a: string | any; b?: [any]; }').length, 2);
+
+  // 良性值/非类型上下文零误报
+  const benign = [
+    'import { foo as any } from "./x";',
+    'export const p = Promise.any([Promise.resolve(1)]);',
+    'const any = 1;',
+    'export const arr = [any];',
+    'export const obj = { any: 1, k: any };',
+    'export function check(a: number, b: number) { if (any) return any; return a < any && b > 0; }',
+    'export const pick = (flag: boolean) => (flag ? any : 0);',
+  ].join('\n');
+  assert.deepEqual(scanTsAnyEscapes('src/benign.ts', benign), []);
+
+  // 棘轮回归：Map<any, unknown> -> Map<any, any> 必须报 1 -> 2 失败
+  const dir = tempGitRepo(t, 'pa-any-generic-');
+  commitFile(dir, 'src/core/map.ts', 'export const m: Map<any, unknown> = new Map();\n', 'base');
+  writeFileSync(join(dir, 'src/core/map.ts'), 'export const m: Map<any, any> = new Map();\n', 'utf8');
+  const bumped = checkNoNewAnyEscape(dir, { baseRef: 'main' });
+  assert.equal(bumped.ok, false);
+  assert.match(bumped.details[0], /1 -> 2/);
+});
+
 test('hasSubstantiveIntentionalReason 与 checkNoSilentCatch 封堵敷衍 intentional 借口注释', (t) => {
   assert.equal(hasSubstantiveIntentionalReason('// intentional:'), false);
   assert.equal(hasSubstantiveIntentionalReason('// intentional: ignore'), false);

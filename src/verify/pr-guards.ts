@@ -23,7 +23,6 @@ const FIX_PREFIX_RE = /^fix(?:\([^)]*\))?!?(?:[:\s]|$)/i;
 const INTENTIONAL_RE = /(?:\/\/|\/\*|#)\s*intentional:/i;
 const INTENTIONAL_DETAIL_RE = /(?:\/\/|\/\*|#)\s*intentional:\s*([^\n*]+)/i;
 const TRIVIAL_INTENTIONAL_RE = /^(?:ignore|ignored|noop|no-op|none|ok|pass|todo|tbd|fixme|skip|silent|吞错|忽略|暂无|略|n\/a|-+|\.+)$/i;
-const ANY_ESCAPE_RE = /\bas\s+any\b|:\s*(?:readonly\s+)?any\b|[<,]\s*(?:readonly\s+)?any\s*(?:\[\])*\s*[,>]|\btype\s+[A-Za-z_$][\w$]*(?:\s*<[^>]*>)?\s*=\s*any\b/g;
 const MARKER_LINE_RE = /^<!-- pa-non-author-verifier:v1 sha=([0-9a-f]{40}) agent=([A-Za-z0-9._-]+) -->$/;
 const VERDICT_LINE_RE = /^Verdict: (PASS\+NOTES|PASS|FAIL)$/;
 const PLACEHOLDER_RE = /^(?:todo|tbd|n\/a|none|填写|待填(?:写|充)?|请填(?:写|充)?|待补充|暂无|略|\.{2,}|…+|_+|-+|<[^>]+>|\[[^\]]+\]|（[^）]*(?:填写|待填|请填|补充|示例|todo|tbd)[^）]*）|\([^)]*(?:fill|todo|tbd|placeholder|填写|待填|请填)[^)]*\))$/i;
@@ -260,14 +259,208 @@ export function checkSilentCatchCeiling(root: string, maxAllowed = MAX_REPO_SILE
     : { name: 'silent-catch-ceiling', ok: true, details: [`全仓生产代码存量静默吞错 ${count}/${maxAllowed}（棘轮上限只减不增）`] };
 }
 
-/** 精确扫描 TS 源码骨架中的显式 any 类型逃生舱（排除注释、字符串与正则字面量，保持原始行号）。 */
+type TsToken = { text: string; pos: number; line: number };
+const MULTI_OPS = ['===', '!==', '...', '=>', '?.', '==', '!=', '<=', '>=', '&&', '||', '??', '**', '+=', '-=', '*=', '/=', '|=', '&='];
+const NON_TYPE_PREV = new Set(['const', 'let', 'var', 'function', 'class', 'interface', 'enum', 'namespace', 'import', 'export', 'new', 'typeof', 'delete', 'void', 'throw', 'return', 'case', 'in', 'of', 'await', 'yield']);
+const TYPE_LEAD_PREV = new Set(['readonly', 'keyof', 'satisfies', 'is', 'extends', 'infer']);
+const TYPE_ANGLE_KW = new Set(['readonly', 'keyof', 'typeof', 'extends', 'infer', 'in', 'is', 'unique', 'asserts']);
+const VALUE_ANGLE_OPS = new Set(['&&', '||', '==', '!=', '===', '!==', '+', '-', '*', '/', '<=', '>=', 'return', 'if', 'for', 'while']);
+const STMT_VALUE_KW = new Set(['const', 'let', 'var', 'return', 'if', 'while', 'for', 'switch', 'throw', 'new', 'delete', 'await', 'yield', 'case', 'do', 'try', 'catch', 'finally']);
+const TYPE_CTX_KW = new Set(['readonly', 'keyof', 'typeof', 'infer', 'unique', 'asserts', 'is', 'extends', 'in', 'out', 'override', 'public', 'private', 'protected', 'abstract', 'static']);
+const ANGLE_PREV_OK = new Set(['new', 'function', '(', ':', '=', 'export', 'default', 'async', ',', '|', '&', '[', '>', ')', ']', 'extends', 'implements', '=>']);
+const MATCH_OPEN: Record<string, string> = { ')': '(', ']': '[', '}': '{', '>': '<' };
+
+function tokenizeTsSkeleton(skeleton: string): TsToken[] {
+  const toks: TsToken[] = [];
+  for (let i = 0, line = 1, n = skeleton.length; i < n;) {
+    const ch = skeleton[i];
+    if (ch === '\n') { line++; i++; continue; }
+    if (/\s/.test(ch)) { i++; continue; }
+    if (/[A-Za-z_$]/.test(ch)) {
+      const start = i;
+      while (i < n && /[A-Za-z0-9_$]/.test(skeleton[i])) i++;
+      toks.push({ text: skeleton.slice(start, i), pos: start, line });
+      continue;
+    }
+    if (/[0-9]/.test(ch)) {
+      const start = i;
+      while (i < n && /[0-9_a-fA-FxXoObB.]/.test(skeleton[i])) i++;
+      toks.push({ text: skeleton.slice(start, i), pos: start, line });
+      continue;
+    }
+    const multi = MULTI_OPS.find(op => skeleton.startsWith(op, i));
+    if (multi) { toks.push({ text: multi, pos: i, line }); i += multi.length; continue; }
+    toks.push({ text: ch, pos: i, line });
+    i++;
+  }
+  return toks;
+}
+
+function isIdent(t?: TsToken): boolean { return Boolean(t && /^[A-Za-z_$]/.test(t.text)); }
+
+function isImportOrExportSpecifier(toks: TsToken[], i: number): boolean {
+  for (let j = i - 1; j >= 0; j--) {
+    const t = toks[j].text;
+    if (t === '{') {
+      const p = toks[j - 1]?.text;
+      if (p === 'import' || p === 'export') return true;
+      return p === 'type' && (toks[j - 2]?.text === 'import' || toks[j - 2]?.text === 'export');
+    }
+    if (t === ',' || t === 'as' || t === 'type' || isIdent(toks[j])) continue;
+    return false;
+  }
+  return false;
+}
+
+function skipBalancedLeft(toks: TsToken[], closeIdx: number): number {
+  const stack: string[] = [MATCH_OPEN[toks[closeIdx].text]];
+  for (let j = closeIdx - 1; j >= 0; j--) {
+    const t = toks[j].text;
+    if (t === ')' || t === ']' || t === '}' || (t === '>' && toks[j - 1]?.text !== '=')) {
+      if (MATCH_OPEN[t]) stack.push(MATCH_OPEN[t]);
+      continue;
+    }
+    if (t === stack[stack.length - 1]) {
+      stack.pop();
+      if (!stack.length) return j;
+    }
+  }
+  return -1;
+}
+
+function isTypeAliasEquals(toks: TsToken[], eqIdx: number): boolean {
+  let j = eqIdx - 1;
+  if (toks[j]?.text === '>') {
+    const open = skipBalancedLeft(toks, j);
+    if (open < 0) return false;
+    j = open - 1;
+  }
+  return isIdent(toks[j]) && toks[j - 1]?.text === 'type';
+}
+
+function isInsideAngleTypeArgs(toks: TsToken[], openIdx: number): boolean {
+  const prev = toks[openIdx - 1];
+  if (!prev || (!isIdent(prev) && !ANGLE_PREV_OK.has(prev.text))) return false;
+  let angle = 1; let paren = 0; let bracket = 0; let brace = 0;
+  for (let j = openIdx + 1; j < toks.length; j++) {
+    const t = toks[j].text;
+    if (t === '<') { angle++; continue; }
+    if (t === '>') { angle--; if (angle === 0 && paren === 0 && bracket === 0 && brace === 0) return true; continue; }
+    if (t === '(') paren++;
+    else if (t === ')') { if (paren === 0) return false; paren--; }
+    else if (t === '[') bracket++;
+    else if (t === ']') { if (bracket === 0) return false; bracket--; }
+    else if (t === '{') brace++;
+    else if (t === '}') { if (brace === 0) return false; brace--; }
+    else if (angle === 1 && paren === 0 && bracket === 0 && brace === 0) {
+      if (VALUE_ANGLE_OPS.has(t)) return false;
+      if (TYPE_ANGLE_KW.has(t) || isIdent(toks[j]) || /^[0-9]/.test(t) || ',|&:;?=.'.includes(t) || t === '=>' || t === '...') continue;
+      return false;
+    }
+  }
+  return false;
+}
+
+function findEnclosingOpenBrace(toks: TsToken[], fromIdx: number): number {
+  const stack: string[] = [];
+  for (let j = fromIdx; j >= 0; j--) {
+    const t = toks[j].text;
+    if (t === ')' || t === ']' || t === '}') { stack.push(MATCH_OPEN[t]); continue; }
+    if (t === '(' || t === '[' || t === '{') {
+      if (stack.length && stack[stack.length - 1] === t) { stack.pop(); continue; }
+      if (t === '{') return j;
+    }
+  }
+  return -1;
+}
+
+function isTypeBraceHeader(toks: TsToken[], braceIdx: number): boolean {
+  let j = braceIdx - 1;
+  if (j < 0) return false;
+  const p = toks[j].text;
+  if (p === ':' || p === '<' || p === 'as' || p === 'satisfies' || p === '=>' || p === '|' || p === '&' || p === ',') return true;
+  if (p === '=') return isTypeAliasEquals(toks, j);
+  while (j >= 0 && toks[j].text !== ';' && toks[j].text !== '{' && toks[j].text !== '}') {
+    const cur = toks[j].text;
+    if (cur === 'interface' || cur === 'type' || cur === 'class') return true;
+    if (cur === ')' || cur === '=' || cur === 'return' || cur === 'if' || cur === 'else' || cur === 'for' || cur === 'while' || cur === 'try' || cur === 'catch' || cur === 'finally' || cur === 'switch') return false;
+    j--;
+  }
+  return false;
+}
+
+function isTypeColonContext(toks: TsToken[], colonIdx: number): boolean {
+  const prev = toks[colonIdx - 1];
+  if (!prev) return false;
+  // 条件类型 T extends X ? any : never 会在外层继续命中 extends 或 type =；普通三元不会。
+  let j = colonIdx - 1;
+  if (prev.text === ')') return true;
+  if (isIdent(prev) || prev.text === '?') {
+    const braceIdx = findEnclosingOpenBrace(toks, colonIdx - 1);
+    if (braceIdx < 0) return true;
+    if (isTypeBraceHeader(toks, braceIdx)) return true;
+    // 对象字面量里的键值 `{ k: any }` 前一个 token 不是类型上下文。
+    return false;
+  }
+  while (j >= 0 && toks[j].text !== ';' && toks[j].text !== '=') j--;
+  return toks[j]?.text === '=' && isTypeAliasEquals(toks, j);
+}
+
+function isTypeAnyToken(toks: TsToken[], i: number): boolean {
+  const prev = toks[i - 1]?.text;
+  const next = toks[i + 1]?.text;
+  if (prev === '.' || prev === '?.' || next === '(') return false;
+  if (prev && NON_TYPE_PREV.has(prev)) return false;
+  if ((next === ':' || (next === '?' && toks[i + 2]?.text === ':')) && prev !== '?') return false;
+  if (prev === 'as') return !isImportOrExportSpecifier(toks, i);
+  if (prev && TYPE_LEAD_PREV.has(prev)) return true;
+  if (next === '[' && toks[i + 2]?.text === ']') return true;
+
+  for (let j = i - 1; j >= 0; j--) {
+    const tok = toks[j];
+    const t = tok.text;
+    if (t === ')' || t === ']' || t === '}') {
+      const open = skipBalancedLeft(toks, j);
+      if (open < 0) return false;
+      j = open;
+      continue;
+    }
+    if (t === '<') return isInsideAngleTypeArgs(toks, j);
+    if (t === '>') {
+      if (toks[j - 1]?.text === '=') { j--; continue; }
+      const open = skipBalancedLeft(toks, j);
+      if (open >= 0 && isInsideAngleTypeArgs(toks, open)) { j = open; continue; }
+      return false;
+    }
+    if (t === '(' || t === '[' || t === '|' || t === '&' || t === ',' || t === '...' || t === '?' || t === '.' || t === '=>') continue;
+    if (t === 'as' || t === 'satisfies') return !isImportOrExportSpecifier(toks, i);
+    if (t === ':') {
+      if (isTypeColonContext(toks, j)) return true;
+      // 也许是条件类型里 `extends X ? A : any`，继续向左确认外层是否存在 `type =` 或 `extends`
+      const cond = toks.slice(Math.max(0, j - 16), j).some(k => k.text === 'extends' || (k.text === '=' && isTypeAliasEquals(toks, toks.indexOf(k))));
+      if (cond) return true;
+      return false;
+    }
+    if (t === '=') return isTypeAliasEquals(toks, j);
+    if (t === '{') return isTypeBraceHeader(toks, j);
+    if (t === ';') return false;
+    if (STMT_VALUE_KW.has(t)) return false;
+    if (TYPE_CTX_KW.has(t) || isIdent(tok) || /^[0-9]/.test(t)) continue;
+    return false;
+  }
+  return false;
+}
+
+/** 精确扫描 TS 源码骨架中的显式 any 类型逃生舱（词法+类型上下文，覆盖复合类型与相邻泛型参数）。 */
 export function scanTsAnyEscapes(rel: string, code: string): Array<{ line: number; token: string; msg: string }> {
   const skeleton = stripCodePreserveLines(code);
+  const toks = tokenizeTsSkeleton(skeleton);
   const hits: Array<{ line: number; token: string; msg: string }> = [];
-  for (const m of skeleton.matchAll(ANY_ESCAPE_RE)) {
-    const idx = m.index ?? 0;
-    const line = lineAt(skeleton, idx);
-    const token = m[0].replace(/\s+/g, ' ').trim();
+  for (let i = 0; i < toks.length; i++) {
+    if (toks[i].text !== 'any' || !isTypeAnyToken(toks, i)) continue;
+    const prev = toks[i - 1]?.text;
+    const token = prev === 'as' ? 'as any' : prev === ':' ? ': any' : prev === 'readonly' ? 'readonly any' : 'any';
+    const line = toks[i].line;
     hits.push({ line, token, msg: `${rel}:${line} 禁止新增 any 类型逃生舱（${token}）；请改用 unknown + 类型守卫收窄、具体 interface 或判别联合类型` });
   }
   return hits;
