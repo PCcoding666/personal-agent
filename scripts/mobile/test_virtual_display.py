@@ -938,4 +938,115 @@ RootTask id=21 bounds=[0,0][1220,2712] displayId=0 userId=0
                 action='shot', use_live=False, tcp_available=False,
             )
 
+    async def test_p1_2_round5_utf8_mid_char_truncated_gzip_prefix_scan(self):
+        import gzip
+        import json
+        import tempfile
+        import httpx
+        from types import SimpleNamespace
+        from mobilerun_core_local.driver.android.adb import AndroidDriver, PortalClient
+        import run
+        from live_io import LiveIO, LiveReadStop
+        from portal_availability import PortalReadFailure, install_guarded_http_reader
+        from private_input import PrivateInput
+        from test_observation_pair import format_ui
+
+        base_page = {
+            'phone_state': {'packageName': 'com.autonavi.minimap', 'currentApp': 'Maps', 'activityName': ''},
+            'a11y_tree': {'className': 'android.widget.TextView', 'text': '地图', 'children': []},
+            'device_context': {'screen_bounds': {'width': 1220, 'height': 2712}},
+        }
+        clean_env = {'status': 'success', 'result': {**base_page, 'a11y_tree': {**base_page['a11y_tree'], 'text': 'R5_CLEAN'}}}
+
+        # HTTP mid-UTF-8 truncated fast-read payload carrying protected=true MUST also reject cleanly.
+        with self.assertRaises(PortalReadFailure):
+            vd.inspect_fast_read_security(
+                httpx.Response(200, content=b'{"status":"success","protected":true,"text":"\xe5\x9c'),
+                21,
+            )
+
+        async def run_utf8_case(packet, *, action, use_live):
+            events = []
+            state = {'initial': True}
+
+            async def shell(cmd, encoding='utf-8'):
+                if 'dumpsys package' in cmd:
+                    return '    versionName=0.7.28-pa5\n'
+                if 'content insert' in cmd:
+                    return 'ok'
+                if 'screencap' in cmd:
+                    events.append('raw')
+                    return b'\x89PNGdata'
+                if 'state_full' in cmd and 'gzip' in cmd:
+                    events.append('cp-utf8')
+                    return packet
+                return 'ok'
+
+            async def tcp_req(client, method, url, timeout=10):
+                if '/pa/live-state' in url:
+                    events.append('fast404')
+                    return httpx.Response(404, json={})
+                if state['initial']:
+                    state['initial'] = False
+                    events.append('full-init')
+                else:
+                    events.append('full-clean')
+                return httpx.Response(200, json=clean_env)
+
+            with tempfile.TemporaryDirectory() as tmp:
+                drv = vd.display_driver_class(AndroidDriver)(serial='offline-test', use_tcp=True, portal_mode='required')
+                drv.device = SimpleNamespace(shell=shell)
+                drv._connected = True
+                drv.display_id, drv.surface_id = 21, 53
+                drv.portal = PortalClient(drv.device, prefer_tcp=True)
+                drv.portal.tcp_available = True
+                drv.portal._connected = True
+                drv.portal.local_tcp_port = 8888
+                drv.portal.tcp_base_url = 'http://127.0.0.1:8888'
+                drv.portal._tcp_request = tcp_req
+                await drv.set_target_display(21)
+                drv.compress_live_tree = True
+                trace = run.Trajectory(Path(tmp))
+                latch = run.SafetyLatch(trace)
+                install_guarded_http_reader(drv, trace)
+                priv = PrivateInput({'device': 'offline-test', 'privateViewOnly': True}, drv, 'com.autonavi.minimap', latch)
+                if use_live:
+                    LiveIO(priv).install()
+                priv.guard_screenshots()
+                cache = run.ScreenshotCache(drv, priv, latch, trace).install()
+                cache.model_package = 'com.autonavi.minimap'
+                provider = run.RestrictedProvider(drv, SimpleNamespace(_state_from_data=format_ui), latch, 'com.autonavi.minimap')
+                provider.private_input = priv
+                provider.screenshot_cache = cache
+
+                init_ui = await provider.get_state(fresh=True)
+                self.assertEqual(init_ui.formatted_text, 'R5_CLEAN')
+                self.assertFalse(drv.supports_live_state)
+                events.append('next')
+                if action == 'read':
+                    return await provider.get_state(fresh=True), events
+                return await drv.screenshot(), events
+
+        for label, flag in (('protected', {'protected': True}), ('private', {'private': True}), ('display0', {'pa_display': 0}), ('clean', {})):
+            raw = ('Row: 0 result=' + json.dumps({'status': 'success', **flag, 'result': base_page}, ensure_ascii=False, separators=(',', ':'))).encode('utf-8')
+            idx = raw.index('地'.encode('utf-8'))
+            for cut in (1, 2):
+                pkt = gzip.compress(raw[:idx + cut], compresslevel=1, mtime=0)
+                if flag:
+                    with self.assertRaises(PortalReadFailure):
+                        vd.decode_portal_tree(pkt, expected_display=21)
+                    for use_live in (False, True):
+                        for action in ('read', 'shot'):
+                            with self.assertRaises((PortalReadFailure, LiveReadStop)):
+                                await run_utf8_case(pkt, action=action, use_live=use_live)
+                else:
+                    with self.assertRaises(UnicodeDecodeError):
+                        vd.decode_portal_tree(pkt, expected_display=21)
+                    ui, ev = await run_utf8_case(pkt, action='read', use_live=True)
+                    self.assertEqual(ui.formatted_text, 'R5_CLEAN')
+                    self.assertEqual(ev, ['fast404', 'full-init', 'next', 'cp-utf8', 'full-clean'])
+                    png, ev_shot = await run_utf8_case(pkt, action='shot', use_live=False)
+                    self.assertEqual(png, b'\x89PNGdata')
+                    self.assertEqual(ev_shot, ['fast404', 'full-init', 'next', 'cp-utf8', 'full-clean', 'raw', 'full-clean'])
+
 if __name__=='__main__': unittest.main()

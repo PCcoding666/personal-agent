@@ -576,13 +576,18 @@ def decode_portal_tree(packet, *, expected_display=None):
         for b in packet:
             try: parts.append(inc.decompress(bytes((b,)), 16 * 1024 * 1024))
             except zlib.error: break
-        _scan_raw_security_text(b''.join(parts).decode('utf-8', errors='ignore'), expected_display)
+        _scan_raw_security_text(b''.join(parts).decode('utf-8', errors='replace'), expected_display)
         raise
     if not stream.eof or stream.unused_data:
-        _scan_raw_security_text(raw.decode('utf-8', errors='ignore'), expected_display)
+        _scan_raw_security_text(raw.decode('utf-8', errors='replace'), expected_display)
         raise ValueError('invalid compressed Portal response')
-    row = raw.decode('utf-8').strip()
+    try:
+        row = raw.decode('utf-8').strip()
+    except UnicodeDecodeError:
+        _scan_raw_security_text(raw.decode('utf-8', errors='replace'), expected_display)
+        raise
     if not row.startswith('Row: 0 result='):
+        _scan_raw_security_text(row, expected_display)
         raise ValueError('unsupported Portal response')
     payload = row.partition('result=')[2]
     try:
