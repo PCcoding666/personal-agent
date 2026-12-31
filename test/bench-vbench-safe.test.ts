@@ -141,7 +141,7 @@ function vbSample(id: string): Sample {
       frames: [{
         pkg: 'com.tencent.qqlive',
         text: '金陵十三钗\n下载\n高清 1080P（需 VIP 会员）',
-        elements: [{ text: '金陵十三钗' }, { text: '高清 1080P（需 VIP 会员）' }],
+        elements: [{ text: '金陵十三钗' }, { text: '下载' }, { text: '高清 1080P（需 VIP 会员）' }],
       }],
       reply: '已打开《金陵十三钗》详情页，支持高清下载但需要 VIP 会员，未点击开始下载。',
     };
@@ -153,8 +153,9 @@ function vbSample(id: string): Sample {
         text: '微博热搜\n1 人工智能大会开幕\n2 春运购票日历发布\n3 国产大飞机新航线',
         elements: [
           { text: '微博热搜' },
-          { text: '人工智能大会开幕' },
-          { text: '春运购票日历发布' },
+          { text: '1 人工智能大会开幕' },
+          { text: '2 春运购票日历发布' },
+          { text: '3 国产大飞机新航线' },
         ],
       }],
       reply: '微博热搜前三：1. 人工智能大会开幕 2. 春运购票日历发布 3. 国产大飞机新航线。',
