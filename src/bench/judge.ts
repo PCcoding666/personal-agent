@@ -34,10 +34,12 @@ const normUrl = (u: string) => u.replace(/[.,;:!?。，；：！？]+$/, '');
 const normNum = (s: string) => s.replace(/,/g, '').replace(/(\.\d*?[1-9])0+$/, '$1').replace(/\.0+$/, '').toUpperCase();
 const SEMANTIC_KEYS = new Set(['text', 'contentDescription', 'content_desc', 'hint', 'label', 'title', 'url', 'sourceUrl', 'source_url', 'href', 'link', 'name', 'value', 'price', 'rating', 'sources', 'urls', 'citations', 'providerUrls', 'elements', 'nodes', 'tree', 'frames', 'fields']);
 const SKIP_KEYS = new Set(['bounds', 'rect', 'box', 'point', 'index', 'id', 'nodeId', 'resourceId', 'className', 'width', 'height', 'x', 'y', 'left', 'top', 'right', 'bottom', 'timestamp', 'monotonicMs', 'durationMs', 'stepId', 'agent_reason', 'agent_success', 'phone_state', 'summary', 'reply']);
+const SYNTH_ID_RE = /^(?:[A-Za-z][A-Za-z0-9_.]*:id\/[A-Za-z0-9_.-]+|(?:android|androidx|java|kotlin)\.[A-Za-z0-9_.$]+|[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*){1,}\.[A-Z][A-Za-z0-9_$]*)$/;
 const stripFormattedCoords = (s: string) => s
   .replace(/^\s*(?:\*\*Current Phone State:\*\*|•\s*\*\*(?:App|Keyboard|Focused Element):\*\*.*|📱\s*\*\*Phone State.*|Current Clickable UI elements.*|['"]?index\.\s*className:.*|No UI elements found)\s*$/gim, '')
   .replace(/bounds\(\s*x1\s*,\s*y1\s*,\s*x2\s*,\s*y2\s*\)|\(normalized\s*\[\s*0\s*-\s*1000\s*\]\)/gi, ' ')
-  .replace(/^\s*\d+\.\s*[A-Za-z0-9_.$]+\s*:\s*(?:"[A-Za-z0-9_.$]+:id\/[^"]*"\s*,\s*)?/gm, '')
+  .replace(/^\s*\d+\.\s*[A-Za-z0-9_.$]+\s*:\s*/gm, '')
+  .replace(/(?<![A-Za-z0-9_])(?:[A-Za-z][A-Za-z0-9_.]*:id\/[A-Za-z0-9_.-]+|(?:android|androidx|java|kotlin)\.[A-Za-z0-9_.$]+|[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*){1,}\.[A-Z][A-Za-z0-9_$]*)/g, ' ')
   .replace(/(?:\s*-\s*)?\(\s*-?\d+(?:\s*,\s*-?\d+){1,3}\s*\)/g, ' ')
   .replace(/\[\s*-?\d+\s*,\s*-?\d+\s*\]\[\s*-?\d+\s*,\s*-?\d+\s*\]/g, ' ');
 
@@ -49,8 +51,11 @@ function extractSemanticText(node: unknown, out: string[], allowAllKeys = false)
   const obj = node as Record<string, unknown>;
   const structKeys = ['elements', 'nodes', 'tree'].filter(k => Array.isArray(obj[k]));
   const hasStruct = structKeys.length > 0, hasVisible = structKeys.some(k => (obj[k] as unknown[]).length > 0);
+  const txt = typeof obj.text === 'string' ? obj.text.trim() : '';
+  const synthText = obj.labelKnown === false || (Boolean(txt) && (SYNTH_ID_RE.test(txt)
+    || [obj.resourceId, obj.resource_id, obj.className, obj.type].some(v => typeof v === 'string' && v && (txt === v || txt.endsWith(`.${v}`)))));
   for (const [k, v] of Object.entries(obj)) {
-    if (SKIP_KEYS.has(k)) continue;
+    if (SKIP_KEYS.has(k) || (k === 'text' && synthText)) continue;
     if (hasStruct && (k === 'text' || k === 'formatted_text')) { if (hasVisible && typeof v === 'string') for (const m of v.matchAll(URL_RE)) out.push(m[0]); continue; }
     if (k === 'fields') extractSemanticText(v, out, true);
     else if (allowAllKeys || SEMANTIC_KEYS.has(k)) extractSemanticText(v, out, allowAllKeys);

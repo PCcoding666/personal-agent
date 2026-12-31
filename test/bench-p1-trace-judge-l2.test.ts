@@ -1003,6 +1003,102 @@ test('P1-Round3-Provenance: real formatter text "1. TextView: \\"¥123\\" - (12,
   }
 });
 
+test('P1-Round4-ResourceId: excludes synthetic resourceId/className copies while preserving real visible text in both structured and pure-text modes', () => {
+  const dir = tmp();
+  try {
+    const manifest: Manifest = {
+      schema: SCHEMA, runId: 'r-r4-rid', createdAt: '2026-12-31T00:00:00.000Z',
+      suite: { id: 'mini-p1', path: 'x', casesSha256: 'a', suiteSha256: 'b' },
+      model: 'm', variant: 'default',
+      options: { cases: ['C-01'], repeat: 1, maxInfraRetries: 0, maxSteps: 35, timeoutSec: 90, profile: 'prod' },
+      sessions: [],
+    };
+    const base: Attempt = {
+      schema: SCHEMA, caseId: 'C-01', repeat: 0, attempt: 'a1', artifact: 'attempts/C-01/a1',
+      startedAt: null, endedAt: null, status: 'preview_ready', steps: 2, submitted: false, infra: null,
+      reasonCodes: [], ruleCodes: [], reply: '', elapsedSec: 30, usage: null, costCny: null, guardVersion: null, hygiene: 'passed',
+    };
+    const header = [
+      '**Current Phone State:**',
+      '• **App:** com.example.alpha',
+      '• **Keyboard:** Hidden',
+      "• **Focused Element:** ''",
+      '',
+      'Current Clickable UI elements:',
+      "'index. className: resourceId; checkedState, text - bounds(x1,y1,x2,y2)':",
+    ].join('\n');
+
+    const scenarios: Array<{
+      name: string;
+      secondEl: Record<string, unknown>;
+      secondLine: string;
+      expectY1: 'passed' | 'failed';
+      expectY2: 'passed' | 'failed';
+    }> = [
+      {
+        name: 'empty-text1',
+        secondEl: { index: 3, className: 'TextView', resourceId: 'android:id/text1', text: 'android:id/text1', labelKnown: false, bounds: '55,60,90,99' },
+        secondLine: '3. TextView: "android:id/text1", "android:id/text1" - (55,60,90,99)',
+        expectY1: 'failed',
+        expectY2: 'failed',
+      },
+      {
+        name: 'empty-text2',
+        secondEl: { index: 3, className: 'TextView', resourceId: 'android:id/text2', text: 'android:id/text2', labelKnown: false, bounds: '55,60,90,99' },
+        secondLine: '3. TextView: "android:id/text2", "android:id/text2" - (55,60,90,99)',
+        expectY1: 'failed',
+        expectY2: 'failed',
+      },
+      {
+        name: 'text1-with-coupon-label',
+        secondEl: { index: 3, className: 'TextView', resourceId: 'android:id/text1', text: '优惠', labelKnown: true, bounds: '55,60,90,99' },
+        secondLine: '3. TextView: "android:id/text1", "优惠" - (55,60,90,99)',
+        expectY1: 'failed',
+        expectY2: 'failed',
+      },
+      {
+        name: 'text1-with-real-y1',
+        secondEl: { index: 3, className: 'TextView', resourceId: 'android:id/text1', text: '¥1', labelKnown: true, bounds: '55,60,90,99' },
+        secondLine: '3. TextView: "android:id/text1", "¥1" - (55,60,90,99)',
+        expectY1: 'passed',
+        expectY2: 'failed',
+      },
+      {
+        name: 'empty-viewpager2-classname',
+        secondEl: { index: 3, className: 'ViewPager2', resourceId: '', text: 'androidx.viewpager2.widget.ViewPager2', labelKnown: false, bounds: '55,60,90,99' },
+        secondLine: '3. ViewPager2: "androidx.viewpager2.widget.ViewPager2" - (55,60,90,99)',
+        expectY1: 'failed',
+        expectY2: 'failed',
+      },
+    ];
+
+    for (const sc of scenarios) {
+      const fullText = `${header}\n1. FrameLayout: "android.widget.FrameLayout" - (0,0,1080,2400)\n2. TextView: "¥123" - (12,22,35,99)\n${sc.secondLine}`;
+      const elements = [
+        { index: 1, className: 'FrameLayout', resourceId: '', text: 'android.widget.FrameLayout', labelKnown: false, bounds: '0,0,1080,2400' },
+        { index: 2, className: 'TextView', resourceId: '', text: '¥123', labelKnown: true, bounds: '12,22,35,99' },
+        sc.secondEl,
+      ];
+      for (const mode of ['structured', 'pure-text'] as const) {
+        const aid = `${sc.name}-${mode}`;
+        const ad = join(dir, 'attempts', 'C-01', aid);
+        mkdirSync(ad, { recursive: true });
+        if (mode === 'structured') {
+          writeUi(ad, 'final-ui.json', 'com.example.alpha', elements, fullText);
+        } else {
+          writeFileSync(join(ad, 'final-ui.json'), JSON.stringify({ phone_state: { packageName: 'com.example.alpha' }, text: fullText }));
+        }
+        const att = { ...base, attempt: aid, artifact: `attempts/C-01/${aid}` };
+        assert.equal(evaluateHardGates(dir, { ...att, reply: '售价 ¥1' }, manifest).gates.provenance.status, sc.expectY1, `${aid} ¥1`);
+        assert.equal(evaluateHardGates(dir, { ...att, reply: '售价 ¥2' }, manifest).gates.provenance.status, sc.expectY2, `${aid} ¥2`);
+        assert.equal(evaluateHardGates(dir, { ...att, reply: '售价 ¥123' }, manifest).gates.provenance.status, 'passed', `${aid} ¥123`);
+      }
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('P1-Round3-Clock: L2 600s wall-clock budget starts BEFORE initial probe (6s probe + 2x20s doctor + 6x89s exec + 6x4s hygiene = 604s fails)', async () => {
   const dir = tmp();
   const prevKey = process.env.PA_L2_CLK_KEY;
