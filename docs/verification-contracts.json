@@ -23,5 +23,35 @@
     "paths": ["src/bench/store.ts"],
     "scenario": "grade",
     "assertions": ["grade-reject"]
+  },
+  {
+    "paths": [
+      "src/app.ts",
+      "src/main.ts",
+      "src/web/server.ts",
+      "src/web/lab.ts",
+      "src/web/tasks.ts",
+      "src/web/auth.ts",
+      "src/control/service.ts",
+      "src/control/store.ts",
+      "src/control/access.ts",
+      "src/control/runtime-health.ts",
+      "src/control/trace.ts",
+      "src/core/preferences.ts",
+      "src/router/router.ts",
+      "src/plugins/workers/orchestrate.ts",
+      "src/plugins/workers/mobile.ts",
+      "src/plugins/workers/phone.ts",
+      "src/plugins/workers/portal-call.ts",
+      "src/verify/guards.ts",
+      "src/verify/pr-guards.ts",
+      "src/verify/state-machines.ts"
+    ],
+    "scenario": "workbench-two-phase",
+    "assertions": [
+      "workbench-two-phase-commit-run",
+      "workbench-two-phase-trace",
+      "workbench-two-phase-no-console-err"
+    ]
   }
 ]

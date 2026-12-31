@@ -12,15 +12,16 @@
 ## 二、3 道硬闸门交付流程
 
 ### 闸门 1 · 作者提测（Author）
-1. Issue 按 `plan-proposed` → `in-progress` → `in-review` → `ready-to-merge` 流转；方案确认后在独立工作树（如 `codex/issue-<编号>` 或主题分支）开发，先写失败测试再修复，遵守倒金字塔静态守卫（架构跨层隔离、零泄漏/零公司侧耦合、只读/审批不变量、`no-silent-catch` 禁新增或删行变空吞错、`no-hardcoded-app-playbook` 禁写死具体 App 剧本）。
+1. Issue 按 `plan-proposed` → `in-progress` → `in-review` → `ready-to-merge` 流转；方案确认后在独立工作树（如 `codex/issue-<编号>` 或主题分支）开发，先写失败测试再修复，遵守倒金字塔静态守卫（架构跨层隔离、零泄漏/零公司侧耦合、只读/审批不变量、`no-silent-catch` 禁新增/删日志变空与空借口 `intentional:` 注释、`silent-catch-ceiling` 全仓封顶棘轮、`no-new-any-escape` 禁新增 `any` 逃生舱、`no-hardcoded-app-playbook` 禁写死具体 App 剧本）。
 2. 全量跑通本地验证：`npm run verify` + `python -m unittest discover -s scripts/mobile -p 'test_*.py'`。
 3. 生成前后对比自包含视觉报告 `docs/pr-reports/pr-<编号>-<主题>.html` 并通过 `./bin/pa verify html-check <报告路径> --json`。
 4. 推送并提 PR：正文**必须**包含对照 `ACCEPTANCE_CONSTITUTION.md` 的红线打勾条目（标明「已验 / 未验」）与完整 3 句验真说明（真外部依赖、Mock 环节、上线 1～2 处踩坑点）。
 5. 提测自检：`./bin/pa verify pr-gate --base origin/main --pr <PR号> --no-require-verifier --json`（显式跳过独立签章，先确认其余门禁全绿）。
 
 ### 闸门 2 · 自动审码与 CI（CI + Review Bot）
-1. GitHub Actions `CI/verify` 在最新 HEAD 必须全绿（`typecheck`、`verify:guards`、`verify:state-machines`、`verify:smoke`、`verify:mutations`、`pr-gate`、Node 与 Python 全量单测）。
-2. 若 `chatgpt-codex-connector` 等自动审查提出有效意见，逐条先红后绿修复、刷新视觉报告并解决所有审查线程，直至未解决审查线程数为 `0`。
+1. GitHub Actions `CI/verify` 在最新 HEAD 必须全绿（`typecheck`、`verify:guards`、`verify:state-machines`、`verify:smoke`、`verify:mutations`、`pr-gate` 含 `pr-body-contract`、Node 与 Python 全量单测）。PR 正文或标签更新（`edited`/`labeled`/`unlabeled`）会自动重跑。
+2. 独立工作流 `.github/workflows/pr-verifier-gate.yml` 仅检出默认分支，在 `pull_request_target` 与 `issue_comment` 上调用 `pa verify pr-gate --pr <PR号> --only-verifier --json`，将 `verifier-gate` 状态直接打到 PR 最新 `headRefOid`。
+3. 若 `chatgpt-codex-connector` 等自动审查提出有效意见，逐条先红后绿修复、刷新视觉报告并解决所有审查线程，直至未解决审查线程数为 `0`。
 
 ### 闸门 3 · 跨模型独立非作者验收官签章（Non-Author Verifier）
 1. 独立验收官（非本 PR 作者）对最新 HEAD 独立复测核心行为、边界与红线后，在 PR 评论严格按顶格双行协议（第 1 个非空行列 0 为签章，紧随其后的第 2 个非空行列 0 为结论，禁止前导空格、列表符、围栏或注释包裹）写入：
