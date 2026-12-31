@@ -218,6 +218,10 @@ class _MockPortalServer:
                     })
                     return
                 if self.path == '/pa/virtual-display/close':
+                    req_id = body.get('displayId')
+                    if req_id is not None and state['displayId'] is not None and req_id != state['displayId']:
+                        self._send_json(409, {'status': 'error', 'error': 'display_id_mismatch'})
+                        return
                     was_active = state['displayId'] is not None
                     state['displayId'] = None
                     self._send_json(200, {
@@ -438,7 +442,7 @@ class PortalManagedVirtualDisplayTests(unittest.IsolatedAsyncioTestCase):
                 [(m, p, b) for m, p, b in self.server.state['requests']],
                 [
                     ('POST', '/pa/virtual-display/input', {'action': 'keyevent', 'keyCode': 3}),
-                    ('POST', '/pa/virtual-display/close', {}),
+                    ('POST', '/pa/virtual-display/close', {'displayId': 11}),
                 ],
             )
             self.assertIsNone(client.display_id)

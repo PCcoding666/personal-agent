@@ -39,7 +39,8 @@ from policy import (APP_PRIVACY_CONSENT_INSTRUCTION, BUTTON_LABEL_MAX, GENERIC_P
                     preview_form, rebind_similar_target, rebind_target,
                     rebound_search_entry, search_entry_key, protected_control,
                     protected_text, protected_under, same_ui_page, same_ui_page_sig,
-                    ui_tree_signature, visible, write_action_allowed)
+                    ui_tree_signature, visible, write_action_allowed,
+                    write_capable_control, write_capable_text, write_capable_under)
 
 from waima import waima_goal, waima_evidence, unlabeled_click_ok
 from virtual_display import (
@@ -463,7 +464,45 @@ def check_ocr_tap(target, rows, elements, write_action=None, page_text='', eval_
                 return cx, cy
             raise PolicyRejection(reason)
         raise PolicyRejection(f'禁止点击「{label[:20]}」：{PROTECTED_REFUSAL}')
+    if write_action:
+        write_label = next((found for found in map(write_capable_text, [target['text'], *drawn]) if found), '') or write_capable_under(elements, cx, cy)
+        if write_label:
+            actual_text = str(target.get('text') or '').strip()
+            candidate = actual_text if (actual_text and write_capable_text(actual_text)) else write_label
+            allowed, reason = write_action_allowed({'text': candidate}, write_action, page_text)
+            if not allowed:
+                raise PolicyRejection(reason)
     return cx, cy
+
+
+def record_ocr_write_press(target, rows, elements, cx, cy, *, write_action=None, commit_mode=False, eval_open=False, write_presses=0, package_name=None):
+    """Apply write-press accounting and limits for OCR tap_text before dispatching driver.tap."""
+    drawn = [row['text'] for row in rows if row is not target and row['box'][0] <= cx <= row['box'][2] and row['box'][1] <= cy <= row['box'][3]]
+    texts = [str(target.get('text') or ''), *(str(d or '') for d in drawn)]
+    if eval_open:
+        is_write = (
+            any(protected_text(t) or write_capable_text(t) for t in texts)
+            or bool(protected_under(elements, cx, cy) or write_capable_under(elements, cx, cy))
+        )
+        if not is_write:
+            return write_presses, False
+        if write_presses >= 10:
+            raise PolicyRejection('本次评测写入操作已达上限（10 次），已停止以免重复提交。')
+        return write_presses + 1, True
+    if commit_mode:
+        node_under, _ = protected_node_under(elements, cx, cy, include_write_capable=True)
+        is_commit = any(is_write_commit_control({'text': t}, write_action) for t in texts) or (
+            node_under is not None and is_write_commit_control(node_under, write_action)
+        )
+        if not is_commit:
+            return write_presses, False
+        if write_action == 'send_wechat_message' and package_name != 'com.tencent.mm':
+            raise PolicyRejection('微信发信模式仅允许在微信内执行发送操作。')
+        max_presses = 1 if write_action == 'send_wechat_message' else 3
+        if write_presses >= max_presses:
+            raise PolicyRejection('本次受限写入操作已达上限，已停止以免重复提交。')
+        return write_presses + 1, True
+    return write_presses, False
 
 
 async def ocr_tap_point(png, text, after, elements, private=False, write_action=None, page_text='', eval_open=False):
@@ -569,7 +608,7 @@ async def verify_opaque_tap_point_ocr(
     for ht in hit_texts:
         if not ht:
             continue
-        hit_label = protected_text(ht)
+        hit_label = protected_text(ht) or (write_capable_text(ht) if (commit_mode or eval_open) else '')
         if not hit_label and commit_mode:
             if write_action == 'send_wechat_message' and WECHAT_SEND_HARD_BLOCK.search(ht):
                 hit_label = ht
@@ -1301,12 +1340,16 @@ def save(path, value):
     path.chmod(0o600)
 
 
-def protected_node_under(elements, x, y):
-    """Return (node, label) of a protected button under screen point (x, y), else (None, '')."""
-    for node in flatten(elements):
-        box = node_box(node)
-        if box and box[0] <= x <= box[2] and box[1] <= y <= box[3]:
-            label = protected_control(node)
+def protected_node_under(elements, x, y, *, include_write_capable=False):
+    """Return (node, label) of a protected (or write-capable when requested) button under screen point (x, y), else (None, '')."""
+    matched = [node for node in flatten(elements) if (box := node_box(node)) and box[0] <= x <= box[2] and box[1] <= y <= box[3]]
+    for node in matched:
+        label = protected_control(node)
+        if label:
+            return node, label
+    if include_write_capable:
+        for node in matched:
+            label = write_capable_control(node)
             if label:
                 return node, label
     return None, ''
@@ -2017,7 +2060,7 @@ async def execute(req, trace=None):
                 reject_policy(trace, '当前按钮未核实为目标应用自身的隐私政策或用户服务协议。')
             write_checked = False
             if generic or commit_mode:
-                label = protected_control(after)
+                label = protected_control(after) or (write_capable_control(after) if (commit_mode or eval_open) else '')
                 if label:
                     check_protected_write_or_reject(after, ui, label)
                     write_checked = True
@@ -2201,7 +2244,7 @@ async def execute(req, trace=None):
                 under_raw = ' '.join(labels(n) for n in flatten(ui.elements)
                                      if (b := node_box(n)) and b[0] <= x <= b[2] and b[1] <= y <= b[3])
                 eval_open_hard_block(under_raw, ui)
-            node_under, label = protected_node_under(ui.elements, x, y)
+            node_under, label = protected_node_under(ui.elements, x, y, include_write_capable=bool(commit_mode or eval_open))
             if label:
                 check_protected_write_or_reject(node_under, ui, label)
             elif (commit_mode or eval_open) and not ui.elements:
@@ -2249,13 +2292,18 @@ async def execute(req, trace=None):
                     span.finish('blocked', 'policy_rejected', rule_code=exc.rule_code)
                     raise
             check_preview(ui, 'ocr', node=target, point=(cx, cy))
-            if commit_mode and is_write_commit_control({'text': target['text']}, write_action):
-                if write_action == 'send_wechat_message' and ui.phone_state.get('packageName') != 'com.tencent.mm':
-                    reject_policy(trace, '微信发信模式仅允许在微信内执行发送操作。')
-                max_presses = 1 if write_action == 'send_wechat_message' else 3
-                if write_presses >= max_presses:
-                    reject_policy(trace, '本次受限写入操作已达上限，已停止以免重复提交。')
-                write_presses += 1
+            try:
+                write_presses, did_press = record_ocr_write_press(
+                    target, rows, ui.elements, cx, cy,
+                    write_action=write_action,
+                    commit_mode=commit_mode,
+                    eval_open=eval_open,
+                    write_presses=write_presses,
+                    package_name=ui.phone_state.get('packageName'),
+                )
+            except PolicyRejection as exc:
+                reject_policy(trace, str(exc))
+            if did_press:
                 req['_writePressed'] = True
             save(root / (name + '-ocr.json'), {'text': text, 'after': after, 'target': target, 'tap': [cx, cy], 'rows': rows})
             print('PA_PROGRESS 文字识别点击：' + single_line(target['text'], 30), file=sys.stderr, flush=True)
@@ -2750,25 +2798,28 @@ async def execute(req, trace=None):
             try:
                 if virtual_screen is not None:
                     with trace.span('cleanup','virtual_display'):
-                        # Only clear what was set; a phone that never connected has nothing to clear.
+                        # Only clean up displays opened by this task; a 409 busy failure must never close another task's display.
+                        owned_vd = (not use_portal_vd) or getattr(virtual_screen, '_owned_display_id', None) is not None
                         try:
                             if getattr(driver, 'display_id', None) is not None and getattr(driver, 'device', None) is not None:
                                 await asyncio.wait_for(driver.set_target_display(None), 5)
                         finally:
                             try:
-                                if handoff:
-                                    req['_handedOver'] = await virtual_screen.hand_over(package)
-                                elif inspect.iscoroutinefunction(getattr(virtual_screen, 'retire_tasks', None)):
-                                    retire_pkgs = [p for p in dict.fromkeys([package, *switch_apps]) if isinstance(p, str) and p]
-                                    if retire_pkgs:
-                                        try:
-                                            await asyncio.wait_for(virtual_screen.retire_tasks(retire_pkgs), 5)
-                                        except Exception:
-                                            pass
+                                if owned_vd:
+                                    if handoff:
+                                        req['_handedOver'] = await virtual_screen.hand_over(package)
+                                    elif inspect.iscoroutinefunction(getattr(virtual_screen, 'retire_tasks', None)):
+                                        retire_pkgs = [p for p in dict.fromkeys([package, *switch_apps]) if isinstance(p, str) and p]
+                                        if retire_pkgs:
+                                            try:
+                                                await asyncio.wait_for(virtual_screen.retire_tasks(retire_pkgs), 5)
+                                            except Exception:
+                                                pass
                             finally:
                                 # Anything still on the hidden display closes with it.
                                 try:
-                                    await virtual_screen.close()
+                                    if owned_vd:
+                                        await virtual_screen.close()
                                 finally:
                                     if use_portal_vd:
                                         await virtual_screen.aclose()

@@ -522,6 +522,38 @@ def is_write_commit_control(node, write_action):
     return bool(_COMMIT_STEP_BTN.fullmatch(short)) and write_action_allowed(node, write_action, '')[0]
 
 
+def write_capable_text(text):
+    """Return the normalized label when `text` is a write-capable booking/order/send control, else ''."""
+    short = _clean_action_label(text)
+    if not short or len(short) > (20 if short.isascii() else BUTTON_LABEL_MAX) or re.search(r'搜索|search', short, re.I):
+        return ''
+    if _COMMIT_STEP_BTN.fullmatch(short) or _WECHAT_SEND_COMMIT.fullmatch(short):
+        return short
+    return ''
+
+
+def write_capable_control(node):
+    """Return the write-capable control label independent of generic protected-text regexes."""
+    if not node or node.get('editable') is True or node.get('isEditable') is True or 'EditText' in str(node.get('className', '')):
+        return ''
+    if re.search(r'search', str(node.get('resourceId') or ''), re.I):
+        return ''
+    found = [write_capable_text(node.get(k)) for k in ('text', 'contentDescription')]
+    found.append(write_capable_text(' '.join(t for t in _own_texts(node) if t.strip())))
+    return next((label for label in found if label), '')
+
+
+def write_capable_under(elements, x, y):
+    """Return the write-capable control label under screen point (x, y), or ''."""
+    for node in flatten(elements):
+        box = node_box(node)
+        if box and box[0] <= x <= box[2] and box[1] <= y <= box[3]:
+            label = write_capable_control(node)
+            if label:
+                return label
+    return ''
+
+
 _DYNAMIC_TEXT_RE = re.compile(r'\d{1,2}:\d{2}(?::\d{2})?|\d+\s*(?:秒|分钟|小时|天)')
 
 
