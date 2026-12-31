@@ -223,3 +223,106 @@ class ObservationPairTests(unittest.IsolatedAsyncioTestCase):
         await self.device.tap(1, 1)
         await self.provider.reuse_recent_final_state()
         self.assertEqual(self.device.reads, 3)
+
+    async def test_stationary_observe_and_privacy_share_one_read_without_live_io_and_keep_privacy(self):
+        # 1. P1-1: Without LiveIO, a transient sensitive page or out-of-whitelist app appearing
+        # within 250ms after get_state(fresh=True) MUST still be caught by a fresh privacy_before
+        # read inside guard_screenshots(), returning PRIVATE_IMAGE with 0 raw screenshots.
+        self.setup_device(paired=True)
+        self.private.view_only = True
+        await self.provider.get_state(fresh=True)
+        self.assertIsNotNone(self.provider.last_raw_tree)
+        # Screen turns sensitive 10ms later before capture() runs:
+        self.now += 0.01
+        sensitive = page("13800138000")
+        sensitive["a11y_tree"].update(isEditable=True, hint="请输入手机号", inputType=3)
+        self.device.data = sensitive
+        blocked_shot = await self.cache.capture(known_tree=self.provider.last_raw_tree, fresh=True)
+        self.assertEqual(blocked_shot, PRIVATE_IMAGE)
+        self.assertEqual(self.device.shots, 0)
+        self.assertEqual(self.device.reads, 2)
+
+        # Out-of-whitelist app popping up within 250ms with sensitive password field also blocked with 0 shots.
+        self.setup_device(paired=True)
+        await self.provider.get_state(fresh=True)
+        self.now += 0.01
+        foreign_priv = page("secret-pw", package="com.bank.secret")
+        foreign_priv["a11y_tree"].update(isEditable=True, isPassword=True, hint="请输入登录密码")
+        self.device.data = foreign_priv
+        with self.assertRaises(run.PrivateHandoff):
+            await self.cache.capture(known_tree=self.provider.last_raw_tree, fresh=True)
+        self.assertEqual(self.device.shots, 0)
+
+        # 2. Bracket-safe post-capture reuse: cross-app model_packages shares privacy_after /
+        # cache-hit verification tree with get_state (2 reads -> 1 read on cache hit).
+        self.setup_device(paired=False)
+        self.cache.model_packages = {APP, "com.sankuai.meituan"}
+        self.device.data = page("美团首页", package="com.sankuai.meituan")
+        await self.device.screenshot()
+        reads_after_first_shot = self.device.reads
+        ui = await self.provider.get_state()
+        self.assertEqual(ui.phone_state["packageName"], "com.sankuai.meituan")
+        self.assertEqual(self.device.reads, reads_after_first_shot)
+        # Second stationary screenshot hits cache (1 read) and hands tree to get_state (0 extra reads): 2 -> 1!
+        reads_before = self.device.reads
+        await self.device.screenshot()
+        ui2 = await self.provider.get_state()
+        self.assertEqual(ui2.formatted_text, "美团首页")
+        self.assertEqual(self.device.reads - reads_before, 1)
+
+    async def test_every_mutating_action_and_retry_invalidates_stationary_cache_immediately(self):
+        mutators = (
+            "tap", "click", "type", "swipe", "launch", "start_app", "back", "key", "scroll",
+            "install_app", "uninstall_app", "grant_permission", "set_clipboard", "set_target_display",
+        )
+        for action in mutators:
+            with self.subTest(action=action):
+                temp = TemporaryDirectory()
+                self.addCleanup(temp.cleanup)
+                self.now = 0.0
+                d = Device()
+                async def _noop(*_a, **_kw):
+                    return None
+                setattr(d, action, _noop)
+                trace = run.Trajectory(Path(temp.name))
+                latch = run.SafetyLatch(trace)
+                priv = PrivateInput({"device": "test"}, d, APP, latch)
+                priv.guard_screenshots()
+                cache = run.ScreenshotCache(d, priv, latch, trace, clock=lambda: self.now).install()
+                cache.model_package = APP
+                priv.on_state_change = latch.on_action = cache.invalidate
+                provider = run.RestrictedProvider(d, SimpleNamespace(_state_from_data=format_ui), latch, APP)
+                provider.private_input = priv
+                provider.screenshot_cache = cache
+
+                await d.screenshot()
+                epoch_before = cache.epoch
+                await getattr(d, action)()
+                self.assertGreater(cache.epoch, epoch_before, action)
+                self.assertIsNone(cache.take_model_tree(), action)
+                self.assertIsNone(cache._entry, action)
+
+        # Retry / invalidate clears cached frame and pending model tree immediately too.
+        self.setup_device(paired=True)
+        await self.device.screenshot()
+        epoch_before = self.cache.epoch
+        self.cache.invalidate()
+        self.assertGreater(self.cache.epoch, epoch_before)
+        self.assertIsNone(self.cache.take_model_tree())
+        self.assertIsNone(self.cache._entry)
+
+    async def test_privacy_check_has_bounded_timeout_without_live_io(self):
+        self.setup_device(paired=True)
+        self.private.privacy_check_timeout_sec = 0.03
+
+        async def hung_tree(filter=True):
+            await asyncio.Event().wait()
+
+        self.device.get_ui_tree = hung_tree
+        started = asyncio.get_running_loop().time()
+        with self.assertRaises(TimeoutError):
+            await asyncio.wait_for(self.cache.capture(fresh=True), timeout=0.4)
+        self.assertLess(asyncio.get_running_loop().time() - started, 0.25)
+        self.assertEqual(self.device.shots, 0)
+        self.assertIsNone(self.private.last_clean_tree)
+        self.assertIsNone(self.cache.take_model_tree())

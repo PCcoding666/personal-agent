@@ -1775,6 +1775,7 @@ async def execute(req, trace=None):
                          if lookup and req.get('liveLookup') else None)
         install_guarded_http_reader(driver, trace)
         provider.private_input = PrivateInput(private_req, driver, package, latch)
+        provider.private_input.expected_packages = set(provider.expected)
         if use_portal_vd:
             driver.should_skip_live_retry = lambda: bool(
                 provider.private_input.protected
@@ -2382,8 +2383,18 @@ async def execute(req, trace=None):
         screenshot_cache.skip_model_image = should_skip_model_image
         ocr = generic and (not needs_screenshot_probe(generic, virtual_screen, live_display) or await real_screenshots(driver))
         latch.ensure()
-        if lookup and virtual_screen is not None and package != 'com.tencent.mobileqq' and req.get('vision') is True:
-            screenshot_cache.model_package = package
+        public_ocr_active = (
+            generic and package == 'com.tencent.mobileqq'
+            and os.environ.get('PA_MOBILE_PUBLIC_RESULT_OCR') == '1'
+        )
+        if virtual_screen is not None and not public_ocr_active and req.get('vision') is True:
+            paired_pkgs = set(provider.expected)
+            if provider.allowed is not None:
+                paired_pkgs &= provider.allowed
+            if paired_pkgs:
+                screenshot_cache.model_packages = paired_pkgs
+                if len(paired_pkgs) == 1:
+                    screenshot_cache.model_package = next(iter(paired_pkgs))
         custom = {
             'wait': {'function':guarded_wait,'parameters':{'duration':{'type':'number','required':False}},'description':'Wait 0-10 seconds for the page to load; this is execution time, not approval waiting.'},
             'complete': {'function':guarded_complete, 'parameters':{'success':{'type':'boolean','required':True},'reason':{'type':'string','required':False},'message':{'type':'string','required':False}},

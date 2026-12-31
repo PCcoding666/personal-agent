@@ -263,3 +263,19 @@ test('免电脑 pa5 Portal 虚拟屏模式不调 adb，直接通过 Portal 巡�
   assert.equal(cache.phoneOfflineReason(), undefined);
   assert.equal(cache.snapshotForRouter({ mobileEnabled: true, computerEnabled: false }).phoneHealth?.portalVirtualDisplay, 'ok');
 });
+
+test('portalSupportsFastRead 兼容 pa4/pa5/pa6 及显式能力声明，低版本安全走通用通道', async () => {
+  const { portalSupportsFastRead } = await import('../src/mobile/phone-health.ts');
+  for (const v of ['0.7.28-pa4', '0.7.28-pa5', '0.7.28-pa6', '0.7.28-pa10', 'pa5', 'versionName=0.8.0-pa5-shell', '  versionName=0.7.28-pa5\n']) {
+    assert.equal(portalSupportsFastRead(v), true, v);
+  }
+  for (const v of ['0.7.28-pa3', '0.7.28-pa1', '0.7.28-pa', '0.7.28', '', '   ', 'null', null, undefined, '0.7.28-pa５', '0.7.28-pa٥', 'pa５', 'pa٥', 'xversionName=pa5', 'xversionName=0.7.28-pa5', 'notpa5']) {
+    assert.equal(portalSupportsFastRead(v as any), false, String(v));
+  }
+  assert.equal(portalSupportsFastRead('0.7.28-pa3', ['core', 'live_state']), true);
+  assert.equal(portalSupportsFastRead('0.7.28', ['fast_read']), true);
+  assert.equal(portalSupportsFastRead(null, { live_state: true }), true);
+  assert.equal(portalSupportsFastRead(null, { live_state: false }), false);
+  assert.equal(portalSupportsFastRead(null, { live_state: 'true' as any }), false);
+  assert.equal(portalSupportsFastRead(null, { live_state: 1 as any }), false);
+});

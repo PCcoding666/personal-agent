@@ -133,8 +133,10 @@ def live_text_navigation(lookup, name, ui, *, protected=False, repeated=0, step=
 class ScreenshotCache:
     """Reuse a verified non-private screenshot within the same action epoch when the UI tree is unchanged."""
     MUTATING_METHODS = ('tap', 'click', 'swipe', 'drag', 'long_press', 'press_key_code', 'press_button',
-                        'keyevent', 'input_text', 'type_text', 'start_app', 'stop_app', 'open_deep_link',
-                        'clear_app_data', 'back', 'home')
+                        'keyevent', 'input_text', 'type_text', 'type', 'start_app', 'stop_app', 'launch',
+                        'reattach_app', 'open_deep_link', 'clear_app_data', 'back', 'home', 'key',
+                        'scroll', 'input', 'hand_over', 'handover', 'retire_tasks',
+                        'install_app', 'uninstall_app', 'grant_permission', 'set_clipboard', 'set_target_display')
 
     def __init__(self, driver, private_input, latch, trace=None, ttl_sec=SCREENSHOT_CACHE_TTL_SEC, clock=time.monotonic):
         self.driver = driver
@@ -148,6 +150,7 @@ class ScreenshotCache:
         self._raw_screenshot = driver.screenshot
         self._active_span = False
         self.model_package = None
+        self.model_packages = None
         self.skip_model_image = None
         self.on_raw_frame = None
         self._pending_tree = None
@@ -159,11 +162,21 @@ class ScreenshotCache:
         self._entry = None
         self._pending_tree = None
 
+    def _has_model_pairing(self):
+        return bool(self.model_packages) or bool(self.model_package)
+
+    def _model_package_allowed(self, package_name):
+        if self.model_packages is not None:
+            return package_name in self.model_packages
+        if self.model_package is not None:
+            return package_name == self.model_package
+        return False
+
     def _offer_model_tree(self, tree, display):
         # FastAgent asks for screenshot() and then get_state(). Its privacy
         # guard has just read an unfiltered post-capture tree. Pass it once
         # to that same model observation, never to a tool or final check.
-        if self.model_package and display and tree is not None:
+        if self._has_model_pairing() and display and tree is not None:
             self._pending_tree = (asyncio.current_task(), self.epoch, display, self.clock(), tree)
 
     def take_model_tree(self, *, fresh=False):
@@ -184,7 +197,7 @@ class ScreenshotCache:
             validate_visible_tree(data)
         except (ValueError, TransitionalTree):
             return None
-        if data['phone_state']['packageName'] != self.model_package or private.fields(data):
+        if not self._model_package_allowed(data['phone_state']['packageName']) or private.fields(data):
             return None
         return data
 
@@ -291,6 +304,9 @@ class ScreenshotCache:
         return image
 
     def install(self):
+        if hasattr(self.driver, 'on_retry'):
+            self.driver.on_retry = self.invalidate
+
         async def wrapped_screenshot(*args, **kwargs):
             self.latch.ensure()
             if self.skip_model_image and self.skip_model_image():

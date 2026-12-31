@@ -39,7 +39,7 @@ class _MockPortalServer:
                 return
 
             def _send_json(self, status, payload):
-                raw = json.dumps(payload).encode('utf-8')
+                raw = bytes(payload) if isinstance(payload, (bytes, bytearray)) else json.dumps(payload).encode('utf-8')
                 self.send_response(status)
                 self.send_header('Content-Type', 'application/json')
                 self.send_header('Content-Length', str(len(raw)))
@@ -63,8 +63,13 @@ class _MockPortalServer:
                     return
                 state['requests'].append(('GET', self.path, None))
                 if self.path == '/version':
-                    self._send_json(200, {'status': 'success', 'result': '0.7.28-pa5'})
+                    self._send_json(200, {'status': 'success', 'result': state.get('versionResult', '0.7.28-pa5')})
                     return
+                if self.path.startswith('/state_full'):
+                    if state.get('stateFullQueue'):
+                        status_code, payload = state['stateFullQueue'].pop(0)
+                        self._send_json(status_code, payload)
+                        return
                 if self.path == '/state':
                     self._send_json(200, {'status': 'success', 'result': '{}'})
                     return
@@ -614,6 +619,240 @@ class PortalManagedVirtualDisplayTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(fallback_tree['phone_state']['packageName'], 'com.autonavi.minimap')
             self.assertEqual(sleeps, [1.0, 1.5])
             self.assertEqual(calls['n'], 3)
+        finally:
+            await vd_client.close()
+            await vd_client.aclose()
+            await drv.aclose()
+
+    async def test_version_capability_routing_and_corrupted_fast_read_single_fallback(self):
+        from portal_availability import PortalReadFailure
+        from portal_virtual_display import portal_virtual_display_driver
+
+        async def no_sleep(_delay: float) -> None:
+            return None
+
+        # 1. pa6 and explicit live_state capability enable fast read; pa3 safely disables it.
+        for ver_result, expected in (
+            ('0.7.28-pa5', True),
+            ('0.7.28-pa6', True),
+            ({'version': '0.7.28-pa3', 'capabilities': ['live_state']}, True),
+            ('0.7.28-pa3', False),
+            ('0.7.28', False),
+        ):
+            self.server.state['versionResult'] = ver_result
+            vd_client = PortalManagedVirtualDisplay(self.server.base_url, token=self.server.token)
+            drv = portal_virtual_display_driver(
+                self.server.base_url, vd_client, token=self.server.token, sleep=no_sleep,
+            )
+            try:
+                await drv.connect()
+                self.assertEqual(drv.supports_live_state, expected, repr(ver_result))
+            finally:
+                await drv.aclose()
+                await vd_client.aclose()
+
+        # 2. Corrupted fast-read payload on pa5 explicitly records degradation reason and falls back ONCE.
+        self.server.state['versionResult'] = '0.7.28-pa5'
+        vd_client = PortalManagedVirtualDisplay(self.server.base_url, token=self.server.token)
+        drv = portal_virtual_display_driver(
+            self.server.base_url, vd_client, token=self.server.token, sleep=no_sleep,
+        )
+        try:
+            await drv.connect()
+            drv.display_id = await vd_client.open()
+            drv.compress_live_tree = True
+            generic_tree = {
+                'a11y_tree': {'className': 'android.widget.FrameLayout', 'children': []},
+                'phone_state': {'packageName': 'com.autonavi.minimap'},
+                'device_context': {'screen_bounds': {'width': 1220, 'height': 2712}},
+            }
+            fallback_calls = []
+
+            async def one_generic(self_drv, filter=True):
+                fallback_calls.append(filter)
+                return generic_tree
+
+            self.server.state['liveStateQueue'] = [
+                (200, {'status': 'success', 'result': {'broken': True}}),
+            ]
+            with patch('mobilerun_core_local.driver.android.http.AndroidPortalHttpDriver.get_ui_tree', new=one_generic):
+                got = await drv.get_ui_tree(filter=False)
+            self.assertEqual(got, generic_tree)
+            self.assertEqual(fallback_calls, [False])
+            self.assertEqual(drv.live_fallback_reason, 'fast_read_invalid')
+            self.assertEqual(drv.live_timing.get('fallback'), 'fast_read_invalid')
+
+            # 3. If single generic fallback also fails, raise honestly without retry loop or silent catch.
+            fallback_calls.clear()
+
+            async def failing_generic(self_drv, filter=True):
+                fallback_calls.append(filter)
+                raise RuntimeError('generic_down')
+
+            self.server.state['liveStateQueue'] = [
+                (500, {'status': 'error', 'error': 'internal_error'}),
+            ]
+            with patch('mobilerun_core_local.driver.android.http.AndroidPortalHttpDriver.get_ui_tree', new=failing_generic):
+                with self.assertRaises(PortalReadFailure):
+                    await drv.get_ui_tree(filter=False)
+            self.assertEqual(fallback_calls, [False])
+            self.assertEqual(drv.live_fallback_reason, 'fast_read_error')
+        finally:
+            await vd_client.close()
+            await vd_client.aclose()
+            await drv.aclose()
+
+    async def test_p1_2_http_dual_layer_envelope_and_no_fallback_on_private_or_wrong_display(self):
+        from portal_availability import PortalReadFailure, StaleSnapshot
+        from portal_virtual_display import portal_virtual_display_driver
+
+        async def no_sleep(_delay: float) -> None:
+            return None
+
+        self.server.state['versionResult'] = '0.7.28-pa5'
+        vd_client = PortalManagedVirtualDisplay(self.server.base_url, token=self.server.token)
+        drv = portal_virtual_display_driver(
+            self.server.base_url, vd_client, token=self.server.token, sleep=no_sleep,
+        )
+        try:
+            await drv.connect()
+            drv.display_id = await vd_client.open()
+            drv.compress_live_tree = True
+            valid_inner = {
+                'a11y_tree': {'className': 'android.widget.FrameLayout', 'children': []},
+                'phone_state': {'packageName': 'com.autonavi.minimap'},
+                'device_context': {'screen_bounds': {'width': 1220, 'height': 2712}},
+            }
+
+            # 1. Fast 500 with private=True / protected=True / mismatched pa_display=0 MUST NEVER hit /state_full.
+            for bad_payload in (
+                {'status': 'error', 'private': True},
+                {'status': 'error', 'protected': True},
+                {'status': 'error', 'pa_display': 0},
+            ):
+                self.server.state['requests'].clear()
+                self.server.state['liveStateQueue'] = [(500, bad_payload)]
+                self.server.state['stateFullQueue'] = [(200, {'status': 'success', 'result': valid_inner})]
+                with self.assertRaises(PortalReadFailure):
+                    await drv.get_ui_tree(filter=False)
+                sf_reqs = [p for _, p, _ in self.server.state['requests'] if p.startswith('/state_full')]
+                self.assertEqual(sf_reqs, [], bad_payload)
+
+            # 2. Generic /state_full outer degraded/snapshotAgeMs/protected & inner pa_display=0 MUST all be rejected.
+            for sf_status, sf_payload, expected_exc in (
+                (401, {'status': 'error', 'error': 'unauthorized'}, PortalReadFailure),
+                (403, {'status': 'error', 'error': 'forbidden'}, PortalReadFailure),
+                (200, {'status': 'success', 'degraded': True, 'result': valid_inner}, StaleSnapshot),
+                (200, {'status': 'success', 'snapshotAgeMs': 501, 'result': valid_inner}, StaleSnapshot),
+                (200, {'status': 'success', 'protected': True, 'result': valid_inner}, PortalReadFailure),
+                (200, {'status': 'success', 'private': True, 'result': valid_inner}, PortalReadFailure),
+                (200, {'status': 'success', 'result': {**valid_inner, 'pa_display': 0}}, PortalReadFailure),
+            ):
+                self.server.state['requests'].clear()
+                self.server.state['liveStateQueue'] = [(500, {'status': 'error', 'error': 'internal_error'})]
+                self.server.state['stateFullQueue'] = [(sf_status, sf_payload)]
+                with self.assertRaises(expected_exc):
+                    await drv.get_ui_tree(filter=False)
+                sf_reqs = [p for _, p, _ in self.server.state['requests'] if p.startswith('/state_full')]
+                self.assertEqual(len(sf_reqs), 1, sf_payload)
+        finally:
+            await vd_client.close()
+            await vd_client.aclose()
+            await drv.aclose()
+
+    async def test_p1_2_round3_http_inner_corrupt_long_truncation_and_unknown_endpoint(self):
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        import run
+        from live_io import LiveIO, LiveReadStop
+        from portal_availability import PortalReadFailure
+        from portal_virtual_display import portal_virtual_display_driver
+        from private_input import PrivateInput
+        from test_observation_pair import format_ui
+
+        async def no_sleep(_delay: float) -> None:
+            return None
+
+        base_page = {
+            'a11y_tree': {'className': 'android.widget.FrameLayout', 'text': '首页', 'children': []},
+            'phone_state': {'packageName': 'com.autonavi.minimap', 'currentApp': '高德地图', 'activityName': ''},
+            'device_context': {'screen_bounds': {'width': 1220, 'height': 2712}},
+        }
+        big_page = {
+            **base_page,
+            'a11y_tree': {
+                'className': 'android.widget.FrameLayout',
+                'children': [{'className': 'android.widget.TextView', 'text': f'item {i}', 'children': []} for i in range(960)],
+            },
+        }
+        large_truncated = json.dumps({'status': 'success', 'result': {**big_page, 'protected': True}}, separators=(',', ':'))[:-1].encode()
+        self.assertGreater(large_truncated.find(b'"protected":true'), 65536)
+
+        self.server.state['versionResult'] = '0.7.28-pa5'
+        for label, fast_reply in (
+            ('inner500_private', (500, {'status': 'error', 'result': '{"private":true,'})),
+            ('large_truncated', (200, large_truncated)),
+            ('midtoken_truncated', (200, b'{"status":"success","protected":tr')),
+            ('unknown_inner_protected', (200, {'status': 'error', 'error': 'unknown endpoint', 'result': {'protected': True}})),
+        ):
+            for use_live in (False, True):
+                for action in ('read', 'shot'):
+                    with tempfile.TemporaryDirectory() as tmp:
+                        vd_client = PortalManagedVirtualDisplay(self.server.base_url, token=self.server.token)
+                        drv = portal_virtual_display_driver(
+                            self.server.base_url, vd_client, token=self.server.token, sleep=no_sleep,
+                        )
+                        try:
+                            await drv.connect()
+                            drv.display_id = await vd_client.open()
+                            drv.compress_live_tree = True
+                            trace = run.Trajectory(Path(tmp))
+                            latch = run.SafetyLatch(trace)
+                            priv = PrivateInput({'device': self.server.base_url}, drv, 'com.autonavi.minimap', latch)
+                            if use_live:
+                                LiveIO(priv).install()
+                            priv.guard_screenshots()
+                            cache = run.ScreenshotCache(drv, priv, latch, trace).install()
+                            cache.model_package = 'com.autonavi.minimap'
+                            provider = run.RestrictedProvider(drv, SimpleNamespace(_state_from_data=format_ui), latch, 'com.autonavi.minimap')
+                            provider.private_input = priv
+                            provider.screenshot_cache = cache
+                            self.server.state['requests'].clear()
+                            self.server.state['liveStateQueue'] = [fast_reply]
+                            self.server.state['stateFullQueue'] = [(200, {'status': 'success', 'result': base_page})]
+                            if action == 'read':
+                                with self.assertRaises((PortalReadFailure, LiveReadStop)):
+                                    await provider.get_state(fresh=True)
+                            else:
+                                with self.assertRaises((PortalReadFailure, LiveReadStop)):
+                                    await drv.screenshot()
+                            reqs = [p for _, p, _ in self.server.state['requests']]
+                            self.assertFalse(any(p.startswith('/state_full') for p in reqs), f'{label} live={use_live} {action}: {reqs}')
+                            self.assertFalse(any('screenshot' in p for p in reqs), f'{label} live={use_live} {action}: {reqs}')
+                            self.assertTrue(drv.supports_live_state, label)
+                        finally:
+                            await vd_client.close()
+                            await vd_client.aclose()
+                            await drv.aclose()
+
+        # Control: ordinary corrupted JSON without privacy/wrong-display markers STILL falls back once via fast_read_invalid.
+        vd_client = PortalManagedVirtualDisplay(self.server.base_url, token=self.server.token)
+        drv = portal_virtual_display_driver(
+            self.server.base_url, vd_client, token=self.server.token, sleep=no_sleep,
+        )
+        try:
+            await drv.connect()
+            drv.display_id = await vd_client.open()
+            drv.compress_live_tree = True
+            self.server.state['requests'].clear()
+            self.server.state['liveStateQueue'] = [(200, b'{not-json')]
+            self.server.state['stateFullQueue'] = [(200, {'status': 'success', 'result': base_page})]
+            got = await drv.get_ui_tree(filter=False)
+            self.assertEqual(got['phone_state']['packageName'], 'com.autonavi.minimap')
+            self.assertEqual(drv.live_fallback_reason, 'fast_read_invalid')
+            sf_reqs = [p for _, p, _ in self.server.state['requests'] if p.startswith('/state_full')]
+            self.assertEqual(len(sf_reqs), 1)
         finally:
             await vd_client.close()
             await vd_client.aclose()

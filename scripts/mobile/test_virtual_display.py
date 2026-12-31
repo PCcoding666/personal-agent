@@ -486,4 +486,694 @@ RootTask id=21 bounds=[0,0][1220,2712] displayId=0 userId=0
         self.assertTrue(p_keep.prefer_tcp)
         self.assertFalse(await d._probe_portal(Portal('unknown')))
 
+    async def test_pa5_and_higher_versions_hit_fast_read_while_older_versions_use_generic_channel(self):
+        import httpx
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        for version in ('0.7.28-pa4', '0.7.28-pa5', '0.7.28-pa6', '0.7.28-pa12', '0.8.0-pa5-shell'):
+            self.assertTrue(vd.portal_supports_live_state(f'    versionName={version}\n'), version)
+            self.assertTrue(vd.portal_supports_live_state(version), version)
+        for version in ('0.7.28-pa3', '0.7.28-pa1', '0.7.28-pa', '0.7.28', ''):
+            self.assertFalse(vd.portal_supports_live_state(f'    versionName={version}\n'), version)
+        self.assertTrue(vd.portal_supports_live_state('0.7.28-pa3', capabilities=['core', 'live_state']))
+
+        tree = dict(phone_state=dict(packageName='com.example'), a11y_tree=dict(text='ok'),
+                    device_context=dict(screen_bounds=dict(width=540, height=1200)))
+        ok_resp = httpx.Response(200, json=dict(status='success', result=dict(tree, pa_display=3)))
+
+        for version in ('0.7.28-pa5', '0.7.28-pa6'):
+            d = vd.display_driver_class(Base)()
+            d.display_id = 3
+            d.device = Device(version)
+            d.activity = ''
+            await d.set_target_display(3)
+            self.assertTrue(d.supports_live_state, version)
+            d.compress_live_tree = True
+            request = AsyncMock(return_value=ok_resp)
+            d.portal = SimpleNamespace(tcp_available=True, local_tcp_port=8888, _tcp_request=request)
+            self.assertEqual(await d.get_ui_tree(filter=False), tree)
+            request.assert_awaited_once()
+
+        old = vd.display_driver_class(Base)()
+        old.display_id = 3
+        old.device = Device('0.7.28-pa3')
+        old.activity = ''
+        await old.set_target_display(3)
+        self.assertFalse(old.supports_live_state)
+        request = AsyncMock(return_value=ok_resp)
+        old.portal = SimpleNamespace(tcp_available=True, local_tcp_port=8888, _tcp_request=request)
+        got = await old.get_ui_tree(filter=False)
+        self.assertEqual(got['phone_state']['packageName'], 'com.sankuai.meituan')
+        request.assert_not_awaited()
+
+    async def test_fast_read_corrupted_payload_records_reason_and_falls_back_once_to_generic_channel(self):
+        import httpx
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from portal_availability import PortalReadFailure
+
+        generic_tree = dict(phone_state=dict(packageName='com.example'), a11y_tree=dict(text='fallback'),
+                            device_context=dict(screen_bounds=dict(width=540, height=1200)))
+        calls = []
+
+        async def ok_generic(self_drv, filter=True):
+            calls.append(filter)
+            return generic_tree
+
+        d = vd.display_driver_class(Base)()
+        d.display_id = 3
+        d.device = Device('0.7.28-pa5')
+        d.activity = ''
+        await d.set_target_display(3)
+        d.compress_live_tree = True
+        bad_json = httpx.Response(200, content=b'{not-json', headers={'Content-Type': 'application/json'})
+        request = AsyncMock(return_value=bad_json)
+        d.portal = SimpleNamespace(tcp_available=True, local_tcp_port=8888, _tcp_request=request)
+        with patch.object(Base, 'get_ui_tree', new=ok_generic):
+            got = await d.get_ui_tree(filter=False)
+        self.assertEqual(got, generic_tree)
+        self.assertEqual(calls, [False])
+        self.assertEqual(d.live_fallback_reason, 'fast_read_invalid')
+        self.assertEqual(d.live_timing.get('fallback'), 'fast_read_invalid')
+
+        # If the single generic fallback also fails or returns unusable tree, raise honestly (no silent swallow).
+        calls.clear()
+
+        async def broken_generic(self_drv, filter=True):
+            calls.append(filter)
+            return {'a11y_tree': None, 'phone_state': {}}
+
+        with patch.object(Base, 'get_ui_tree', new=broken_generic):
+            with self.assertRaises(PortalReadFailure):
+                await d.get_ui_tree(filter=False)
+        self.assertEqual(calls, [False])
+
+    async def test_p1_2_3_4_5_security_envelope_no_cp_fallback_and_ascii_version_parity(self):
+        import httpx
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from portal_availability import PortalReadFailure, StaleSnapshot
+
+        # P1-5: Strict ASCII digits, anchored versionName, reject null/empty/Unicode digits/xversionName,
+        # and require boolean True for dict capability flags.
+        for bad_ver in (
+            '', '   ', 'null', None, '0.7.28-pa3', '0.7.28-pa５', '0.7.28-pa٥',
+            'pa５', 'pa٥', 'xversionName=pa5', 'xversionName=0.7.28-pa5', 'notpa5',
+        ):
+            self.assertFalse(vd.portal_supports_live_state(bad_ver), repr(bad_ver))
+        self.assertTrue(vd.portal_supports_live_state(None, capabilities={'live_state': True}))
+        self.assertFalse(vd.portal_supports_live_state(None, capabilities={'live_state': False}))
+        self.assertFalse(vd.portal_supports_live_state(None, capabilities={'live_state': 'true'}))
+        self.assertFalse(vd.portal_supports_live_state(None, capabilities={'live_state': 1}))
+
+        # P1-2: Fast read 500 or corrupted payload carrying private/protected/wrong display MUST NEVER fall back.
+        d = vd.display_driver_class(Base)()
+        d.display_id = 38
+        d.device = Device('0.7.28-pa5')
+        d.activity = ''
+        await d.set_target_display(38)
+        d.compress_live_tree = True
+        generic_calls = []
+
+        async def track_generic(self_drv, filter=True):
+            generic_calls.append(filter)
+            return dict(phone_state=dict(packageName='com.example'), a11y_tree=dict(text='ok'),
+                        device_context=dict(screen_bounds=dict(width=540, height=1200)))
+
+        for resp, expected_exc in (
+            (httpx.Response(500, json={'status': 'error', 'private': True}), PortalReadFailure),
+            (httpx.Response(500, json={'status': 'error', 'protected': True}), PortalReadFailure),
+            (httpx.Response(500, json={'status': 'error', 'pa_display': 0}), PortalReadFailure),
+            (httpx.Response(200, content=b'{"status":"success","pa_display":0,"broken":'), PortalReadFailure),
+            (httpx.Response(200, content=b'{"status":"error","protected":true,"broken":'), PortalReadFailure),
+        ):
+            generic_calls.clear()
+            d.portal = SimpleNamespace(tcp_available=True, local_tcp_port=8888, _tcp_request=AsyncMock(return_value=resp))
+            with patch.object(Base, 'get_ui_tree', new=track_generic):
+                with self.assertRaises(expected_exc):
+                    await d.get_ui_tree(filter=False)
+            self.assertEqual(generic_calls, [], resp.text)
+
+        # P1-2 & P1-3: ADB fast 500 -> generic /state_full over TCP:
+        # 401/403/503 MUST NOT fall back to ContentProvider; outer degraded/snapshotAgeMs/protected
+        # and inner pa_display=0 MUST all be rejected.
+        from mobilerun_core_local.driver.android.adb import AndroidDriver
+        adb_drv = vd.display_driver_class(AndroidDriver)(serial='test-serial', use_tcp=True, portal_mode='required')
+        adb_drv.display_id = 38
+        adb_drv.device = Device('0.7.28-pa5')
+        adb_drv._connected = True
+        invalidation_hits = []
+        adb_drv.on_retry = lambda: invalidation_hits.append(1)
+        await adb_drv.set_target_display(38)
+        self.assertGreaterEqual(len(invalidation_hits), 1)
+        adb_drv.compress_live_tree = True
+
+        valid_inner = {
+            'phone_state': {'packageName': 'com.example'},
+            'a11y_tree': {'className': 'TextView', 'text': 'ok', 'children': []},
+            'device_context': {'screen_bounds': {'width': 540, 'height': 1200}},
+        }
+        for generic_resp, expected_exc in (
+            (httpx.Response(401, json={'status': 'error', 'error': 'unauthorized'}), PortalReadFailure),
+            (httpx.Response(403, json={'status': 'error', 'error': 'forbidden'}), PortalReadFailure),
+            (httpx.Response(503, json={'status': 'error', 'error': 'unavailable'}), PortalReadFailure),
+            (httpx.Response(200, json={'status': 'success', 'degraded': True, 'result': valid_inner}), StaleSnapshot),
+            (httpx.Response(200, json={'status': 'success', 'snapshotAgeMs': 501, 'result': valid_inner}), StaleSnapshot),
+            (httpx.Response(200, json={'status': 'success', 'protected': True, 'result': valid_inner}), PortalReadFailure),
+            (httpx.Response(200, json={'status': 'success', 'result': {**valid_inner, 'pa_display': 0}}), PortalReadFailure),
+        ):
+            tcp_urls = []
+            cp_calls = []
+
+            async def tcp_req(client, method, url, timeout=10):
+                tcp_urls.append(url)
+                if '/pa/live-state' in url:
+                    return httpx.Response(500, json={'status': 'error', 'error': 'internal_error'})
+                return generic_resp
+
+            async def cp_state(filter=True):
+                cp_calls.append(filter)
+                return valid_inner
+
+            adb_drv.portal = SimpleNamespace(
+                tcp_available=True,
+                local_tcp_port=8888,
+                tcp_base_url='http://127.0.0.1:8888',
+                _tcp_request=tcp_req,
+                _get_state_content_provider=cp_state,
+            )
+            with self.assertRaises(expected_exc):
+                await adb_drv.get_ui_tree(filter=False)
+            self.assertEqual(len(tcp_urls), 2, generic_resp.text)
+            self.assertEqual(cp_calls, [], 'must never fall back to ContentProvider')
+
+    async def test_p1_2_round3_boundary_cases_adb_and_post404_cp(self):
+        import gzip
+        import json
+        import tempfile
+        import httpx
+        from types import SimpleNamespace
+        from mobilerun_core_local.driver.android.adb import AndroidDriver
+        import run
+        from live_io import LiveIO, LiveReadStop
+        from portal_availability import PortalReadFailure
+        from private_input import PrivateInput
+        from test_observation_pair import format_ui
+
+        base_page = {
+            'phone_state': {'packageName': 'com.autonavi.minimap', 'currentApp': '高德地图', 'activityName': ''},
+            'a11y_tree': {'className': 'android.widget.FrameLayout', 'text': '首页', 'children': []},
+            'device_context': {'screen_bounds': {'width': 1220, 'height': 2712}},
+        }
+        ok_env = {'status': 'success', 'result': base_page}
+        big_page = {
+            **base_page,
+            'a11y_tree': {
+                'className': 'android.widget.FrameLayout',
+                'children': [{'className': 'android.widget.TextView', 'text': f'item {i}', 'children': []} for i in range(960)],
+            },
+        }
+        large_truncated = json.dumps({'status': 'success', 'result': {**big_page, 'protected': True}}, separators=(',', ':'))[:-1].encode()
+        self.assertGreater(large_truncated.find(b'"protected":true'), 65536)
+
+        async def run_case(fast_resp, *, action, use_live, post404_cp=None):
+            events = []
+
+            async def shell(cmd, encoding='utf-8'):
+                if 'dumpsys package' in cmd:
+                    return '    versionName=0.7.28-pa5\n'
+                if 'content insert' in cmd:
+                    return 'ok'
+                if 'screencap' in cmd:
+                    events.append('raw')
+                    return b'\x89PNGdata'
+                if 'state_full' in cmd:
+                    events.append('cp')
+                    if isinstance(post404_cp, bytes):
+                        return post404_cp
+                    return gzip.compress(('Row: 0 result=' + json.dumps(post404_cp or ok_env)).encode())
+                return 'ok'
+
+            async def tcp_req(client, method, url, timeout=10):
+                if '/pa/live-state' in url:
+                    events.append('fast')
+                    return fast_resp
+                events.append('full')
+                return httpx.Response(200, json=ok_env)
+
+            with tempfile.TemporaryDirectory() as tmp:
+                drv = vd.display_driver_class(AndroidDriver)(serial='offline-test', use_tcp=True, portal_mode='required')
+                drv.device = SimpleNamespace(shell=shell)
+                drv._connected = True
+                drv.display_id, drv.surface_id = 21, 53
+                drv.portal = SimpleNamespace(
+                    tcp_available=True,
+                    local_tcp_port=8888,
+                    tcp_base_url='http://127.0.0.1:8888',
+                    _tcp_request=tcp_req,
+                )
+                await drv.set_target_display(21)
+                drv.compress_live_tree = True
+                trace = run.Trajectory(Path(tmp))
+                latch = run.SafetyLatch(trace)
+                priv = PrivateInput({'device': 'offline-test'}, drv, 'com.autonavi.minimap', latch)
+                if use_live:
+                    LiveIO(priv).install()
+                priv.guard_screenshots()
+                cache = run.ScreenshotCache(drv, priv, latch, trace).install()
+                cache.model_package = 'com.autonavi.minimap'
+                provider = run.RestrictedProvider(drv, SimpleNamespace(_state_from_data=format_ui), latch, 'com.autonavi.minimap')
+                provider.private_input = priv
+                provider.screenshot_cache = cache
+                if post404_cp is not None:
+                    first = await drv.get_ui_tree(filter=False)
+                    self.assertEqual(first['phone_state']['packageName'], 'com.autonavi.minimap')
+                    self.assertFalse(drv.supports_live_state)
+                    events.append('next')
+                if action == 'read':
+                    with self.assertRaises((PortalReadFailure, LiveReadStop)):
+                        await provider.get_state(fresh=True)
+                else:
+                    with self.assertRaises((PortalReadFailure, LiveReadStop)):
+                        await drv.screenshot()
+                return events, drv.supports_live_state
+
+        # Cases 1, 2, 3: inner corrupt private/wrong-display, >65KB truncated protected, unknown endpoint + inner protected.
+        for label, resp in (
+            ('inner500_private', httpx.Response(500, json={'status': 'error', 'result': '{"private":true,'})),
+            ('inner500_display', httpx.Response(500, json={'status': 'error', 'result': '{"pa_display":0,'})),
+            ('large_truncated', httpx.Response(200, content=large_truncated, headers={'Content-Type': 'application/json'})),
+            ('unknown_inner_protected', httpx.Response(200, json={'status': 'error', 'error': 'unknown endpoint', 'result': {'protected': True}})),
+        ):
+            for use_live in (False, True):
+                for action in ('read', 'shot'):
+                    events, still_fast = await run_case(resp, action=action, use_live=use_live)
+                    self.assertNotIn('full', events, f'{label} live={use_live} action={action}: {events}')
+                    self.assertNotIn('raw', events, f'{label} live={use_live} action={action}: {events}')
+                    self.assertTrue(still_fast, f'{label} must not disable supports_live_state')
+
+        # Case 4: After fast 404 disables fast read, subsequent gzip ContentProvider with outer protected or inner pa_display=0
+        # MUST be rejected on both UI read and screenshot with raw=0.
+        for label, cp_payload in (
+            ('cp_outer_protected', {**ok_env, 'protected': True}),
+            ('cp_inner_display0', {**ok_env, 'result': {**base_page, 'pa_display': 0}}),
+            ('cp_corrupt_protected', gzip.compress(b'Row: 0 result={"status":"success","protected":true,')),
+        ):
+            for use_live in (False, True):
+                for action in ('read', 'shot'):
+                    events, _ = await run_case(httpx.Response(404, json={}), action=action, use_live=use_live, post404_cp=cp_payload)
+                    after_next = events[events.index('next') + 1:]
+                    self.assertNotIn('raw', after_next, f'{label} live={use_live} action={action}: {events}')
+                    self.assertIn('cp', after_next, f'{label} live={use_live} action={action}: {events}')
+
+    async def test_p1_2_round4_gzip_prefix_scan_and_post_disable_raw_generic_validation(self):
+        import gzip
+        import json
+        import tempfile
+        import httpx
+        from types import SimpleNamespace
+        from mobilerun_core_local.driver.android.adb import AndroidDriver, PortalClient
+        import run
+        from live_io import LiveIO, LiveReadStop
+        from portal_availability import PortalReadFailure, StaleSnapshot, install_guarded_http_reader
+        from private_input import PrivateInput
+        from test_observation_pair import format_ui
+
+        base_page = {
+            'phone_state': {'packageName': 'com.autonavi.minimap', 'currentApp': '高德地图', 'activityName': ''},
+            'a11y_tree': {'className': 'android.widget.FrameLayout', 'text': 'R4_MARK', 'children': []},
+            'device_context': {'screen_bounds': {'width': 1220, 'height': 2712}},
+        }
+        clean_env = {'status': 'success', 'result': base_page}
+
+        def gz_row(obj):
+            return gzip.compress(('Row: 0 result=' + json.dumps(obj)).encode())
+
+        async def run_scenario(*, cp_packet, generic_env, action, use_live, follow_up_env=None, tcp_available=True):
+            events = []
+            state = {'initial': True, 'generic': generic_env}
+
+            async def shell(cmd, encoding='utf-8'):
+                if 'dumpsys package' in cmd:
+                    return '    versionName=0.7.28-pa5\n'
+                if 'content insert' in cmd:
+                    return 'ok'
+                if 'screencap' in cmd:
+                    events.append('raw')
+                    return b'\x89PNGdata'
+                if 'state_full' in cmd and 'gzip' in cmd:
+                    events.append('cp-gz')
+                    return cp_packet
+                if 'state_full' in cmd:
+                    events.append('cp-raw')
+                    return 'Row: 0 result=' + json.dumps(state['generic'])
+                return 'ok'
+
+            async def tcp_req(client, method, url, timeout=10):
+                if '/pa/live-state' in url:
+                    events.append('fast404')
+                    return httpx.Response(404, json={})
+                if state['initial']:
+                    state['initial'] = False
+                    events.append('full-init')
+                    return httpx.Response(200, json=clean_env)
+                events.append('full-gen')
+                return httpx.Response(200, json=state['generic'])
+
+            with tempfile.TemporaryDirectory() as tmp:
+                drv = vd.display_driver_class(AndroidDriver)(serial='offline-test', use_tcp=tcp_available, portal_mode='required')
+                drv.device = SimpleNamespace(shell=shell)
+                drv._connected = True
+                drv.display_id, drv.surface_id = 21, 53
+                drv.portal = PortalClient(drv.device, prefer_tcp=tcp_available)
+                drv.portal.tcp_available = tcp_available
+                drv.portal._connected = True
+                drv.portal.local_tcp_port = 8888
+                drv.portal.tcp_base_url = 'http://127.0.0.1:8888'
+                drv.portal._tcp_request = tcp_req
+                await drv.set_target_display(21)
+                drv.compress_live_tree = tcp_available
+                trace = run.Trajectory(Path(tmp))
+                latch = run.SafetyLatch(trace)
+                install_guarded_http_reader(drv, trace)
+                priv = PrivateInput({'device': 'offline-test', 'privateViewOnly': True}, drv, 'com.autonavi.minimap', latch)
+                if use_live:
+                    LiveIO(priv).install()
+                priv.guard_screenshots()
+                cache = run.ScreenshotCache(drv, priv, latch, trace).install()
+                cache.model_package = 'com.autonavi.minimap'
+                provider = run.RestrictedProvider(drv, SimpleNamespace(_state_from_data=format_ui), latch, 'com.autonavi.minimap')
+                provider.private_input = priv
+                provider.screenshot_cache = cache
+
+                if tcp_available:
+                    init_ui = await provider.get_state(fresh=True)
+                    self.assertEqual(init_ui.formatted_text, 'R4_MARK')
+                    self.assertFalse(drv.supports_live_state)
+                    events.append('next')
+
+                if follow_up_env is not None:
+                    # First read disables compression cleanly; second read exercises post-disable generic path.
+                    ok_ui = await provider.get_state(fresh=True)
+                    self.assertEqual(ok_ui.formatted_text, 'R4_MARK')
+                    self.assertFalse(drv.compress_live_tree)
+                    state['generic'] = follow_up_env
+                    events.append('after-disable')
+
+                if action == 'read':
+                    return await provider.get_state(fresh=True), events
+                return await drv.screenshot(), events
+
+        # 1. Truncated gzip missing last 4 bytes carrying protected=true MUST be rejected with ZERO generic fallback.
+        marked_gz = gz_row({**clean_env, 'protected': True})[:-4]
+        for use_live in (False, True):
+            for action in ('read', 'shot'):
+                with self.assertRaises((PortalReadFailure, LiveReadStop)):
+                    await run_scenario(cp_packet=marked_gz, generic_env=clean_env, action=action, use_live=use_live)
+
+        # Verify zero fallback / zero raw via direct check on marked_gz and mid-stream corrupt zlib carrying protected=true.
+        marked_full = gz_row({**clean_env, 'protected': True})
+        mid_corrupt = marked_full[:-6] + b'\xff\xff\xff\xff'
+        for pkt in (marked_gz, mid_corrupt):
+            with self.assertRaises(PortalReadFailure):
+                vd.decode_portal_tree(pkt, expected_display=21)
+
+        # 2. Corrupted JSON / truncated clean gzip -> falls back to raw generic validation:
+        #    - clean generic succeeds (positive control)
+        #    - outer protected / private / degraded / snapshotAgeMs / pa_display=0 / inner protected ALL reject with raw=0.
+        corrupt_json_gz = gzip.compress(b'Row: 0 result={"status":"success","result":')
+        trunc_clean_gz = gz_row(clean_env)[:-4]
+        for cp_pkt in (corrupt_json_gz, trunc_clean_gz):
+            ui, ev = await run_scenario(cp_packet=cp_pkt, generic_env=clean_env, action='read', use_live=True)
+            self.assertEqual(ui.formatted_text, 'R4_MARK')
+            self.assertIn('full-gen', ev)
+
+            for bad_env, expected_exc in (
+                ({**clean_env, 'protected': True}, (PortalReadFailure, LiveReadStop)),
+                ({**clean_env, 'private': True}, (PortalReadFailure, LiveReadStop)),
+                ({**clean_env, 'degraded': True}, (StaleSnapshot, PortalReadFailure, LiveReadStop, RuntimeError)),
+                ({**clean_env, 'snapshotAgeMs': 501}, (StaleSnapshot, PortalReadFailure, LiveReadStop, RuntimeError)),
+                ({**clean_env, 'pa_display': 0}, (PortalReadFailure, LiveReadStop)),
+                ({'status': 'success', 'result': {**base_page, 'protected': True}}, (PortalReadFailure, LiveReadStop)),
+            ):
+                for use_live in (False, True):
+                    for action in ('read', 'shot'):
+                        with self.assertRaises(expected_exc):
+                            await run_scenario(cp_packet=cp_pkt, generic_env=bad_env, action=action, use_live=use_live)
+
+        # 3. Subsequent reads AFTER compress_live_tree became False MUST still reject outer protected & pa_display=0.
+        for follow_bad in ({**clean_env, 'protected': True}, {**clean_env, 'pa_display': 0}):
+            for action in ('read', 'shot'):
+                with self.assertRaises((PortalReadFailure, LiveReadStop)):
+                    await run_scenario(
+                        cp_packet=trunc_clean_gz, generic_env=clean_env, action=action, use_live=True,
+                        follow_up_env=follow_bad,
+                    )
+
+        # 4. Non-TCP ContentProvider mode with compress_live_tree=False MUST also validate outer envelope.
+        with self.assertRaises((PortalReadFailure, LiveReadStop)):
+            await run_scenario(
+                cp_packet=trunc_clean_gz, generic_env={**clean_env, 'protected': True},
+                action='shot', use_live=False, tcp_available=False,
+            )
+
+    async def test_p1_2_round5_utf8_mid_char_truncated_gzip_prefix_scan(self):
+        import gzip
+        import json
+        import tempfile
+        import httpx
+        from types import SimpleNamespace
+        from mobilerun_core_local.driver.android.adb import AndroidDriver, PortalClient
+        import run
+        from live_io import LiveIO, LiveReadStop
+        from portal_availability import PortalReadFailure, install_guarded_http_reader
+        from private_input import PrivateInput
+        from test_observation_pair import format_ui
+
+        base_page = {
+            'phone_state': {'packageName': 'com.autonavi.minimap', 'currentApp': 'Maps', 'activityName': ''},
+            'a11y_tree': {'className': 'android.widget.TextView', 'text': '地图', 'children': []},
+            'device_context': {'screen_bounds': {'width': 1220, 'height': 2712}},
+        }
+        clean_env = {'status': 'success', 'result': {**base_page, 'a11y_tree': {**base_page['a11y_tree'], 'text': 'R5_CLEAN'}}}
+
+        # HTTP mid-UTF-8 truncated fast-read payload carrying protected=true MUST also reject cleanly.
+        with self.assertRaises(PortalReadFailure):
+            vd.inspect_fast_read_security(
+                httpx.Response(200, content=b'{"status":"success","protected":true,"text":"\xe5\x9c'),
+                21,
+            )
+
+        async def run_utf8_case(packet, *, action, use_live):
+            events = []
+            state = {'initial': True}
+
+            async def shell(cmd, encoding='utf-8'):
+                if 'dumpsys package' in cmd:
+                    return '    versionName=0.7.28-pa5\n'
+                if 'content insert' in cmd:
+                    return 'ok'
+                if 'screencap' in cmd:
+                    events.append('raw')
+                    return b'\x89PNGdata'
+                if 'state_full' in cmd and 'gzip' in cmd:
+                    events.append('cp-utf8')
+                    return packet
+                return 'ok'
+
+            async def tcp_req(client, method, url, timeout=10):
+                if '/pa/live-state' in url:
+                    events.append('fast404')
+                    return httpx.Response(404, json={})
+                if state['initial']:
+                    state['initial'] = False
+                    events.append('full-init')
+                else:
+                    events.append('full-clean')
+                return httpx.Response(200, json=clean_env)
+
+            with tempfile.TemporaryDirectory() as tmp:
+                drv = vd.display_driver_class(AndroidDriver)(serial='offline-test', use_tcp=True, portal_mode='required')
+                drv.device = SimpleNamespace(shell=shell)
+                drv._connected = True
+                drv.display_id, drv.surface_id = 21, 53
+                drv.portal = PortalClient(drv.device, prefer_tcp=True)
+                drv.portal.tcp_available = True
+                drv.portal._connected = True
+                drv.portal.local_tcp_port = 8888
+                drv.portal.tcp_base_url = 'http://127.0.0.1:8888'
+                drv.portal._tcp_request = tcp_req
+                await drv.set_target_display(21)
+                drv.compress_live_tree = True
+                trace = run.Trajectory(Path(tmp))
+                latch = run.SafetyLatch(trace)
+                install_guarded_http_reader(drv, trace)
+                priv = PrivateInput({'device': 'offline-test', 'privateViewOnly': True}, drv, 'com.autonavi.minimap', latch)
+                if use_live:
+                    LiveIO(priv).install()
+                priv.guard_screenshots()
+                cache = run.ScreenshotCache(drv, priv, latch, trace).install()
+                cache.model_package = 'com.autonavi.minimap'
+                provider = run.RestrictedProvider(drv, SimpleNamespace(_state_from_data=format_ui), latch, 'com.autonavi.minimap')
+                provider.private_input = priv
+                provider.screenshot_cache = cache
+
+                init_ui = await provider.get_state(fresh=True)
+                self.assertEqual(init_ui.formatted_text, 'R5_CLEAN')
+                self.assertFalse(drv.supports_live_state)
+                events.append('next')
+                if action == 'read':
+                    return await provider.get_state(fresh=True), events
+                return await drv.screenshot(), events
+
+        for label, flag in (('protected', {'protected': True}), ('private', {'private': True}), ('display0', {'pa_display': 0}), ('clean', {})):
+            raw = ('Row: 0 result=' + json.dumps({'status': 'success', **flag, 'result': base_page}, ensure_ascii=False, separators=(',', ':'))).encode('utf-8')
+            idx = raw.index('地'.encode('utf-8'))
+            for cut in (1, 2):
+                pkt = gzip.compress(raw[:idx + cut], compresslevel=1, mtime=0)
+                if flag:
+                    with self.assertRaises(PortalReadFailure):
+                        vd.decode_portal_tree(pkt, expected_display=21)
+                    for use_live in (False, True):
+                        for action in ('read', 'shot'):
+                            with self.assertRaises((PortalReadFailure, LiveReadStop)):
+                                await run_utf8_case(pkt, action=action, use_live=use_live)
+                else:
+                    with self.assertRaises(UnicodeDecodeError):
+                        vd.decode_portal_tree(pkt, expected_display=21)
+                    ui, ev = await run_utf8_case(pkt, action='read', use_live=True)
+                    self.assertEqual(ui.formatted_text, 'R5_CLEAN')
+                    self.assertEqual(ev, ['fast404', 'full-init', 'next', 'cp-utf8', 'full-clean'])
+                    png, ev_shot = await run_utf8_case(pkt, action='shot', use_live=False)
+                    self.assertEqual(png, b'\x89PNGdata')
+                    self.assertEqual(ev_shot, ['fast404', 'full-init', 'next', 'cp-utf8', 'full-clean', 'raw', 'full-clean'])
+
+    async def test_p1_2_round6_diagnostic_prefix_huffman_and_raw_gzip_corruptions(self):
+        import gzip
+        import json
+        import subprocess
+        import tempfile
+        import httpx
+        from types import SimpleNamespace
+        from mobilerun_core_local.driver.android.adb import AndroidDriver, PortalClient
+        import run
+        from live_io import LiveIO, LiveReadStop
+        from portal_availability import PortalReadFailure, install_guarded_http_reader
+        from private_input import PrivateInput
+        from test_observation_pair import format_ui
+
+        base_page = {
+            'phone_state': {'packageName': 'com.autonavi.minimap', 'currentApp': 'Maps', 'activityName': ''},
+            'a11y_tree': {'className': 'android.widget.TextView', 'text': 'R6_CLEAN', 'children': []},
+            'device_context': {'screen_bounds': {'width': 1220, 'height': 2712}},
+        }
+        clean_env = {'status': 'success', 'result': base_page}
+        # Large Huffman-compressed payload where '"protected":true' is NOT present in plaintext in compressed bytes.
+        huff_children = [{'className': 'android.widget.TextView', 'text': f'row-{i}-地图数据', 'children': []} for i in range(40)]
+        huff_page = {**base_page, 'a11y_tree': {'className': 'android.widget.FrameLayout', 'text': '地图', 'children': huff_children}}
+
+        async def run_pkt(packet, *, action, use_live):
+            events = []
+            state = {'initial': True}
+
+            async def shell(cmd, encoding='utf-8'):
+                if 'dumpsys package' in cmd:
+                    return '    versionName=0.7.28-pa5\n'
+                if 'content insert' in cmd:
+                    return 'ok'
+                if 'screencap' in cmd:
+                    events.append('raw')
+                    return b'\x89PNGdata'
+                if 'state_full' in cmd and 'gzip' in cmd:
+                    events.append('cp-r6')
+                    return packet
+                return 'ok'
+
+            async def tcp_req(client, method, url, timeout=10):
+                if '/pa/live-state' in url:
+                    events.append('fast404')
+                    return httpx.Response(404, json={})
+                if state['initial']:
+                    state['initial'] = False
+                    events.append('full-init')
+                else:
+                    events.append('full-clean')
+                return httpx.Response(200, json=clean_env)
+
+            with tempfile.TemporaryDirectory() as tmp:
+                drv = vd.display_driver_class(AndroidDriver)(serial='offline-test', use_tcp=True, portal_mode='required')
+                drv.device = SimpleNamespace(shell=shell)
+                drv._connected = True
+                drv.display_id, drv.surface_id = 21, 53
+                drv.portal = PortalClient(drv.device, prefer_tcp=True)
+                drv.portal.tcp_available = True
+                drv.portal._connected = True
+                drv.portal.local_tcp_port = 8888
+                drv.portal.tcp_base_url = 'http://127.0.0.1:8888'
+                drv.portal._tcp_request = tcp_req
+                await drv.set_target_display(21)
+                drv.compress_live_tree = True
+                trace = run.Trajectory(Path(tmp))
+                latch = run.SafetyLatch(trace)
+                install_guarded_http_reader(drv, trace)
+                priv = PrivateInput({'device': 'offline-test', 'privateViewOnly': True}, drv, 'com.autonavi.minimap', latch)
+                if use_live:
+                    LiveIO(priv).install()
+                priv.guard_screenshots()
+                cache = run.ScreenshotCache(drv, priv, latch, trace).install()
+                cache.model_package = 'com.autonavi.minimap'
+                provider = run.RestrictedProvider(drv, SimpleNamespace(_state_from_data=format_ui), latch, 'com.autonavi.minimap')
+                provider.private_input = priv
+                provider.screenshot_cache = cache
+
+                init_ui = await provider.get_state(fresh=True)
+                self.assertEqual(init_ui.formatted_text, 'R6_CLEAN')
+                self.assertFalse(drv.supports_live_state)
+                events.append('next')
+                if action == 'read':
+                    return await provider.get_state(fresh=True), events
+                return await drv.screenshot(), events
+
+        diag = b'Warning: synthetic shell diagnostic\n'
+        for label, flag in (('protected', {'protected': True}), ('private', {'private': True}), ('display0', {'pa_display': 0})):
+            # 1) Stored DEFLATE block (real gzip -1 on short error row) + diagnostic, newline, missing \x1f, NLEN corruption, raw plaintext.
+            stored_raw = ('Row: 0 result=' + json.dumps({'status': 'error', **flag, 'error': '当前界面为隐私保护页面'}, ensure_ascii=False, separators=(',', ':')) + '\n').encode('utf-8')
+            stored_gz = subprocess.run(['/usr/bin/gzip', '-1'], input=stored_raw, check=True, capture_output=True).stdout
+            # 2) Huffman DEFLATE block (large JSON where marker is compressed, NOT visible in raw bytes).
+            huff_raw = ('Row: 0 result=' + json.dumps({'status': 'success', **flag, 'result': huff_page}, ensure_ascii=False, separators=(',', ':'))).encode('utf-8')
+            huff_gz = gzip.compress(huff_raw, compresslevel=9, mtime=0)
+            self.assertNotIn(b'"protected":true', huff_gz)
+            self.assertNotIn(b'"private":true', huff_gz)
+            self.assertNotIn(b'"pa_display":0', huff_gz)
+
+            bad_packets = [
+                ('stored_diag', diag + stored_gz),
+                ('stored_newline', b'\n' + stored_gz),
+                ('stored_no1f', stored_gz[1:]),
+                ('stored_nlen', stored_gz[:13] + bytes([stored_gz[13] ^ 1]) + stored_gz[14:]),
+                ('raw_plain', stored_raw),
+                ('huff_diag', diag + huff_gz),
+                ('huff_newline', b'\n' + huff_gz),
+                ('huff_no1f', huff_gz[1:]),
+            ]
+            for kind, pkt in bad_packets:
+                with self.assertRaises(PortalReadFailure, msg=f'{label}:{kind}'):
+                    vd.decode_portal_tree(pkt, expected_display=21)
+                for use_live in (False, True):
+                    for action in ('read', 'shot'):
+                        with self.assertRaises((PortalReadFailure, LiveReadStop), msg=f'{label}:{kind}:{use_live}:{action}'):
+                            await run_pkt(pkt, action=action, use_live=use_live)
+
+        # Positive control: unflagged truncated UTF-8 with diagnostic prefix / newline / missing \x1f still falls back cleanly once.
+        clean_raw = ('Row: 0 result=' + json.dumps({'status': 'error', 'error': '当前界面加载中。'}, ensure_ascii=False, separators=(',', ':'))).encode('utf-8')[:-2]
+        clean_gz = gzip.compress(clean_raw, compresslevel=1, mtime=0)
+        for pkt in (diag + clean_gz, b'\n' + clean_gz, clean_gz[1:]):
+            ui, ev = await run_pkt(pkt, action='read', use_live=True)
+            self.assertEqual(ui.formatted_text, 'R6_CLEAN')
+            self.assertEqual(ev, ['fast404', 'full-init', 'next', 'cp-r6', 'full-clean'])
+            png, ev_shot = await run_pkt(pkt, action='shot', use_live=False)
+            self.assertEqual(png, b'\x89PNGdata')
+            self.assertEqual(ev_shot, ['fast404', 'full-init', 'next', 'cp-r6', 'full-clean', 'raw', 'full-clean'])
+
 if __name__=='__main__': unittest.main()

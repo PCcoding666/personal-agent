@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import sys
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -381,8 +382,9 @@ def portal_virtual_display_driver(
 ):
     """Create an AndroidPortalHttpDriver bound to a Portal-managed virtual display (no ADB)."""
     from mobilerun_core_local.driver.android.http import AndroidPortalHttpDriver
-    from virtual_display import LiveDisplayNotReady
+    from virtual_display import LiveDisplayNotReady, consume_live_fallback_budget, inspect_fast_read_security, portal_supports_live_state, validate_generic_tree_envelope
 
+    _orig_http_get_ui_tree = AndroidPortalHttpDriver.get_ui_tree
     resolved_token = _resolve_bearer_token(token, token_file)
 
     class _PortalLiveReadTimeout(LiveDisplayNotReady):
@@ -403,10 +405,15 @@ def portal_virtual_display_driver(
             self.surface_id: int | None = None
             self.compress_live_tree = False
             self.supports_live_state = True
+            self.portal_version: str | None = None
+            self.portal_capabilities: tuple[str, ...] = ()
             self.live_timing: dict[str, Any] | None = None
+            self.live_fallback_reason: str | None = None
+            self.live_fallback_used: bool = False
             self.live_read_retry_delays: tuple[float, ...] = tuple(live_read_retry_delays)
             self.live_read_max_total_sec: float = float(live_read_max_total_sec)
             self.should_skip_live_retry: Callable[[], bool] | None = None
+            self.on_retry: Callable[[], None] | None = None
             self._sleep = sleep
 
         async def connect(self) -> None:
@@ -427,6 +434,21 @@ def portal_virtual_display_driver(
                         f'{self._server_label} authentication failed; check the bearer token'
                     )
                 response.raise_for_status()
+                try:
+                    payload = response.json()
+                except ValueError:
+                    payload = None
+                if isinstance(payload, dict) and payload.get('status') == 'success':
+                    result = payload.get('result')
+                    if isinstance(result, str) and result.strip():
+                        self.portal_version = result.strip()
+                        self.supports_live_state = portal_supports_live_state(self.portal_version)
+                    elif isinstance(result, dict):
+                        ver = result.get('version') or result.get('versionName')
+                        caps = result.get('capabilities')
+                        self.portal_version = ver.strip() if isinstance(ver, str) and ver.strip() else None
+                        self.portal_capabilities = tuple(str(c) for c in caps) if isinstance(caps, list) else ()
+                        self.supports_live_state = portal_supports_live_state(self.portal_version, caps)
             except PermissionError:
                 await self._client.aclose()
                 self._client = None
@@ -481,6 +503,52 @@ def portal_virtual_display_driver(
             except Exception:
                 return True
 
+        async def _read_state_full_raw(self, *, filter: bool, request_timeout: float) -> dict[str, Any]:
+            from portal_availability import PortalReadFailure, StaleSnapshot
+
+            if AndroidPortalHttpDriver.get_ui_tree is _orig_http_get_ui_tree:
+                params = None if filter else {'filter': 'false'}
+                try:
+                    resp = await self._http.get('/state_full', params=params, timeout=request_timeout)
+                except (httpx.TimeoutException, httpx.TransportError):
+                    raise _PortalLiveReadTimeout('live_timeout') from None
+                if resp.status_code in (401, 403):
+                    raise PortalReadFailure('/state_full', 'auth')
+                if resp.status_code != 200:
+                    inspect_fast_read_security(resp, self.display_id)
+                    raise PortalReadFailure('/state_full', 'display')
+                try:
+                    raw = resp.json()
+                except ValueError:
+                    inspect_fast_read_security(resp, self.display_id)
+                    raise ValueError('invalid generic json') from None
+                if isinstance(raw, dict) and raw.get('status') == 'error':
+                    inspect_fast_read_security(resp, self.display_id)
+                    code = _extract_live_read_error_code(RuntimeError(str(raw.get('error') or raw.get('message') or '')))
+                    if code is not None:
+                        raise _PortalLiveReadTimeout(code)
+                return validate_generic_tree_envelope(raw, expected_display=self.display_id)
+            raw = await super().get_ui_tree(filter=filter)
+            return validate_generic_tree_envelope(raw, expected_display=self.display_id)
+
+        async def _fallback_generic_once(self, *, filter: bool, reason: str, timing: dict[str, Any], request_timeout: float) -> dict[str, Any]:
+            from portal_availability import PortalReadFailure, StaleSnapshot
+
+            if not consume_live_fallback_budget():
+                raise PortalReadFailure('/state_full', reason)
+            self.live_fallback_used = True
+            self.live_fallback_reason = reason
+            timing['fallback'] = reason
+            print(f'PA_PROGRESS 极速读屏不可用（{reason}），已回退通用读屏通道一次', file=sys.stderr, flush=True)
+            bound = max(1.0, min(request_timeout, 8.0))
+            try:
+                async with asyncio.timeout(bound):
+                    return await self._read_state_full_raw(filter=filter, request_timeout=bound)
+            except (StaleSnapshot, _PortalLiveReadTimeout, PortalReadFailure, TimeoutError):
+                raise
+            except Exception:
+                raise PortalReadFailure('/state_full', reason) from None
+
         async def _read_live_display_once(
             self,
             display: int,
@@ -497,11 +565,18 @@ def portal_virtual_display_driver(
                 )
             except (httpx.TimeoutException, httpx.TransportError):
                 raise _PortalLiveReadTimeout('live_timeout') from None
+            if response.status_code in (401, 403):
+                raise PortalReadFailure('/state_full', 'auth')
             if response.status_code == 404:
+                inspect_fast_read_security(response, display)
                 self.supports_live_state = False
-                return await self._read_state_full_with_retry(filter=False)
+                return await self._fallback_generic_once(filter=False, reason='fast_read_unsupported', timing=timing, request_timeout=request_timeout)
+            if response.status_code >= 500:
+                inspect_fast_read_security(response, display)
+                return await self._fallback_generic_once(filter=False, reason='fast_read_error', timing=timing, request_timeout=request_timeout)
             if response.status_code != 200:
-                raise PortalReadFailure('/state_full', 'auth' if response.status_code in (401, 403) else 'display')
+                inspect_fast_read_security(response, display)
+                raise PortalReadFailure('/state_full', 'display')
             for key in ('read', 'json', 'gzip'):
                 value = response.headers.get('x-pa-' + key + '-ms', '')
                 if value.isdigit() and len(value) <= 6:
@@ -512,15 +587,14 @@ def portal_virtual_display_driver(
                 _require_fresh(envelope)
                 if not isinstance(envelope, dict):
                     raise ValueError()
+                inspect_fast_read_security(response, display)
                 if envelope.get('status') != 'success':
                     error = str(envelope.get('error') or '')
                     if error.lower().startswith('unknown endpoint'):
                         self.supports_live_state = False
-                        return await self._read_state_full_with_retry(filter=False)
+                        return await self._fallback_generic_once(filter=False, reason='fast_read_unsupported', timing=timing, request_timeout=request_timeout)
                     if error in LIVE_READ_ERROR_MESSAGES:
                         timing['failure'] = error
-                        if envelope.get('private') is True or envelope.get('protected') is True:
-                            raise PortalReadFailure('/state_full', 'display')
                         raise _PortalLiveReadTimeout(error)
                     raise PortalReadFailure('/state_full', 'display')
                 tree = envelope['result']
@@ -534,10 +608,11 @@ def portal_virtual_display_driver(
                         if type(stats.get(key)) is int and 0 <= stats[key] <= 60_000:
                             timing[key] = stats[key]
                 return tree
-            except (StaleSnapshot, _PortalLiveReadTimeout, PortalReadFailure):
+            except (StaleSnapshot, _PortalLiveReadTimeout, PortalReadFailure, TimeoutError):
                 raise
             except (KeyError, TypeError, ValueError):
-                raise PortalReadFailure('/state_full', 'invalid') from None
+                inspect_fast_read_security(response, display)
+                return await self._fallback_generic_once(filter=False, reason='fast_read_invalid', timing=timing, request_timeout=request_timeout)
 
         async def _read_live_display_http(self, display: int, timing: dict[str, Any]) -> dict[str, Any]:
             delays = self.live_read_retry_delays
@@ -553,7 +628,7 @@ def portal_virtual_display_driver(
                         timing['retries'] = attempt
                     return tree
                 except _PortalLiveReadTimeout as exc:
-                    if exc.reason not in ('live_timeout', 'live_busy'):
+                    if self.live_fallback_used or exc.reason not in ('live_timeout', 'live_busy'):
                         raise
                     if attempt >= len(delays) or self._retry_blocked():
                         if attempt:
@@ -564,17 +639,25 @@ def portal_virtual_display_driver(
                         if attempt:
                             timing['retries'] = attempt
                         raise
+                    if callable(self.on_retry):
+                        self.on_retry()
                     attempt += 1
                     timing['retries'] = attempt
                     await self._sleep(delay)
 
         async def _read_state_full_with_retry(self, *, filter: bool) -> dict[str, Any]:
+            from portal_availability import PortalReadFailure, StaleSnapshot
             delays = self.live_read_retry_delays
             deadline = time.monotonic() + max(1.0, self.live_read_max_total_sec)
             attempt = 0
             while True:
+                remaining = deadline - time.monotonic()
                 try:
+                    if AndroidPortalHttpDriver.get_ui_tree is _orig_http_get_ui_tree:
+                        return await self._read_state_full_raw(filter=filter, request_timeout=min(10.0, max(1.0, remaining)))
                     return await super().get_ui_tree(filter=filter)
+                except (StaleSnapshot, PortalReadFailure):
+                    raise
                 except Exception as exc:
                     code = _extract_live_read_error_code(exc)
                     if code is None:
@@ -586,12 +669,16 @@ def portal_virtual_display_driver(
                     delay = float(delays[attempt])
                     if time.monotonic() + delay >= deadline:
                         raise _PortalLiveReadTimeout(code) from None
+                    if callable(self.on_retry):
+                        self.on_retry()
                     attempt += 1
                     await self._sleep(delay)
 
         async def get_ui_tree(self, filter: bool = True) -> dict[str, Any]:
             await self.ensure_connected()
             self.live_timing = None
+            self.live_fallback_reason = None
+            self.live_fallback_used = False
             if self.display_id is None:
                 return await super().get_ui_tree(filter=filter)
             if self.compress_live_tree and self.supports_live_state and not filter:

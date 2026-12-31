@@ -661,6 +661,14 @@ export function computeStageBreakdown(rows: Array<Record<string, any>>): StageBr
   };
 }
 
+const ALLOWED_FALLBACK_REASONS = new Set([
+  'fast_read_unsupported',
+  'fast_read_error',
+  'fast_read_invalid',
+  'fast_read_timeout',
+  'gzip_decode_error',
+]);
+
 /** Reconstruct starts after process death; this never invents end times. */
 export function summarizeMobileTrace(artifactDir: string, processOutcome: 'completed' | 'timeout_killed' | 'exited_without_result' | 'spawn_error') {
   const phases=new Set(['init','run','model','retry','retry_wait','device_connect','observe','action','verification','orchestration','cleanup']);
@@ -677,7 +685,7 @@ export function summarizeMobileTrace(artifactDir: string, processOutcome: 'compl
       if(!['start','end'].includes(r.event) || !/^\d+$/.test(r.stepId) || !phases.has(r.phase) || !names.has(r.name)) {invalidRows++; continue;}
       const row:any={runId:r.runId,stepId:r.stepId,event:r.event,phase:r.phase,name:r.name,timestamp:r.timestamp,monotonicMs:r.monotonicMs};
       if(Number.isInteger(r.attempt) && r.attempt>0) row.attempt=r.attempt;
-      if (['/ping', '/version', '/device_status', '/state_full'].includes(r.portalPath)) {
+      if (['/ping', '/version', '/device_status', '/state_full', '/pa/live-state'].includes(r.portalPath)) {
         row.portalPath = r.portalPath;
         if (typeof r.requestId === 'string' &&
             /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(r.requestId)) {
@@ -690,6 +698,12 @@ export function summarizeMobileTrace(artifactDir: string, processOutcome: 'compl
           if (Number.isInteger(value) && value >= 0 && value <= 60_000) timing[metric] = value;
         }
         if (Object.keys(timing).length) row.portalTimingMs = timing;
+      }
+      if (['portal_live', 'adb_gzip', 'screenshot_guard', 'fresh_tool_read', 'generic_fallback'].includes(r.source)) {
+        row.source = r.source;
+      }
+      if (typeof r.fallbackReason === 'string' && ALLOWED_FALLBACK_REASONS.has(r.fallbackReason)) {
+        row.fallbackReason = r.fallbackReason;
       }
       row.trace_id=r.runId;
       if(typeof r.startedAt==='string' && /^\d{4}-\d{2}-\d{2}T[\d:.+Z-]+$/.test(r.startedAt)) row.startedAt=r.startedAt;

@@ -318,6 +318,8 @@ def trigger_summary(fields):
 
 
 class PrivateInput:
+    PRIVACY_CHECK_TIMEOUT_SEC = 15.0
+
     def __init__(self, req, driver, package, latch):
         self.context = req.get('privateContext') or {}
         self.device, self.token_file = req['device'], req.get('tokenFile')
@@ -333,6 +335,8 @@ class PrivateInput:
         self.screenshot_changed = False
         self.last_clean_tree = None
         self.live_io = None
+        self.expected_packages = None
+        self.privacy_check_timeout_sec = self.PRIVACY_CHECK_TIMEOUT_SEC
         self.last_frame_clean = True
         self.on_state_change = None
         self.last_trigger = None
@@ -653,10 +657,20 @@ class PrivateInput:
                 with self.live_io.trace.span('observe', check) if self.live_io else nullcontext() as privacy_span:
                     token = INTERNAL_TREE_CHECK.set(True)
                     try:
-                        data = self.live_io.take_before() if before and self.live_io else None
+                        data = self.live_io.take_before() if before and self.live_io is not None else None
                         if data is None:
-                            data = await self.driver.get_ui_tree(filter=False)
-                        else:
+                            if self.live_io is None and self.privacy_check_timeout_sec:
+                                try:
+                                    async with asyncio.timeout(self.privacy_check_timeout_sec):
+                                        data = await self.driver.get_ui_tree(filter=False)
+                                except TimeoutError:
+                                    self.last_clean_tree = None
+                                    if self.on_state_change:
+                                        self.on_state_change()
+                                    raise
+                            else:
+                                data = await self.driver.get_ui_tree(filter=False)
+                        elif privacy_span is not None:
                             privacy_span.row['source'] = 'fresh_tool_read'
                     finally:
                         INTERNAL_TREE_CHECK.reset(token)

@@ -272,3 +272,29 @@ class LiveIOTests(unittest.IsolatedAsyncioTestCase):
             await self.provider.get_state()
         self.driver.read.assert_awaited_once()
         self.driver.start_app.assert_not_awaited()
+
+    async def test_p1_3_live_io_shares_single_fallback_budget_on_timeout_and_stale(self):
+        import httpx
+
+        self.io.STALE_ATTEMPTS = LiveIO.STALE_ATTEMPTS
+        self.driver.compress_live_tree = True
+        self.driver.supports_live_state = True
+        for generic_exc_or_val, expected_exc in (
+            (TimeoutError('generic timeout'), LiveReadStop),
+            ({**page(), 'snapshotAgeMs': 501}, PortalReadFailure),
+        ):
+            self.latch.failure = None
+            self.driver.read.reset_mock()
+            if isinstance(generic_exc_or_val, BaseException):
+                self.driver.read.side_effect = generic_exc_or_val
+            else:
+                self.driver.read.side_effect = None
+                self.driver.read.return_value = generic_exc_or_val
+            self.driver.portal = SimpleNamespace(
+                tcp_available=True,
+                local_tcp_port=8888,
+                _tcp_request=AsyncMock(return_value=httpx.Response(500, json={'status': 'error', 'error': 'boom'})),
+            )
+            with self.assertRaises(expected_exc):
+                await self.provider.get_state()
+            self.assertEqual(self.driver.read.await_count, 1, repr(generic_exc_or_val))
