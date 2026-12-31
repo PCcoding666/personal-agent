@@ -124,6 +124,7 @@ class PortalManagedVirtualDisplay:
 
         self.display_id: int | None = None
         self.surface_id: int | None = None
+        self._owned_display_id: int | None = None
         self.last_screenshot_display_id: int | None = None
 
     def _get_client(self) -> httpx.AsyncClient:
@@ -260,6 +261,7 @@ class PortalManagedVirtualDisplay:
                 status_code=502,
             )
         self.display_id = raw_id
+        self._owned_display_id = raw_id
         self.surface_id = _parse_surface_id(result.get('surfaceId'))
         return self.display_id
 
@@ -267,11 +269,15 @@ class PortalManagedVirtualDisplay:
         resp = await self._request('GET', PATH_VD_STATUS)
         result = self._decode_json_result(resp, PATH_VD_STATUS)
         if result.get('active') and type(result.get('displayId')) is int:
-            self.display_id = result['displayId']
+            observed_id = result['displayId']
+            if self._owned_display_id is not None and observed_id != self._owned_display_id:
+                self._owned_display_id = None
+            self.display_id = observed_id
             parsed_surface = _parse_surface_id(result.get('surfaceId'))
             self.surface_id = parsed_surface if parsed_surface is not None else self.surface_id
         elif result.get('active') is False:
             self.display_id = None
+            self._owned_display_id = None
             self.surface_id = None
         return result
 
@@ -299,7 +305,7 @@ class PortalManagedVirtualDisplay:
 
     async def retire_tasks(self, packages=None, *, sleep=asyncio.sleep) -> bool:
         """Park the app on the virtual display before closing so Android flushes state without touching display 0."""
-        if self.display_id is None:
+        if self._owned_display_id is None:
             return False
         try:
             await self.keyevent(3)
@@ -350,20 +356,29 @@ class PortalManagedVirtualDisplay:
         return self._decode_json_result(resp, PATH_VD_HANDOVER)
 
     async def hand_over(self, package_name: str) -> bool:
+        if self._owned_display_id is None:
+            return False
         try:
             result = await self.handover(package_name)
         except PortalVirtualDisplayError:
             return False
         return bool(result.get('verified'))
 
-    async def close(self, *, retire_package: str | None = None) -> dict[str, Any]:
-        """Always resets local display tracking and sends best-effort close to Portal."""
-        if retire_package and self.display_id is not None:
+    async def close(self, *, retire_package: str | None = None, force: bool = False) -> dict[str, Any]:
+        """Close only the display opened by this instance (binding displayId), unless force=True."""
+        owned_id = self._owned_display_id
+        if owned_id is None and not force:
+            self.display_id = None
+            self.surface_id = None
+            return {'closed': False, 'skipped': True, 'reason': 'not_owned'}
+        if retire_package and owned_id is not None:
             await self.retire_tasks(retire_package)
         self.display_id = None
         self.surface_id = None
+        self._owned_display_id = None
+        body: dict[str, Any] = {'displayId': owned_id} if owned_id is not None else {}
         try:
-            resp = await self._request('POST', PATH_VD_CLOSE, json_body={})
+            resp = await self._request('POST', PATH_VD_CLOSE, json_body=body)
             return self._decode_json_result(resp, PATH_VD_CLOSE)
         except PortalVirtualDisplayError as exc:
             return {'closed': False, 'error': exc.code, 'message': str(exc)}

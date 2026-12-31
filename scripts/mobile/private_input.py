@@ -292,6 +292,63 @@ def lock_private_fields(fields, phone=None):
     sanitize_focused(phone)
 
 
+def _collect_private_values(fields, typed=()):
+    """Collect raw non-placeholder sensitive values from detected fields before in-place redaction."""
+    values = set()
+    for node, _, _ in fields:
+        text = str(node.get('text') or '').strip()
+        hint = str(node.get('hint') or '').strip()
+        if (text and text not in typed and len(text) >= 2
+                and node.get('isShowingHintText') is not True
+                and not (hint and text == hint)
+                and not MASKED_TEXT.fullmatch(text)
+                and not PLACEHOLDER_TEXT.match(text)):
+            values.add(text)
+        for prop in ('text', 'hint', 'contentDescription', 'labeledByText'):
+            raw = str(node.get(prop) or '')
+            if not raw or raw.strip() in typed:
+                continue
+            for match in EMBEDDED_PII.finditer(raw):
+                matched = match.group(0).strip()
+                if matched and matched not in typed:
+                    values.add(matched)
+    return sorted(values, key=len, reverse=True)
+
+
+def _scrub_echoed_text(value, secret_values, typed):
+    if not isinstance(value, str) or not value:
+        return value
+    stripped = value.strip()
+    if not stripped or stripped in typed:
+        return value
+    if RAW_PII_TEXT.match(stripped):
+        return '[私密资料已隐藏]'
+    cleaned = EMBEDDED_PII.sub('[私密资料已隐藏]', value)
+    for secret in secret_values:
+        if secret in cleaned:
+            cleaned = cleaned.replace(secret, '[私密资料已隐藏]')
+    return cleaned
+
+
+def redact_echoed_pii(root, secret_values=(), typed=(), phone=None):
+    """Scrub echoed private values in parent/sibling nodes across the view-only tree."""
+    def walk(node):
+        if not isinstance(node, dict):
+            return
+        for prop in ('text', 'hint', 'contentDescription', 'labeledByText'):
+            if prop in node and isinstance(node[prop], str):
+                node[prop] = _scrub_echoed_text(node[prop], secret_values, typed)
+        for child in node.get('children') or ():
+            if isinstance(child, dict):
+                walk(child)
+    walk(root)
+    focused = phone.get('focusedElement') if isinstance(phone, dict) else None
+    if isinstance(focused, dict):
+        for prop in ('text', 'hint', 'contentDescription', 'labeledByText'):
+            if prop in focused and isinstance(focused[prop], str):
+                focused[prop] = _scrub_echoed_text(focused[prop], secret_values, typed)
+
+
 def redact_private_fields(fields, phone=None):
     """Redact filled personal values in-place during conservative/view-only runs without aborting the task."""
     for node, key, _ in fields:
@@ -423,11 +480,24 @@ class PrivateInput:
     def has_hard_gate(self, fields):
         return any(hard_gate_field(node, key) for node, key, _ in fields)
 
+    def _metadata_has_untyped_pii(self, node):
+        for prop in ('hint', 'contentDescription', 'labeledByText'):
+            val = str(node.get(prop) or '').strip()
+            if val and val not in self.typed and (EMBEDDED_PII.search(val) or RAW_PII_TEXT.match(val)):
+                return True
+        return False
+
     def passive_field(self, node, key):
         if hard_gate_field(node, key):
             return False
         if key == 'web_prompt':
-            return not EMBEDDED_PII.search(str(node.get('text') or node.get('contentDescription') or ''))
+            for prop in ('text', 'hint', 'contentDescription', 'labeledByText'):
+                val = str(node.get(prop) or '').strip()
+                if val and val not in self.typed and (EMBEDDED_PII.search(val) or RAW_PII_TEXT.match(val)):
+                    return False
+            return True
+        if self._metadata_has_untyped_pii(node):
+            return False
         text = str(node.get('text') or '').strip()
         if not text:
             return True
@@ -478,8 +548,10 @@ class PrivateInput:
                 self.mark(phone)
                 await self.handoff(current)
             if self.view_only and not self.protected:
+                secrets = _collect_private_values(fields, self.typed)
                 self.record_trigger(phone)
                 redact_private_fields(fields, phone)
+                redact_echoed_pii(data['a11y_tree'], secrets, self.typed, phone)
                 return data
             if self.view_only:
                 if not self.marker:

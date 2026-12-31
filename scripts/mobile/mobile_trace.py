@@ -109,7 +109,9 @@ def reason_code(exc):
     if isinstance(exc,ScreenUnlockWait): return "screen_locked"
     if isinstance(exc,PolicyRejection): return "policy_rejected"
     if isinstance(exc,TimeoutError): return 'timeout'
-    if isinstance(exc,DeviceConnectionError): return exc.code
+    if isinstance(exc,DeviceConnectionError):
+        if exc.code in REASONS: return exc.code
+        return 'virtual_display_unavailable' if 'virtual_display' in str(exc.code or '') else 'portal_unavailable'
     text=str(exc)
     if re.search(r'429|Throttling[.]ResourceExhausted',text): return 'provider_rate_limit'
     if re.search(r'Error code: 400|invalid_parameter_error',text): return 'provider_bad_request'
